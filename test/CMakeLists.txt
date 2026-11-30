@@ -39,6 +39,8 @@ rwkv_add_unit_test(rwkv_cuda_non4096_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/ke
 if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_w8a16_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/w8a16_kernels_test.cpp)
 else()
+  rwkv_add_unit_test(rwkv_hip_wave64_sparse_ffn_test kernels/hip_wave64_sparse_ffn_test.cpp)
+  set_tests_properties(rwkv_hip_wave64_sparse_ffn_test PROPERTIES SKIP_RETURN_CODE 77)
   rwkv_add_unit_test(rwkv_w8a16_hip_test ${PROJECT_SOURCE_DIR}/hip/quant/w8a16_hip_test.cpp)
   set_tests_properties(rwkv_w8a16_hip_test PROPERTIES SKIP_RETURN_CODE 77)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

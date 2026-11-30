@@ -41,8 +41,8 @@ template <class F> float time_us(F f) {
   gpu_check(cudaEventSynchronize(b), "event");
   float ms = 0;
   gpu_check(cudaEventElapsedTime(&ms, a, b), "time");
-  cudaEventDestroy(a);
-  cudaEventDestroy(b);
+  rwkv_gpu::check_cleanup(cudaEventDestroy(a), "destroy start event");
+  rwkv_gpu::check_cleanup(cudaEventDestroy(b), "destroy stop event");
   return ms * 50;
 }
 template <bool TR> void projection(int rows, int rank, int width) {

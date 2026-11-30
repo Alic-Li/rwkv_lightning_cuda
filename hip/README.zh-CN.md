@@ -20,6 +20,9 @@ ctest --test-dir build-hip --output-on-failure
 从仓库根目录构建服务并指定模型、逻辑设备和端口。启动脚本为每个实例传入
 `--prefix-cache-capacity "vram:32G,ram:0G"`。自定义构建目录可通过 `RWKV_HIP_BUILD_DIR` 指定。
 
+对浮点权重，默认的 `--cmix-sparse no-fc` 只在单行单 token（`B = T = 1`）时使用稀疏 FFN 下投影。
+多行 decode 和多 token prefill 均使用稠密下投影。`--cmix-sparse off` 可在所有规模下启用稠密路径。
+
 ```sh
 cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \

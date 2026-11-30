@@ -36,21 +36,23 @@ int main() {
   y.resize(M * N, "alloc y");
   hipStream_t stream;
   rwkv_test::require_cuda(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-  for (bool candidate : {false, true}) {
-    return_candidate = candidate;
-    rwkv_test::require_cuda(hipMemsetAsync(y.p, 0xff, M * N * sizeof(half), stream), "poison y");
-    rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x.p, w.p, nullptr, 0, 0, y.p);
-    rwkv_test::require_cuda(hipStreamSynchronize(stream), "complete GEMM");
-    const auto result = rwkv_test::copy_device_buffer(y, "read y");
-    for (int m = 0; m < M; ++m) {
-      for (int n = 0; n < N; ++n) {
-        float expected = 0;
-        for (int k = 0; k < K; ++k)
-          expected += __half2float(input[m * K + k]) * __half2float(weights[n * K + k]);
-        TEST_EQ(__half2float(result[m * N + n]), expected);
+  for (bool transpose_weight : {false, true}) {
+    for (bool candidate : {false, true}) {
+      return_candidate = candidate;
+      rwkv_test::require_cuda(hipMemsetAsync(y.p, 0xff, M * N * sizeof(half), stream), "poison y");
+      rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x.p, w.p, nullptr, 0, 0, y.p, transpose_weight);
+      rwkv_test::require_cuda(hipStreamSynchronize(stream), "complete GEMM");
+      const auto result = rwkv_test::copy_device_buffer(y, "read y");
+      for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+          float expected = 0;
+          for (int k = 0; k < K; ++k)
+            expected += __half2float(input[m * K + k]) * __half2float(weights[transpose_weight ? n * K + k : k * N + n]);
+          TEST_EQ(__half2float(result[m * N + n]), expected);
+        }
       }
     }
   }
   rwkv_test::require_cuda(hipStreamDestroy(stream), "destroy stream");
-  TEST_EQ(matmul_calls, 1);
+  TEST_EQ(matmul_calls, 2);
 }

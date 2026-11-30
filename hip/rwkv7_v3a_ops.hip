@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 
@@ -38,11 +40,28 @@ inline void check_hipblas(hipblasStatus_t status, const char* what) {
   if (status != HIPBLAS_STATUS_SUCCESS) throw BlasError(what, status);
 }
 
+struct LtDescriptors {
+  hipblasLtMatmulDesc_t op = nullptr;
+  hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+  hipblasLtMatmulPreference_t pref = nullptr;
+  hipblasLtMatmulAlgo_t algo{};
+  ~LtDescriptors() {
+    if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+    if (c) hipblasLtMatrixLayoutDestroy(c);
+    if (b) hipblasLtMatrixLayoutDestroy(b);
+    if (a) hipblasLtMatrixLayoutDestroy(a);
+    if (op) hipblasLtMatmulDescDestroy(op);
+  }
+};
+
 // Create each handle on first use so the ordinary GEMM also works if Lt initialization fails.
 struct ThreadBlasHandles {
   hipblasHandle_t blas = nullptr;
   hipblasLtHandle_t lt = nullptr;
+  using PlanKey = std::tuple<int, int, int, std::size_t, int, bool>;
+  std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
   ~ThreadBlasHandles() {
+    plans.clear();
     if (lt) hipblasLtDestroy(lt);
     if (blas) hipblasDestroy(blas);
   }
@@ -64,19 +83,6 @@ inline hipblasHandle_t blas_handle() {
   if (!handles.blas) check_hipblas(hipblasCreate(&handles.blas), "hipblasCreate");
   return handles.blas;
 }
-
-struct LtDescriptors {
-  hipblasLtMatmulDesc_t op = nullptr;
-  hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-  hipblasLtMatmulPreference_t pref = nullptr;
-  ~LtDescriptors() {
-    if (pref) hipblasLtMatmulPreferenceDestroy(pref);
-    if (c) hipblasLtMatrixLayoutDestroy(c);
-    if (b) hipblasLtMatrixLayoutDestroy(b);
-    if (a) hipblasLtMatrixLayoutDestroy(a);
-    if (op) hipblasLtMatmulDescDestroy(op);
-  }
-};
 
 __device__ __forceinline__ half2 load_pair(const half* p) {
   if ((reinterpret_cast<std::uintptr_t>(p) & 3u) == 0)
@@ -493,6 +499,32 @@ __global__ __launch_bounds__(Threads, 1) void linear_orig_rows_f16_kernel(
         }
       }
     }
+  }
+}
+
+template <int Rows>
+__global__ void linear_wave64_f16_kernel(int K, const half* x, const half* w, int N, half* y) {
+  using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+  const int lane = threadIdx.x % 64;
+  const int n = (blockIdx.x * blockDim.x + threadIdx.x) / 64;
+  if (n >= N) return;
+  float sum[Rows]{};
+  for (int k = lane * 8; k < K; k += 64 * 8) {
+    const Half8 weights = *reinterpret_cast<const Half8*>(w + static_cast<std::size_t>(n) * K + k);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const Half8 inputs = *reinterpret_cast<const Half8*>(x + r * K + k);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        sum[r] = fmaf(float(weights[j]), float(inputs[j]), sum[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int offset = 32; offset; offset >>= 1)
+      sum[r] += __shfl_down(sum[r], offset, 64);
+    if (lane == 0) y[r * N + n] = __float2half_rn(sum[r]);
   }
 }
 
@@ -2341,10 +2373,21 @@ void rwkv7_v3a_linear_f16_orig_launch(
       "linear_f16_orig hipblasGemmEx");
 }
 
+void rwkv7_v3a_linear_wave64_f16_launch(
+    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y) {
+  if ((M != 1 && M != 2) || K % 8 != 0)
+    throw std::invalid_argument("wave64 linear requires one or two rows and K divisible by eight");
+  const int blocks = (N + 3) / 4;
+  if (M == 1)
+    linear_wave64_f16_kernel<1><<<blocks, 256, 0, stream>>>(K, x, weight, N, y);
+  else
+    linear_wave64_f16_kernel<2><<<blocks, 256, 0, stream>>>(K, x, weight, N, y);
+}
+
 void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig,
-    void* workspace, std::size_t workspace_bytes, int algo_index, half* y) {
+    void* workspace, std::size_t workspace_bytes, int algo_index, half* y, bool transpose_weight) {
   if (M == 0 || N == 0 || K == 0) {
     return;
   }
@@ -2353,34 +2396,44 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     auto& handles = thread_blas_handles();
     if (!handles.lt) check_hipblas(hipblasLtCreate(&handles.lt), "hipblasLtCreate");
     const auto handle = handles.lt;
-    LtDescriptors desc;
-    check_hipblas(hipblasLtMatmulDescCreate(&desc.op, HIPBLAS_COMPUTE_32F, HIP_R_32F), "linear_f16_orig_lt desc");
-    const hipblasOperation_t transa = HIPBLAS_OP_T;
-    const hipblasOperation_t transb = HIPBLAS_OP_N;
-    check_hipblas(hipblasLtMatmulDescSetAttribute(desc.op, HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)), "linear_f16_orig_lt transa");
-    check_hipblas(hipblasLtMatmulDescSetAttribute(desc.op, HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)), "linear_f16_orig_lt transb");
-    check_hipblas(hipblasLtMatrixLayoutCreate(&desc.a, HIP_R_16F, K, N, K), "linear_f16_orig_lt a layout");
-    check_hipblas(hipblasLtMatrixLayoutCreate(&desc.b, HIP_R_16F, K, M, K), "linear_f16_orig_lt b layout");
-    check_hipblas(hipblasLtMatrixLayoutCreate(&desc.c, HIP_R_16F, N, M, N), "linear_f16_orig_lt c layout");
-    check_hipblas(hipblasLtMatmulPreferenceCreate(&desc.pref), "linear_f16_orig_lt preference");
-    check_hipblas(hipblasLtMatmulPreferenceSetAttribute(desc.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
-                 "linear_f16_orig_lt workspace");
+    const auto key = std::make_tuple(M, K, N, workspace_bytes, algo_index, transpose_weight);
+    auto plan = handles.plans.find(key);
+    if (plan == handles.plans.end()) {
+      auto descriptor = std::make_unique<LtDescriptors>();
+      auto& desc = *descriptor;
+      check_hipblas(hipblasLtMatmulDescCreate(&desc.op, HIPBLAS_COMPUTE_32F, HIP_R_32F), "linear_f16_orig_lt desc");
+      const hipblasOperation_t transa = transpose_weight ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+      const hipblasOperation_t transb = HIPBLAS_OP_N;
+      check_hipblas(hipblasLtMatmulDescSetAttribute(desc.op, HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)), "linear_f16_orig_lt transa");
+      check_hipblas(hipblasLtMatmulDescSetAttribute(desc.op, HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)), "linear_f16_orig_lt transb");
+      check_hipblas(hipblasLtMatrixLayoutCreate(&desc.a, HIP_R_16F, transpose_weight ? K : N,
+                                                  transpose_weight ? N : K, transpose_weight ? K : N), "linear_f16_orig_lt a layout");
+      check_hipblas(hipblasLtMatrixLayoutCreate(&desc.b, HIP_R_16F, K, M, K), "linear_f16_orig_lt b layout");
+      check_hipblas(hipblasLtMatrixLayoutCreate(&desc.c, HIP_R_16F, N, M, N), "linear_f16_orig_lt c layout");
+      check_hipblas(hipblasLtMatmulPreferenceCreate(&desc.pref), "linear_f16_orig_lt preference");
+      check_hipblas(hipblasLtMatmulPreferenceSetAttribute(desc.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)),
+                   "linear_f16_orig_lt workspace");
 
-    hipblasLtMatmulHeuristicResult_t heuristics[64];
-    int returned = 0;
-    check_hipblas(hipblasLtMatmulAlgoGetHeuristic(
-        handle, desc.op, desc.a, desc.b, desc.c, desc.c, desc.pref,
-        64, heuristics, &returned), "linear_f16_orig_lt heuristic");
-    if (returned <= 0) {
-      throw BlasError("linear_f16_orig_lt found no algorithm", HIPBLAS_STATUS_NOT_SUPPORTED);
+      hipblasLtMatmulHeuristicResult_t heuristics[64];
+      int returned = 0;
+      check_hipblas(hipblasLtMatmulAlgoGetHeuristic(
+          handle, desc.op, desc.a, desc.b, desc.c, desc.c, desc.pref,
+          64, heuristics, &returned), "linear_f16_orig_lt heuristic");
+      if (returned <= 0) {
+        throw BlasError("linear_f16_orig_lt found no algorithm", HIPBLAS_STATUS_NOT_SUPPORTED);
+      }
+      const int selected_algo = (algo_index >= 0 && algo_index < returned) ? algo_index : 0;
+
+      const auto& candidate = heuristics[selected_algo];
+      check_hipblas(candidate.state, "linear_f16_orig_lt candidate");
+      if (candidate.workspaceSize > workspace_bytes || (candidate.workspaceSize && !workspace))
+        throw BlasError("linear_f16_orig_lt workspace", HIPBLAS_STATUS_NOT_SUPPORTED);
+
+      desc.algo = candidate.algo;
+      if (handles.plans.size() >= 128) handles.plans.clear();
+      plan = handles.plans.emplace(key, std::move(descriptor)).first;
     }
-    const int selected_algo = (algo_index >= 0 && algo_index < returned) ? algo_index : 0;
-
-    const auto& candidate = heuristics[selected_algo];
-    check_hipblas(candidate.state, "linear_f16_orig_lt candidate");
-    if (candidate.workspaceSize > workspace_bytes || (candidate.workspaceSize && !workspace))
-      throw BlasError("linear_f16_orig_lt workspace", HIPBLAS_STATUS_NOT_SUPPORTED);
-
+    const auto& desc = *plan->second;
     const float alpha = 1.0f;
     const float beta = 0.0f;
     check_hipblas(hipblasLtMatmul(
@@ -2396,7 +2449,7 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
         desc.c,
         y,
         desc.c,
-        &candidate.algo,
+        &desc.algo,
         workspace,
         workspace_bytes,
         stream),
@@ -2410,7 +2463,10 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
       reported = true;
     }
     try {
-      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+      if (transpose_weight)
+        rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+      else
+        rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight_orig, y);
     } catch (const BlasError& gemm_error) {
       throw std::runtime_error(std::string(lt_error.what()) + "; fallback " + gemm_error.what() +
                                " (M=" + std::to_string(M) + " K=" + std::to_string(K) +

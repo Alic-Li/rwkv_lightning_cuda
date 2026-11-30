@@ -88,7 +88,7 @@ void rwkv7_add_vec_launch(
     hipStream_t stream, int C, const half* x, const half* vec, half* out, long long elems);
 
 void rwkv7_cmix_sparse_down_relu_one_launch(
-    hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out);
+    hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out, bool gfx90a);
 
 void rwkv7_cmix_sparse_down_relu_rows_launch(
     hipStream_t stream, int B, int T, int C, int F,
@@ -156,10 +156,13 @@ void rwkv7_v3a_linear_f16_orig_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig, half* y);
 
+void rwkv7_v3a_linear_wave64_f16_launch(
+    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y);
+
 void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig,
-    void* workspace, std::size_t workspace_bytes, int algo_index, half* y);
+    void* workspace, std::size_t workspace_bytes, int algo_index, half* y, bool transpose_weight = true);
 
 void rwkv7_v3a_linear_orig_rows_f16_launch(
     hipStream_t stream, int M, int K, int N,

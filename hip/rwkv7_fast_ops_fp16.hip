@@ -638,6 +638,34 @@ __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_rows_ker
       acc);
 }
 
+// A gfx90a wave owns 128 adjacent output channels. All lanes traverse the
+// same positive activations, reading contiguous pairs from each weight row.
+constexpr int kWaveFfnTile = 256;
+constexpr int kWaveFfnThreads = 256;
+__global__ void cmix_sparse_wave64_kernel(
+    int channels, const half* __restrict__ preact, const half* __restrict__ weight,
+    half* __restrict__ out) {
+  const int lane = threadIdx.x % 64;
+  const int channel = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+  const int first = blockIdx.x * kWaveFfnTile;
+  __half2 sum = __float2half2_rn(0.0f);
+#pragma unroll
+  for (int offset = 0; offset < kWaveFfnTile; offset += 64) {
+    const float value = fmaxf(0.0f, __half2float(preact[first + offset + lane]));
+    const int bits = __half_as_ushort(__float2half_rn(value * value));
+    unsigned long long active = __ballot(bits != 0);
+    while (active) {
+      const int source = __builtin_ctzll(active);
+      const half activation = __ushort_as_half(__shfl(bits, source, 64));
+      const int row = first + offset + source;
+      sum = __hfma2(__half2half2(activation),
+                    load_h2(weight + static_cast<std::size_t>(row) * channels + channel), sum);
+      active &= active - 1;
+    }
+  }
+  unsafeAtomicAdd(reinterpret_cast<__half2*>(out + channel), sum);
+}
+
 __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_one_kernel(
     int C,
     const dtype* __restrict__ preact,
@@ -1002,10 +1030,15 @@ void rwkv7_cmix_sparse_down_relu_one_launch(
     int F,
     const half* preact,
     const half* value_fc,
-    half* out) {
+    half* out, bool gfx90a) {
   if (C <= 0 || F <= 0 || C % 256 || F % 128)
     throw std::invalid_argument("sparse CMix requires C multiple of 256 and F multiple of 128");
   zero_vec4_kernel<<<(C / 8 + 127) / 128, 128, 0, stream>>>(out, C / 8);
+  if (gfx90a && C == 4096 && F == 16384) {
+    cmix_sparse_wave64_kernel<<<dim3(F / kWaveFfnTile, C / (2 * kWaveFfnThreads)),
+                                kWaveFfnThreads, 0, stream>>>(C, preact, value_fc, out);
+    return;
+  }
   cmix_sparse_spmv_relu_one_kernel<<<dim3(F / FFN_TILE, C / (2 * FFN_SPMV_THREADS), 1), FFN_SPMV_THREADS, 0, stream>>>(
       C, preact, value_fc, out);
 }

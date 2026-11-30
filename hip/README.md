@@ -23,6 +23,10 @@ From the repository root, build the server and select a model, logical device an
 The launcher passes `--prefix-cache-capacity "vram:32G,ram:0G"` to each instance.
 Set `RWKV_HIP_BUILD_DIR` to use a custom build directory.
 
+With floating-point weights, the default `--cmix-sparse no-fc` uses the sparse FFN
+down projection for a single decode row (`B = T = 1`). Multiple decode rows and
+multi-token prefill use the dense projection. Use `--cmix-sparse off` for dense FFN at all sizes.
+
 ```sh
 cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \

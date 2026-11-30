@@ -303,6 +303,7 @@ std::string block_key(int layer, const char* suffix) {
 }
 
 struct HipWeights {
+  bool gfx90a = false;
   ModelDims dims;
   std::unordered_map<std::string, std::unique_ptr<GpuTensor>> tensors;
   std::vector<LayerWeights> layers;
@@ -920,17 +921,43 @@ enum class LinearGroup {
 
 void linear_orig_layout_launch(
     hipStream_t stream,
-    const PathConfig& path,
+    bool gfx90a,
     LinearGroup group,
     int M,
     int K,
     int N,
     const half* x,
     const half* weight_orig,
-    void* workspace,
-    std::size_t workspace_bytes,
+    DeviceBuffer<unsigned char>& workspace,
     half* y) {
-  if (path.rows == 1) {
+  auto lt = [&](int workspace_mb, int algo) {
+    const std::size_t bytes = static_cast<std::size_t>(workspace_mb) << 20;
+    workspace.resize(bytes, "alloc backend hipblasLt workspace");
+    rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x, weight_orig,
+                                            workspace.p, bytes, algo, y);
+  };
+  if (gfx90a && K == 4096) {
+    // Each wave reads aligned vectors of eight FP16 values from an NK weight.
+    const bool wave_shape = (M == 1 && (N == 4096 || N == 16384 || N == 65536)) ||
+                            (M == 2 && N == 4096);
+    if (wave_shape && (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(weight_orig) % 16 == 0)) {
+      rwkv7_v3a_linear_wave64_f16_launch(stream, M, K, N, x, weight_orig, y);
+      return;
+    }
+    if (N == 4096) {
+      switch (M) {
+        case 24:
+          return lt(0, 0);
+        case 3: case 4: case 5: case 7: case 8: case 12:
+        case 16: case 32: case 48: case 64:
+          return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+      }
+    }
+    if (N == 16384 && (M == 4 || M == 7 || M == 8 || M == 16 || M == 32))
+      return lt(0, 0);
+  }
+  if (M == 1) {
     if (group == LinearGroup::FfnKey) {
       if (K == 2560) {
         rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 128, 2, true, y);
@@ -942,7 +969,7 @@ void linear_orig_layout_launch(
     }
     return;
   }
-  if (path.rows == 2) {
+  if (M == 2) {
     if (group == LinearGroup::AttC2C) {
       rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 64, 2, true, y);
     } else if (group == LinearGroup::FfnKey) {
@@ -962,12 +989,7 @@ void linear_orig_layout_launch(
     }
     return;
   }
-  auto lt = [&](int workspace_mb, int algo) {
-    const std::size_t bytes = static_cast<std::size_t>(workspace_mb) << 20;
-    rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x, weight_orig, workspace,
-                                            std::min(bytes, workspace_bytes), algo, y);
-  };
-  if (path.rows == 3) {
+  if (M == 3) {
     if (group == LinearGroup::Head) {
       if (K <= 2048) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
@@ -1013,7 +1035,7 @@ void linear_orig_layout_launch(
     }
     return;
   }
-  if (path.rows == 4) {
+  if (M == 4) {
     if (group == LinearGroup::FfnKey) {
       if (K <= 1024) {
         rwkv7_v3a_linear_orig_rows_cfg_f16_launch(stream, M, K, N, x, weight_orig, 64, 2, 4, y);
@@ -1047,136 +1069,137 @@ void linear_orig_layout_launch(
   }
   if (group == LinearGroup::Head) {
     if (K == 768) {
-      if (path.rows >= 192 && path.rows < 256) return lt(128, 3);
-      if (path.rows >= 96 && path.rows < 160) return lt(0, 1);
+      if (M >= 192 && M < 256) return lt(128, 3);
+      if (M >= 96 && M < 160) return lt(0, 1);
     }
     if (K == 1024) {
-      if (path.rows >= 256 && path.rows < 384) {
+      if (M >= 256 && M < 384) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
         return;
       }
-      if (path.rows >= 192 && path.rows < 256) return lt(0, 2);
-      if (path.rows >= 96 && path.rows < 160) return lt(32, 1);
+      if (M >= 192 && M < 256) return lt(0, 2);
+      if (M >= 96 && M < 160) return lt(32, 1);
     }
     if (K == 2048) {
-      if (path.rows >= 256 && path.rows < 384) return lt(32, 0);
-      if (path.rows >= 192 && path.rows < 256) return lt(32, 6);
-      if (path.rows >= 128 && path.rows < 160) return lt(0, 1);
-      if (path.rows >= 96 && path.rows < 112) return lt(0, 0);
+      if (M >= 256 && M < 384) return lt(32, 0);
+      if (M >= 192 && M < 256) return lt(32, 6);
+      if (M >= 128 && M < 160) return lt(0, 1);
+      if (M >= 96 && M < 112) return lt(0, 0);
     }
     if (K == 2560) {
-      if (path.rows >= 128 && path.rows < 160) return lt(0, 1);
-      if (path.rows >= 80) return lt(0, 0);
-      if (path.rows >= 72) return lt(32, 1);
+      if (M >= 128 && M < 160) return lt(0, 1);
+      if (M >= 80) return lt(0, 0);
+      if (M >= 72) return lt(32, 1);
     }
-    if (path.rows >= 1024) return lt(128, 0);
-    if (path.rows >= 512) return lt(0, 2);
-    if (path.rows >= 384) return lt(128, 2);
-    if (path.rows >= 256) return lt(0, 1);
-    if (path.rows >= 192) return lt(128, 0);
-    if (path.rows >= 160) return lt(32, 0);
-    if (path.rows >= 128) return lt(128, 0);
-    if (path.rows >= 112) return lt(32, 0);
-    if (path.rows >= 96) return lt(32, 1);
-    if (path.rows >= 80) return lt(32, 2);
-    if (path.rows >= 72) return lt(128, 2);
+    if (M >= 1024) return lt(128, 0);
+    if (M >= 512) return lt(0, 2);
+    if (M >= 384) return lt(128, 2);
+    if (M >= 256) return lt(0, 1);
+    if (M >= 192) return lt(128, 0);
+    if (M >= 160) return lt(32, 0);
+    if (M >= 128) return lt(128, 0);
+    if (M >= 112) return lt(32, 0);
+    if (M >= 96) return lt(32, 1);
+    if (M >= 80) return lt(32, 2);
+    if (M >= 72) return lt(128, 2);
   } else if (group == LinearGroup::AttC2C) {
     if (K == 768) {
-      if (path.rows >= 256 && path.rows < 384) return lt(128, 1);
-      if (path.rows >= 96 && path.rows < 112) return lt(32, 3);
+      if (M >= 256 && M < 384) return lt(128, 1);
+      if (M >= 96 && M < 112) return lt(32, 3);
     }
     if (K == 1024) {
-      if (path.rows >= 256 && path.rows < 384) return lt(128, 0);
-      if (path.rows >= 96 && path.rows < 112) return lt(32, 6);
+      if (M >= 256 && M < 384) return lt(128, 0);
+      if (M >= 96 && M < 112) return lt(32, 6);
     }
     if (K == 2048) {
-      if (path.rows >= 256 && path.rows < 384) return lt(32, 3);
-      if (path.rows >= 192 && path.rows < 256) return lt(128, 0);
-      if (path.rows >= 96 && path.rows < 112) return lt(32, 4);
+      if (M >= 256 && M < 384) return lt(32, 3);
+      if (M >= 192 && M < 256) return lt(128, 0);
+      if (M >= 96 && M < 112) return lt(32, 4);
     }
     if (K == 2560) {
-      if (path.rows >= 128 && path.rows < 160) return lt(128, 2);
-      if (path.rows >= 112) return lt(128, 3);
-      if (path.rows >= 72) return lt(128, 2);
-      if (path.rows >= 5) {
+      if (M >= 128 && M < 160) return lt(128, 2);
+      if (M >= 112) return lt(128, 3);
+      if (M >= 72) return lt(128, 2);
+      if (M >= 5) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
         return;
       }
     }
-    if (path.rows >= 1024) return lt(32, 4);
-    if (path.rows >= 768) return lt(32, 0);
-    if (path.rows >= 512) return lt(32, 1);
-    if (path.rows >= 384) return lt(128, 2);
-    if (path.rows >= 256) return lt(128, 0);
-    if (path.rows >= 192) return lt(0, 0);
-    if (path.rows >= 160) return lt(128, 1);
-    if (path.rows >= 128) return lt(128, 0);
-    if (path.rows >= 112) {
+    if (M >= 1024) return lt(32, 4);
+    if (M >= 768) return lt(32, 0);
+    if (M >= 512) return lt(32, 1);
+    if (M >= 384) return lt(128, 2);
+    if (M >= 256) return lt(128, 0);
+    if (M >= 192) return lt(0, 0);
+    if (M >= 160) return lt(128, 1);
+    if (M >= 128) return lt(128, 0);
+    if (M >= 112) {
       rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
       return;
     }
-    if (path.rows >= 96) return lt(0, 5);
-    if (path.rows >= 72) return lt(32, 0);
-    if (path.rows >= 48) return lt(32, 6);
-    if (path.rows >= 32) return lt(0, 0);
-    if (path.rows >= 24) return lt(0, 6);
-    if (path.rows >= 12) return lt(0, 0);
-    if (path.rows >= 5) return lt(0, 2);
+    if (M >= 96) return lt(0, 5);
+    if (M >= 72) return lt(32, 0);
+    if (M >= 48) return lt(32, 6);
+    if (M >= 32) return lt(0, 0);
+    if (M >= 24) return lt(0, 6);
+    if (M >= 12) return lt(0, 0);
+    if (M >= 5) return lt(0, 2);
   } else {
     if (K == 768) {
-      if (path.rows >= 256 && path.rows < 384) {
+      if (M >= 256 && M < 384) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
         return;
       }
-      if (path.rows >= 96 && path.rows < 112) {
+      if (M >= 96 && M < 112) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
         return;
       }
     }
     if (K == 1024) {
-      if (path.rows >= 256 && path.rows < 384) return lt(32, 2);
-      if (path.rows >= 192 && path.rows < 256) return lt(0, 0);
-      if (path.rows >= 96 && path.rows < 160) return lt(32, 2);
+      if (M >= 256 && M < 384) return lt(32, 2);
+      if (M >= 192 && M < 256) return lt(0, 0);
+      if (M >= 96 && M < 160) return lt(32, 2);
     }
-    if (K == 2048 && path.rows >= 128 && path.rows < 160) return lt(0, 3);
+    if (K == 2048 && M >= 128 && M < 160) return lt(0, 3);
     if (K == 2560) {
-      if (path.rows >= 128 && path.rows < 160) return lt(32, 5);
-      if (path.rows >= 112) return lt(128, 4);
-      if (path.rows >= 80) return lt(0, 3);
-      if (path.rows >= 72) return lt(32, 4);
-      if (path.rows >= 3) {
+      if (M >= 128 && M < 160) return lt(32, 5);
+      if (M >= 112) return lt(128, 4);
+      if (M >= 80) return lt(0, 3);
+      if (M >= 72) return lt(32, 4);
+      if (M >= 3) {
         rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
         return;
       }
     }
-    if (path.rows >= 1024) return lt(0, 0);
-    if (path.rows >= 768) return lt(32, 1);
-    if (path.rows >= 512) return lt(128, 3);
-    if (path.rows >= 384) return lt(32, 0);
-    if (path.rows >= 256) return lt(0, 0);
-    if (path.rows >= 192) return lt(0, 3);
-    if (path.rows >= 160) return lt(0, 2);
-    if (path.rows >= 128) return lt(32, 0);
-    if (path.rows >= 112) return lt(32, 3);
-    if (path.rows >= 96) return lt(32, 1);
-    if (path.rows >= 72) return lt(128, 1);
-    if (path.rows >= 64) return lt(0, 0);
-    if (path.rows >= 12) return lt(0, 0);
-    if (path.rows == 5 || path.rows == 6) return lt(0, 1);
+    if (M >= 1024) return lt(0, 0);
+    if (M >= 768) return lt(32, 1);
+    if (M >= 512) return lt(128, 3);
+    if (M >= 384) return lt(32, 0);
+    if (M >= 256) return lt(0, 0);
+    if (M >= 192) return lt(0, 3);
+    if (M >= 160) return lt(0, 2);
+    if (M >= 128) return lt(32, 0);
+    if (M >= 112) return lt(32, 3);
+    if (M >= 96) return lt(32, 1);
+    if (M >= 72) return lt(128, 1);
+    if (M >= 64) return lt(0, 0);
+    if (M >= 12) return lt(0, 0);
+    if (M == 5 || M == 6) return lt(0, 1);
   }
   rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
 }
 
-void linear_weight_launch(hipStream_t stream, const PathConfig& path, LinearGroup group,
+void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
                           int M, int K, int N, const half* x, const GpuTensor* w,
-                          void* workspace, std::size_t bytes, half* y) {
+                          DeviceBuffer<unsigned char>& workspace, half* y) {
   if (w->is_quantized() && (w->shape.size() != 2 || w->shape[0] != N || w->shape[1] != K))
     throw std::runtime_error("quantized projection shape mismatch: " + w->name);
   if (w->is_int8()) {
+    workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
     rwkv7_w8a16_linear_launch(stream, M, K, N, x, w->i8.p,
-        reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace, bytes);
+        reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace.p, workspace.n);
   } else {
-    linear_orig_layout_launch(stream, path, group, M, K, N, x, hp(w), workspace, bytes, y);
+    linear_orig_layout_launch(stream, gfx90a, group, M, K, N, x, hp(w), workspace, y);
   }
 }
 
@@ -1336,7 +1359,37 @@ void refresh_row_adapters(RowAdapters& rows, int batch, const ModelDims& dims, h
   rows.dirty = false;
 }
 
+struct ForwardWorkspace {
+  HalfArena arena;
+  DeviceBuffer<unsigned char> lt;
+  hipStream_t stream = nullptr;
+
+  ForwardWorkspace() {
+    check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create backend stream");
+  }
+  ~ForwardWorkspace() {
+    rwkv_gpu::check_cleanup(hipStreamDestroy(stream), "destroy backend stream");
+  }
+};
+
+// Keep one completed decode workspace per model. Overlapping calls get independent
+// storage, and large prefill arenas are released as soon as the call finishes.
+struct DecodeWorkspaceCache {
+  std::mutex mutex;
+  std::unique_ptr<ForwardWorkspace> idle;
+
+  std::unique_ptr<ForwardWorkspace> acquire() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::move(idle);
+  }
+  void release(std::unique_ptr<ForwardWorkspace> workspace) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!idle) idle = std::move(workspace);
+  }
+};
+
 void run_backend_forward(
+    DecodeWorkspaceCache& cache,
     const HipWeights& weights,
     const std::vector<std::vector<int64_t>>& token_batches,
     bool use_wkv32,
@@ -1379,21 +1432,18 @@ void run_backend_forward(
     }
   }
 
-  Case run;
-  run.B = B;
-  run.T = T;
-  run.wkv32 = use_wkv32;
-  run.cmix_sparse = cmix_sparse;
   const int C = dims.channels;
-  const PathConfig path = select_path(run, C);
   const int rows = B * T;
+  const bool sparse_ffn = rows == 1 && cmix_sparse != "off";
   const int output_rows = B;
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
   const int F = dims.ffn;
 
-  HalfArena arena;
+  auto workspace = T == 1 ? cache.acquire() : nullptr;
+  if (!workspace) workspace = std::make_unique<ForwardWorkspace>();
+  auto& arena = workspace->arena;
   arena.allocate(static_cast<std::size_t>(rows) * C * 31 + static_cast<std::size_t>(output_rows) * C +
                  static_cast<std::size_t>(rows) * F +
                  static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
@@ -1402,17 +1452,8 @@ void run_backend_forward(
   DeviceBuffer<rwkv7_miss::Linear> uniform_table;
   std::vector<std::uint8_t> uniform_present;
   int uniform_max_rank = 0;
-  DeviceBuffer<unsigned char> lt_workspace;
-  lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend hipblasLt workspace");
-
-  struct ForwardStream {
-    hipStream_t value = nullptr;
-    ~ForwardStream() {
-      if (value) rwkv_gpu::check_cleanup(hipStreamDestroy(value), "hipStreamDestroy");
-    }
-  } owner;
-  check_hip(hipStreamCreateWithFlags(&owner.value, hipStreamNonBlocking), "create backend stream");
-  const auto stream = owner.value;
+  auto& lt_workspace = workspace->lt;
+  const auto stream = workspace->stream;
 
   if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
     throw std::runtime_error("cpu emb+ln0 table is not ready");
@@ -1566,11 +1607,11 @@ void run_backend_forward(
       pre_mix_ready = false;
     }
 
-    linear_weight_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
+    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
     miss_add(0, xr, r);
-    linear_weight_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
+    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace, k);
     miss_add(1, xk, k);
-    linear_weight_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
+    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace, v_base);
     miss_add(2, xv, v_base);
     half* v_use = v_base;
     bool v_done = false;
@@ -1632,7 +1673,7 @@ void run_backend_forward(
     }
 
     rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-    linear_weight_launch(stream, path, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace.p, lt_workspace.n, att_out);
+    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace, att_out);
     miss_add(3, y2, att_out);
     if (T == 1) {
       rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
@@ -1643,29 +1684,31 @@ void run_backend_forward(
       rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
     }
 
-    linear_weight_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
+    linear_weight_launch(stream, weights.gfx90a, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
     miss_add(4, mixed, hid);
     if (w.ffn_value_w->is_quantized()) {
       rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      linear_weight_launch(stream, path, LinearGroup::AttC2C, rows, F, C, hid,
-                           w.ffn_value_w, lt_workspace.p, lt_workspace.n, cmix_out);
-    } else if (path.cmix == CmixMode::NoFcOne) {
-      rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out);
-    } else if (path.cmix == CmixMode::NoFcRows2) {
-      if (rows >= 8) {
-        rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, B, T, C, F, hid, hp(w.ffn_value_w), cmix_out);
-      } else {
-        rwkv7_cmix_sparse_down_relu_rows_launch(stream, B, T, C, F, hid, hp(w.ffn_value_w), cmix_out);
-      }
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
+                           w.ffn_value_w, lt_workspace, cmix_out);
+    } else if (sparse_ffn) {
+      rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out, weights.gfx90a);
     } else {
       rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
+      if (weights.gfx90a && F == 16384 && C == 4096 &&
+          (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
+        // Measured with the 64-candidate production heuristic and zero workspace.
+        const int algo = rows == 32 ? 5 : 0;
+        rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w),
+                                                nullptr, 0, algo, cmix_out, false);
+      } else {
+        rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
+      }
     }
 
     // Quantized/dense branches squared `hid` in place; sparse ones did not.
     miss_add(5, hid, cmix_out,
              !w.ffn_value_w->is_quantized() &&
-                 (path.cmix == CmixMode::NoFcOne || path.cmix == CmixMode::NoFcRows2));
+                 sparse_ffn);
 
     if (layer + 1 < dims.layers) {
       const LayerWeights& next = weights.layers[layer + 1];
@@ -1690,21 +1733,16 @@ void run_backend_forward(
   }
 
   rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
-  PathConfig head_path;
-  head_path.rows = output_rows;
-  head_path.use_batched_rkv = false;
-  head_path.cmix = CmixMode::Dense;
   linear_weight_launch(
       stream,
-      head_path,
+      weights.gfx90a,
       LinearGroup::Head,
       output_rows,
       C,
       V,
       final_x,
       weights.head_w,
-      lt_workspace.p,
-      lt_workspace.n,
+      lt_workspace,
       logits_f16);
   check_hip(hipGetLastError(), "launch backend head");
   out.rows = output_rows;
@@ -1714,6 +1752,7 @@ void run_backend_forward(
                              static_cast<std::size_t>(output_rows) * V);
   check_hip(hipGetLastError(), "launch backend logits f16->f32");
   check_hip(hipStreamSynchronize(stream), "sync backend stream");
+  if (T == 1) cache.release(std::move(workspace));
 }
 
 // Moves many small device regions (state/logits/sampler rows) in one launch.
@@ -1758,6 +1797,9 @@ struct ModelBackend::Impl {
         cmix_sparse(std::move(cmix_sparse_)),
         weights(load_backend_weights(model_path, chunk_load)) {
     check_hip(hipGetDevice(&device), "query backend device");
+    hipDeviceProp_t props{};
+    check_hip(hipGetDeviceProperties(&props, device), "query backend architecture");
+    weights.gfx90a = std::string(props.gcnArchName).substr(0, 6) == "gfx90a";
     // Hash the base model off the request path so the first adapter request
     // does not wait for it; failures surface again on first adapter use.
     fingerprint_job = std::async(std::launch::async, [this] {
@@ -1788,6 +1830,7 @@ struct ModelBackend::Impl {
   bool chunk_load = false;
   std::string cmix_sparse = "no-fc";
   HipWeights weights;
+  DecodeWorkspaceCache decode_workspace;
   std::mutex copy_mutex;
   hipStream_t copy_stream = nullptr;
   hipEvent_t copy_ready = nullptr;
@@ -1958,7 +2001,7 @@ void ModelBackend::forward_prefill(
   state.advanced = true;
   state.adapter_identity =
       state.adapter ? state.adapter->identity : std::string{};
-  run_backend_forward(impl_->weights, token_batches, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
+  run_backend_forward(impl_->decode_workspace, impl_->weights, token_batches, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
 }
 
 void ModelBackend::forward_decode(
@@ -1983,7 +2026,7 @@ void ModelBackend::forward_decode(
   state.advanced = true;
   state.adapter_identity =
       state.adapter ? state.adapter->identity : std::string{};
-  run_backend_forward(impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
+  run_backend_forward(impl_->decode_workspace, impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
 }
 
 void ModelBackend::copy_state_slice(
