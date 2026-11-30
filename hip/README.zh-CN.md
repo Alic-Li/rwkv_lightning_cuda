@@ -15,12 +15,30 @@ ctest --test-dir build-hip --output-on-failure
 移植中的 warp 算子目前已在 `gfx1100` 原生 32 通道 wavefront 模式下验证；
 其他 AMD 架构仍需正确性测试。
 
+## MI250 单实例推理
+
+从仓库根目录构建服务并指定模型、逻辑设备和端口。启动脚本为每个实例传入
+`--prefix-cache-capacity "vram:32G,ram:0G"`。自定义构建目录可通过 `RWKV_HIP_BUILD_DIR` 指定。
+
+```sh
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DRWKV7_STATE_TUNING=OFF
+cmake --build build-hip --target rwkv_lighting_cuda -j6
+HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model.pth --port 8100
+```
+
+推理请求从 `src/app/rwkv_fast_server.cpp` 进入 `src/server` 的 HTTP 路由，
+由 `src/inference` 管理批处理和采样，再调用 `hip/rwkv7_fast_v4.hip` 和各 HIP 算子。
+MiSS 和 NoRA 的推理入口在本目录独立编译。共享部分包括模型读写、服务逻辑、
+NoRA GEMM 模板及 `include/rwkv/runtime/rwkv_gpu_runtime.hpp` 中的运行时类型映射。
+
 ## 状态微调
 
 `RWKV7_STATE_TUNING=ON`（默认）也会在 HIP 下构建 `rwkv_state_tune`。
-HIP 实现包括 `rwkv7_statepassing_clampw.hip`、`backward_kernels.hip`、
-`block_forward.hip`、`block_backward.hip`、`model_forward.hip` 和 `training_kernels.hip`。
-它们复用与后端无关的主机端代码，完成模型反向编排、计算记录大小计算和检查点写入。
+[模型训练目录](model_train/bf16/) 负责 HIP 的模型和 block 前后向执行，以及 WKV 工作区大小计算。
+[算子目录](bf16/) 包含 BF16 基础算子、WKV 状态传递和 MiSS、NoRA 训练内核。
 新增归约算子显式使用 32 通道 shuffle 子组；现有推理算子在 gfx1100 之外仍需逐架构验证。
 
 ```sh

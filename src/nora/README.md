@@ -20,13 +20,11 @@ for dA are reconstructed from the existing chunk tape and saved incoming shifts.
 One input/latent-adjoint workspace is shared across layers, avoiding an extra
 full activation per layer and projection. No dense base dW or delta-W is created.
 
-Training kernels live in `src/nora/training_kernels.cu`; FP16 inference
-kernels live in `src/nora/kernels.cu`. The tiled product primitive is shared in
-`include/rwkv/runtime/nora_gemm.cuh`. Adapter views, serialization, the trainer,
-and request/cache lifecycle reuse the MiSS infrastructure; a non-null A selects
-NoRA. Kernels use FP32 accumulation, not Tensor Core products. Large-model
-throughput has not been benchmarked. HIP shares these sources but has not been
-built or validated on AMD hardware.
+CUDA training and inference kernels use `include/rwkv/runtime/nora_gemm.cuh`.
+HIP training (`hip/bf16/nora/`) and inference (`hip/nora_kernels.hip`) use
+their own tiled product and fused kernels in `hip/include/rwkv/hip/nora_gemm.hpp`.
+Adapter views, serialization, the trainer and request/cache lifecycle reuse
+the MiSS infrastructure. A non-null A selects NoRA.
 
 ## Build and training
 

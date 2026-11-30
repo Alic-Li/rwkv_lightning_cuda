@@ -105,7 +105,7 @@ publish a new Release with Linux/Windows binaries and SHA-256 checksums; see
 ## Project layout
 
 - `include/rwkv/`: public headers grouped into `common`, `io`, `runtime`, `inference`, and `server` APIs.
-- `src/backend/`: GPU model backend integration.
+- `src/backend/`: CUDA inference backend integration. HIP inference and training kernels live under `hip/`.
 - `src/inference/`: tokenization, sampling, and generation orchestration.
 - `src/io/`: PTH archive and tensor readers.
 - `src/server/`: HTTP API, model routing, admission control, and state storage.

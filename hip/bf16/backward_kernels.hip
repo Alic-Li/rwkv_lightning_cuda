@@ -16,11 +16,7 @@ constexpr int kThreads = 256;
 __device__ __forceinline__ float warp_all_sum(float value) {
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1) {
-#ifdef RWKV_USE_HIP
     value += __shfl_xor(value, mask, 32);
-#else
-    value += __shfl_xor_sync(0xffffffffu, value, mask);
-#endif
   }
   return value;
 }
@@ -319,7 +315,7 @@ int blocks_for(std::size_t elements) {
 
 } // namespace
 
-void linear_orig_backward_input_bf16(cudaStream_t stream, int rows,
+void linear_orig_backward_input_bf16(hipStream_t stream, int rows,
                                      int in_features, int out_features,
                                      const bf16 *dy,
                                      const bf16 *frozen_weight_orig, bf16 *dx) {
@@ -330,7 +326,7 @@ void linear_orig_backward_input_bf16(cudaStream_t stream, int rows,
                                frozen_weight_orig, dx);
 }
 
-void add_last_shift_gradient(cudaStream_t stream, int batch, int time,
+void add_last_shift_gradient(hipStream_t stream, int batch, int time,
                              int channels, bf16 *dx, const bf16 *dshift,
                              const int *offsets) {
   if (dshift)
@@ -338,7 +334,7 @@ void add_last_shift_gradient(cudaStream_t stream, int batch, int time,
         time, channels, batch * channels, offsets, dx, dshift);
 }
 
-void linear_runtime_backward_input_bf16(cudaStream_t stream, int rows,
+void linear_runtime_backward_input_bf16(hipStream_t stream, int rows,
                                         int in_features, int out_features,
                                         const bf16 *dy,
                                         const bf16 *frozen_weight_runtime,
@@ -351,7 +347,7 @@ void linear_runtime_backward_input_bf16(cudaStream_t stream, int rows,
 }
 
 void linear_runtime_backward_input_accumulate_bf16(
-    cudaStream_t stream, int rows, int in_features, int out_features,
+    hipStream_t stream, int rows, int in_features, int out_features,
     const bf16 *dy, const bf16 *frozen_weight_runtime, bf16 *dx) {
   require_dims(rows, in_features, out_features);
   if (!dy || !frozen_weight_runtime || !dx)
@@ -360,7 +356,7 @@ void linear_runtime_backward_input_accumulate_bf16(
       stream, rows, out_features, in_features, dy, frozen_weight_runtime, dx);
 }
 
-void layer_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
+void layer_norm_backward_input_bf16(hipStream_t stream, int rows, int channels,
                                     const bf16 *x, const bf16 *frozen_weight,
                                     const bf16 *dy, bf16 *dx, float eps,
                                     const bf16 *residual_grad) {
@@ -377,7 +373,7 @@ void layer_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
   }
 }
 
-void group_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
+void group_norm_backward_input_bf16(hipStream_t stream, int rows, int channels,
                                     int groups, const bf16 *x,
                                     const bf16 *frozen_weight, const bf16 *dy,
                                     bf16 *dx, float eps) {
@@ -399,7 +395,7 @@ void group_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
   }
 }
 
-void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
+void time_mix_backward_input_bf16(hipStream_t stream, int batch, int time,
                                   int channels, int branches,
                                   const bf16 *const *branch_grads,
                                   const bf16 *const *frozen_mixes, bf16 *dx,
@@ -424,14 +420,14 @@ void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
   }
 }
 
-void relu_square_backward_input_bf16(cudaStream_t stream, const bf16 *x,
+void relu_square_backward_input_bf16(hipStream_t stream, const bf16 *x,
                                      const bf16 *dy, bf16 *dx,
                                      std::size_t elements) {
   element_kernel<ElementOp::ReluSquare>
       <<<blocks_for(elements), kThreads, 0, stream>>>(x, dy, dx, elements);
 }
 
-void sigmoid_backward_input_bf16(cudaStream_t stream, const bf16 *sigmoid_y,
+void sigmoid_backward_input_bf16(hipStream_t stream, const bf16 *sigmoid_y,
                                  const bf16 *dy, bf16 *dx,
                                  std::size_t elements) {
   element_kernel<ElementOp::Sigmoid>
@@ -439,19 +435,19 @@ void sigmoid_backward_input_bf16(cudaStream_t stream, const bf16 *sigmoid_y,
                                                       elements);
 }
 
-void tanh_backward_input_bf16(cudaStream_t stream, const bf16 *tanh_y,
+void tanh_backward_input_bf16(hipStream_t stream, const bf16 *tanh_y,
                               const bf16 *dy, bf16 *dx, std::size_t elements) {
   element_kernel<ElementOp::Tanh>
       <<<blocks_for(elements), kThreads, 0, stream>>>(tanh_y, dy, dx, elements);
 }
 
-void add_bf16(cudaStream_t stream, const bf16 *a, const bf16 *b, bf16 *out,
+void add_bf16(hipStream_t stream, const bf16 *a, const bf16 *b, bf16 *out,
               std::size_t elements) {
   element_kernel<ElementOp::Add>
       <<<blocks_for(elements), kThreads, 0, stream>>>(a, b, out, elements);
 }
 
-void add_inplace_bf16(cudaStream_t stream, bf16 *destination,
+void add_inplace_bf16(hipStream_t stream, bf16 *destination,
                       const bf16 *source, std::size_t elements) {
   element_kernel<ElementOp::AddInplace>
       <<<blocks_for(elements), kThreads, 0, stream>>>(destination, source,

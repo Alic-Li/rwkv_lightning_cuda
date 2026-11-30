@@ -1,8 +1,11 @@
 #pragma once
+#ifdef RWKV_USE_HIP
+#include "rwkv/hip/nora_gemm.hpp"
+#else
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include <cmath>
 #include <cstddef>
-// Portable CUDA/HIP tiled products. Every output has one owner, with FP32
+// CUDA tiled products. Every output has one owner, with FP32
 // accumulation and a single final cast; no atomics or dense delta-W workspace.
 namespace rwkv_nora_detail {
 template <class T> __device__ float value(T x) { return float(x); }
@@ -82,3 +85,4 @@ __global__ void fused(int in, int out, int rank, float scale, const T *a,
   }
 }
 } // namespace rwkv_nora_detail
+#endif

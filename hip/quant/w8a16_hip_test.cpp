@@ -1,5 +1,5 @@
 #include "rwkv/runtime/quantized_workspace.hpp"
-#include "rwkv_w8a16.cuh"
+#include "rwkv/hip/w8a16.hpp"
 #include "test_common.hpp"
 #include <iostream>
 #include <random>

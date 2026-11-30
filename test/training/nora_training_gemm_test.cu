@@ -1,4 +1,8 @@
+#ifdef RWKV_USE_HIP
+#include "nora/training_gemm.hpp"
+#else
 #include "nora/training_gemm.cuh"
+#endif
 #include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/runtime.hpp"

@@ -1,13 +1,9 @@
 // Training-only BF16 copies of the inference linear/norm/mix semantics.
 #include "rwkv/bf16_training/ops.hpp"
-#ifdef RWKV_USE_HIP
-#include <hipblas/hipblas.h>
-#else
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <map>
 #include <tuple>
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -233,24 +229,6 @@ thread_local int pin_rows = 64;
 void gemm_raw(cudaStream_t st, int M, int K, int N, const bf16 *x,
               const bf16 *w, bf16 *y, bool orig, bool accumulate = false) {
   float a = 1, b = accumulate ? 1.0f : 0.0f;
-#ifdef RWKV_USE_HIP
-  struct Handle {
-    hipblasHandle_t h;
-    Handle() {
-      if (hipblasCreate(&h) != HIPBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("hipblasCreate");
-    }
-    ~Handle() { hipblasDestroy(h); }
-  };
-  static thread_local Handle h;
-  hipblasSetStream(h.h, st);
-  auto e = hipblasGemmEx(h.h, orig ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N,
-                         N, M, K, &a, w, HIPBLAS_R_16B, orig ? K : N, x,
-                         HIPBLAS_R_16B, K, &b, y, HIPBLAS_R_16B, N,
-                         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
-  if (e != HIPBLAS_STATUS_SUCCESS)
-    throw std::runtime_error("BF16 hipblasGemmEx");
-#else
   struct Handle {
     cublasHandle_t h = nullptr;
     DeviceBuffer<uint8_t> ws;
@@ -293,9 +271,7 @@ void gemm_raw(cudaStream_t st, int M, int K, int N, const bf16 *x,
                                              : CUBLAS_GEMM_DEFAULT_TENSOR_OP);
   if (e != CUBLAS_STATUS_SUCCESS)
     throw std::runtime_error("BF16 cublasGemmEx");
-#endif
 }
-#ifndef RWKV_USE_HIP
 // Consistent policies pin one cuBLASLt algorithm per (K, N, layout, compute):
 // chosen once at pin_rows rows, without workspace, split-K or any reduction
 // scheme. Each output row is then computed by the same kernel with the same
@@ -414,7 +390,6 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
                           l.c, &g.algo, nullptr, 0, st),
            "pinned BF16 matmul");
 }
-#endif
 // Online BF16 and strict policies make each row independent of the GEMM row
 // count (CUDA: pinned cuBLASLt algorithm; HIP: fixed 32-row tiles) to keep
 // prefill, decode and teacher forcing consistent. WKV always sees the true
@@ -425,38 +400,7 @@ void gemm(cudaStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
     gemm_raw(st, M, K, N, x, w, y, orig, accumulate);
     return;
   }
-#ifndef RWKV_USE_HIP
   gemm_pinned(st, M, K, N, x, w, y, orig, accumulate);
-#else
-  constexpr int tile = 32;
-  thread_local DeviceBuffer<bf16> padded_x, padded_y;
-  for (int row = 0; row < M; row += tile) {
-    int count = std::min(tile, M - row);
-    // Reuse staging buffers sized for the largest linear width.
-    if (padded_x.n < size_t(tile) * K)
-      padded_x.resize(size_t(tile) * K, "BF16 fixed-tile input");
-    if (padded_y.n < size_t(tile) * N)
-      padded_y.resize(size_t(tile) * N, "BF16 fixed-tile output");
-    gpu_check(cudaMemcpyAsync(padded_x.p, x + size_t(row) * K,
-                              size_t(count) * K * 2, cudaMemcpyDeviceToDevice,
-                              st),
-              "pad GEMM input");
-    if (count < tile)
-      gpu_check(cudaMemsetAsync(padded_x.p + size_t(count) * K, 0,
-                                size_t(tile - count) * K * 2, st),
-                "zero GEMM padding");
-    if (accumulate)
-      gpu_check(cudaMemcpyAsync(padded_y.p, y + size_t(row) * N,
-                                size_t(count) * N * 2, cudaMemcpyDeviceToDevice,
-                                st),
-                "load GEMM accum");
-    gemm_raw(st, tile, K, N, padded_x.p, w, padded_y.p, orig, accumulate);
-    gpu_check(cudaMemcpyAsync(y + size_t(row) * N, padded_y.p,
-                              size_t(count) * N * 2, cudaMemcpyDeviceToDevice,
-                              st),
-              "copy GEMM output");
-  }
-#endif
 }
 } // namespace
 void set_consistent_forward(bool enabled, bool tensor_cores, int rows) {

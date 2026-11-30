@@ -559,16 +559,16 @@ hipError_t batch_sampling_repetition_temperature_topk_topp_raw(
 }
 
 
-cudaError_t sample_rows_raw(
+hipError_t sample_rows_raw(
     const float* logits, float* penalties, int* outputs, void* states,
     float* probs, int batch_size, int vocab_size,
-    const RowSamplingOptions* options, cudaStream_t stream) {
+    const RowSamplingOptions* options, hipStream_t stream) {
     if (batch_size <= 0 || vocab_size <= 0 || vocab_size % 4 || vocab_size > 1048576)
         throw std::invalid_argument("invalid row sampler shape");
     batch_sampling_repetition_temperature_topk_topp_kernel<<<batch_size, 1024, 0, stream>>>(
         batch_size, 1, vocab_size, logits, penalties, outputs,
         reinterpret_cast<RAND*>(states), probs, 0, 0, 1, 1, vocab_size, 1, options);
-    return cudaGetLastError();
+    return hipGetLastError();
 }
 
 }  // namespace rwkv_sampling

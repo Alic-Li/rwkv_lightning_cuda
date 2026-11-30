@@ -20,10 +20,10 @@ build-hip/rwkv_quantized_validate model.w8a16.rwkvq assets/rwkv_vocab_v20230424.
 ctest --test-dir build-hip -R 'w8a16|quantized_archive|quantized_model' --output-on-failure
 
 # Standalone scalar and WMMA reference checks:
-bash tools/check_quantized_hip.sh scalar build
-bash tools/check_quantized_hip.sh scalar test
-bash tools/check_quantized_hip.sh wmma build
-bash tools/check_quantized_hip.sh wmma test
+bash hip/quant/check_quantized_hip.sh scalar build
+bash hip/quant/check_quantized_hip.sh scalar test
+bash hip/quant/check_quantized_hip.sh wmma build
+bash hip/quant/check_quantized_hip.sh wmma test
 ```
 
 The cleanup environment has no ROCm compiler or AMD GPU. These are reproduction

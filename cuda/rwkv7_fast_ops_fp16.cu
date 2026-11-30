@@ -1168,8 +1168,14 @@ __global__ __launch_bounds__(256, 2) void cmix_sparse_spmv_relu_rows_t512_i8_ker
             __floats2half2_rn(acc.x * s2.x, acc.y * s2.y));
 }
 
+// SM75 supports at most four resident blocks of 256 threads per SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr int kT1024MinBlocksPerSm = 4;
+#else
+constexpr int kT1024MinBlocksPerSm = 6;
+#endif
 template <int F_TILE, int C_TILE, bool DirectFloatWeights = false>
-__global__ __launch_bounds__(256, 6) void cmix_sparse_spmv_relu_rows_t1024_i8_kernel(
+__global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_relu_rows_t1024_i8_kernel(
     int C,
     int F,
     const dtype* __restrict__ preact,

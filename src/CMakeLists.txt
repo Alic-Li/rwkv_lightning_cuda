@@ -24,7 +24,7 @@ set(RWKV_CORE_HOST_SOURCES
 if(RWKV_GPU_BACKEND STREQUAL "HIP")
   set(RWKV_CORE_GPU_SOURCES
     ${PROJECT_SOURCE_DIR}/hip/rwkv7_fast_v4.hip
-    ${PROJECT_SOURCE_DIR}/hip/rwkv_quantized.hip
+    ${PROJECT_SOURCE_DIR}/hip/quant/rwkv_quantized.hip
     ${PROJECT_SOURCE_DIR}/hip/sampling.hip
     ${PROJECT_SOURCE_DIR}/hip/miss_kernels.hip
     ${PROJECT_SOURCE_DIR}/hip/nora_kernels.hip
@@ -70,6 +70,7 @@ target_compile_definitions(rwkv7_fast_backend_core PRIVATE
 
 if(RWKV_GPU_BACKEND STREQUAL "HIP")
   target_include_directories(rwkv7_fast_backend_core PRIVATE ${PROJECT_SOURCE_DIR}/hip)
+  target_include_directories(rwkv7_fast_backend_core PUBLIC ${PROJECT_SOURCE_DIR}/hip/include)
   target_compile_definitions(rwkv7_fast_backend_core PUBLIC RWKV_USE_HIP)
   target_link_libraries(rwkv7_fast_backend_core PUBLIC
     hip::host roc::hipblas roc::hipblaslt hip::hiprand ${RWKV_SQLITE_TARGET}

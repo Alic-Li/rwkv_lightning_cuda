@@ -105,7 +105,7 @@ curl -sS "http://127.0.0.1:8000/v1/server/status"
 ## 项目目录
 
 - `include/rwkv/`：公共头文件。
-- `src/backend/`：CUDA/HIP 模型后端。
+- `src/backend/`：CUDA 推理后端。HIP 推理和训练算子位于 `hip/`。
 - `src/inference/`：分词、采样和生成编排。
 - `src/io/`：PTH 与张量读写。
 - `src/server/`：HTTP API、模型路由、准入和 state 存储。

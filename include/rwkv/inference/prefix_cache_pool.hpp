@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <string>
 #include <vector>
@@ -54,11 +55,9 @@ class PrefixCachePool {
   std::vector<size_t> by_length_;
   uint64_t clock_ = 0, hits_ = 0, misses_ = 0, evictions_ = 0, retired_ = 0;
   static Digest digest(const void *p, size_t n) {
-    SHA256_CTX hash;
     Digest out;
-    SHA256_Init(&hash);
-    SHA256_Update(&hash, p, n);
-    SHA256_Final(out.data(), &hash);
+    if (!SHA256(static_cast<const unsigned char *>(p), n, out.data()))
+      throw std::runtime_error("prefix cache: SHA256 digest failed");
     return out;
   }
   size_t oldest(size_t first, size_t end) const {
@@ -141,8 +140,8 @@ public:
               bool touch = true) {
     const auto identity = digest(id.data(), id.size());
     size_t hashed = 0, best = none;
-    SHA256_CTX rolling;
-    SHA256_Init(&rolling);
+    using HashContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    HashContext rolling(nullptr, EVP_MD_CTX_free), snapshot(nullptr, EVP_MD_CTX_free);
     Digest prefix{};
     for (auto i : by_length_) {
       const auto &k = keys_[i];
@@ -151,11 +150,19 @@ public:
       if (k.identity != identity)
         continue;
       if (k.length > hashed) {
-        SHA256_Update(&rolling, tokens.data() + hashed,
-                      (k.length - hashed) * sizeof(int64_t));
+        if (!rolling) {
+          rolling.reset(EVP_MD_CTX_new());
+          snapshot.reset(EVP_MD_CTX_new());
+          if (!rolling || !snapshot ||
+              EVP_DigestInit_ex(rolling.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("prefix cache: SHA256 initialization failed");
+        }
+        if (EVP_DigestUpdate(rolling.get(), tokens.data() + hashed,
+                             (k.length - hashed) * sizeof(int64_t)) != 1 ||
+            EVP_MD_CTX_copy_ex(snapshot.get(), rolling.get()) != 1 ||
+            EVP_DigestFinal_ex(snapshot.get(), prefix.data(), nullptr) != 1)
+          throw std::runtime_error("prefix cache: SHA256 prefix digest failed");
         hashed = k.length;
-        auto copy = rolling;
-        SHA256_Final(prefix.data(), &copy);
       }
       if (k.tokens == prefix)
         best = i;

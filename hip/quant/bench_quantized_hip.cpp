@@ -1,6 +1,6 @@
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
 #include "rwkv/runtime/quantized_workspace.hpp"
-#include "rwkv_w8a16.cuh"
+#include "rwkv/hip/w8a16.hpp"
 #include <iostream>
 #include <random>
 #include <vector>

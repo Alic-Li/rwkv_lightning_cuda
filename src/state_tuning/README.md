@@ -10,7 +10,7 @@ BF16 state/adapter files. WKV directly reuses the standard operator in `cuda/`.
 This directory retains the shared JSONL dataset reader and state-tuning usage
 notes. The legacy FP16 training sidecar and its inference-backend bridge have
 been removed. Neither training CLI links the inference core. MiSS training is
-implemented across `src/training/`, `src/model/bf16/`, and `src/backend/bf16/`; FP16 MiSS remains an inference format.
+implemented across `src/training/`, `src/model_train/bf16/`, and `hip/bf16/`; FP16 MiSS remains an inference format.
 
 The runtime state ABI is [H,K,V]. PyTorch state files use [H,V,K], so loading
 and checkpoint serialization transpose the last two dimensions. The inference

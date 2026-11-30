@@ -24,7 +24,7 @@
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "rwkv_quantized.hpp"
-#include "rwkv_w8a16.cuh"
+#include "rwkv/hip/w8a16.hpp"
 
 namespace {
 

@@ -17,13 +17,27 @@ kernel tuning can evolve without changing the CUDA implementation.
 The port's warp-oriented kernels are currently validated with the native 32-lane
 wavefront mode on `gfx1100`; other AMD architectures require correctness testing.
 
+## MI250 inference
+
+From the repository root, build the server and select a model, logical device and port.
+The launcher passes `--prefix-cache-capacity "vram:32G,ram:0G"` to each instance.
+Set `RWKV_HIP_BUILD_DIR` to use a custom build directory.
+
+```sh
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DRWKV7_STATE_TUNING=OFF
+cmake --build build-hip --target rwkv_lighting_cuda -j6
+HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model.pth --port 8100
+```
+
 ## State tuning
 
 `RWKV7_STATE_TUNING=ON` (the default) also builds `rwkv_state_tune` on HIP.
-The HIP implementations are `rwkv7_statepassing_clampw.hip`,
-`backward_kernels.hip`, `block_forward.hip`, `block_backward.hip`,
-`model_forward.hip`, and `training_kernels.hip`. They reuse backend-neutral
-host code for model backward orchestration, tape sizing and checkpoint writing.
+The [model training directory](model_train/bf16/) owns HIP model and block
+forward/backward execution and WKV tape sizing. The [kernel directory](bf16/)
+contains the BF16 operators, WKV state passing, and MiSS and NoRA kernels.
 New reduction kernels explicitly use 32-lane shuffle subgroups; the existing
 inference kernels still require architecture-specific validation beyond gfx1100.
 

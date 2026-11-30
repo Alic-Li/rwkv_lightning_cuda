@@ -5,9 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
-#ifndef RWKV_USE_HIP
 #include <cublas_v2.h>
-#endif
 namespace rwkv_bf16_nora {
 namespace {
 void validate(int rows, const rwkv_bf16_miss::Linear &w) {
@@ -18,7 +16,6 @@ void validate(int rows, const rwkv_bf16_miss::Linear &w) {
 void checked() {
   rwkv_bf16_training::gpu_check(cudaGetLastError(), "NoRA kernel");
 }
-#ifndef RWKV_USE_HIP
 // Tensor-core path, used when the thread's GEMM policy is not consistent
 // (--gemm-mode auto): cuBLAS BF16 products with FP32 accumulation instead of
 // the FP32 SIMT kernels. An FP32 latent (or its adjoint) enters a product as
@@ -183,7 +180,6 @@ void backward_tensor(cudaStream_t stream, int rows,
             1.f, dx);
   }
 }
-#endif
 __global__ void replay_mix(int lanes, int time, int C, int rows,
                            const int *offsets, const std::uint8_t *doc_start,
                            const bf16 *x, const bf16 *shift, const bf16 *mix,
@@ -207,26 +203,15 @@ void forward(cudaStream_t stream, int rows, const rwkv_bf16_miss::Linear &w,
   if (!x || (!y && !s))
     throw std::invalid_argument("null NoRA forward input");
   using namespace rwkv_nora_detail;
-#ifndef RWKV_USE_HIP
   if (tensor_cores(w)) {
     forward_tensor(stream, rows, w, x, y, s);
     checked();
     return;
   }
-#endif
   if (s) {
     detail::projection<true>(stream, rows, w.rank, w.in, x, w.a, s);
     if (y)
       detail::expansion<true>(stream, rows, w.out, w.rank, s, w.d, y, w.scale);
-#ifdef RWKV_USE_HIP
-  } else if (rows >= 512 && w.rank == 16 && w.out >= 2048) {
-    // Long prefills have enough independent rows to reuse the same FP32
-    // projection across eight output tiles without changing either reduction.
-    constexpr int threads = 256, tiles = 8;
-    fused<bf16, tiles><<<dim3((w.out + threads * tiles - 1) / (threads * tiles),
-                              rows), threads, w.rank * sizeof(float), stream>>>(
-        w.in, w.out, w.rank, w.scale, w.a, w.d, x, y);
-#endif
   } else {
     fused<<<dim3((w.out + 255) / 256, rows), 256, w.rank * sizeof(float),
             stream>>>(w.in, w.out, w.rank, w.scale, w.a, w.d, x, y);
@@ -240,13 +225,11 @@ void backward(cudaStream_t stream, int rows, const rwkv_bf16_miss::Linear &w,
   if (!g || !ds || (w.gradient && !s) || (w.gradient_a && !x))
     throw std::invalid_argument("null NoRA backward input/tape");
   using namespace rwkv_nora_detail;
-#ifndef RWKV_USE_HIP
   if (tensor_cores(w)) {
     backward_tensor(stream, rows, w, x, s, g, dx, ds);
     checked();
     return;
   }
-#endif
   if (w.gradient)
     detail::grad_weight(stream, w.out, w.rank, rows, g, s, w.gradient, w.scale);
   detail::projection<false>(stream, rows, w.rank, w.out, g, w.d, ds, w.scale);
@@ -260,15 +243,10 @@ void refresh_weight_twice(cudaStream_t stream, int rows, int cols, bool side,
                           const bf16 *src, bf16 *dst) {
   if (!src || !dst || rows < 1 || cols < 1)
     throw std::invalid_argument("invalid NoRA repeated weight buffer");
-#ifndef RWKV_USE_HIP
   const size_t total = 2 * size_t(rows) * cols;
   repeat_weight_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
       total, rows, cols, side, src, dst);
   checked();
-#else
-  (void)stream;
-  (void)side;
-#endif
 }
 void backward_target(cudaStream_t stream,
                      const rwkv_bf16_training::FrozenBlockWeights &w,
