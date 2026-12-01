@@ -202,6 +202,28 @@ class IModelBackend {
   virtual PrefillCapacity query_prefill_capacity(int prefill_chunk_size) const = 0;
 
   virtual int vocab_size() const = 0;
+  virtual int hidden_size() const { return 0; }
+  virtual int num_layers() const { return 0; }
+  virtual const half* raw_embedding_table_gpu() const {
+    throw std::runtime_error("raw GPU embedding table is not supported by this backend");
+  }
+  virtual const half* ln0_weight_gpu() const {
+    throw std::runtime_error("blocks.0.ln0 GPU weight is not supported by this backend");
+  }
+  virtual const half* ln0_bias_gpu() const {
+    throw std::runtime_error("blocks.0.ln0 GPU bias is not supported by this backend");
+  }
+  virtual void forward_embeds(
+      const half*,
+      int,
+      int,
+      bool,
+      GenerationState&,
+      DeviceLogits&,
+      half* = nullptr,
+      cudaStream_t = nullptr) const {
+    throw std::runtime_error("embedding-input forward is not supported by this backend");
+  }
   virtual const std::string& model_path() const = 0;
   virtual const std::string& model_name() const = 0;
   virtual std::string runtime_identity() const { return model_path(); }
@@ -255,6 +277,20 @@ class ModelBackend final : public IModelBackend {
   PrefillCapacity query_prefill_capacity(int prefill_chunk_size) const override;
 
   int vocab_size() const override;
+  int hidden_size() const override;
+  int num_layers() const override;
+  const half* raw_embedding_table_gpu() const override;
+  const half* ln0_weight_gpu() const override;
+  const half* ln0_bias_gpu() const override;
+  void forward_embeds(
+      const half* d_embeds,
+      int batch_size,
+      int seq_len,
+      bool apply_ln0,
+      GenerationState& state,
+      DeviceLogits& logits,
+      half* d_hidden_out = nullptr,
+      cudaStream_t stream = nullptr) const override;
   const std::string& model_path() const override;
   const std::string& model_name() const override;
   std::string runtime_identity() const override;

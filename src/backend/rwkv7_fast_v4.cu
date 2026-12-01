@@ -1987,13 +1987,154 @@ void refresh_uniform_table(ForwardResources& res, const rwkv7_miss::GpuLease& le
   res.uniform_version = lease.version;
 }
 
+struct ForwardEmbedInput {
+  const half* d_embeds = nullptr;
+  int B = 0;
+  int T = 0;
+  bool apply_ln0 = false;
+  half* d_hidden_out = nullptr;
+  cudaStream_t stream = nullptr;
+};
+
+void load_raw_emb_f16_gpu(
+    const std::string& model_path,
+    const ModelDims& dims,
+    DeviceBuffer<half>& d_emb_raw) {
+  const std::size_t elems = static_cast<std::size_t>(dims.vocab) * dims.channels;
+  d_emb_raw.resize(elems, "alloc raw gpu emb.weight");
+
+  if (llm_infer::is_quantized_archive(model_path)) {
+    auto archive = llm_infer::QuantizedArchive::open(model_path);
+    if (!archive.ok()) {
+      throw std::runtime_error("open quantized archive for raw emb: " + archive.status().message());
+    }
+    const auto* emb = archive.value().find("emb.weight");
+    if (!emb) {
+      throw std::runtime_error("quantized archive missing emb.weight");
+    }
+    std::vector<std::uint8_t> emb_data;
+    const auto st = archive.value().read_data(*emb, &emb_data);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read quantized emb.weight: " + st.message());
+    }
+    if (emb_data.size() != elems * sizeof(std::uint16_t)) {
+      throw std::runtime_error("quantized emb.weight byte size mismatch");
+    }
+    if (emb->dtype == llm_infer::QuantizedDType::kFloat16) {
+      check_cuda(
+          cudaMemcpy(d_emb_raw.p, emb_data.data(), emb_data.size(), cudaMemcpyHostToDevice),
+          "copy f16 raw emb");
+      return;
+    }
+    if (emb->dtype != llm_infer::QuantizedDType::kBFloat16) {
+      throw std::runtime_error("emb.weight must be BF16 or FP16");
+    }
+    const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+    DeviceBuffer<std::uint16_t> gpu_bf16;
+    gpu_bf16.resize(std::min<std::size_t>(elems, max_chunk_elems), "alloc raw emb bf16 chunk");
+    for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+      const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+      check_cuda(
+          cudaMemcpy(
+              gpu_bf16.p,
+              emb_data.data() + off * sizeof(std::uint16_t),
+              chunk_elems * sizeof(std::uint16_t),
+              cudaMemcpyHostToDevice),
+          "copy quantized raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_cuda(cudaGetLastError(), "convert quantized raw emb bf16->f16");
+    }
+    check_cuda(cudaDeviceSynchronize(), "sync quantized raw emb load");
+    return;
+  }
+
+  auto archive = llm_infer::PthArchive::open(model_path, true);
+  if (!archive.ok()) {
+    throw std::runtime_error("open pth archive for raw emb: " + archive.status().message());
+  }
+  auto records = llm_infer::parse_pth_tensor_records(archive.value());
+  if (!records.ok()) {
+    throw std::runtime_error("parse pth records for raw emb: " + records.status().message());
+  }
+  const llm_infer::TensorRecord* emb_rec = nullptr;
+  for (const auto& rec : records.value()) {
+    if (rec.name == "emb.weight") {
+      emb_rec = &rec;
+      break;
+    }
+  }
+  if (!emb_rec) {
+    throw std::runtime_error("pth archive missing emb.weight");
+  }
+  if (emb_rec->shape != std::vector<std::int64_t>{dims.vocab, dims.channels}) {
+    throw std::runtime_error("emb.weight shape mismatch");
+  }
+  if (emb_rec->dtype != llm_infer::TensorDType::kBFloat16 &&
+      emb_rec->dtype != llm_infer::TensorDType::kFloat16) {
+    throw std::runtime_error("emb.weight must be BF16 or FP16");
+  }
+  if (!is_contiguous_shape(emb_rec->shape, emb_rec->stride)) {
+    throw std::runtime_error("emb.weight must be contiguous");
+  }
+  const std::string prefix = archive_prefix(archive.value());
+  const auto* entry = prefix.empty() ? nullptr
+      : archive.value().find_entry(prefix + "/data/" + emb_rec->storage_key);
+  if (!entry || !entry->is_stored()) {
+    throw std::runtime_error("stored emb.weight entry not found");
+  }
+  const std::uint64_t base_offset = emb_rec->storage_offset * sizeof(std::uint16_t);
+  const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+  std::vector<std::uint16_t> host_chunk(std::min<std::size_t>(elems, max_chunk_elems));
+  DeviceBuffer<std::uint16_t> gpu_bf16;
+  if (emb_rec->dtype == llm_infer::TensorDType::kBFloat16) {
+    gpu_bf16.resize(host_chunk.size(), "alloc pth raw emb bf16 chunk");
+  }
+  for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+    const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+    const std::size_t chunk_bytes = chunk_elems * sizeof(std::uint16_t);
+    const auto st = archive.value().read_stored_entry_range(
+        *entry,
+        base_offset + static_cast<std::uint64_t>(off) * sizeof(std::uint16_t),
+        host_chunk.data(),
+        chunk_bytes);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read emb.weight chunk: " + st.message());
+    }
+    if (emb_rec->dtype == llm_infer::TensorDType::kFloat16) {
+      check_cuda(
+          cudaMemcpy(
+              reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+              host_chunk.data(),
+              chunk_bytes,
+              cudaMemcpyHostToDevice),
+          "copy pth f16 raw emb chunk");
+    } else {
+      check_cuda(
+          cudaMemcpy(gpu_bf16.p, host_chunk.data(), chunk_bytes, cudaMemcpyHostToDevice),
+          "copy pth bf16 raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_cuda(cudaGetLastError(), "convert pth raw emb bf16->f16");
+    }
+  }
+  check_cuda(cudaDeviceSynchronize(), "sync pth raw emb load");
+}
+
 void run_backend_forward(
     const CudaWeights& weights,
     const std::vector<std::vector<int64_t>>& token_batches,
     bool use_wkv32,
     const std::string& cmix_sparse,
     GenerationState& state,
-    DeviceLogits& out) {
+    DeviceLogits& out,
+    const ForwardEmbedInput* embed_in = nullptr) {
   const auto& dims = weights.dims;
   // Normal callers prepared the lease on their request thread; this fallback
   // keeps direct backend users working.
@@ -2004,9 +2145,31 @@ void run_backend_forward(
     if (state.adapter_cold)
       state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
   }
-  const int B = static_cast<int>(token_batches.size());
-  if (B <= 0) {
-    throw std::runtime_error("token_batches must not be empty");
+  int B = 0;
+  int T = 0;
+  if (embed_in != nullptr) {
+    if (embed_in->d_embeds == nullptr) {
+      throw std::runtime_error("d_embeds must not be null");
+    }
+    if (embed_in->B <= 0 || embed_in->T <= 0) {
+      throw std::runtime_error("embedding batch_size and seq_len must be positive");
+    }
+    B = embed_in->B;
+    T = embed_in->T;
+  } else {
+    B = static_cast<int>(token_batches.size());
+    if (B <= 0) {
+      throw std::runtime_error("token_batches must not be empty");
+    }
+    T = static_cast<int>(token_batches.front().size());
+    if (T <= 0) {
+      throw std::runtime_error("token batch length must be positive");
+    }
+    for (const auto& batch : token_batches) {
+      if (static_cast<int>(batch.size()) != T) {
+        throw std::runtime_error("all token batches must share the same length");
+      }
+    }
   }
   if (state.batch_size != B) {
     throw std::runtime_error("state batch size mismatch");
@@ -2018,16 +2181,6 @@ void run_backend_forward(
   }
   if (state.wkv32 != use_wkv32) {
     throw std::runtime_error("state wkv precision mismatch");
-  }
-
-  const int T = static_cast<int>(token_batches.front().size());
-  if (T <= 0) {
-    throw std::runtime_error("token batch length must be positive");
-  }
-  for (const auto& batch : token_batches) {
-    if (static_cast<int>(batch.size()) != T) {
-      throw std::runtime_error("all token batches must share the same length");
-    }
   }
 
   Case run;
@@ -2052,28 +2205,35 @@ void run_backend_forward(
                             static_cast<std::size_t>(rows) * F +
                             static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
   resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
-  resources->ensure_stream();
+  cudaStream_t stream = (embed_in != nullptr && embed_in->stream != nullptr) ? embed_in->stream : nullptr;
+  if (stream == nullptr) {
+    resources->ensure_stream();
+    stream = resources->stream;
+  }
   HalfArena& arena = resources->arena;
   DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
-  cudaStream_t stream = resources->stream;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
 
-  if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
-    throw std::runtime_error("cpu emb+ln0 table is not ready");
-  }
+  std::size_t host_x_bytes = 0;
+  std::uint16_t* host_x_ptr = nullptr;
+  if (embed_in == nullptr) {
+    if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
+      throw std::runtime_error("cpu emb+ln0 table is not ready");
+    }
 
-  const std::size_t host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
-  resources->host_x.resize(host_x_bytes);
-  std::uint16_t* host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
-  for (int b = 0; b < B; ++b) {
-    for (int t = 0; t < T; ++t) {
-      const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
-      if (token_id < 0 || token_id >= V) {
-        throw std::runtime_error("token id out of range");
+    host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
+    resources->host_x.resize(host_x_bytes);
+    host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
+    for (int b = 0; b < B; ++b) {
+      for (int t = 0; t < T; ++t) {
+        const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
+        if (token_id < 0 || token_id >= V) {
+          throw std::runtime_error("token id out of range");
+        }
+        const std::size_t row = static_cast<std::size_t>(b) * T + t;
+        const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
+        std::copy(src, src + C, host_x_ptr + row * C);
       }
-      const std::size_t row = static_cast<std::size_t>(b) * T + t;
-      const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
-      std::copy(src, src + C, host_x_ptr + row * C);
     }
   }
 
@@ -2126,8 +2286,23 @@ void run_backend_forward(
   half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
   half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
 
-  check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
-             "copy backend emb rows");
+  if (embed_in != nullptr) {
+    if (embed_in->apply_ln0) {
+      if (!weights.layers[0].ln0_w || !weights.layers[0].ln0_b) {
+        throw std::runtime_error("blocks.0.ln0 weights are required for apply_ln0=true");
+      }
+      rwkv7_v3a_layer_norm_f16_launch(
+          stream, rows, C, embed_in->d_embeds,
+          hp(weights.layers[0].ln0_w), hp(weights.layers[0].ln0_b), x0, kLnEps);
+    } else {
+      check_cuda(
+          cudaMemcpyAsync(x0, embed_in->d_embeds, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+          "copy backend input embeds");
+    }
+  } else {
+    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
+               "copy backend emb rows");
+  }
 
   const int profile_ln1 = profiler.begin(stream, "layer_norm_ln1");
   rwkv7_v3a_layer_norm_f16_launch(
@@ -2406,6 +2581,16 @@ void run_backend_forward(
   const int profile_advance = profiler.begin(stream, "advance_elapsed");
   rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
   profiler.end(stream, profile_advance);
+  if (embed_in != nullptr && embed_in->d_hidden_out != nullptr) {
+    check_cuda(
+        cudaMemcpyAsync(
+            embed_in->d_hidden_out,
+            final_x,
+            static_cast<std::size_t>(output_rows) * C * sizeof(half),
+            cudaMemcpyDeviceToDevice,
+            stream),
+        "copy backend hidden out");
+  }
   PathConfig head_path;
   head_path.rows = output_rows;
   head_path.use_batched_rkv = false;
@@ -2553,7 +2738,18 @@ struct ModelBackend::Impl {
     });
     return fingerprint_value;
   }
+  // Lazy GPU raw embedding table: zero VRAM/startup cost for text-only callers.
+  const half* ensure_raw_emb_gpu() const {
+    std::call_once(raw_emb_once, [this] {
+      check_cuda(cudaSetDevice(device), "select raw emb device");
+      load_raw_emb_f16_gpu(model_path, weights.dims, raw_emb_f16);
+    });
+    return raw_emb_f16.p;
+  }
+
   mutable std::once_flag fingerprint_once;
+  mutable std::once_flag raw_emb_once;
+  mutable DeviceBuffer<half> raw_emb_f16;
   int device = 0;
   mutable std::string fingerprint_value;
   const std::string runtime_identity = rwkv7_miss::new_runtime_identity();
@@ -2964,6 +3160,65 @@ PrefillCapacity ModelBackend::query_prefill_capacity(int prefill_chunk_size) con
 
 int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
+}
+
+int ModelBackend::hidden_size() const {
+  return impl_->weights.dims.channels;
+}
+
+int ModelBackend::num_layers() const {
+  return impl_->weights.dims.layers;
+}
+
+const half* ModelBackend::raw_embedding_table_gpu() const {
+  return impl_->ensure_raw_emb_gpu();
+}
+
+const half* ModelBackend::ln0_weight_gpu() const {
+  if (impl_->weights.layers.empty() || !impl_->weights.layers[0].ln0_w) {
+    throw std::runtime_error("blocks.0.ln0.weight is not loaded");
+  }
+  return hp(impl_->weights.layers[0].ln0_w);
+}
+
+const half* ModelBackend::ln0_bias_gpu() const {
+  if (impl_->weights.layers.empty() || !impl_->weights.layers[0].ln0_b) {
+    throw std::runtime_error("blocks.0.ln0.bias is not loaded");
+  }
+  return hp(impl_->weights.layers[0].ln0_b);
+}
+
+void ModelBackend::forward_embeds(
+    const half* d_embeds,
+    int batch_size,
+    int seq_len,
+    bool apply_ln0,
+    GenerationState& state,
+    DeviceLogits& logits,
+    half* d_hidden_out,
+    cudaStream_t stream) const {
+  if (state.request_started == std::chrono::steady_clock::time_point{})
+    state.request_started = std::chrono::steady_clock::now();
+  const auto key = rwkv7_miss::effective_model_key(
+      impl_->runtime_identity, state.adapter.get(),
+      state.initial_state_identity, state.wkv32);
+  if (state.advanced && state.effective_key != key)
+    throw std::runtime_error(
+        "incompatible model/adapter/initial-state cache identity");
+  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
+  state.effective_key = key;
+  state.advanced = true;
+  state.adapter_identity =
+      state.adapter ? state.adapter->identity : std::string{};
+  ForwardEmbedInput embed_in;
+  embed_in.d_embeds = d_embeds;
+  embed_in.B = batch_size;
+  embed_in.T = seq_len;
+  embed_in.apply_ln0 = apply_ln0;
+  embed_in.d_hidden_out = d_hidden_out;
+  embed_in.stream = stream;
+  run_backend_forward(
+      impl_->weights, {}, impl_->use_wkv32, impl_->cmix_sparse, state, logits, &embed_in);
 }
 
 const std::string& ModelBackend::model_path() const {

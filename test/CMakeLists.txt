@@ -32,6 +32,8 @@ rwkv_add_unit_test(rwkv_quantized_archive_test ${CMAKE_CURRENT_SOURCE_DIR}/kerne
 rwkv_add_unit_test(rwkv_sampler_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/sampler_test.cpp)
 rwkv_add_unit_test(rwkv_state_cache_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/state_cache_test.cpp)
 rwkv_add_unit_test(rwkv_inference_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/inference_engine_test.cpp)
+rwkv_add_unit_test(rwkv_embed_forward_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/embed_forward_test.cpp)
+set_tests_properties(rwkv_embed_forward_test PROPERTIES SKIP_RETURN_CODE 77)
 rwkv_add_unit_test(rwkv_prompt_cache_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/prompt_cache_test.cpp)
 set_tests_properties(rwkv_prompt_cache_test PROPERTIES SKIP_RETURN_CODE 77)
 rwkv_add_unit_test(rwkv_prefill_admission_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/prefill_admission_test.cpp)
