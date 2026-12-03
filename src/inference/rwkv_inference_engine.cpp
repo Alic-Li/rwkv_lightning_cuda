@@ -1087,6 +1087,9 @@ std::string InferenceEngine::generate_one(
         result += text;
         return !emit || (*emit)(stream_index, text);
       }, should_stop, {});
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, decode.generated_tokens)),
+      decode.decode_seconds);
   const int prompt_tokens = stats.prompt_tokens;
   stats = decode;
   stats.prompt_tokens = prompt_tokens;
@@ -1186,6 +1189,10 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
   }
   const auto prefill_end = std::chrono::steady_clock::now();
   stats.prefill_seconds = std::chrono::duration<double>(prefill_end - prefill_begin).count();
+  record_prefill_telemetry(
+      static_cast<uint64_t>(std::max(0, stats.prompt_tokens)),
+      static_cast<uint64_t>(std::max(0, stats.cached_prompt_tokens)),
+      stats.prefill_seconds);
   if (on_prefill_complete) {
     on_prefill_complete(stats);
   }
@@ -1202,11 +1209,15 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
     decoded.prefill_seconds = stats.prefill_seconds;
     return decoded;
   };
-  return remap(scheduler().generate(state, logits, options, chunk_size,
+  auto decoded = scheduler().generate(state, logits, options, chunk_size,
       [&](int row, const std::string& text) { return emit(int(sorted_to_original[row]), text); },
-      should_stop, [&](const GenerationStats& decoded) {
-        if (on_row_stop) on_row_stop(remap(decoded));
-      }));
+      should_stop, [&](const GenerationStats& row_decoded) {
+        if (on_row_stop) on_row_stop(remap(row_decoded));
+      });
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, decoded.generated_tokens)),
+      decoded.decode_seconds);
+  return remap(std::move(decoded));
 }
 
 InferenceEngine::GenerationStats InferenceEngine::batch_generate_state_stream(
@@ -1234,7 +1245,13 @@ int InferenceEngine::prefill_prompt(
   model_->prepare_adapter(state);
   const auto prompt_ids = encode_prompt(prompt);
   std::vector<std::vector<int64_t>> prefill_batch{prompt_ids};
+  const auto prefill_begin = std::chrono::steady_clock::now();
   prefill_batch_chunked(prefill_batch, state, logits);
+  const auto prefill_end = std::chrono::steady_clock::now();
+  record_prefill_telemetry(
+      static_cast<uint64_t>(prompt_ids.size()),
+      0,
+      std::chrono::duration<double>(prefill_end - prefill_begin).count());
   return static_cast<int>(prompt_ids.size());
 }
 
@@ -1251,7 +1268,61 @@ InferenceEngine::GenerationStats InferenceEngine::generate_from_logits_stream(
     throw std::runtime_error("logit continuation only supports single prompt batch");
   }
 
-  return scheduler().generate(state, logits, options, chunk_size, emit, should_stop, {});
+  auto stats = scheduler().generate(state, logits, options, chunk_size, emit, should_stop, {});
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, stats.generated_tokens)),
+      stats.decode_seconds);
+  return stats;
+}
+
+void InferenceEngine::record_prefill_telemetry(
+    uint64_t prompt_tokens, uint64_t cached_tokens,
+    double prefill_seconds) const {
+  if (prompt_tokens > 0) {
+    total_prompt_tokens_.fetch_add(prompt_tokens, std::memory_order_relaxed);
+  }
+  if (cached_tokens > 0) {
+    total_cached_prompt_tokens_.fetch_add(cached_tokens, std::memory_order_relaxed);
+  }
+  if (prefill_seconds > 0.0) {
+    total_prefill_us_.fetch_add(
+        static_cast<uint64_t>(prefill_seconds * 1e6), std::memory_order_relaxed);
+  }
+}
+
+void InferenceEngine::record_decode_telemetry(
+    uint64_t generated_tokens, double decode_seconds) const {
+  if (generated_tokens > 0) {
+    total_generated_tokens_.fetch_add(generated_tokens, std::memory_order_relaxed);
+  }
+  if (decode_seconds > 0.0) {
+    total_decode_us_.fetch_add(
+        static_cast<uint64_t>(decode_seconds * 1e6), std::memory_order_relaxed);
+  }
+}
+
+InferenceEngine::PrefixCacheStats InferenceEngine::prefix_cache_stats() const {
+  PrefixCacheStats out;
+  if (!prompt_cache_) {
+    return out;
+  }
+  std::lock_guard<std::mutex> lock(prompt_cache_->mutex);
+  out.hits = prompt_cache_->index.hits();
+  out.misses = prompt_cache_->index.misses();
+  out.evictions = prompt_cache_->index.evictions();
+  out.used_slots = static_cast<uint64_t>(prompt_cache_->index.size());
+  out.capacity_slots = static_cast<uint64_t>(prompt_cache_->index.capacity());
+  return out;
+}
+
+InferenceEngine::ThroughputStats InferenceEngine::throughput_stats() const {
+  ThroughputStats out;
+  out.prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);
+  out.cached_prompt_tokens = total_cached_prompt_tokens_.load(std::memory_order_relaxed);
+  out.generated_tokens = total_generated_tokens_.load(std::memory_order_relaxed);
+  out.prefill_ms = static_cast<double>(total_prefill_us_.load(std::memory_order_relaxed)) / 1000.0;
+  out.decode_ms = static_cast<double>(total_decode_us_.load(std::memory_order_relaxed)) / 1000.0;
+  return out;
 }
 
 std::string InferenceEngine::format_openai_prompt(

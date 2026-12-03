@@ -55,6 +55,7 @@ void print_usage(const char* program) {
       << "                          Cache is per-service local state; keep it with the state DB.\n"
       << "  --retune                Force W8A16 tuning even when cache exists.\n"
       << "  --enable-dynamic-loading Treat --model-path as a directory of .pth/.rwkvq models.\n"
+      << "  --initial-model <id>    Preload this model ID at startup in dynamic-loading mode.\n"
       << "  --help, -h              Show this help text.\n"
       << "  --version, -v           Print the version and exit.\n";
 }
@@ -147,6 +148,7 @@ int run_server(int argc, char* argv[]) {
   bool use_wkv32 = false;
   bool chunk_load = false;
   bool enable_dynamic_loading = false;
+  std::string initial_model;
   std::string cmix_sparse = "no-fc";
   std::string tune_cache;
   bool retune = false;
@@ -190,6 +192,8 @@ int run_server(int argc, char* argv[]) {
       retune = true;
     } else if (arg == "--enable-dynamic-loading") {
       enable_dynamic_loading = true;
+    } else if (arg == "--initial-model") {
+      initial_model = require_value(arg);
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -209,6 +213,9 @@ int run_server(int argc, char* argv[]) {
   if (host.empty()) {
     throw std::runtime_error("--host must not be empty");
   }
+  if (!initial_model.empty() && !enable_dynamic_loading) {
+    throw std::runtime_error("--initial-model requires --enable-dynamic-loading");
+  }
 
   const std::filesystem::path state_db_parent = std::filesystem::path(state_db_path).parent_path();
   const std::string tune_cache_directory = state_db_parent.empty()
@@ -225,6 +232,9 @@ int run_server(int argc, char* argv[]) {
     models = std::make_unique<rwkv7_server::ModelRouter>(
         model_path, tokenizer, prefill_chunk_size, use_wkv32, chunk_load, cmix_sparse,
         tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity);
+    if (!initial_model.empty()) {
+      models->load(initial_model);
+    }
   } else {
     auto model = std::make_shared<rwkv7_server::ModelBackend>(
         model_path, use_wkv32, chunk_load, cmix_sparse, tune_cache, retune,
@@ -240,7 +250,9 @@ int run_server(int argc, char* argv[]) {
   rwkv7_server::router::configure_generation_workers(std::max(64, max_decode_batch_size));
   rwkv7_server::register_api_routes(*models, password);
   if (enable_dynamic_loading) {
-    std::cout << "rwkv_lighting_cuda dynamic_model_directory=" << model_path << std::endl;
+    std::cout << "rwkv_lighting_cuda dynamic_model_directory=" << model_path
+              << " initial_model=" << (models->current_model_id().empty() ? "none" : models->current_model_id())
+              << std::endl;
   } else {
     std::cout << "rwkv_lighting_cuda model_name=" << models->current_model_id()
               << " model_path=" << model_path << std::endl;
@@ -285,6 +297,8 @@ int run_server(int argc, char* argv[]) {
   drogon::app()
       .addListener(host, port)
       .setThreadNum(4)
+      .setIdleConnectionTimeout(600)
+      .enableCompressedRequest(true)
       .setClientMaxBodySize(rwkv7_server::kMaxUploadedStateBytes + (1ull << 20))
       .run();
 

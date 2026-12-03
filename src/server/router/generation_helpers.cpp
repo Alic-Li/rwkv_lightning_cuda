@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/ConcurrentTaskQueue.h>
+#include <trantor/utils/SerialTaskQueue.h>
 
 #include "rwkv/server/rwkv_uploaded_state_store.hpp"
 
@@ -17,17 +18,20 @@ using namespace drogon;
 
 namespace {
 std::shared_ptr<trantor::ConcurrentTaskQueue> generation_workers;
+std::shared_ptr<trantor::SerialTaskQueue> model_loader_worker;
 int generation_device = 0;
 }
 
 void configure_generation_workers(size_t count) {
   rwkv7_fast_v4::check_cuda(cudaGetDevice(&generation_device), "get HTTP worker device");
   generation_workers = std::make_shared<trantor::ConcurrentTaskQueue>(count, "generation");
+  model_loader_worker = std::make_shared<trantor::SerialTaskQueue>("model-loader");
 }
 
 void shutdown_generation_workers() {
   RequestRegistry::instance().stop_active();
   if (generation_workers) generation_workers->stop();
+  if (model_loader_worker) model_loader_worker->stop();
 }
 
 GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler) {
@@ -45,6 +49,29 @@ GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler) {
       };
       try {
         rwkv7_fast_v4::check_cuda(cudaSetDevice(device), "select HTTP worker device");
+        handler(req, std::function<void(const HttpResponsePtr&)>(reply));
+      } catch (const std::exception& error) {
+        reply(json_response(make_error(error.what()), k400BadRequest));
+      }
+    });
+  };
+}
+
+GenerationHttpHandler asynchronous_model_load(GenerationHttpHandler handler) {
+  // Isolate model switches onto a dedicated serial worker so draining/loading
+  // never competes with generation_workers needed by in-flight SSE tasks.
+  if (!model_loader_worker) configure_generation_workers(64);
+  const auto loader = model_loader_worker;
+  const int device = generation_device;
+  return [handler = std::move(handler), loader, device](
+      const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+    loader->runTaskInQueue([handler, req, cb = std::move(cb), device]() mutable {
+      auto replied = std::make_shared<std::atomic<bool>>(false);
+      auto reply = [cb = std::move(cb), replied](const HttpResponsePtr& response) {
+        if (!replied->exchange(true)) cb(response);
+      };
+      try {
+        rwkv7_fast_v4::check_cuda(cudaSetDevice(device), "select model-loader GPU device");
         handler(req, std::function<void(const HttpResponsePtr&)>(reply));
       } catch (const std::exception& error) {
         reply(json_response(make_error(error.what()), k400BadRequest));

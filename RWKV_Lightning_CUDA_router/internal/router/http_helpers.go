@@ -1,10 +1,13 @@
 package router
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -18,22 +21,93 @@ func (w flushingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (p *proxy) readBody(r *http.Request) ([]byte, error) {
-	if p.maxBody > 0 && r.ContentLength > p.maxBody {
-		return nil, errors.New("request body exceeds configured limit")
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+type bodyReadError struct {
+	status int
+	msg    string
+}
+
+func (e *bodyReadError) Error() string { return e.msg }
+
+func bodyErrorStatus(err error) int {
+	var be *bodyReadError
+	if errors.As(err, &be) && be.status != 0 {
+		return be.status
 	}
-	reader := io.Reader(r.Body)
-	if p.maxBody > 0 {
-		reader = io.LimitReader(r.Body, p.maxBody+1)
+	return http.StatusRequestEntityTooLarge
+}
+
+func canonicalPath(raw string) string {
+	return path.Clean("/" + raw)
+}
+
+func readBodyLimit(r *http.Request, maxBody int64) ([]byte, bool, error) {
+	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+		if maxBody > 0 && r.ContentLength > maxBody {
+			return nil, false, &bodyReadError{status: http.StatusRequestEntityTooLarge, msg: "request body exceeds configured limit"}
+		}
+		reader := io.Reader(r.Body)
+		if maxBody > 0 {
+			reader = io.LimitReader(r.Body, maxBody+1)
+		}
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, false, &bodyReadError{status: http.StatusBadRequest, msg: err.Error()}
+		}
+		if maxBody > 0 && int64(len(body)) > maxBody {
+			return nil, false, &bodyReadError{status: http.StatusRequestEntityTooLarge, msg: "request body exceeds configured limit"}
+		}
+		return body, false, nil
+
+	case "gzip":
+		// Bound compressed input as well as decompressed output to prevent zip-bomb memory exhaustion.
+		rawReader := io.Reader(r.Body)
+		if maxBody > 0 {
+			if r.ContentLength > maxBody {
+				return nil, false, &bodyReadError{status: http.StatusRequestEntityTooLarge, msg: "compressed request body exceeds configured limit"}
+			}
+			rawReader = io.LimitReader(r.Body, maxBody+1)
+		}
+		raw, err := io.ReadAll(rawReader)
+		if err != nil {
+			return nil, false, &bodyReadError{status: http.StatusBadRequest, msg: err.Error()}
+		}
+		if maxBody > 0 && int64(len(raw)) > maxBody {
+			return nil, false, &bodyReadError{status: http.StatusRequestEntityTooLarge, msg: "compressed request body exceeds configured limit"}
+		}
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, false, &bodyReadError{status: http.StatusBadRequest, msg: "invalid gzip request body"}
+		}
+		defer gz.Close()
+		decLimit := maxBody
+		if decLimit <= 0 {
+			decLimit = 537919488 // default 512 MiB zip-bomb guard when max_request_body_bytes is unset
+		}
+		decReader := io.LimitReader(gz, decLimit+1)
+		body, err := io.ReadAll(decReader)
+		if err != nil {
+			return nil, false, &bodyReadError{status: http.StatusBadRequest, msg: "corrupted gzip request body"}
+		}
+		if int64(len(body)) > decLimit {
+			return nil, false, &bodyReadError{status: http.StatusRequestEntityTooLarge, msg: "decompressed request body exceeds configured limit"}
+		}
+		return body, true, nil
+
+	default:
+		return nil, false, &bodyReadError{status: http.StatusUnsupportedMediaType, msg: "unsupported Content-Encoding: " + encoding}
 	}
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, err
-	}
-	if p.maxBody > 0 && int64(len(body)) > p.maxBody {
-		return nil, errors.New("request body exceeds configured limit")
-	}
-	return body, nil
+}
+
+func (p *proxy) readBody(r *http.Request) ([]byte, bool, error) {
+	return readBodyLimit(r, p.maxBody)
 }
 
 func usesSessionAffinity(path string) bool {
@@ -71,6 +145,69 @@ func batchSize(r *http.Request, body []byte) (int64, string) {
 	return 1, session
 }
 
+// extractRoutingHints reads explicit pool selection (X-RWKV-Pool header, JSON "pool", or "<pool>/<model>")
+// and target model from the request, returning a cleaned body when gateway-only fields were stripped or rewritten.
+func (p *proxy) extractRoutingHints(r *http.Request, body []byte) (poolName, modelName string, cleaned []byte) {
+	cleaned = body
+	poolName = strings.TrimSpace(r.Header.Get("X-RWKV-Pool"))
+	if poolName == "" {
+		poolName = strings.TrimSpace(r.URL.Query().Get("pool"))
+	}
+	if len(body) == 0 {
+		return poolName, "", cleaned
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(body, &payload) != nil {
+		return poolName, "", cleaned
+	}
+	modified := false
+	if raw := payload["pool"]; raw != nil {
+		var bodyPool string
+		if json.Unmarshal(raw, &bodyPool) == nil && strings.TrimSpace(bodyPool) != "" {
+			if poolName == "" {
+				poolName = strings.TrimSpace(bodyPool)
+			}
+			delete(payload, "pool")
+			modified = true
+		}
+	}
+	if raw := payload["model"]; raw != nil {
+		var m string
+		if json.Unmarshal(raw, &m) == nil {
+			m = strings.TrimSpace(m)
+			if idx := strings.IndexByte(m, '/'); idx > 0 {
+				prefix := m[:idx]
+				rest := m[idx+1:]
+				if rest != "" && p.scheduler.poolByName(prefix) != nil {
+					if poolName == "" {
+						poolName = prefix
+					}
+					modelName = rest
+					payload["model"], _ = json.Marshal(rest)
+					modified = true
+				} else {
+					modelName = m
+				}
+			} else {
+				modelName = m
+			}
+		}
+	}
+	if modified {
+		if encoded, err := json.Marshal(payload); err == nil {
+			cleaned = encoded
+		}
+	}
+	return poolName, modelName, cleaned
+}
+
+func requestPoolFilter(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("X-RWKV-Pool")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.URL.Query().Get("pool"))
+}
+
 func copyHeaders(dst, src http.Header) {
 	for k, values := range src {
 		if hopHeader(k) {
@@ -82,13 +219,21 @@ func copyHeaders(dst, src http.Header) {
 		}
 	}
 }
+
 func hopHeader(k string) bool {
 	switch strings.ToLower(k) {
-	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "x-admin-key", "x-rwkv-pool":
 		return true
 	}
 	return false
 }
+
+func applyBackendPassword(h http.Header, password string) {
+	if password != "" {
+		h.Set("Authorization", "Bearer "+password)
+	}
+}
+
 func joinPath(base, request string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(request, "/")
 }

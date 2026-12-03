@@ -162,6 +162,11 @@ class RequestRegistry {
     return paused;
   }
 
+  void clear_paused() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    paused_.clear();
+  }
+
   Json::Value active_json() const {
     const auto active = this->active();
     if (!active) {

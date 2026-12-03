@@ -18,18 +18,22 @@ Json::Value build_models_response(const InferenceEngine& engine) {
 }
 
 void register_model_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
+    HttpAppFramework& app, ModelRouter& models,
     const std::optional<std::string>& password) {
   app.registerHandler(
       "/v1/models",
-      [&engine, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      [&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         Json::Value body = Json::objectValue;
         HttpResponsePtr auth_resp;
         if (!check_password(req, body, password, auth_resp)) {
           cb(auth_resp);
           return;
         }
-        cb(json_response(build_models_response(engine)));
+        try {
+          cb(json_response(build_models_response(models)));
+        } catch (const std::exception& e) {
+          cb(json_response(make_error(e.what()), k500InternalServerError));
+        }
       },
       {Get});
 }

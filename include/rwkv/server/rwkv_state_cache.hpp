@@ -26,6 +26,9 @@ class StateCacheManager {
 
   void initialize(int l1_capacity = 16, int l2_capacity = 32, const std::string& db_path = "rwkv_sessions.db");
   void shutdown();
+  // Drops L1 VRAM states without touching L2 host cache or SQLite persistence
+  // (used before dynamic model switches to free residual device memory).
+  void clear_l1();
 
   void put_state(const std::string& session_id, const GenerationState& state);
   std::optional<GenerationState> get_state(const std::string& session_id);

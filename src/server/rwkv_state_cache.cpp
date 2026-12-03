@@ -100,6 +100,12 @@ void StateCacheManager::shutdown() {
   initialized_ = false;
 }
 
+void StateCacheManager::clear_l1() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  l1_cache_.clear();
+  l1_order_.clear();
+}
+
 void StateCacheManager::init_db() {
   if (sqlite3_open(db_path_.c_str(), &db_) != SQLITE_OK) {
     throw std::runtime_error("failed to open sqlite db: " + db_path_);

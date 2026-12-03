@@ -24,8 +24,14 @@ func (p *proxy) serveStateUpload(w http.ResponseWriter, r *http.Request, body []
 		return
 	}
 	complete := func() { p.scheduler.finishStateMutation(mutation, false) }
-	defer complete()
-	responses := p.broadcastResource(r, body, p.uploadPolicy, true, uuid)
+	rollback := false
+	defer func() { p.scheduler.finishStateMutation(mutation, rollback) }()
+	responses, broadcastErr := p.broadcastResourceWithOptions(r, body, p.uploadPolicy, true, uuid, false)
+	if broadcastErr != nil {
+		rollback = true
+		writeJSON(w, http.StatusConflict, map[string]any{"error": broadcastErr.Error()})
+		return
+	}
 	finishResourceSync(w, r, "State", map[string]any{"state_id": id}, responses, func(response *resourceResponse) error {
 		var info listedState
 		if json.Unmarshal(response.body, &info) != nil || info.ID != id || !p.scheduler.confirmState(response.backend, info) {

@@ -1,22 +1,50 @@
 #include "rwkv/server/router/route_helpers.hpp"
 #include "rwkv/server/router/routes.hpp"
 
+#include "rwkv/server/gpu_telemetry.hpp"
 #include "rwkv/server/rwkv_state_cache.hpp"
 
 namespace rwkv7_server::router {
 
 using namespace drogon;
 
+namespace {
+
+void attach_gpu_telemetry(Json::Value& resp) {
+  const auto gpu = query_gpu_telemetry();
+  if (!gpu.available) {
+    return;
+  }
+  Json::Value g(Json::objectValue);
+  g["pci_bus_id"] = gpu.pci_bus_id;
+  g["board_serial"] = gpu.board_serial;
+  g["vram_used_bytes"] = static_cast<Json::UInt64>(gpu.vram_used_bytes);
+  g["vram_total_bytes"] = static_cast<Json::UInt64>(gpu.vram_total_bytes);
+  g["utilization_pct"] = gpu.utilization_pct.has_value() ? Json::Value(*gpu.utilization_pct) : Json::Value(Json::nullValue);
+  g["temp_c"] = gpu.temp_c.has_value() ? Json::Value(*gpu.temp_c) : Json::Value(Json::nullValue);
+  g["junction_temp_c"] = gpu.junction_temp_c.has_value() ? Json::Value(*gpu.junction_temp_c) : Json::Value(Json::nullValue);
+  g["mem_temp_c"] = gpu.mem_temp_c.has_value() ? Json::Value(*gpu.mem_temp_c) : Json::Value(Json::nullValue);
+  g["power_watts"] = gpu.power_watts.has_value() ? Json::Value(*gpu.power_watts) : Json::Value(Json::nullValue);
+  g["power_cap_watts"] = gpu.power_cap_watts.has_value() ? Json::Value(*gpu.power_cap_watts) : Json::Value(Json::nullValue);
+  g["power_scope"] = gpu.power_scope;
+  resp["gpu"] = std::move(g);
+}
+
+}  // namespace
+
 Json::Value build_status_response(
     const InferenceEngine& engine,
-    PrefillAdmissionController& admission) {
+    PrefillAdmissionController& admission,
+    bool dynamic_loading) {
   Json::Value resp;
   resp["status"] = "running";
+  resp["dynamic_loading"] = dynamic_loading;
   resp["api_version"] = "1.3";
   resp["engine_version"] = "albatross-1.3.0";
   resp["model"]["id"] = engine.model_name();
   resp["model"]["name"] = engine.model_name();
   resp["model"]["path"] = engine.model()->model_path();
+  resp["model"]["loaded"] = true;
   resp["capabilities"]["chat_messages"] = true;
   resp["capabilities"]["completion"] = true;
   resp["capabilities"]["batch_completion"] = true;
@@ -30,6 +58,7 @@ Json::Value build_status_response(
   resp["capabilities"]["concurrent_generation"] = true;
   resp["capabilities"]["chunk_prefill"] = true;
   resp["prefill_chunk_size"] = engine.prefill_chunk_size();
+
   const auto queue = admission.snapshot();
   resp["prefill_queue"]["hard_max_bsz"] = queue.hard_max_batch_size;
   resp["prefill_queue"]["dynamic_max_bsz"] = queue.dynamic_max_batch_size;
@@ -41,6 +70,22 @@ Json::Value build_status_response(
   resp["prefill_queue"]["total_vram_bytes"] = static_cast<Json::UInt64>(queue.capacity.total_vram_bytes);
   resp["prefill_queue"]["reserve_vram_bytes"] = static_cast<Json::UInt64>(queue.capacity.reserve_vram_bytes);
   resp["prefill_queue"]["bytes_per_bsz"] = static_cast<Json::UInt64>(queue.capacity.bytes_per_batch);
+
+  const auto pc = engine.prefix_cache_stats();
+  resp["prefix_cache"]["hits"] = static_cast<Json::UInt64>(pc.hits);
+  resp["prefix_cache"]["misses"] = static_cast<Json::UInt64>(pc.misses);
+  resp["prefix_cache"]["evictions"] = static_cast<Json::UInt64>(pc.evictions);
+  resp["prefix_cache"]["used_slots"] = static_cast<Json::UInt64>(pc.used_slots);
+  resp["prefix_cache"]["capacity_slots"] = static_cast<Json::UInt64>(pc.capacity_slots);
+
+  const auto tp = engine.throughput_stats();
+  resp["throughput"]["prompt_tokens"] = static_cast<Json::UInt64>(tp.prompt_tokens);
+  resp["throughput"]["cached_prompt_tokens"] = static_cast<Json::UInt64>(tp.cached_prompt_tokens);
+  resp["throughput"]["generated_tokens"] = static_cast<Json::UInt64>(tp.generated_tokens);
+  resp["throughput"]["prefill_ms"] = tp.prefill_ms;
+  resp["throughput"]["decode_ms"] = tp.decode_ms;
+  attach_gpu_telemetry(resp);
+
   resp["active_request"] = RequestRegistry::instance().active_json();
   resp["active_requests"] = RequestRegistry::instance().active_requests_json();
   resp["last_request"] = RequestRegistry::instance().last_json();
@@ -49,13 +94,29 @@ Json::Value build_status_response(
 }
 
 void register_server_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
-    const std::optional<std::string>& password,
-    const std::shared_ptr<PrefillAdmissionController>& admission) {
+    HttpAppFramework& app, ModelRouter& models,
+    const std::optional<std::string>& password) {
   app.registerHandler(
       "/v1/server/status",
-      [&engine, admission](const HttpRequestPtr&, std::function<void(const HttpResponsePtr&)>&& cb) {
-        cb(json_response(build_status_response(engine, *admission)));
+      [&models](const HttpRequestPtr&, std::function<void(const HttpResponsePtr&)>&& cb) {
+        if (auto lease = models.try_acquire(); lease.has_value()) {
+          cb(json_response(build_status_response(
+              lease->engine(), *lease->admission(), models.dynamic_loading_enabled())));
+          return;
+        }
+        Json::Value resp;
+        resp["status"] = models.is_loading() ? "loading" : "running";
+        resp["dynamic_loading"] = models.dynamic_loading_enabled();
+        resp["api_version"] = "1.3";
+        resp["engine_version"] = "albatross-1.3.0";
+        resp["model"]["id"] = Json::Value(Json::nullValue);
+        resp["model"]["loaded"] = false;
+        attach_gpu_telemetry(resp);
+        resp["active_request"] = RequestRegistry::instance().active_json();
+        resp["active_requests"] = RequestRegistry::instance().active_requests_json();
+        resp["last_request"] = RequestRegistry::instance().last_json();
+        resp["paused_requests"] = RequestRegistry::instance().paused_json();
+        cb(json_response(std::move(resp)));
       },
       {Get});
 
@@ -106,7 +167,7 @@ void register_server_routes(
 
   app.registerHandler(
       "/v1/server/resume",
-      [&engine, password, admission](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
@@ -117,6 +178,15 @@ void register_server_routes(
           cb(auth_resp);
           return;
         }
+
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& e) {
+          cb(json_response(make_error(e.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto admission = lease->admission();
 
         const auto request_id = (*json).get("request_id", (*json).get("session_id", "").asString()).asString();
         if (request_id.empty()) {
@@ -144,7 +214,7 @@ void register_server_routes(
           bind_adapter(*paused->state, options.adapter);
           if ((*json).isMember("stop") || (*json).isMember("stop_tokens"))
             paused->state->text_stop_tail.clear();
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           RequestRegistry::instance().put_paused(std::move(*paused));
           cb(json_response(make_error(e.what()), k400BadRequest));
           return;
@@ -174,7 +244,7 @@ void register_server_routes(
             RequestRegistry::instance().put_paused(std::move(**paused_holder));
           }
         });
-        cb(make_sse_response([&engine, admission, active, finish_guard, paused_holder, restore_guard,
+        cb(make_sse_response([lease, admission, active, finish_guard, paused_holder, restore_guard,
                               state_ptr, logits_ptr, options, chunk_size, request_id, model,
                               saved_generated_tokens](ResponseStreamPtr stream) {
           (void)restore_guard;
@@ -184,8 +254,9 @@ void register_server_routes(
               request_id,
               model,
               1,
-              [&, admission, active, state_ptr, logits_ptr, options, chunk_size, saved_generated_tokens](
+              [lease, admission, active, state_ptr, logits_ptr, options, chunk_size, saved_generated_tokens](
                   const InferenceEngine::StreamCallback& emit) {
+                auto& engine = lease->engine();
                 auto permit = admission->acquire(1, "server.resume", [active]() {
                   return active->stop_requested.load() || active->pause_requested.load();
                 });
@@ -232,7 +303,7 @@ void register_server_routes(
                 RequestRegistry::instance().finish(active);
               });
         }));
-      },
+      }),
       {Post});
 }
 
