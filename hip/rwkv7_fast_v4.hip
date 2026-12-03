@@ -1196,8 +1196,16 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
     throw std::runtime_error("quantized projection shape mismatch: " + w->name);
   if (w->is_int8()) {
     workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
-    rwkv7_w8a16_linear_launch(stream, M, K, N, x, w->i8.p,
-        reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace.p, workspace.n);
+    const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
+    if (gfx90a && M >= 192 && (K & 15) == 0 && fp16_bytes <= workspace.n) {
+      auto* deq_w = reinterpret_cast<half*>(workspace.p);
+      rwkv7_w8a16_dequant_nk_launch(stream, K, N, w->i8.p,
+          reinterpret_cast<const half*>(w->scale.p), deq_w);
+      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, deq_w, y);
+    } else {
+      rwkv7_w8a16_linear_launch(stream, M, K, N, x, w->i8.p,
+          reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace.p, workspace.n);
+    }
   } else {
     linear_orig_layout_launch(stream, gfx90a, group, M, K, N, x, hp(w), workspace, y);
   }
@@ -1205,6 +1213,7 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
 
 void linear_rank_in_launch(
     hipStream_t stream,
+    bool gfx90a,
     int rows,
     int K,
     int N,
@@ -1214,6 +1223,9 @@ void linear_rank_in_launch(
     half* y) {
   if (rows <= kLowrankInRowsT) {
     rwkv7_v3a_linear_t_f16_launch(stream, rows, K, N, x, weight_t, y);
+  } else if (gfx90a && rows >= 256 && weight_t) {
+    // On gfx90a, OP_N/OP_N hits slow MT4x16x64 at large prefill M while small M benefits from GSU8 split-K.
+    rwkv7_v3a_linear_f16_orig_launch(stream, rows, K, N, x, weight_t, y);
   } else {
     rwkv7_v3a_linear_f16_launch(stream, rows, K, N, x, weight, y);
   }
@@ -1221,6 +1233,7 @@ void linear_rank_in_launch(
 
 void linear_rank_out_launch(
     hipStream_t stream,
+    bool gfx90a,
     int rows,
     int K,
     int N,
@@ -1230,6 +1243,9 @@ void linear_rank_out_launch(
     half* y) {
   if (rows <= kLowrankOutRowsT && N >= kLowrankFusedMinC) {
     rwkv7_v3a_linear_t_f16_launch(stream, rows, K, N, x, weight_t, y);
+  } else if (gfx90a && weight_t) {
+    // On gfx90a, OP_T/OP_N avoids rocBLAS Tensile picking slow MT4x16x64 on OP_N/OP_N.
+    rwkv7_v3a_linear_f16_orig_launch(stream, rows, K, N, x, weight_t, y);
   } else {
     rwkv7_v3a_linear_f16_launch(stream, rows, K, N, x, weight, y);
   }
@@ -1237,6 +1253,7 @@ void linear_rank_out_launch(
 
 void linear_rank_out_act_launch(
     hipStream_t stream,
+    bool gfx90a,
     int rows,
     int K,
     int N,
@@ -1255,7 +1272,11 @@ void linear_rank_out_act_launch(
   } else {
     rwkv7_act_sigmoid_launch(stream, x, act_scratch, static_cast<long long>(rows) * K);
   }
-  rwkv7_v3a_linear_f16_launch(stream, rows, K, N, act_scratch, weight, y);
+  if (gfx90a && weight_t) {
+    rwkv7_v3a_linear_f16_orig_launch(stream, rows, K, N, act_scratch, weight_t, y);
+  } else {
+    rwkv7_v3a_linear_f16_launch(stream, rows, K, N, act_scratch, weight, y);
+  }
 }
 
 }  // namespace
@@ -1441,8 +1462,21 @@ void run_backend_forward(
   const int V = dims.vocab;
   const int F = dims.ffn;
 
-  auto workspace = T == 1 ? cache.acquire() : nullptr;
-  if (!workspace) workspace = std::make_unique<ForwardWorkspace>();
+  std::shared_ptr<ForwardWorkspace> prefill_ws;
+  std::unique_ptr<ForwardWorkspace> decode_ws;
+  ForwardWorkspace* workspace = nullptr;
+  if (T == 1) {
+    decode_ws = cache.acquire();
+    if (!decode_ws) decode_ws = std::make_unique<ForwardWorkspace>();
+    workspace = decode_ws.get();
+  } else {
+    prefill_ws = std::static_pointer_cast<ForwardWorkspace>(out.backend_workspace);
+    if (!prefill_ws) {
+      prefill_ws = std::make_shared<ForwardWorkspace>();
+      out.backend_workspace = prefill_ws;
+    }
+    workspace = prefill_ws.get();
+  }
   auto& arena = workspace->arena;
   arena.allocate(static_cast<std::size_t>(rows) * C * 31 + static_cast<std::size_t>(output_rows) * C +
                  static_cast<std::size_t>(rows) * F +
@@ -1624,9 +1658,9 @@ void run_backend_forward(
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
     } else {
-      linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
-      linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
-      linear_rank_in_launch(stream, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
+      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
+      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
+      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
     }
 
     if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 && rows <= kLowrankInRowsT) {
@@ -1640,9 +1674,9 @@ void run_backend_forward(
       rwkv7_v3a_linear_wag_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
     } else {
-      linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
-      linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
-      linear_rank_out_act_launch(stream, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
+      linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
+      linear_rank_out_launch(stream, weights.gfx90a, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
+      linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
     }
 
     if (layer == 0) {
@@ -1650,12 +1684,12 @@ void run_backend_forward(
     } else if (!v_done) {
       if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
         if (rows > kLowrankInRowsT) {
-          linear_rank_in_launch(stream, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
         }
         rwkv7_v3a_linear_t_vres_f16_launch(stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
       } else {
-        linear_rank_in_launch(stream, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-        linear_rank_out_launch(stream, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
+        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+        linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
         rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
       }
       v_use = v_out;
@@ -1752,7 +1786,7 @@ void run_backend_forward(
                              static_cast<std::size_t>(output_rows) * V);
   check_hip(hipGetLastError(), "launch backend logits f16->f32");
   check_hip(hipStreamSynchronize(stream), "sync backend stream");
-  if (T == 1) cache.release(std::move(workspace));
+  if (T == 1) cache.release(std::move(decode_ws));
 }
 
 // Moves many small device regions (state/logits/sampler rows) in one launch.
