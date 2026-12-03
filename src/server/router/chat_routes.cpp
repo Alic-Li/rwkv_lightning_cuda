@@ -7,14 +7,12 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
-
 void register_chat_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
-    const std::optional<std::string>& password,
-    const std::shared_ptr<PrefillAdmissionController>& admission) {
+    HttpAppFramework& app, ModelRouter& models,
+    const std::optional<std::string>& password) {
   app.registerHandler(
       "/v1/chat/completions",
-      asynchronous_generation([&engine, password, admission](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
@@ -25,6 +23,15 @@ void register_chat_routes(
           cb(auth_resp);
           return;
         }
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& error) {
+          cb(json_response(make_error(error.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto& engine = lease->engine();
+        auto admission = lease->admission();
 
         std::string state_id;
         try {
@@ -34,11 +41,10 @@ void register_chat_routes(
           return;
         }
         const auto prompt = format_openai_prompt(*json, engine, !state_id.empty());
-        // std::cout << prompt << std::endl; // Debug Prompt
         GenerateOptions options;
         try {
           options = parse_options(*json);
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           cb(json_response(make_error(e.what()), k400BadRequest));
           return;
         }
@@ -55,7 +61,7 @@ void register_chat_routes(
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
 
         if ((*json).get("stream", false).asBool()) {
-          cb(make_sse_response([&engine, admission, prompt, state_id, options, active, finish_guard, model,
+          cb(make_sse_response([lease, admission, prompt, state_id, options, active, finish_guard, model,
                                 chunk_size = parse_chunk_size(*json, 2)](
                                    ResponseStreamPtr stream) {
             start_streaming_task(
@@ -63,8 +69,9 @@ void register_chat_routes(
                 active->id,
                 model,
                 1,
-                [&, admission, active, prompt, state_id, options, chunk_size](
+                [lease, admission, active, prompt, state_id, options, chunk_size](
                     const InferenceEngine::StreamCallback& emit) {
+                  auto& engine = lease->engine();
                   auto permit = admission->acquire(1, "chat.completions", [active]() {
                     return active->stop_requested.load() || active->pause_requested.load();
                   });

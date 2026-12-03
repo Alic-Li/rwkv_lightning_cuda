@@ -1,6 +1,8 @@
 #pragma once
 #include "rwkv/inference/prefix_cache_capacity.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -114,12 +116,41 @@ class InferenceEngine {
 
   int count_tokens(const std::string& text) const;
 
+  struct PrefixCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t used_slots = 0;
+    uint64_t capacity_slots = 0;
+  };
+
+  struct ThroughputStats {
+    uint64_t prompt_tokens = 0;
+    uint64_t cached_prompt_tokens = 0;
+    uint64_t generated_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+  };
+
+  PrefixCacheStats prefix_cache_stats() const;
+  ThroughputStats throughput_stats() const;
+
  std::shared_ptr<IModelBackend> model() const { return model_; }
  std::shared_ptr<TrieTokenizer> tokenizer() const { return tokenizer_; }
  const std::string& model_name() const { return model_name_; }
  int prefill_chunk_size() const { return prefill_chunk_size_; }
 
  private:
+  void record_prefill_telemetry(uint64_t prompt_tokens, uint64_t cached_tokens,
+                                double prefill_seconds) const;
+  void record_decode_telemetry(uint64_t generated_tokens,
+                               double decode_seconds) const;
+  mutable std::atomic<uint64_t> total_prompt_tokens_{0};
+  mutable std::atomic<uint64_t> total_cached_prompt_tokens_{0};
+  mutable std::atomic<uint64_t> total_generated_tokens_{0};
+  mutable std::atomic<uint64_t> total_prefill_us_{0};
+  mutable std::atomic<uint64_t> total_decode_us_{0};
+
   struct Scheduler;
   Scheduler& scheduler() const;
   mutable std::mutex scheduler_mutex_;

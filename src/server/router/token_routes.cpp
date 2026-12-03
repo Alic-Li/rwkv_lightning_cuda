@@ -4,13 +4,12 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
-
 void register_token_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
+    HttpAppFramework& app, ModelRouter& models,
     const std::optional<std::string>& password) {
   app.registerHandler(
       "/v1/tokens/count",
-      [&engine, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
@@ -21,6 +20,14 @@ void register_token_routes(
           cb(auth_resp);
           return;
         }
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& error) {
+          cb(json_response(make_error(error.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto& engine = lease->engine();
 
         std::string text;
         if ((*json).isMember("text")) {
@@ -40,7 +47,7 @@ void register_token_routes(
         Json::Value resp;
         resp["tokens"] = engine.count_tokens(text);
         cb(json_response(std::move(resp)));
-      },
+      }),
       {Post});
 }
 

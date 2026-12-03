@@ -26,6 +26,7 @@ using GenerationHttpHandler = std::function<void(
 void configure_generation_workers(size_t count);
 void shutdown_generation_workers();
 GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler);
+GenerationHttpHandler asynchronous_model_load(GenerationHttpHandler handler);
 
 inline constexpr const char* kSessionIdHeader = "X-RWKV-Session-Id";
 inline constexpr const char* kStateIdHeader = "X-RWKV-State-Id";
@@ -148,6 +149,7 @@ Json::Value build_models_response(const InferenceEngine& engine);
 
 Json::Value build_status_response(
     const InferenceEngine& engine,
-    PrefillAdmissionController& admission);
+    PrefillAdmissionController& admission,
+    bool dynamic_loading = false);
 
 }  // namespace rwkv7_server::router

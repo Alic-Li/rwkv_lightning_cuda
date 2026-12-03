@@ -4,18 +4,26 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
-
 void register_translation_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
-    const std::shared_ptr<PrefillAdmissionController>& admission) {
+    HttpAppFramework& app, ModelRouter& models) {
   app.registerHandler(
       "/translate/v1/batch-translate",
-      asynchronous_generation([&engine, admission](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
           return;
         }
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& error) {
+          cb(json_response(make_error(error.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto& engine = lease->engine();
+        auto admission = lease->admission();
+
         std::string state_id;
         try {
           state_id = state_id_from_request(req, *json);

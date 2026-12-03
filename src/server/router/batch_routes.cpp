@@ -4,14 +4,12 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
-
 void register_batch_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
-    const std::optional<std::string>& password,
-    const std::shared_ptr<PrefillAdmissionController>& admission) {
+    HttpAppFramework& app, ModelRouter& models,
+    const std::optional<std::string>& password) {
   app.registerHandler(
       "/v1/batch/completions",
-      asynchronous_generation([&engine, password, admission](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
@@ -22,6 +20,16 @@ void register_batch_routes(
           cb(auth_resp);
           return;
         }
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& error) {
+          cb(json_response(make_error(error.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto& engine = lease->engine();
+        auto admission = lease->admission();
+
         std::string state_id;
         try {
           state_id = state_id_from_request(req, *json);
@@ -38,7 +46,7 @@ void register_batch_routes(
         GenerateOptions options;
         try {
           options = parse_options(*json);
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           cb(json_response(make_error(e.what()), k400BadRequest));
           return;
         }
@@ -57,7 +65,7 @@ void register_batch_routes(
             prompt_tokens);
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
         if ((*json).get("stream", false).asBool()) {
-          cb(make_sse_response([&engine, admission, active, finish_guard, prompts, state_id, options, model, metrics_requested,
+          cb(make_sse_response([lease, admission, active, finish_guard, prompts, state_id, options, model, metrics_requested,
                                 chunk_size = parse_chunk_size(*json, 8)](
                                    ResponseStreamPtr stream) {
             auto matched_stops = std::make_shared<std::vector<std::string>>(prompts.size());
@@ -66,7 +74,8 @@ void register_batch_routes(
                 active->id,
                 model,
                 static_cast<int>(prompts.size()),
-                [&, admission, active, prompts, state_id, options, chunk_size, metrics_requested, matched_stops](const InferenceEngine::StreamCallback& emit) {
+                [lease, admission, active, prompts, state_id, options, chunk_size, metrics_requested, matched_stops](const InferenceEngine::StreamCallback& emit) {
+                  auto& engine = lease->engine();
                   auto permit = admission->acquire(
                       static_cast<int>(prompts.size()),
                       "batch.completions",
