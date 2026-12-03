@@ -45,6 +45,7 @@ type backendStatusPayload struct {
 		PrefillMS          float64 `json:"prefill_ms"`
 		DecodeMS           float64 `json:"decode_ms"`
 	} `json:"throughput"`
+	GPU *gpuTelemetry `json:"gpu"`
 }
 
 type backendModelsPayload struct {
@@ -63,17 +64,49 @@ func (p *proxy) startHealthLoop(ctx context.Context, interval, timeout time.Dura
 	if timeout <= 0 {
 		timeout = 1500 * time.Millisecond
 	}
-	// Run an initial probe synchronously or immediately in background.
+	activeInterval := streamActiveInterval
+	if interval < activeInterval {
+		activeInterval = interval
+	}
+	currentInterval := func() time.Duration {
+		if p.streamHub != nil && p.streamHub.subscriberCount() > 0 {
+			return activeInterval
+		}
+		return interval
+	}
 	go func() {
 		p.probeAll(ctx, timeout)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		cur := currentInterval()
+		timer := time.NewTimer(cur)
+		defer timer.Stop()
+		var wakeCh <-chan struct{}
+		if p.streamHub != nil {
+			wakeCh = p.streamHub.wakeCh
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-wakeCh:
+				next := currentInterval()
+				if next != cur {
+					cur = next
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					// If switching to active fast mode, probe immediately so dashboard gets crisp hardware telemetry.
+					if cur == activeInterval {
+						p.probeAll(ctx, timeout)
+					}
+					timer.Reset(cur)
+				}
+			case <-timer.C:
 				p.probeAll(ctx, timeout)
+				cur = currentInterval()
+				timer.Reset(cur)
 			}
 		}
 	}()
@@ -90,6 +123,7 @@ func (p *proxy) probeAll(ctx context.Context, timeout time.Duration) {
 		}(b)
 	}
 	wg.Wait()
+	p.broadcastStreamNow()
 }
 
 func (p *proxy) httpGetBackendJSON(ctx context.Context, b *backend, path string, out any) (int, time.Duration, error) {
@@ -289,6 +323,10 @@ func (p *proxy) probeBackend(ctx context.Context, b *backend, timeout time.Durat
 			b.throughput.DecodeMS = tp.DecodeMS
 			b.throughput.SampledAt = now
 		}
+
+		b.gpu = cloneGPUTelemetry(statusPayload.GPU)
+	} else {
+		b.gpu = nil
 	}
 
 	if adapterErr == nil && adapterCode >= 200 && adapterCode < 300 {

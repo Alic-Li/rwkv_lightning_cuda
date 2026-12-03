@@ -91,3 +91,34 @@ func isProtectedServerControlRoute(cleanLowerPath string) bool {
 func isBlockedDirectModelLoadRoute(cleanLowerPath string) bool {
 	return cleanLowerPath == "/v1/model/load"
 }
+
+func (p *proxy) serveGatewayAuthInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key_required": p.auth != nil && p.auth.enabled,
+	})
+}
+
+func (p *proxy) serveGatewayAuthVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if p.auth == nil || !p.auth.enabled {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key_required": false})
+		return
+	}
+	code, msg := p.auth.check(r)
+	if code == http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": msg})
+}

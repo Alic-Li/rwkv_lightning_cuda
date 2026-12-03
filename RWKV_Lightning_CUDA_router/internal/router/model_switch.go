@@ -249,6 +249,7 @@ func (p *proxy) serveAdminModelSwitch(w http.ResponseWriter, r *http.Request, bo
 		}
 	}
 	p.scheduler.mu.Unlock()
+	p.notifyStream()
 
 	clearSwitching := func() {
 		p.scheduler.mu.Lock()
@@ -259,6 +260,7 @@ func (p *proxy) serveAdminModelSwitch(w http.ResponseWriter, r *http.Request, bo
 			ps.switching = false
 		}
 		p.scheduler.mu.Unlock()
+		p.notifyStream()
 	}
 
 	// Phase 2: DRAINING — wait until inflight == 0 on target backends only.

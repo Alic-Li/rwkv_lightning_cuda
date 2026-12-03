@@ -74,6 +74,52 @@ type adapterCacheTelemetry struct {
 	Uploads      uint64  `json:"uploads"`
 }
 
+type gpuTelemetry struct {
+	PCIBusID       string   `json:"pci_bus_id,omitempty"`
+	BoardSerial    string   `json:"board_serial,omitempty"`
+	VRAMUsedBytes  uint64   `json:"vram_used_bytes,omitempty"`
+	VRAMTotalBytes uint64   `json:"vram_total_bytes,omitempty"`
+	UtilizationPct *float64 `json:"utilization_pct"`
+	TempC          *float64 `json:"temp_c"`
+	JunctionTempC  *float64 `json:"junction_temp_c"`
+	MemTempC       *float64 `json:"mem_temp_c"`
+	PowerWatts     *float64 `json:"power_watts"`
+	PowerCapWatts  *float64 `json:"power_cap_watts"`
+	PowerScope     string   `json:"power_scope,omitempty"`
+}
+
+func cloneGPUTelemetry(g *gpuTelemetry) *gpuTelemetry {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	clonePtr := func(p *float64) *float64 {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	cp.UtilizationPct = clonePtr(g.UtilizationPct)
+	cp.TempC = clonePtr(g.TempC)
+	cp.JunctionTempC = clonePtr(g.JunctionTempC)
+	cp.MemTempC = clonePtr(g.MemTempC)
+	cp.PowerWatts = clonePtr(g.PowerWatts)
+	cp.PowerCapWatts = clonePtr(g.PowerCapWatts)
+	return &cp
+}
+
+type gpuAggregateSummary struct {
+	Available       bool     `json:"available"`
+	DeviceCount     int      `json:"device_count"`
+	BoardCount      int      `json:"board_count"`
+	AvgUtilPct      *float64 `json:"avg_utilization_pct"`
+	MaxTempC        *float64 `json:"max_temp_c"`
+	MaxMemTempC     *float64 `json:"max_mem_temp_c"`
+	TotalPowerWatts *float64 `json:"total_power_watts"`
+	TotalPowerCapW  *float64 `json:"total_power_cap_watts"`
+}
+
 type gatewayRequestTelemetry struct {
 	RequestsTotal  uint64
 	ErrorsTotal    uint64
@@ -139,6 +185,7 @@ type backend struct {
 	prefixCache     prefixCacheMetrics
 	throughput      throughputCounters
 	adapterStats    adapterCacheTelemetry
+	gpu             *gpuTelemetry
 	gwStats         gatewayRequestTelemetry
 }
 

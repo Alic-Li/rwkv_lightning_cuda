@@ -23,6 +23,9 @@ type proxy struct {
 	stateStore          *stateStore
 	healthTimeout       time.Duration
 	preFirstByteRetries int
+	dashboardEnabled    bool
+	streamHub           *statusStreamHub
+	shutdownCtx         context.Context
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +44,29 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/gateway/metrics":
 			p.serveGatewayMetrics(w, r)
 		case "/gateway/dashboard":
+			if !p.dashboardEnabled {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "dashboard is disabled on this gateway"})
+				return
+			}
 			p.serveGatewayDashboard(w, r)
+		case "/gateway/stream":
+			if !p.dashboardEnabled {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "dashboard is disabled on this gateway"})
+				return
+			}
+			p.serveGatewayStream(w, r)
+		case "/gateway/auth-info":
+			if !p.dashboardEnabled {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "dashboard is disabled on this gateway"})
+				return
+			}
+			p.serveGatewayAuthInfo(w, r)
+		case "/gateway/auth/verify":
+			if !p.dashboardEnabled {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "dashboard is disabled on this gateway"})
+				return
+			}
+			p.serveGatewayAuthVerify(w, r)
 		default:
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown gateway route"})
 		}
@@ -180,7 +205,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		b, release, routeErr := p.scheduler.acquireRoute(routeRequest{
+		b, rawRelease, routeErr := p.scheduler.acquireRoute(routeRequest{
 			bsz:            bsz,
 			session:        session,
 			stateID:        stateID,
@@ -204,6 +229,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				cleanPath, poolName, modelName, session, adapterID, adapterVersion, stateID, p.scheduler.routeDiagnostic(adapterID, adapterVersion, stateID))
 			http.Error(w, routeErr.Error(), status)
 			return
+		}
+		p.notifyStream()
+		release := func() {
+			rawRelease()
+			p.notifyStream()
 		}
 
 		if adapterID != "" || stateID != "" || session != "" || poolName != "" {

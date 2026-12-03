@@ -7,11 +7,18 @@ failure_cooldown_seconds = 5
 # Stores dynamic backend add/remove, drain/enable, and pool target models across restarts.
 # state_file = "/var/lib/rwkv-gateway/state.json"
 
-# Single admin key for control-plane endpoints (/admin/models/switch, /admin/backends/*, /v1/server/stop|pause|resume).
-# Inference and read-only observability (/gateway/status, /gateway/metrics, /gateway/dashboard) require NO key.
+# Single admin key for control-plane endpoints (/admin/models/switch, /admin/backends/*, /v1/server/stop|pause|resume)
+# and the built-in dashboard login gate (/gateway/dashboard, /gateway/stream).
+# Inference and ops endpoints (/gateway/healthz, /gateway/status, /gateway/metrics) require NO key.
 # Prefer setting env RWKV_GATEWAY_ADMIN_KEY or admin_key_sha256 in production.
 # admin_key_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 protect_adapters = false
+
+# Enable or disable the built-in observability web dashboard and its SSE stream
+# (/gateway/dashboard, /gateway/stream, /gateway/auth-info, /gateway/auth/verify).
+# Defaults to true; can be overridden via env RWKV_GATEWAY_DASHBOARD=true|false|1|0.
+# Ops endpoints (/gateway/healthz, /gateway/status, /gateway/metrics) remain enabled regardless.
+dashboard_enabled = true
 
 # Cross-host routing & resilience settings
 default_pool = "mi250"

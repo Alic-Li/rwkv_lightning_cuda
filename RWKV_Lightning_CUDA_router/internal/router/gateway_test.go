@@ -1087,3 +1087,296 @@ func TestSwitchingPoolSkipsResourceBroadcastAndGzipRequestDecompression(t *testi
 	}
 }
 
+func TestGatewayDashboardAuthAndOptionalClusterReady(t *testing.T) {
+	mi := newMockNode("model-mi", []string{"model-mi", "model-bf16"}, true)
+	defer mi.close()
+	rtx := newMockNode("model-4090", nil, false)
+	defer rtx.close()
+
+	// 1. Gateway with admin_key configured: /gateway/auth-info -> key_required=true, /gateway/auth/verify validates key.
+	pAuth, err := newGatewayProxy(config{
+		Listen:                 "127.0.0.1:0",
+		AdminKey:               "dash-secret-key",
+		HealthIntervalMS:       intPtr(0),
+		HealthTimeoutMS:        1000,
+		FailureCooldownSeconds: 5,
+		Pools: []poolConfig{
+			{Name: "mi250", Host: "10.0.0.10", Switchable: "auto", Optional: false},
+			{Name: "4090", Host: "10.0.0.20", Switchable: "false", Optional: true},
+		},
+		Backends: []backendConfig{
+			{Name: "mi-0", URL: mi.server.URL, Pool: "mi250"},
+			{Name: "rtx-0", URL: rtx.server.URL, Pool: "4090"},
+		},
+	}, mi.server.Client())
+	if err != nil {
+		t.Fatalf("newGatewayProxy pAuth: %v", err)
+	}
+	pAuth.probeAll(context.Background(), time.Second)
+
+	// GET /gateway/auth-info (keyless)
+	aiRec := httptest.NewRecorder()
+	pAuth.ServeHTTP(aiRec, httptest.NewRequest(http.MethodGet, "/gateway/auth-info", nil))
+	if aiRec.Code != http.StatusOK || !strings.Contains(aiRec.Body.String(), `"key_required":true`) {
+		t.Fatalf("GET /gateway/auth-info got %d: %s", aiRec.Code, aiRec.Body.String())
+	}
+	// Wrong method -> 405
+	aiPost := httptest.NewRecorder()
+	pAuth.ServeHTTP(aiPost, httptest.NewRequest(http.MethodPost, "/gateway/auth-info", nil))
+	if aiPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /gateway/auth-info got %d, want 405", aiPost.Code)
+	}
+
+	// POST /gateway/auth/verify: missing -> 401, wrong -> 401, valid X-Admin-Key -> 200, valid Bearer -> 200.
+	vMiss := httptest.NewRecorder()
+	pAuth.ServeHTTP(vMiss, httptest.NewRequest(http.MethodPost, "/gateway/auth/verify", nil))
+	if vMiss.Code != http.StatusUnauthorized {
+		t.Fatalf("verify missing key got %d, want 401", vMiss.Code)
+	}
+	vBadReq := httptest.NewRequest(http.MethodPost, "/gateway/auth/verify", nil)
+	vBadReq.Header.Set("X-Admin-Key", "wrong-key")
+	vBad := httptest.NewRecorder()
+	pAuth.ServeHTTP(vBad, vBadReq)
+	if vBad.Code != http.StatusUnauthorized {
+		t.Fatalf("verify wrong key got %d, want 401", vBad.Code)
+	}
+	vOKReq := httptest.NewRequest(http.MethodPost, "/gateway/auth/verify", nil)
+	vOKReq.Header.Set("X-Admin-Key", "dash-secret-key")
+	vOK := httptest.NewRecorder()
+	pAuth.ServeHTTP(vOK, vOKReq)
+	if vOK.Code != http.StatusOK || !strings.Contains(vOK.Body.String(), `"ok":true`) {
+		t.Fatalf("verify X-Admin-Key got %d: %s", vOK.Code, vOK.Body.String())
+	}
+	vBearerReq := httptest.NewRequest(http.MethodPost, "/gateway/auth/verify", nil)
+	vBearerReq.Header.Set("Authorization", "Bearer dash-secret-key")
+	vBearer := httptest.NewRecorder()
+	pAuth.ServeHTTP(vBearer, vBearerReq)
+	if vBearer.Code != http.StatusOK {
+		t.Fatalf("verify Bearer got %d: %s", vBearer.Code, vBearer.Body.String())
+	}
+	vGet := httptest.NewRecorder()
+	pAuth.ServeHTTP(vGet, httptest.NewRequest(http.MethodGet, "/gateway/auth/verify", nil))
+	if vGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /gateway/auth/verify got %d, want 405", vGet.Code)
+	}
+
+	// Optional 4090 pool offline while primary mi250 is healthy -> cluster.state must be "ready" (NOT "degraded")!
+	rtx.close()
+	pAuth.probeAll(context.Background(), time.Second)
+	stRec := httptest.NewRecorder()
+	pAuth.ServeHTTP(stRec, httptest.NewRequest(http.MethodGet, "/gateway/status", nil))
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("/gateway/status got %d", stRec.Code)
+	}
+	var stBody struct {
+		Cluster struct {
+			State                   string `json:"state"`
+			RequiredHealthyBackends int    `json:"required_healthy_backends"`
+			RequiredTotalBackends   int    `json:"required_total_backends"`
+		} `json:"cluster"`
+		Pools []struct {
+			Name            string   `json:"name"`
+			State           string   `json:"state"`
+			AvailableModels []string `json:"available_models"`
+		} `json:"pools"`
+	}
+	if err := json.Unmarshal(stRec.Body.Bytes(), &stBody); err != nil {
+		t.Fatalf("unmarshal /gateway/status: %v", err)
+	}
+	if stBody.Cluster.State != "ready" {
+		t.Fatalf("expected cluster.state=ready when only optional pool is offline, got %q", stBody.Cluster.State)
+	}
+	if len(stBody.Pools) < 1 || len(stBody.Pools[0].AvailableModels) != 2 {
+		t.Fatalf("expected primary pool available_models with 2 entries, got %+v", stBody.Pools)
+	}
+
+	// 2. Gateway WITHOUT admin_key: /gateway/auth-info -> key_required=false, /gateway/auth/verify -> 200.
+	pOpen, err := newGatewayProxy(config{
+		Listen:           "127.0.0.1:0",
+		HealthIntervalMS: intPtr(0),
+		Backends:         []backendConfig{{Name: "mi-0", URL: mi.server.URL}},
+	}, mi.server.Client())
+	if err != nil {
+		t.Fatalf("newGatewayProxy pOpen: %v", err)
+	}
+	openAI := httptest.NewRecorder()
+	pOpen.ServeHTTP(openAI, httptest.NewRequest(http.MethodGet, "/gateway/auth-info", nil))
+	if openAI.Code != http.StatusOK || !strings.Contains(openAI.Body.String(), `"key_required":false`) {
+		t.Fatalf("open gateway /gateway/auth-info got %d: %s", openAI.Code, openAI.Body.String())
+	}
+	openVer := httptest.NewRecorder()
+	pOpen.ServeHTTP(openVer, httptest.NewRequest(http.MethodPost, "/gateway/auth/verify", nil))
+	if openVer.Code != http.StatusOK || !strings.Contains(openVer.Body.String(), `"ok":true`) {
+		t.Fatalf("open gateway /gateway/auth/verify got %d: %s", openVer.Code, openVer.Body.String())
+	}
+}
+
+func TestGPUTelemetryBoardPowerDeduplication(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	agg := newGPUAggregator()
+	// Physical MI250 board 1: GCD0 (primary, 95W) + GCD1 (secondary, nil power, shared)
+	agg.add("10.0.0.10", "mi250-0", &gpuTelemetry{
+		PCIBusID: "0000:31:00.0", BoardSerial: "SN-A", UtilizationPct: f64(40),
+		TempC: f64(42), MemTempC: f64(48), PowerWatts: f64(95), PowerCapWatts: f64(560), PowerScope: "board",
+	})
+	agg.add("10.0.0.10", "mi250-1", &gpuTelemetry{
+		PCIBusID: "0000:34:00.0", BoardSerial: "SN-A", UtilizationPct: f64(60),
+		TempC: f64(46), MemTempC: f64(50), PowerWatts: nil, PowerCapWatts: nil, PowerScope: "shared",
+	})
+	// Duplicate board_serial reporting non-nil power must still be deduplicated!
+	agg.add("10.0.0.10", "mi250-dup", &gpuTelemetry{
+		PCIBusID: "0000:35:00.0", BoardSerial: "SN-A", UtilizationPct: f64(20),
+		TempC: f64(41), MemTempC: f64(44), PowerWatts: f64(95), PowerCapWatts: f64(560), PowerScope: "board",
+	})
+	// Physical MI250 board 2: GCD2 (primary, 100W)
+	agg.add("10.0.0.10", "mi250-2", &gpuTelemetry{
+		PCIBusID: "0000:11:00.0", BoardSerial: "SN-B", UtilizationPct: f64(80),
+		TempC: f64(51), MemTempC: f64(55), PowerWatts: f64(100), PowerCapWatts: f64(560), PowerScope: "board",
+	})
+
+	sum := agg.summary()
+	if !sum.Available || sum.DeviceCount != 4 || sum.BoardCount != 2 {
+		t.Fatalf("unexpected GPU summary counts: %+v", sum)
+	}
+	if sum.TotalPowerWatts == nil || *sum.TotalPowerWatts != 195.0 {
+		t.Fatalf("expected deduplicated power 195W, got %+v", sum.TotalPowerWatts)
+	}
+	if sum.TotalPowerCapW == nil || *sum.TotalPowerCapW != 1120.0 {
+		t.Fatalf("expected deduplicated power cap 1120W, got %+v", sum.TotalPowerCapW)
+	}
+	if sum.AvgUtilPct == nil || *sum.AvgUtilPct != 50.0 {
+		t.Fatalf("expected avg util 50%%, got %+v", sum.AvgUtilPct)
+	}
+	if sum.MaxTempC == nil || *sum.MaxTempC != 51.0 || sum.MaxMemTempC == nil || *sum.MaxMemTempC != 55.0 {
+		t.Fatalf("unexpected max temps: %+v", sum)
+	}
+}
+
+func TestGatewaySSEStreamAuthAndRealtimePush(t *testing.T) {
+	mi := newMockNode("model-mi", []string{"model-mi"}, true)
+	defer mi.close()
+
+	p, err := newGatewayProxy(config{
+		Listen:           "127.0.0.1:0",
+		AdminKey:         "sse-secret",
+		HealthIntervalMS: intPtr(0),
+		Pools:            []poolConfig{{Name: "mi250", Host: "10.0.0.10", Switchable: "auto"}},
+		Backends:         []backendConfig{{Name: "mi-0", URL: mi.server.URL, Pool: "mi250"}},
+	}, mi.server.Client())
+	if err != nil {
+		t.Fatalf("newGatewayProxy: %v", err)
+	}
+	shutCtx, shutCancel := context.WithCancel(context.Background())
+	defer shutCancel()
+	p.setShutdownContext(shutCtx)
+	p.probeAll(context.Background(), time.Second)
+
+	// 1. Unauthorized stream request returns 401.
+	unauthRec := httptest.NewRecorder()
+	p.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/gateway/stream", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /gateway/stream got %d, want 401", unauthRec.Code)
+	}
+
+	// 2. Authenticated real HTTP server SSE stream receives initial snapshot + coalesced push + exits cleanly on shutdown.
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/gateway/stream", nil)
+	req.Header.Set("X-Admin-Key", "sse-secret")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /gateway/stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected stream status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	// Trigger a coalesced state update right after connect, then cancel shutdownCtx so stream ends cleanly.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		p.notifyStream()
+		time.Sleep(300 * time.Millisecond)
+		shutCancel()
+	}()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read SSE stream: %v", err)
+	}
+	text := string(raw)
+	if strings.Count(text, "event: status") < 2 {
+		t.Fatalf("expected >= 2 SSE status events (initial + coalesced push), got:\n%s", text)
+	}
+	if !strings.Contains(text, `"model-mi"`) {
+		t.Fatalf("expected model-mi in SSE snapshot payload, got:\n%s", text)
+	}
+}
+
+func TestDashboardDisabledReturns404WhileOpsEndpointsStayAvailable(t *testing.T) {
+	mi := newMockNode("model-mi", []string{"model-mi"}, true)
+	defer mi.close()
+
+	falseVal := false
+	p, err := newGatewayProxy(config{
+		Listen:           "127.0.0.1:0",
+		AdminKey:         "adm-key",
+		DashboardEnabled: &falseVal,
+		HealthIntervalMS: intPtr(0),
+		Pools:            []poolConfig{{Name: "mi250", Host: "10.0.0.10", Switchable: "auto"}},
+		Backends:         []backendConfig{{Name: "mi-0", URL: mi.server.URL, Pool: "mi250"}},
+	}, mi.server.Client())
+	if err != nil {
+		t.Fatalf("newGatewayProxy: %v", err)
+	}
+	p.probeAll(context.Background(), time.Second)
+
+	// Dashboard UI & SSE endpoints must return 404 when disabled.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/gateway/dashboard"},
+		{http.MethodGet, "/gateway/stream"},
+		{http.MethodGet, "/gateway/auth-info"},
+		{http.MethodPost, "/gateway/auth/verify"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-Admin-Key", "adm-key")
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("disabled dashboard %s %s got %d, want 404: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Ops endpoints must remain 200.
+	for _, path := range []string{"/gateway/healthz", "/gateway/status", "/gateway/metrics"} {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ops endpoint %s got %d, want 200: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Verify RWKV_GATEWAY_DASHBOARD env override takes precedence over config.
+	t.Setenv("RWKV_GATEWAY_DASHBOARD", "false")
+	pEnv, err := newGatewayProxy(config{
+		Listen:           "127.0.0.1:0",
+		HealthIntervalMS: intPtr(0),
+		Backends:         []backendConfig{{Name: "mi-0", URL: mi.server.URL}},
+	}, mi.server.Client())
+	if err != nil {
+		t.Fatalf("newGatewayProxy env override: %v", err)
+	}
+	envRec := httptest.NewRecorder()
+	pEnv.ServeHTTP(envRec, httptest.NewRequest(http.MethodGet, "/gateway/dashboard", nil))
+	if envRec.Code != http.StatusNotFound {
+		t.Fatalf("RWKV_GATEWAY_DASHBOARD=false got %d, want 404", envRec.Code)
+	}
+}
+
+
+
+

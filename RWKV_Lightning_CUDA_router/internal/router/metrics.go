@@ -28,6 +28,7 @@ type backendStatusSnapshot struct {
 	PrefixCache     prefixCacheMetrics    `json:"prefix_cache"`
 	PrefillQueue    prefillQueueMetrics   `json:"prefill_queue"`
 	Adapters        adapterCacheTelemetry `json:"adapters"`
+	GPU             *gpuTelemetry         `json:"gpu,omitempty"`
 	RequestsTotal   uint64                `json:"requests_total"`
 	ErrorsTotal     uint64                `json:"errors_total"`
 	AvgTTFTMS       float64               `json:"avg_ttft_ms"`
@@ -53,6 +54,7 @@ type poolStatusSnapshot struct {
 	PrefixCache        prefixCacheMetrics      `json:"prefix_cache"`
 	FreeVRAMBytes      uint64                  `json:"free_vram_bytes"`
 	TotalVRAMBytes     uint64                  `json:"total_vram_bytes"`
+	GPU                gpuAggregateSummary     `json:"gpu"`
 	Backends           []backendStatusSnapshot `json:"backends"`
 }
 
@@ -72,9 +74,111 @@ type clusterStatusSnapshot struct {
 	GlobalPrefixCache        prefixCacheMetrics   `json:"global_prefix_cache"`
 	FreeVRAMBytes            uint64               `json:"free_vram_bytes"`
 	TotalVRAMBytes           uint64               `json:"total_vram_bytes"`
+	GPU                      gpuAggregateSummary  `json:"gpu"`
 	ActiveSessions           int                  `json:"active_sessions"`
 	RegisteredAdapters       []string             `json:"registered_adapters"`
 	Pools                    []poolStatusSnapshot `json:"pools"`
+}
+
+type gpuPowerKey struct {
+	host   string
+	serial string
+}
+
+type gpuAggregator struct {
+	deviceCount int
+	utilSum     float64
+	utilCount   int
+	maxTemp     float64
+	hasTemp     bool
+	maxMemTemp  float64
+	hasMemTemp  bool
+	seenBoards  map[gpuPowerKey]bool
+	powerSum    float64
+	hasPower    bool
+	capSum      float64
+	hasCap      bool
+}
+
+func newGPUAggregator() *gpuAggregator {
+	return &gpuAggregator{seenBoards: make(map[gpuPowerKey]bool)}
+}
+
+func (a *gpuAggregator) add(host, nodeName string, g *gpuTelemetry) {
+	if g == nil {
+		return
+	}
+	a.deviceCount++
+	if g.UtilizationPct != nil {
+		a.utilSum += *g.UtilizationPct
+		a.utilCount++
+	}
+	if g.TempC != nil {
+		if !a.hasTemp || *g.TempC > a.maxTemp {
+			a.maxTemp = *g.TempC
+			a.hasTemp = true
+		}
+	}
+	if g.MemTempC != nil {
+		if !a.hasMemTemp || *g.MemTempC > a.maxMemTemp {
+			a.maxMemTemp = *g.MemTempC
+			a.hasMemTemp = true
+		}
+	}
+	// Only aggregate power when the device reports a real wattage measurement
+	// (secondary MI250 GCDs leave power_watts nil with power_scope="shared"),
+	// and deduplicate by (host, board_serial) so a physical board is never double-counted.
+	if g.PowerWatts != nil {
+		serial := strings.TrimSpace(g.BoardSerial)
+		if serial == "" {
+			serial = strings.TrimSpace(g.PCIBusID)
+		}
+		if serial == "" {
+			serial = nodeName
+		}
+		key := gpuPowerKey{host: host, serial: serial}
+		if !a.seenBoards[key] {
+			a.seenBoards[key] = true
+			a.powerSum += *g.PowerWatts
+			a.hasPower = true
+			if g.PowerCapWatts != nil && *g.PowerCapWatts > 0 {
+				a.capSum += *g.PowerCapWatts
+				a.hasCap = true
+			}
+		}
+	}
+}
+
+func (a *gpuAggregator) summary() gpuAggregateSummary {
+	if a.deviceCount == 0 {
+		return gpuAggregateSummary{}
+	}
+	out := gpuAggregateSummary{
+		Available:   true,
+		DeviceCount: a.deviceCount,
+		BoardCount:  len(a.seenBoards),
+	}
+	if a.utilCount > 0 {
+		v := a.utilSum / float64(a.utilCount)
+		out.AvgUtilPct = &v
+	}
+	if a.hasTemp {
+		v := a.maxTemp
+		out.MaxTempC = &v
+	}
+	if a.hasMemTemp {
+		v := a.maxMemTemp
+		out.MaxMemTempC = &v
+	}
+	if a.hasPower {
+		v := a.powerSum
+		out.TotalPowerWatts = &v
+	}
+	if a.hasCap {
+		v := a.capSum
+		out.TotalPowerCapW = &v
+	}
+	return out
 }
 
 func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
@@ -116,6 +220,7 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 		globalPromptTok, globalCachedTok       uint64
 		globalPrefixAvail                      bool
 	)
+	globalGPU := newGPUAggregator()
 
 	for _, pname := range poolOrder {
 		ps := p.scheduler.pools[pname]
@@ -137,6 +242,7 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 
 		pActiveModels := make(map[string]bool)
 		pAvailModels := make(map[string]bool)
+		pGPU := newGPUAggregator()
 		var (
 			pBackends                              []backendStatusSnapshot
 			pHealthy, pTotal                       int
@@ -225,12 +331,22 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 				PrefixCache:     b.prefixCache,
 				PrefillQueue:    b.prefillQueue,
 				Adapters:        b.adapterStats,
+				GPU:             cloneGPUTelemetry(b.gpu),
 				RequestsTotal:   b.gwStats.RequestsTotal,
 				ErrorsTotal:     b.gwStats.ErrorsTotal,
 				AvgTTFTMS:       avgTTFT,
 				LastError:       b.lastError,
 				LastCheck:       lastCheck,
 			})
+
+			if b.alive && b.gpu != nil {
+				gpuHost := pHost
+				if gpuHost == "" && b.baseURL != nil {
+					gpuHost = b.baseURL.Hostname()
+				}
+				pGPU.add(gpuHost, b.name, b.gpu)
+				globalGPU.add(gpuHost, b.name, b.gpu)
+			}
 
 			pInflight += b.inflight
 			pQueued += b.prefillQueue.QueuedRequests
@@ -299,6 +415,7 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 			PrefixCache:     pPC,
 			FreeVRAMBytes:   pFreeVRAM,
 			TotalVRAMBytes:  pTotalVRAM,
+			GPU:             pGPU.summary(),
 			Backends:        pBackends,
 		})
 
@@ -348,7 +465,7 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 		clusterState = "unhealthy"
 	} else if anySwitching {
 		clusterState = "switching"
-	} else if totalHealthy < totalCount {
+	} else if (reqTotal > 0 && reqHealthy < reqTotal) || (reqTotal == 0 && totalHealthy < totalCount) {
 		clusterState = "degraded"
 	}
 
@@ -368,6 +485,7 @@ func (p *proxy) buildClusterSnapshot() clusterStatusSnapshot {
 		GlobalPrefixCache:       gPC,
 		FreeVRAMBytes:           globalFreeVRAM,
 		TotalVRAMBytes:          globalTotalVRAM,
+		GPU:                     globalGPU.summary(),
 		ActiveSessions:          len(p.scheduler.sessions),
 		RegisteredAdapters:      adapters,
 		Pools:                   pools,
@@ -408,14 +526,9 @@ func (p *proxy) serveGatewayHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (ps poolStatusSnapshot) optionalFlag() bool { return ps.Optional }
 
-func (p *proxy) serveGatewayStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-		return
-	}
+func (p *proxy) buildStatusPayload() map[string]any {
 	snap := p.buildClusterSnapshot()
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"cluster": map[string]any{
 			"state":                     snap.State,
 			"version":                   snap.Version,
@@ -432,11 +545,21 @@ func (p *proxy) serveGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			"global_prefix_cache":       snap.GlobalPrefixCache,
 			"free_vram_bytes":           snap.FreeVRAMBytes,
 			"total_vram_bytes":          snap.TotalVRAMBytes,
+			"gpu":                       snap.GPU,
 			"active_sessions":           snap.ActiveSessions,
 			"registered_adapters":       snap.RegisteredAdapters,
 		},
 		"pools": snap.Pools,
-	})
+	}
+}
+
+func (p *proxy) serveGatewayStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, p.buildStatusPayload())
 }
 
 func (p *proxy) serveGatewayMetrics(w http.ResponseWriter, r *http.Request) {
@@ -508,6 +631,14 @@ func (p *proxy) serveGatewayMetrics(w http.ResponseWriter, r *http.Request) {
 	sb.WriteString("# TYPE rwkv_gw_backend_requests_total counter\n")
 	sb.WriteString("# HELP rwkv_gw_backend_errors_total Total failed proxied requests to backend.\n")
 	sb.WriteString("# TYPE rwkv_gw_backend_errors_total counter\n")
+	sb.WriteString("# HELP rwkv_gw_backend_gpu_utilization_pct Physical GPU compute utilization percent.\n")
+	sb.WriteString("# TYPE rwkv_gw_backend_gpu_utilization_pct gauge\n")
+	sb.WriteString("# HELP rwkv_gw_backend_gpu_temp_celsius Physical GPU edge/core temperature in Celsius.\n")
+	sb.WriteString("# TYPE rwkv_gw_backend_gpu_temp_celsius gauge\n")
+	sb.WriteString("# HELP rwkv_gw_backend_gpu_mem_temp_celsius Physical GPU memory/HBM temperature in Celsius.\n")
+	sb.WriteString("# TYPE rwkv_gw_backend_gpu_mem_temp_celsius gauge\n")
+	sb.WriteString("# HELP rwkv_gw_backend_gpu_power_watts Physical GPU board/device power draw in Watts.\n")
+	sb.WriteString("# TYPE rwkv_gw_backend_gpu_power_watts gauge\n")
 
 	for _, ps := range snap.Pools {
 		for _, b := range ps.Backends {
@@ -539,6 +670,20 @@ func (p *proxy) serveGatewayMetrics(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&sb, "rwkv_gw_backend_prefill_queue_depth{%s} %d\n", labels, b.PrefillQueue.QueuedRequests)
 			fmt.Fprintf(&sb, "rwkv_gw_backend_requests_total{%s} %d\n", labels, b.RequestsTotal)
 			fmt.Fprintf(&sb, "rwkv_gw_backend_errors_total{%s} %d\n", labels, b.ErrorsTotal)
+			if b.GPU != nil {
+				if b.GPU.UtilizationPct != nil {
+					fmt.Fprintf(&sb, "rwkv_gw_backend_gpu_utilization_pct{%s} %.2f\n", labels, *b.GPU.UtilizationPct)
+				}
+				if b.GPU.TempC != nil {
+					fmt.Fprintf(&sb, "rwkv_gw_backend_gpu_temp_celsius{%s} %.2f\n", labels, *b.GPU.TempC)
+				}
+				if b.GPU.MemTempC != nil {
+					fmt.Fprintf(&sb, "rwkv_gw_backend_gpu_mem_temp_celsius{%s} %.2f\n", labels, *b.GPU.MemTempC)
+				}
+				if b.GPU.PowerWatts != nil {
+					fmt.Fprintf(&sb, "rwkv_gw_backend_gpu_power_watts{%s} %.2f\n", labels, *b.GPU.PowerWatts)
+				}
+			}
 		}
 	}
 

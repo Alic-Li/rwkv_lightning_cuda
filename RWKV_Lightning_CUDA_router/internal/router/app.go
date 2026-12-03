@@ -34,6 +34,10 @@ func newGatewayProxy(c config, client *http.Client) (*proxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	dashEnabled, err := c.dashboardEnabled()
+	if err != nil {
+		return nil, err
+	}
 	store := newStateStore(c.StateFile)
 	if store != nil {
 		persisted, err := store.load()
@@ -75,6 +79,8 @@ func newGatewayProxy(c config, client *http.Client) (*proxy, error) {
 		stateStore:          store,
 		healthTimeout:       c.healthTimeout(),
 		preFirstByteRetries: c.preFirstByteRetries(),
+		dashboardEnabled:    dashEnabled,
+		streamHub:           newStatusStreamHub(),
 	}, nil
 }
 
@@ -106,6 +112,7 @@ func Main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	p.setShutdownContext(ctx)
 	p.startHealthLoop(ctx, c.healthInterval(), c.healthTimeout())
 
 	server := &http.Server{

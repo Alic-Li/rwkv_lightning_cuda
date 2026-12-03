@@ -196,6 +196,7 @@ func (p *proxy) handleDeleteBackend(w http.ResponseWriter, name string) {
 }
 
 func (p *proxy) persistState() error {
+	p.notifyStream()
 	if p.stateStore == nil {
 		return nil
 	}

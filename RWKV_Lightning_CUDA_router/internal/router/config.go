@@ -28,6 +28,7 @@ type config struct {
 	AdminKey                           string          `toml:"admin_key"`
 	AdminKeySHA256                     string          `toml:"admin_key_sha256"`
 	ProtectAdapters                    bool            `toml:"protect_adapters"`
+	DashboardEnabled                   *bool           `toml:"dashboard_enabled"`
 	DefaultPool                        string          `toml:"default_pool"`
 	ModelRoutingMode                   string          `toml:"model_routing_mode"`
 	HealthIntervalMS                   *int            `toml:"health_interval_ms"`
@@ -135,6 +136,23 @@ func (c config) preFirstByteRetries() int {
 		return 0
 	}
 	return *c.PreFirstByteRetries
+}
+
+func (c config) dashboardEnabled() (bool, error) {
+	if env := strings.TrimSpace(os.Getenv("RWKV_GATEWAY_DASHBOARD")); env != "" {
+		switch strings.ToLower(env) {
+		case "1", "true", "yes", "on":
+			return true, nil
+		case "0", "false", "no", "off":
+			return false, nil
+		default:
+			return false, fmt.Errorf("RWKV_GATEWAY_DASHBOARD must be true/false/1/0 (got %q)", env)
+		}
+	}
+	if c.DashboardEnabled != nil {
+		return *c.DashboardEnabled, nil
+	}
+	return true, nil
 }
 
 func newScheduler(c config) (*scheduler, error) {
