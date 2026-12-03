@@ -65,7 +65,13 @@ func (p *proxy) serveSynchronizedAdapters(w http.ResponseWriter, r *http.Request
 			p.scheduler.mu.Unlock()
 		}
 	}
-	responses := p.broadcastResource(r, body, p.adapterUploadPolicy, r.Method == http.MethodPost, "")
+	stripAuth := (r.Method == http.MethodPost || r.Method == http.MethodDelete) && p.auth != nil && p.auth.protectAdapters
+	responses, broadcastErr := p.broadcastResourceWithOptions(r, body, p.adapterUploadPolicy, r.Method == http.MethodPost, "", stripAuth)
+	if broadcastErr != nil {
+		rollback = true
+		writeJSON(w, http.StatusConflict, map[string]any{"error": broadcastErr.Error()})
+		return
+	}
 	if r.Method == http.MethodGet {
 		for _, response := range responses {
 			p.scheduler.observeAdapterList(response.backend, response, epoch)
@@ -102,6 +108,9 @@ func (p *proxy) serveSynchronizedAdapters(w http.ResponseWriter, r *http.Request
 				entry.current = info.Version
 				delete(entry.deletedVersions, info.Version)
 				response.backend.unhealthy = time.Time{}
+				response.backend.circuitState = circuitClosed
+				response.backend.consecutiveFailures = 0
+				response.backend.currentCooldown = 0
 				p.scheduler.mu.Unlock()
 			}
 		case http.MethodDelete:

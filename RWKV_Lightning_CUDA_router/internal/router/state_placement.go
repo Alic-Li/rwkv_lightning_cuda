@@ -104,6 +104,9 @@ func (s *scheduler) confirmState(b *backend, info listedState) bool {
 	entry.signature = &copy
 	entry.ready[b] = true
 	b.unhealthy = time.Time{}
+	b.circuitState = circuitClosed
+	b.consecutiveFailures = 0
+	b.currentCooldown = 0
 	return true
 }
 

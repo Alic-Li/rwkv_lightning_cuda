@@ -56,7 +56,12 @@ func (p *proxy) serveSynchronizedState(w http.ResponseWriter, r *http.Request, b
 		complete = func() { p.scheduler.finishStateMutation(mutation, rollback) }
 		defer complete()
 	}
-	responses := p.broadcastResource(r, body, p.uploadPolicy, false, "")
+	responses, broadcastErr := p.broadcastResourceWithOptions(r, body, p.uploadPolicy, false, "", false)
+	if broadcastErr != nil {
+		rollback = true
+		writeJSON(w, http.StatusConflict, map[string]any{"error": broadcastErr.Error()})
+		return
+	}
 	rollback = rejectedMutation(responses)
 	if isList {
 		for _, response := range responses {
