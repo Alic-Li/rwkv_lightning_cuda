@@ -1,10 +1,13 @@
 // Training-only BF16 copies of the inference linear/norm/mix semantics.
 #include "rwkv/bf16_training/ops.hpp"
 #include <hipblas/hipblas.h>
+#include <hipblaslt/hipblaslt.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <tuple>
 namespace rwkv_bf16_training {
 namespace {
 __device__ __forceinline__ float warp_sum(float v) {
@@ -226,20 +229,148 @@ thread_local int pin_rows = 64;
 void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
               const bf16 *w, bf16 *y, bool orig, bool accumulate = false) {
   float a = 1, b = accumulate ? 1.0f : 0.0f;
+  struct HipLtPlan {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    hipblasLtMatmulAlgo_t algo{};
+    bool valid = false;
+  };
   struct Handle {
-    hipblasHandle_t h;
+    hipblasHandle_t blas = nullptr;
+    hipblasLtHandle_t lt = nullptr;
+    DeviceBuffer<uint8_t> ws;
+    std::map<std::tuple<int, int, int, bool>, HipLtPlan> cache;
+    hipStream_t last_stream = reinterpret_cast<hipStream_t>(~uintptr_t(0));
     Handle() {
-      if (hipblasCreate(&h) != HIPBLAS_STATUS_SUCCESS)
+      if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
         throw std::runtime_error("hipblasCreate");
+      if (hipblasLtCreate(&lt) != HIPBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("hipblasLtCreate");
+      ws.resize(64 * 1024 * 1024, "BF16 hipBLASLt workspace");
     }
-    ~Handle() { hipblasDestroy(h); }
+    ~Handle() {
+      for (auto &kv : cache) {
+        if (kv.second.lc)
+          hipblasLtMatrixLayoutDestroy(kv.second.lc);
+        if (kv.second.lb)
+          hipblasLtMatrixLayoutDestroy(kv.second.lb);
+        if (kv.second.la)
+          hipblasLtMatrixLayoutDestroy(kv.second.la);
+        if (kv.second.desc)
+          hipblasLtMatmulDescDestroy(kv.second.desc);
+      }
+      if (lt)
+        hipblasLtDestroy(lt);
+      if (blas)
+        hipblasDestroy(blas);
+    }
   };
   static thread_local Handle h;
-  hipblasSetStream(h.h, st);
-  auto e = hipblasGemmEx(h.h, orig ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N,
-                         N, M, K, &a, w, HIPBLAS_R_16B, orig ? K : N, x,
-                         HIPBLAS_R_16B, K, &b, y, HIPBLAS_R_16B, N,
-                         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+  // Use cached hipBLASLt with Top-16 heuristic auto-tuning for large
+  // MFMA-friendly shapes (covers backbone projections and FFN GEMMs on MI250).
+  if (M >= 64 && (K % 8 == 0) && (N % 8 == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
+        reinterpret_cast<uintptr_t>(y)) &
+       15u) == 0) {
+    auto key = std::make_tuple(M, K, N, orig);
+    auto [it, fresh] = h.cache.try_emplace(key);
+    HipLtPlan &plan = it->second;
+    if (fresh) {
+      hipblasLtMatmulPreference_t pref = nullptr;
+      const hipblasOperation_t ta = orig ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+      const hipblasOperation_t tb = HIPBLAS_OP_N;
+      const size_t ws_bytes = h.ws.n;
+      hipblasLtMatmulHeuristicResult_t res[16]{};
+      int found = 0;
+      const bool do_tune = !accumulate && (K >= 2048 || N >= 2048) &&
+                           M >= 512 && (M % 256 == 0);
+      const int req = do_tune ? 16 : 1;
+      if (hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32F,
+                                    HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulDescSetAttribute(
+              plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ==
+              HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulDescSetAttribute(
+              plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) ==
+              HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatrixLayoutCreate(&plan.la, HIP_R_16BF, orig ? K : N,
+                                      orig ? N : K, orig ? K : N) ==
+              HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatrixLayoutCreate(&plan.lb, HIP_R_16BF, K, M, K) ==
+              HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatrixLayoutCreate(&plan.lc, HIP_R_16BF, N, M, N) ==
+              HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulPreferenceSetAttribute(
+              pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+              sizeof(ws_bytes)) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulAlgoGetHeuristic(h.lt, plan.desc, plan.la, plan.lb,
+                                          plan.lc, plan.lc, pref, req, res,
+                                          &found) == HIPBLAS_STATUS_SUCCESS &&
+          found > 0) {
+        int best = 0;
+        bool tuned_ok = true;
+        if (do_tune && found > 1) {
+          float best_ms = 1e30f;
+          int best_cand = -1;
+          hipEvent_t e0 = nullptr, e1 = nullptr;
+          if (hipEventCreate(&e0) == hipSuccess &&
+              hipEventCreate(&e1) == hipSuccess) {
+            for (int cand = 0; cand < found; ++cand) {
+              if (hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb,
+                                  &b, y, plan.lc, y, plan.lc, &res[cand].algo,
+                                  h.ws.p, h.ws.n, st) != HIPBLAS_STATUS_SUCCESS)
+                continue;
+              (void)hipStreamSynchronize(st);
+              (void)hipEventRecord(e0, st);
+              for (int it_t = 0; it_t < 2; ++it_t)
+                (void)hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x,
+                                      plan.lb, &b, y, plan.lc, y, plan.lc,
+                                      &res[cand].algo, h.ws.p, h.ws.n, st);
+              (void)hipEventRecord(e1, st);
+              (void)hipEventSynchronize(e1);
+              float ms = 1e30f;
+              (void)hipEventElapsedTime(&ms, e0, e1);
+              if (ms < best_ms) {
+                best_ms = ms;
+                best_cand = cand;
+              }
+            }
+          }
+          if (e0)
+            (void)hipEventDestroy(e0);
+          if (e1)
+            (void)hipEventDestroy(e1);
+          if (best_cand >= 0)
+            best = best_cand;
+          else
+            tuned_ok = false;
+        }
+        if (tuned_ok) {
+          plan.algo = res[best].algo;
+          plan.valid = true;
+        }
+      }
+      if (pref)
+        hipblasLtMatmulPreferenceDestroy(pref);
+    }
+    if (plan.valid) {
+      auto e = hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb, &b,
+                               y, plan.lc, y, plan.lc, &plan.algo, h.ws.p,
+                               h.ws.n, st);
+      if (e == HIPBLAS_STATUS_SUCCESS)
+        return;
+    }
+  }
+  if (h.last_stream != st) {
+    hipblasSetStream(h.blas, st);
+    h.last_stream = st;
+  }
+  auto e = hipblasGemmEx(h.blas, orig ? HIPBLAS_OP_T : HIPBLAS_OP_N,
+                         HIPBLAS_OP_N, N, M, K, &a, w, HIPBLAS_R_16B,
+                         orig ? K : N, x, HIPBLAS_R_16B, K, &b, y,
+                         HIPBLAS_R_16B, N, HIPBLAS_COMPUTE_32F,
+                         HIPBLAS_GEMM_DEFAULT);
   if (e != HIPBLAS_STATUS_SUCCESS)
     throw std::runtime_error("BF16 hipblasGemmEx");
 }
