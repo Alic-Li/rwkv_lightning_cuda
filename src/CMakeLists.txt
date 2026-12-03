@@ -106,9 +106,13 @@ if(Drogon_FOUND)
     server/router/token_routes.cpp
     server/router/translation_routes.cpp
     server/router/uploaded_state_routes.cpp
+    server/gpu_telemetry.cpp
     server/rwkv_model_router.cpp
   )
   target_link_libraries(rwkv_lighting_cuda PRIVATE rwkv::backend Drogon::Drogon rwkv::version)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(rwkv_lighting_cuda PRIVATE ${CMAKE_DL_LIBS})
+  endif()
   rwkv_optimize_target(rwkv_lighting_cuda)
   rwkv_strip_release_binary(rwkv_lighting_cuda)
   rwkv_configure_runtime_bundle(rwkv_lighting_cuda

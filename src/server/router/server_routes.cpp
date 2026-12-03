@@ -1,11 +1,36 @@
 #include "rwkv/server/router/route_helpers.hpp"
 #include "rwkv/server/router/routes.hpp"
 
+#include "rwkv/server/gpu_telemetry.hpp"
 #include "rwkv/server/rwkv_state_cache.hpp"
 
 namespace rwkv7_server::router {
 
 using namespace drogon;
+
+namespace {
+
+void attach_gpu_telemetry(Json::Value& resp) {
+  const auto gpu = query_gpu_telemetry();
+  if (!gpu.available) {
+    return;
+  }
+  Json::Value g(Json::objectValue);
+  g["pci_bus_id"] = gpu.pci_bus_id;
+  g["board_serial"] = gpu.board_serial;
+  g["vram_used_bytes"] = static_cast<Json::UInt64>(gpu.vram_used_bytes);
+  g["vram_total_bytes"] = static_cast<Json::UInt64>(gpu.vram_total_bytes);
+  g["utilization_pct"] = gpu.utilization_pct.has_value() ? Json::Value(*gpu.utilization_pct) : Json::Value(Json::nullValue);
+  g["temp_c"] = gpu.temp_c.has_value() ? Json::Value(*gpu.temp_c) : Json::Value(Json::nullValue);
+  g["junction_temp_c"] = gpu.junction_temp_c.has_value() ? Json::Value(*gpu.junction_temp_c) : Json::Value(Json::nullValue);
+  g["mem_temp_c"] = gpu.mem_temp_c.has_value() ? Json::Value(*gpu.mem_temp_c) : Json::Value(Json::nullValue);
+  g["power_watts"] = gpu.power_watts.has_value() ? Json::Value(*gpu.power_watts) : Json::Value(Json::nullValue);
+  g["power_cap_watts"] = gpu.power_cap_watts.has_value() ? Json::Value(*gpu.power_cap_watts) : Json::Value(Json::nullValue);
+  g["power_scope"] = gpu.power_scope;
+  resp["gpu"] = std::move(g);
+}
+
+}  // namespace
 
 Json::Value build_status_response(
     const InferenceEngine& engine,
@@ -59,6 +84,7 @@ Json::Value build_status_response(
   resp["throughput"]["generated_tokens"] = static_cast<Json::UInt64>(tp.generated_tokens);
   resp["throughput"]["prefill_ms"] = tp.prefill_ms;
   resp["throughput"]["decode_ms"] = tp.decode_ms;
+  attach_gpu_telemetry(resp);
 
   resp["active_request"] = RequestRegistry::instance().active_json();
   resp["active_requests"] = RequestRegistry::instance().active_requests_json();
@@ -85,6 +111,7 @@ void register_server_routes(
         resp["engine_version"] = "albatross-1.3.0";
         resp["model"]["id"] = Json::Value(Json::nullValue);
         resp["model"]["loaded"] = false;
+        attach_gpu_telemetry(resp);
         resp["active_request"] = RequestRegistry::instance().active_json();
         resp["active_requests"] = RequestRegistry::instance().active_requests_json();
         resp["last_request"] = RequestRegistry::instance().last_json();
