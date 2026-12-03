@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <stdexcept>
+#include <string>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -312,7 +313,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
   }
 }
 
-__global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
+__global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     int T,
     int C,
     int H,
@@ -330,9 +331,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
-  const int lane = i & 31;
 
-  RWKV_ASYNC_PIPE_INIT
   state_ptr += static_cast<int64_t>(b_id) * C * N + h * N * N;
 
   half2 state[HALF2_N];
@@ -341,6 +340,110 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
     state[j] = load_state_kv(state_ptr, i, j);
   }
 
+#if defined(__gfx90a__)
+  // On gfx90a (wave64), blockDim.x == 64 is a single lockstep wavefront:
+  // - All 64 lanes load r/w/k/a/b/v as coalesced 128B cachelines directly into registers
+  //   (prefetched 1 token ahead to hide HBM latency behind the 32x half2 FMA inner loop).
+  // - Single LDS buffer written by all 64 lanes, read back as 128-bit (uint4 = 4 half2s)
+  //   uniform broadcasts with zero s_barrier stalls (compiler fence only).
+  __shared__ __align__(128) half s_r[N], s_w[N], s_k[N], s_a[N], s_b[N];
+
+  int64_t token = static_cast<int64_t>(b_id) * T * C + h * N;
+  const int el_base = elapsed_t[b_id] + h * N + i;
+  const half w0_val = w0_ptr ? w0_ptr[h * N + i] : __float2half_rn(0.0f);
+
+  // Prefetch token 0 into registers (128B coalesced per vector across 64 lanes)
+  half r_cur = r_ptr[token + i];
+  half w_cur = w_ptr[token + i];
+  half k_cur = k_ptr[token + i];
+  half v_cur = v_ptr[token + i];
+  half a_cur = a_ptr[token + i];
+  half b_cur = b_ptr[token + i];
+
+  for (int tt = 0; tt < T; ++tt) {
+    // Compute w_delta in registers while overlapping next-token global prefetch
+    float wf = __half2float(w_cur) + (w0_ptr ? __half2float(w0_val) : 0.0f);
+    half wd = __float2half_rn(
+        exp2f(NEXP_HALF_LOG2_E / (1.0f + exp2f(NLOG2_E * wf))) - 1.0f + rotator1(el_base + tt));
+
+    s_a[i] = a_cur;
+    s_w[i] = wd;
+    s_k[i] = k_cur;
+    s_b[i] = b_cur;
+    s_r[i] = r_cur;
+
+    // Issue global loads for token tt+1 before entering the heavy FMA loop
+    half r_nxt, w_nxt, k_nxt, v_nxt, a_nxt, b_nxt;
+    if (tt + 1 < T) {
+      const int64_t nt = token + C;
+      r_nxt = r_ptr[nt + i];
+      w_nxt = w_ptr[nt + i];
+      k_nxt = k_ptr[nt + i];
+      v_nxt = v_ptr[nt + i];
+      a_nxt = a_ptr[nt + i];
+      b_nxt = b_ptr[nt + i];
+    }
+
+    // Single wave64: ensure LDS writes complete before reading across lanes (no s_barrier!)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    const uint4* __restrict__ a4 = reinterpret_cast<const uint4*>(s_a);
+    const uint4* __restrict__ w4 = reinterpret_cast<const uint4*>(s_w);
+    const uint4* __restrict__ k4 = reinterpret_cast<const uint4*>(s_k);
+    const uint4* __restrict__ b4 = reinterpret_cast<const uint4*>(s_b);
+    const uint4* __restrict__ r4 = reinterpret_cast<const uint4*>(s_r);
+
+    half2 sa2 = {0.0f, 0.0f};
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const uint4 av = a4[g];
+      half2 ah[4];
+      __builtin_memcpy(ah, &av, 16);
+      sa2 = __hfma2(ah[0], state[g * 4 + 0], sa2);
+      sa2 = __hfma2(ah[1], state[g * 4 + 1], sa2);
+      sa2 = __hfma2(ah[2], state[g * 4 + 2], sa2);
+      sa2 = __hfma2(ah[3], state[g * 4 + 3], sa2);
+    }
+    const half sa = sa2.x + sa2.y;
+    sa2 = __halves2half2(sa, sa);
+
+    const half2 vv2 = {v_cur, v_cur};
+    half2 y2 = {0.0f, 0.0f};
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const uint4 wv = w4[g];
+      const uint4 kv = k4[g];
+      const uint4 bv = b4[g];
+      const uint4 rv = r4[g];
+      half2 wh[4], kh[4], bh[4], rh[4];
+      __builtin_memcpy(wh, &wv, 16);
+      __builtin_memcpy(kh, &kv, 16);
+      __builtin_memcpy(bh, &bv, 16);
+      __builtin_memcpy(rh, &rv, 16);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int j = g * 4 + q;
+        half2 s = state[j];
+        s = __hfma2(s, wh[q], __hfma2(kh[q], vv2, __hfma2(sa2, bh[q], s)));
+        state[j] = s;
+        y2 = __hfma2(s, rh[q], y2);
+      }
+    }
+    y_ptr[token + i] = y2.x + y2.y;
+    token += C;
+
+    if (tt + 1 < T) {
+      r_cur = r_nxt;
+      w_cur = w_nxt;
+      k_cur = k_nxt;
+      v_cur = v_nxt;
+      a_cur = a_nxt;
+      b_cur = b_nxt;
+    }
+  }
+#else
+  const int lane = i & 31;
+  RWKV_ASYNC_PIPE_INIT
   __shared__ __align__(128) half2 r[2][HALF2_N], w[2][HALF2_N], k[2][HALF2_N], a[2][HALF2_N], bvec[2][HALF2_N], bvec_dummy[HALF2_N];
   int64_t token = static_cast<int64_t>(b_id) * T * C + h * N;
   prefetch_token(i, lane, token, r[0], w[0], k[0], a[0], bvec[0], bvec_dummy, r_ptr, w_ptr, k_ptr, a_ptr, b_ptr RWKV_ASYNC_PIPE_TAIL_PASS);
@@ -378,6 +481,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
     y_ptr[token + i] = y2.x + y2.y;
     token += C;
   }
+#endif
 
 #pragma unroll
   for (int j = 0; j < HALF2_N; ++j) {
@@ -519,7 +623,20 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_cp_kernel(
   }
 }
 
+bool is_gfx90a_wkv_device() {
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+  static int cache[64] = {};
+  if (cache[dev] == 0) {
+    hipDeviceProp_t prop{};
+    cache[dev] = (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                  std::string(prop.gcnArchName).rfind("gfx90a", 0) == 0) ? 1 : -1;
+  }
+  return cache[dev] == 1;
+}
+
 bool use_v2_seq(int B, int T) {
+  if (is_gfx90a_wkv_device() && T >= 8) return true;
   return (B == 1 && T >= 8) ||
          (B == 4 && T >= 4) ||
          (B == 8 && T >= 8) ||
