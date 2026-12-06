@@ -1,0 +1,93 @@
+{
+  "max_tokens": 64,
+  "prompt": "User: Please describe the history and development of artificial intelligence in brief.\nAssistant:",
+  "non_streaming": {
+    "1": {
+      "status": 200,
+      "wall_time": 0.6552350000001752,
+      "gen_tokens": 64,
+      "prefill_speed": 10533.091462344199,
+      "decode_speed": 98.54848855105234,
+      "e2e_throughput": 97.67488000485763,
+      "per_token_ms": 10.238046875002738
+    },
+    "8": {
+      "status": 200,
+      "wall_time": 0.9965333000000101,
+      "gen_tokens": 512,
+      "prefill_speed": 11915.104877746058,
+      "decode_speed": 532.1131867105147,
+      "e2e_throughput": 513.7811250261229,
+      "per_token_ms": 15.570832812500157
+    },
+    "16": {
+      "status": 200,
+      "wall_time": 1.1879546999998638,
+      "gen_tokens": 1024,
+      "prefill_speed": 12469.691721510218,
+      "decode_speed": 888.1877448479473,
+      "e2e_throughput": 861.985730600769,
+      "per_token_ms": 18.561792187497872
+    },
+    "32": {
+      "status": 200,
+      "wall_time": 1.5497716999998374,
+      "gen_tokens": 2048,
+      "prefill_speed": 12175.067322203857,
+      "decode_speed": 1380.4480430160552,
+      "e2e_throughput": 1321.4849645274944,
+      "per_token_ms": 24.21518281249746
+    },
+    "48": {
+      "status": 200,
+      "wall_time": 1.8555920999997397,
+      "gen_tokens": 3072,
+      "prefill_speed": 12645.51859798667,
+      "decode_speed": 1741.597796924141,
+      "e2e_throughput": 1655.5362571334674,
+      "per_token_ms": 28.993626562495933
+    }
+  },
+  "streaming": {
+    "1": {
+      "status": 200,
+      "ttft": 0.005079300000033982,
+      "wall_time": 0.8089747999993051,
+      "gen_tokens": 64,
+      "decode_speed": 79.55240831864619,
+      "throughput": 79.11247668042932
+    },
+    "8": {
+      "status": 200,
+      "ttft": 0.02193349999924976,
+      "wall_time": 0.9693879999995261,
+      "gen_tokens": 512,
+      "decode_speed": 538.8604700799829,
+      "throughput": 528.1682876209013
+    },
+    "16": {
+      "status": 200,
+      "ttft": 0.0353584000004048,
+      "wall_time": 1.1518321000003198,
+      "gen_tokens": 1024,
+      "decode_speed": 914.2435937772866,
+      "throughput": 889.0184602423528
+    },
+    "32": {
+      "status": 200,
+      "ttft": 0.07044839999980468,
+      "wall_time": 1.4902021999996578,
+      "gen_tokens": 2048,
+      "decode_speed": 1433.5354048946556,
+      "throughput": 1374.3101439525926
+    },
+    "48": {
+      "status": 200,
+      "ttft": 0.11610910000035801,
+      "wall_time": 1.865891499999634,
+      "gen_tokens": 3072,
+      "decode_speed": 1742.7941108309265,
+      "throughput": 1646.3979818765467
+    }
+  }
+}
