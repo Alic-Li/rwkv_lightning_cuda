@@ -5,6 +5,9 @@
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
 #include "rwkv/bf16_training/trainer.hpp"
 #endif
+#ifdef RWKV_NORA_TUNE
+#include "rwkv/bf16_training/nora.hpp"
+#endif
 #include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/ops.hpp"
@@ -73,6 +76,7 @@ struct Options {
   std::string optimizer = "adam";
   std::string gemm_mode = "bf16";
   bool chunk_load = false;
+  bool nora_fast_bf16 = false;
   int ctx = 128;
   int chunk = 64;
   int epochs = 1;
@@ -146,6 +150,10 @@ struct Options {
       << "  --optimizer adam|muon optimizer (default adam)\n"
       << "  --lr FLOAT            initial learning rate (default 1.0)\n"
       << "  --lr-final FLOAT      final learning rate (default 0.01)\n"
+#endif
+#ifdef RWKV_NORA_TUNE
+      << "  --nora-fast-bf16      opt-in single-BF16 NoRA latent path (2x faster\n"
+         "                        NoRA GEMMs & lower VRAM; or RWKV_NORA_FAST_BF16=1)\n"
 #endif
       << "  --gemm-mode MODE      bf16 (default): one pinned GEMM kernel per "
          "shape,\n"
@@ -253,6 +261,10 @@ Options parse(int argc, char **argv) {
       out.optimizer = value(i, argc, argv);
     else if (arg == "--gemm-mode")
       out.gemm_mode = value(i, argc, argv);
+#ifdef RWKV_NORA_TUNE
+    else if (arg == "--nora-fast-bf16")
+      out.nora_fast_bf16 = true;
+#endif
     else if (arg == "--lr")
       out.lr = real(value(i, argc, argv), "lr");
     else if (arg == "--lr-final")
@@ -422,6 +434,12 @@ int main(int argc, char **argv) {
 #ifdef RWKV_NORA_TUNE
     config["method"] = "nora";
     config["initialization"] = "nora_init";
+    bool fast_nora = options.nora_fast_bf16;
+    if (!fast_nora) {
+      if (const char *env = std::getenv("RWKV_NORA_FAST_BF16"); env && *env)
+        fast_nora = std::string(env) != "0";
+    }
+    rwkv_bf16_nora::set_fast_bf16(fast_nora);
 #endif
     // Adapter latent tapes hold one packed micro-batch chunk.
     rwkv_bf16_miss::Trainer miss(frozen, options.rank, options.alpha,
@@ -454,6 +472,10 @@ int main(int argc, char **argv) {
     if (primary)
       std::cout << "Optimizer: " << options.optimizer << '\n'
                 << "GEMM mode: " << options.gemm_mode << '\n'
+#ifdef RWKV_NORA_TUNE
+                << "NoRA fast BF16: "
+                << (rwkv_bf16_nora::fast_bf16_enabled() ? "on" : "off") << '\n'
+#endif
                 << "Micro-bsz: " << micro_bsz << " packed lanes (no padding)\n"
                 << "WKV tape: shared across layers (recompute)\n";
     if (primary)
@@ -497,6 +519,27 @@ int main(int argc, char **argv) {
         "DP rank=%d reserved workspace; GPU used=%zu MiB, free=%zu MiB\n",
         rwkv_dp::rank(), (total_bytes - free_bytes) / (1024 * 1024),
         free_bytes / (1024 * 1024));
+#endif
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+    struct GradBucket {
+      int trigger_layer = 0;
+      std::size_t offset = 0;
+      std::size_t count = 0;
+    };
+    std::vector<GradBucket> grad_buckets;
+    if (dp.async_allreduce() && miss.num_layers() > 0) {
+      constexpr int kLayersPerBucket = 4;
+      for (int l_hi = miss.num_layers() - 1; l_hi >= 0;
+           l_hi -= kLayersPerBucket) {
+        const int l_lo = std::max(0, l_hi - kLayersPerBucket + 1);
+        const auto r_lo = miss.layer_grad_range(l_lo);
+        const auto r_hi = miss.layer_grad_range(l_hi);
+        const std::size_t off = r_lo.first;
+        const std::size_t end = r_hi.first + r_hi.second;
+        if (end > off)
+          grad_buckets.push_back({l_lo, off, end - off});
+      }
+    }
 #endif
     const auto started = std::chrono::steady_clock::now();
     for (int epoch = resume_epoch; epoch <= options.epochs && !stop; ++epoch) {
@@ -722,7 +765,27 @@ int main(int argc, char **argv) {
           micro_groups.push_back(std::move(grp));
         }
 #endif
-        for (const auto &grp : micro_groups) {
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+        std::size_t next_bucket = 0;
+        const bool use_async_ar = dp.async_allreduce() && !grad_buckets.empty();
+#endif
+        for (std::size_t mg_idx = 0; mg_idx < micro_groups.size(); ++mg_idx) {
+          const auto &grp = micro_groups[mg_idx];
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+          if (use_async_ar && mg_idx + 1 == micro_groups.size()) {
+            executor.set_layer_backward_hook([&](int l) {
+              while (next_bucket < grad_buckets.size() &&
+                     l <= grad_buckets[next_bucket].trigger_layer) {
+                const auto &b = grad_buckets[next_bucket];
+                dp.sum_grads_async(miss.gradient_data() + b.offset, b.count,
+                                   stream.value, static_cast<int>(next_bucket));
+                ++next_bucket;
+              }
+            });
+          } else {
+            executor.set_layer_backward_hook({});
+          }
+#endif
           const std::size_t first = grp.front();
           const std::size_t last = first + grp.size();
           (void)last;
@@ -795,12 +858,27 @@ int main(int argc, char **argv) {
         const std::uint64_t next_step = global_step + 1;
         const float lr = learning_rate(options, next_step, planned);
 #ifdef RWKV_NCCL_DP
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+        executor.set_layer_backward_hook({});
+        if (use_async_ar) {
+          // Ensure empty/zero-active ranks enqueue the identical bucket sequence.
+          while (next_bucket < grad_buckets.size()) {
+            const auto &b = grad_buckets[next_bucket];
+            dp.sum_grads_async(miss.gradient_data() + b.offset, b.count,
+                               stream.value, static_cast<int>(next_bucket));
+            ++next_bucket;
+          }
+        }
+#endif
         check(cudaStreamSynchronize(stream.value), "DP local gradient ready");
         const auto reduce_started = std::chrono::steady_clock::now();
         // Backward already divides by GLOBAL trained tokens. Sum, never
         // average again by world size (also correct for unequal/empty ranks).
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-        dp.sum_grads(miss.gradient_data(), miss.gradient_size(), stream.value);
+        if (use_async_ar)
+          dp.wait_async_grads(stream.value);
+        else
+          dp.sum_grads(miss.gradient_data(), miss.gradient_size(), stream.value);
 #else
         dp.sum(state_gradient.p, state_count, stream.value);
         check(cudaMemcpyAsync(accumulated.data(), state_gradient.p,

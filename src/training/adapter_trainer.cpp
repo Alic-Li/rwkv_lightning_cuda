@@ -42,7 +42,9 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
     throw std::invalid_argument("empty adapter targets");
   size_t count = 0;
   reduced_.resize(model.layers);
-  for (int l = 0; l < model.layers; ++l)
+  layer_offsets_.resize(static_cast<size_t>(model.layers) + 1, 0);
+  for (int l = 0; l < model.layers; ++l) {
+    layer_offsets_[l] = count;
     for (int i : selected) {
       const auto &w = model.blocks[l];
       HostTensor t{l,
@@ -59,6 +61,8 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
       targets_.push_back(t);
       reduced_[l][i].resize(size_t(time) * rank, "adapter latent tape");
     }
+  }
+  layer_offsets_[model.layers] = count;
   master_.resize(count, "adapter FP32 master");
   gradient_.resize(count, "adapter FP32 gradient");
   m_.resize(count, "adapter Adam m");
@@ -66,12 +70,13 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
   norm_sq_.resize(1, "adapter gradient norm_sq");
   bad_flag_.resize(1, "adapter gradient bad_flag");
   forward_.resize(count, "adapter BF16 factors");
-  if (nora_)
+  const bool need_twice = nora_ && !rwkv_bf16_nora::fast_bf16_enabled();
+  if (need_twice)
     forward_twice_.resize(2 * count, "adapter BF16 repeated factors");
   for (auto *p : {master_.p, gradient_.p, m_.p, v_.p})
     check(cudaMemsetAsync(p, 0, count * 4, stream_));
   check(cudaMemsetAsync(forward_.p, 0, count * 2, stream_));
-  if (nora_)
+  if (need_twice)
     check(cudaMemsetAsync(forward_twice_.p, 0, 2 * count * 2, stream_));
   if (nora_) {
     // Random Kaiming-uniform directions, normalized along rank (each input
@@ -107,12 +112,12 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
         gradient_.p + t.offset,
         nora_ ? forward_.p + t.a_offset : nullptr,
         nora_ ? gradient_.p + t.a_offset : nullptr,
-        nora_ ? forward_twice_.p + 2 * t.offset : nullptr,
-        nora_ ? forward_twice_.p + 2 * t.a_offset : nullptr};
+        need_twice ? forward_twice_.p + 2 * t.offset : nullptr,
+        need_twice ? forward_twice_.p + 2 * t.a_offset : nullptr};
 }
 void Trainer::sync_forward_weights() {
   cast_master(stream_, master_.p, forward_.p, master_.n);
-  if (nora_) {
+  if (nora_ && forward_twice_.p) {
     for (const auto &t : targets_) {
       rwkv_bf16_nora::refresh_weight_twice(
           stream_, t.out, rank_, true, forward_.p + t.offset,

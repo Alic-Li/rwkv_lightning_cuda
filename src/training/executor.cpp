@@ -2,8 +2,11 @@
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string>
 namespace rwkv_bf16_training {
 namespace {
 struct OwnedTape {
@@ -201,6 +204,11 @@ struct Executor::Impl {
   FrozenBlockWeights proto_weights{};
   bool aux_allocated = false;
   std::vector<OwnedTape> full_owned;
+  std::vector<OwnedTape> selective_tapes;
+  int selective_layers = 0;
+  int selective_row_cap = 0;
+  bool selective_initialized = false;
+  std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;
   std::vector<BlockBackwardState> gradients;
@@ -551,10 +559,12 @@ struct Executor::Impl {
     const auto saved_miss = dst.miss_reduced;
     bf16 *const saved_nora_in = dst.nora_input;
     float *const saved_nora_ds = dst.nora_ds;
+    const float *const saved_doc_init = dst.doc_initial_state;
     dst = src;
     dst.miss_reduced = saved_miss;
     dst.nora_input = saved_nora_in;
     dst.nora_ds = saved_nora_ds;
+    dst.doc_initial_state = saved_doc_init;
   }
   void ensure_aux_tape() {
     if (aux_allocated || L <= 1)
@@ -574,6 +584,69 @@ struct Executor::Impl {
           replay_shifts.p + (use_aux ? size_t(2) * B * C : 0);
       tapes[l].nora_ffn_shift =
           replay_shifts.p + (use_aux ? size_t(3) * B * C : size_t(B) * C);
+    }
+  }
+  void ensure_selective_cache(int rows) {
+    if (selective_initialized || L <= 0)
+      return;
+    selective_initialized = true;
+    int req = -1; // -1 = auto
+    if (const char *env = std::getenv("RWKV_SELECTIVE_CACHE_LAYERS");
+        env && *env) {
+      const std::string val(env);
+      if (val == "0" || val == "off" || val == "false")
+        return;
+      if (val != "auto")
+        req = std::max(0, std::atoi(env));
+      if (req == 0)
+        return;
+    }
+    const int row_cap = std::min(capacity, std::max(chunk, rows));
+    if (row_cap <= 0)
+      return;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+      return;
+    // Keep generous VRAM headroom (>= 6 GiB or 10% total VRAM) for hipBLASLt
+    // workspaces, RCCL buffers, and dynamic peak allocations.
+    size_t min_free = std::max<size_t>(6ULL << 30, total_b / 10);
+    if (const char *res_env = std::getenv("RWKV_VRAM_RESERVE_MIB");
+        res_env && *res_env) {
+      min_free = std::max<size_t>(
+          min_free, static_cast<size_t>(std::stoull(res_env)) << 20);
+    }
+    const size_t bf16_elems =
+        size_t(row_cap) *
+            (size_t(24) * C + size_t(proto_weights.ffn) +
+             size_t(proto_weights.rank_w) + size_t(proto_weights.rank_g)) +
+        size_t(2) * B * C;
+    const size_t per_layer_b =
+        bf16_elems * sizeof(bf16) + size_t(B) * lane * sizeof(float);
+    if (per_layer_b == 0 || free_b <= min_free + per_layer_b)
+      return;
+    const int afford = int((free_b - min_free) / per_layer_b);
+    const int target = (req > 0) ? std::min({req, afford, L}) : std::min(afford, L);
+    if (target <= 0)
+      return;
+    try {
+      std::vector<OwnedTape> pending(target);
+      for (int k = 0; k < target; ++k) {
+        pending[k].allocate(row_cap, proto_weights, first.p, shared_tape.p,
+                            shared_tape.n, true, shared_final.p, B);
+      }
+      selective_tapes.swap(pending);
+      selective_layers = target;
+      selective_row_cap = row_cap;
+      std::fprintf(
+          stderr,
+          "BF16 executor selective_cache_layers=%d/%d row_cap=%d (~%.2f GiB)\n",
+          selective_layers, L, selective_row_cap,
+          double(size_t(selective_layers) * per_layer_b) /
+              double(1024ULL * 1024ULL * 1024ULL));
+    } catch (...) {
+      selective_tapes.clear();
+      selective_layers = 0;
+      selective_row_cap = 0;
     }
   }
   void ensure_full_tapes(const FrozenModelView &m) {
@@ -781,6 +854,12 @@ struct Executor::Impl {
     const int num_win = int(windows.size());
     reserve_coarse_checkpoints(num_win);
     bind_window_tapes(x_stride);
+    if (x_stride == 1 && num_win == 1 && steps == 1)
+      ensure_selective_cache(chunks_vec[0].rows);
+    const bool use_selective =
+        (x_stride == 1 && num_win == 1 && steps == 1 && selective_layers > 0 &&
+         chunks_vec[0].rows <= selective_row_cap);
+    const int first_cached = use_selective ? (L - selective_layers) : L;
     outer.reset(initial);
 
     if (any_doc_start) {
@@ -865,21 +944,27 @@ struct Executor::Impl {
           float *wkv_state = carried.p + size_t(l) * B * lane;
           bf16 *att_s = shifts.p + size_t(l) * 2 * B * C;
           bf16 *ffn_s = att_s + size_t(B) * C;
-          if (l > 0 && (x_stride == 1 || (l & 1) == 0)) {
+          const bool cached_layer = (l >= first_cached);
+          if (!cached_layer && l > 0 && (x_stride == 1 || (l & 1) == 0)) {
             copy(win_x_ptr(x_stride, eff_row_cap, l, cur_off), cur_act,
                  size_t(ch.rows) * C * sizeof(bf16));
           }
-          copy(win_wkv_ptr(slot, l), wkv_state,
-               size_t(B_arg) * lane * sizeof(float));
-          copy(win_shift_ptr(slot, l), att_s,
-               size_t(B_arg) * C * sizeof(bf16));
-          copy(win_shift_ptr(slot, l) + size_t(B) * C, ffn_s,
-               size_t(B_arg) * C * sizeof(bf16));
-          tapes[l].x = shared_owned.x.p;
+          if (!cached_layer) {
+            copy(win_wkv_ptr(slot, l), wkv_state,
+                 size_t(B_arg) * lane * sizeof(float));
+            copy(win_shift_ptr(slot, l), att_s,
+                 size_t(B_arg) * C * sizeof(bf16));
+            copy(win_shift_ptr(slot, l) + size_t(B) * C, ffn_s,
+                 size_t(B_arg) * C * sizeof(bf16));
+            tapes[l].x = shared_owned.x.p;
+          } else {
+            assign_tape_activations(tapes[l],
+                                    selective_tapes[l - first_cached].view);
+          }
           block_forward_state_tuning_bf16(
               stream, B_arg, ch.rows, cur_act, att_s, ffn_s, wkv_state,
               wkv_state, first.p, nxt_act, m.blocks[l], tapes[l], workspace.p,
-              workspace.n, l == 0, dev_offs, false, dev_doc);
+              workspace.n, l == 0, dev_offs, cached_layer, dev_doc);
           cur_act = nxt_act;
           nxt_act = (nxt_act == ping.p) ? pong.p : ping.p;
         }
@@ -907,8 +992,13 @@ struct Executor::Impl {
         }
         if (L > 1) {
           zero(first_grad.p, size_t(ch.rows) * C * sizeof(bf16));
-          compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows, input.p,
-                                 win_shift_ptr(slot, 0), dev_offs, dev_doc);
+          // For j == c_end - 1, first.p already holds layer 0's v_first from
+          // the forward pass just completed (also required if layer 0 is cached).
+          if (j != c_end - 1) {
+            compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows,
+                                   input.p, win_shift_ptr(slot, 0), dev_offs,
+                                   dev_doc);
+          }
         }
         auto recompute_layer = [&](int l, bf16 *x_in, bf16 *y_out) {
           const size_t sh_off =
@@ -932,15 +1022,19 @@ struct Executor::Impl {
         bf16 *nxt_grad = gpong.p;
         if (x_stride == 1) {
           for (int l = L - 1; l >= 0; --l) {
-            bf16 *x_l =
-                (l == 0) ? input.p : win_x_ptr(1, eff_row_cap, l, r_off);
-            recompute_layer(l, x_l, nullptr);
+            if (l < first_cached) {
+              bf16 *x_l =
+                  (l == 0) ? input.p : win_x_ptr(1, eff_row_cap, l, r_off);
+              recompute_layer(l, x_l, nullptr);
+            }
             bf16 *grad_in = (l == 0) ? nullptr : nxt_grad;
             if (L > 1)
               gradients[l].v_first_grad = first_grad.p;
             block_backward_state_only(stream, cur_grad, grad_in, gradients[l],
                                       tapes[l], m.blocks[l], workspace.p,
                                       workspace.n, l == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l);
             cur_grad = grad_in;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
           }
@@ -957,6 +1051,8 @@ struct Executor::Impl {
             block_backward_state_only(
                 stream, cur_grad, grad_in, gradients[l_top], tapes[l_top],
                 m.blocks[l_top], workspace.p, workspace.n, l_top == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l_top);
             cur_grad = grad_in;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
             --l_top;
@@ -974,12 +1070,16 @@ struct Executor::Impl {
             block_backward_state_only(stream, cur_grad, nxt_grad, gradients[l1],
                                       tapes[l1], m.blocks[l1], workspace.p,
                                       workspace.n, false);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l1);
             cur_grad = nxt_grad;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
             bf16 *grad_in0 = (l0 == 0) ? nullptr : nxt_grad;
             block_backward_state_only(stream, cur_grad, grad_in0, gradients[l0],
                                       tapes[l0], m.blocks[l0], workspace.p,
                                       workspace.n, l0 == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l0);
             cur_grad = grad_in0;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
           }
@@ -1075,6 +1175,9 @@ size_t Executor::stride1_row_capacity() const {
   const auto &w = *impl_;
   const size_t slots_s1 = size_t(std::max(1, w.L - 1));
   return std::min(w.win_dout_cap, w.win_slot_rows / slots_s1);
+}
+void Executor::set_layer_backward_hook(std::function<void(int)> hook) {
+  impl_->layer_bwd_hook = std::move(hook);
 }
 float Executor::backward(const FrozenModelView &m,
                          const std::vector<int> &tokens,

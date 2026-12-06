@@ -8,6 +8,7 @@
 #include <cublas_v2.h>
 namespace rwkv_bf16_nora {
 namespace {
+thread_local bool fast_bf16_mode = false;
 void validate(int rows, const rwkv_bf16_miss::Linear &w) {
   if (!w.a || !w.d || rows < 1 || rows > 65535 || w.in < 1 || w.out < 1 ||
       w.rank < 1 || w.rank > 1024 || !std::isfinite(w.scale))
@@ -137,6 +138,27 @@ void forward_tensor(cudaStream_t stream, int rows,
                     float *s) {
   auto &b = blas(stream);
   const int r = w.rank;
+  if (fast_bf16_mode) {
+    const size_t n = size_t(rows) * r;
+    if (!s) {
+      if (!y)
+        return;
+      bf16 *s_bf16 = b.grow(b.pair, n);
+      product(b.h, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in, 0.f,
+              s_bf16);
+      product(b.h, false, true, rows, w.out, r, w.scale, s_bf16, r, w.d, r, 1.f,
+              y);
+      return;
+    }
+    product(b.h, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in, 0.f, s);
+    if (!y)
+      return;
+    bf16 *s_bf16 = b.grow(b.pair, n);
+    rwkv_bf16_training::cast_f32_to_bf16(stream, s, s_bf16, n);
+    product(b.h, false, true, rows, w.out, r, w.scale, s_bf16, r, w.d, r, 1.f,
+            y);
+    return;
+  }
   if (!s)
     s = b.grow(b.latent, size_t(rows) * r);
   product(b.h, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in, 0.f, s);
@@ -153,6 +175,26 @@ void backward_tensor(cudaStream_t stream, int rows,
                      const float *s, const bf16 *g, bf16 *dx, float *ds) {
   auto &b = blas(stream);
   const int r = w.rank;
+  if (fast_bf16_mode) {
+    const size_t n = size_t(rows) * r;
+    bf16 *buf = b.grow(b.pair, n);
+    if (w.gradient) {
+      rwkv_bf16_training::cast_f32_to_bf16(stream, s, buf, n);
+      product(b.h, true, false, w.out, r, rows, w.scale, g, w.out, buf, r, 1.f,
+              w.gradient);
+    }
+    product(b.h, false, false, rows, r, w.out, w.scale, g, w.out, w.d, r, 0.f,
+            buf);
+    if (w.gradient_a) {
+      product(b.h, true, false, r, w.in, rows, 1.f, buf, r, x, w.in, 1.f,
+              w.gradient_a);
+    }
+    if (dx) {
+      product(b.h, false, false, rows, w.in, r, 1.f, buf, r, w.a, w.in, 1.f,
+              dx);
+    }
+    return;
+  }
   if (w.gradient) {
     const bf16 *sp = pair(stream, b, s, rows, r);
     float *gp = b.grow(b.grad_pair, size_t(w.out) * 2 * r);
@@ -197,6 +239,8 @@ __global__ void replay_mix(int lanes, int time, int C, int rows,
   y[i] = to_bf16(v + (p - v) * to_float(mix[c]));
 }
 } // namespace
+void set_fast_bf16(bool enabled) { fast_bf16_mode = enabled; }
+bool fast_bf16_enabled() { return fast_bf16_mode; }
 void forward(cudaStream_t stream, int rows, const rwkv_bf16_miss::Linear &w,
              const bf16 *x, bf16 *y, float *s) {
   validate(rows, w);

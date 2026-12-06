@@ -12,6 +12,7 @@
 #include <type_traits>
 namespace rwkv_bf16_nora {
 namespace {
+thread_local bool fast_bf16_mode = false;
 void validate(int rows, const rwkv_bf16_miss::Linear &w) {
   if (!w.a || !w.d || rows < 1 || rows > 65535 || w.in < 1 || w.out < 1 ||
       w.rank < 1 || w.rank > 1024 || !std::isfinite(w.scale))
@@ -249,8 +250,12 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
     auto key = std::make_tuple(M, N, K, lda, ldb, ta, tb, out_f32);
     auto [it, fresh] = bl.lt_cache.try_emplace(key);
     NoraHipLtPlan &plan = it->second;
+    const size_t out_elems = size_t(M) * size_t(N);
+    const bool can_scratch_tune =
+        out_f32 && (beta != 0.0f) && out_elems <= 2ULL * 16384ULL * 1024ULL;
     const bool want_tune =
-        (beta == 0.0f) && (M >= 256 || N >= 256 || K >= 256) &&
+        ((beta == 0.0f) || can_scratch_tune) &&
+        (M >= 256 || N >= 256 || K >= 256) &&
         ((M >= 512 && (M % 256 == 0)) || (K >= 512 && (K % 256 == 0)));
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
       hipblasLtMatmulPreference_t pref = nullptr;
@@ -295,6 +300,13 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
         int best = 0;
         bool tuned_ok = true;
         if (do_tune && found > 1) {
+          // When beta != 0 (e.g. FP32 gradient accumulation), benchmark into
+          // bl.grad_pair scratch so `c` is never modified during tuning.
+          void *c_tune =
+              (beta == 0.0f)
+                  ? static_cast<void *>(c)
+                  : static_cast<void *>(bl.grow(bl.grad_pair, out_elems));
+          float tune_beta = 0.0f;
           float best_ms = 1e30f;
           int best_cand = -1;
           hipEvent_t e0 = nullptr, e1 = nullptr;
@@ -302,17 +314,17 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
               hipEventCreate(&e1) == hipSuccess) {
             for (int cand = 0; cand < found; ++cand) {
               if (hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
-                                  plan.lb, &beta, c, plan.lc, c, plan.lc,
-                                  &res[cand].algo, bl.ws.p, bl.ws.n, stream) !=
-                  HIPBLAS_STATUS_SUCCESS)
+                                  plan.lb, &tune_beta, c_tune, plan.lc, c_tune,
+                                  plan.lc, &res[cand].algo, bl.ws.p, bl.ws.n,
+                                  stream) != HIPBLAS_STATUS_SUCCESS)
                 continue;
               (void)hipStreamSynchronize(stream);
               (void)hipEventRecord(e0, stream);
               for (int it_t = 0; it_t < 2; ++it_t)
                 (void)hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
-                                      plan.lb, &beta, c, plan.lc, c, plan.lc,
-                                      &res[cand].algo, bl.ws.p, bl.ws.n,
-                                      stream);
+                                      plan.lb, &tune_beta, c_tune, plan.lc,
+                                      c_tune, plan.lc, &res[cand].algo, bl.ws.p,
+                                      bl.ws.n, stream);
               (void)hipEventRecord(e1, stream);
               (void)hipEventSynchronize(e1);
               float ms = 1e30f;
@@ -392,6 +404,28 @@ void forward_tensor(hipStream_t stream, int rows,
                     float *s) {
   auto &b = blas(stream);
   const int r = w.rank;
+  if (fast_bf16_mode) {
+    const size_t n = size_t(rows) * r;
+    if (!s) {
+      if (!y)
+        return;
+      bf16 *s_bf16 = b.grow(b.pair, n);
+      product(stream, b, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in,
+              0.f, s_bf16);
+      product(stream, b, false, true, rows, w.out, r, w.scale, s_bf16, r, w.d,
+              r, 1.f, y);
+      return;
+    }
+    product(stream, b, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in, 0.f,
+            s);
+    if (!y)
+      return;
+    bf16 *s_bf16 = b.grow(b.pair, n);
+    rwkv_bf16_training::cast_f32_to_bf16(stream, s, s_bf16, n);
+    product(stream, b, false, true, rows, w.out, r, w.scale, s_bf16, r, w.d, r,
+            1.f, y);
+    return;
+  }
   if (!s)
     s = b.grow(b.latent, size_t(rows) * r);
   product(stream, b, false, true, rows, r, w.in, 1.f, x, w.in, w.a, w.in, 0.f,
@@ -409,6 +443,26 @@ void backward_tensor(hipStream_t stream, int rows,
                      const float *s, const bf16 *g, bf16 *dx, float *ds) {
   auto &b = blas(stream);
   const int r = w.rank;
+  if (fast_bf16_mode) {
+    const size_t n = size_t(rows) * r;
+    bf16 *buf = b.grow(b.pair, n);
+    if (w.gradient) {
+      rwkv_bf16_training::cast_f32_to_bf16(stream, s, buf, n);
+      product(stream, b, true, false, w.out, r, rows, w.scale, g, w.out, buf, r,
+              1.f, w.gradient);
+    }
+    product(stream, b, false, false, rows, r, w.out, w.scale, g, w.out, w.d, r,
+            0.f, buf);
+    if (w.gradient_a) {
+      product(stream, b, true, false, r, w.in, rows, 1.f, buf, r, x, w.in, 1.f,
+              w.gradient_a);
+    }
+    if (dx) {
+      product(stream, b, false, false, rows, w.in, r, 1.f, buf, r, w.a, w.in,
+              1.f, dx);
+    }
+    return;
+  }
   if (w.gradient) {
     const bf16 *sp = pair(stream, b, s, rows, r);
     float *gp = b.grow(b.grad_pair, size_t(w.out) * 2 * r);
@@ -500,6 +554,8 @@ __global__ void replay_mix(int lanes, int time, int C, int rows,
   y[i] = to_bf16(v + (p - v) * to_float(mix[c]));
 }
 } // namespace
+void set_fast_bf16(bool enabled) { fast_bf16_mode = enabled; }
+bool fast_bf16_enabled() { return fast_bf16_mode; }
 void forward(hipStream_t stream, int rows, const rwkv_bf16_miss::Linear &w,
              const bf16 *x, bf16 *y, float *s) {
   validate(rows, w);

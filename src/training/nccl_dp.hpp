@@ -23,7 +23,11 @@ public:
   Group &operator=(const Group &) = delete;
   void sum(float *values, size_t count, cudaStream_t stream);
   void sum_grads(float *values, size_t count, cudaStream_t stream);
+  void sum_grads_async(float *values, size_t count, cudaStream_t compute_stream,
+                       int bucket_idx);
+  void wait_async_grads(cudaStream_t compute_stream);
   bool bf16_allreduce() const { return bf16_allreduce_; }
+  bool async_allreduce() const { return async_allreduce_; }
   float sum_loss(float value, cudaStream_t stream);
   float sum_loss_and_times(float local_loss, float local_compute_s,
                            std::vector<float> &rank_compute_s,
@@ -32,7 +36,11 @@ public:
 
 private:
   ncclComm_t comm_ = nullptr;
+  cudaStream_t comm_stream_ = nullptr;
+  cudaEvent_t comm_done_event_ = nullptr;
+  std::vector<cudaEvent_t> bucket_events_;
   bool bf16_allreduce_ = false;
+  bool async_allreduce_ = true;
   rwkv_bf16_training::DeviceBuffer<float> scalar_;
   rwkv_bf16_training::DeviceBuffer<bf16> bf16_buf_;
 };
