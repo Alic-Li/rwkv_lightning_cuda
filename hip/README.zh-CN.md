@@ -41,7 +41,7 @@ NoRA GEMM 模板及 `include/rwkv/runtime/rwkv_gpu_runtime.hpp` 中的运行时�
 
 在 AMD CDNA2（`gfx90a`，MI250/MI250X）及 CDNA3（`gfx942`，MI300X）上，HIP BF16 训练后端会自动启用以下优化：
 - **Wave64 零 LDS / 零 Barrier 归约**（`is_wave64_device()` 运行时分发，RDNA `gfx1100` 自动回落 wave32）；
-- **WKV7 反向 2× CU Occupancy**（2-half `64×33` 分半 LDS 转置、`kWkvCheckpointInterval=4` 贴合 8 MB L2 缓存、4-wave 并行梯度规约）；
+- **WKV7 前/反向深度优化**（前向与双缓冲重算削减 barrier、单遍 `64×65` 无 bank-conflict LDS 转置 + 提前 `pref[t-1]` 预取与双累加器 FMA、`kWkvCheckpointInterval=4` 贴合 8 MB L2 缓存、4-wave 并行梯度规约）；
 - **全链路 128-bit（`uint4` `Bf16x8` / `float4`）向量化算子**（elementwise、前/反向 LayerNorm、mix/mix6、2-pass Online-Softmax 交叉熵、NoRA、AdamW）；
 - **hipBLASLt Top-8 自动调优**与 `(M % 8 == 0)` 对齐保护（`--gemm-mode auto`）；
 - **`stride=1` LPT micro-batch 分组**、**单步异步 CPU 数据预取**、**多机 32 MiB 分块 BF16 梯度 AllReduce**、以及 **>4 GiB 流式 ZIP64 checkpoint**。
@@ -118,8 +118,8 @@ export NCCL_IB_DISABLE=1                   # 如已配置 IB/RoCE 可移除此�
 ### SFT 极限吞吐调优建议
 
 - **`--gemm-mode auto`**：开启 hipBLASLt BF16 MFMA + Top-8 自动调优及 NoRA Tensor Core 路径（`--gemm-mode bf16` 会强制 32 行固定分块以对齐逐 bit 一致性，速度会显著变慢）。
-- **`--nora-fast-bf16`（或 `RWKV_NORA_FAST_BF16=1`，可选加速）**：采用单 BF16 latent + FP32 累加替代 `[hi|lo]` `2×rank` 双宽拆分，可将 4/6 个 NoRA GEMM 计算量直接减半、消去 `split_latent`/`accum_grad` 算子并省约 1.1 GiB 显存（13.3B `rank=64`）。默认关闭以保持与 FP32 `1e-5` 精度对齐，建议在新卡验证 loss 一致后再开启。
-- **反向逐层异步 AllReduce Overlap（`RWKV_DP_ASYNC_ALLREDUCE=1`，默认开启）**：独立非阻塞 RCCL 通信流（配合 `GPU_MAX_HW_QUEUES=2`）每 4 层异步归约 NoRA 梯度，与剩余层反向计算完全重叠；可设 `RWKV_DP_ASYNC_ALLREDUCE=0` 退回同步归约。
+- **`--nora-fast-bf16`（或 `RWKV_NORA_FAST_BF16=1`，可选加速）**：采用单 BF16 latent + FP32 累加替代 `[hi|lo]` `2×rank` 双宽拆分，可将 4/6 个 NoRA GEMM 计算量直接减半、消去 `split_latent`/`accum_grad` 算子并省约 1.1 GiB 显存（13.3B `rank=64`）。默认关闭以保持与 FP32 `1e-5` 精度对齐；16× MI250 13.3B 实测 `|Δloss| <= 0.0001` 且稳态提速 `+4.9%–6.2%`。
+- **反向逐层异步 AllReduce Overlap（`RWKV_DP_ASYNC_ALLREDUCE=1`，默认 `0` 可选开启）**：独立非阻塞 RCCL 通信流（配合 `GPU_MAX_HW_QUEUES=2`）每 4 层异步归约 NoRA 梯度。默认关闭以避免千兆以太网长上下文场景下 RCCL 与 MFMA GEMM 争抢 CU；在 IB/RoCE 或短序列通信受限场景下可设为 `1` 开启重叠。
 - **选择性顶层激活缓存（`RWKV_SELECTIVE_CACHE_LAYERS=auto|N`）**：在单 chunk `stride=1` SFT 批次中自动利用多余显存（严格保留 `>= 6 GiB` 安全余量）缓存顶层 `K` 层前向激活，直接跳过这些层的反向重算 GEMM；可设 `0` 关闭。
 - **`--chunk` 与 `--micro-bsz`**：MI250 单 GCD 64 GB HBM2e 下，显存允许时建议 `--chunk` 与 `--ctx` 对齐（最高 `32768`）；`--micro-bsz`（13.3B `32k` 推荐 `2`，7.2B `20k–32k` 推荐 `4`）应尽量保证每个 micro-batch 落在 `x_stride=1` 层输入缓存内，避免退化为 `x_stride=2` 重算。
 - **按长度分桶的 JSONL 数据**：提前按精确 token 长度做 128 行粒度分桶并在桶级别打乱，可最大化多卡负载均衡、显著压低 `reduce_wait_s`。

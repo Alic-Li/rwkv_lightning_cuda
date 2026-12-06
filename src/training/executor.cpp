@@ -187,7 +187,7 @@ int wkv_sm_waves(int lanes, int heads, const DeviceHwInfo &hw) {
 
 } // namespace
 struct Executor::Impl {
-  static constexpr int kOutputTileRows = 4096;
+  static constexpr int kOutputTileRows = 2048;
   int L, C, H, V, chunk, B, capacity, last_time = 0;
   size_t lane, states, shift_count;
   cudaStream_t stream;

@@ -40,7 +40,7 @@ private:
   cudaEvent_t comm_done_event_ = nullptr;
   std::vector<cudaEvent_t> bucket_events_;
   bool bf16_allreduce_ = false;
-  bool async_allreduce_ = true;
+  bool async_allreduce_ = false;
   rwkv_bf16_training::DeviceBuffer<float> scalar_;
   rwkv_bf16_training::DeviceBuffer<bf16> bf16_buf_;
 };

@@ -253,10 +253,14 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
     const size_t out_elems = size_t(M) * size_t(N);
     const bool can_scratch_tune =
         out_f32 && (beta != 0.0f) && out_elems <= 2ULL * 16384ULL * 1024ULL;
+    // Only auto-tune when the variable batch-row dimension (K for ta=true
+    // dA/dB GEMMs, M for ta=false forward/ds/dx GEMMs) is a multiple of 256,
+    // avoiding inline tuning stalls on arbitrary packed tail chunk row counts.
+    const int var_dim = ta ? K : M;
     const bool want_tune =
         ((beta == 0.0f) || can_scratch_tune) &&
-        (M >= 256 || N >= 256 || K >= 256) &&
-        ((M >= 512 && (M % 256 == 0)) || (K >= 512 && (K % 256 == 0)));
+        (var_dim >= 512 && (var_dim % 256 == 0)) &&
+        (M >= 256 || N >= 256 || K >= 256);
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
       hipblasLtMatmulPreference_t pref = nullptr;
       const hipblasOperation_t op_b = tb ? HIPBLAS_OP_T : HIPBLAS_OP_N;

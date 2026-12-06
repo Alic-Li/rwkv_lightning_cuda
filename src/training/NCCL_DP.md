@@ -74,7 +74,7 @@ export RWKV_DP_NUM_NODES=2
 export RWKV_DP_NODE_RANK=0                 # 主节点 0，其余节点 1..N-1
 export RWKV_DP_MASTER_ADDR=<master_ip>:29500
 export RWKV_DP_BF16_ALLREDUCE=1            # 多机默认 1（32 MiB 分块 BF16 归约，通信减半）；单机默认 0（FP32）
-export RWKV_DP_ASYNC_ALLREDUCE=1           # 默认 1（独立通信流每 4 层与反向计算异步重叠）；设为 0 关闭
+export RWKV_DP_ASYNC_ALLREDUCE=0           # 默认 0（长上下文千兆网避免 CU 争用）；IB/RoCE 或短序列通信受限场景可设为 1 开启每 4 层异步重叠
 ```
 
 - 各节点执行相同的训练命令与数据集，主节点负责分发 NCCL/RCCL unique ID 并由全局 rank 0 写 checkpoint；任一节点异常时父进程通过控制通道广播中止，避免其他节点永久挂死在通信等待中。

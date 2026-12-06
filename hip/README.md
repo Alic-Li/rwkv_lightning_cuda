@@ -40,7 +40,7 @@ HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model
 
 On CDNA2 (`gfx90a`, MI250/MI250X) and CDNA3 (`gfx942`, MI300X), the HIP BF16 training backend automatically enables:
 - **Wave64 zero-LDS / zero-barrier reductions** (`is_wave64_device()`) with automatic fallback to wave32 on RDNA (`gfx1100`),
-- **2× CU occupancy WKV7 backward** (2-half `64×33` LDS transpose, `kWkvCheckpointInterval=4` for 8 MB L2 residency),
+- **Optimized WKV7 forward/backward** (reduced barriers, double-buffered recompute, single-pass `64×65` padded LDS transpose with early `pref[t-1]` prefetch, dual-accumulator FMA, `kWkvCheckpointInterval=4` for 8 MB L2 residency, and 4-wave parallel gradient reductions),
 - **128-bit (`uint4` `Bf16x8` / `float4`) vectorized elementwise, LayerNorm, mix/mix6, online-softmax CE, NoRA, and AdamW kernels**,
 - **hipBLASLt Top-8 auto-tuning** with `(M % 8 == 0)` alignment guard (`--gemm-mode auto`),
 - **`stride=1` LPT micro-batching**, **1-step async CPU batch prefetch**, **chunked BF16 gradient AllReduce** for multi-node DP, and **streaming ZIP64 checkpoints (>4 GiB)**.
@@ -117,8 +117,8 @@ export NCCL_IB_DISABLE=1                   # remove if InfiniBand / RoCE is conf
 ### SFT Performance Tuning Tips
 
 - **`--gemm-mode auto`**: Required to unlock hipBLASLt BF16 MFMA + Top-8 auto-tuning and tensor-core NoRA projections (`--gemm-mode bf16` pins fixed 32-row tiles for bitwise consistency and is much slower).
-- **`--nora-fast-bf16` (`RWKV_NORA_FAST_BF16=1`, opt-in)**: Uses a single-BF16 NoRA latent with FP32 GEMM accumulation instead of `[hi|lo]` `2×rank` doubling — halves FLOPs on 4/6 NoRA GEMMs per target, removes `split_latent`/`accum_grad` kernels, and saves ~1.1 GiB VRAM on 13.3B `rank=64`. Default is off to preserve `1e-5` FP32 parity; verify loss parity on your model before enabling in production.
-- **Async Layer-Bucketed AllReduce Overlap (`RWKV_DP_ASYNC_ALLREDUCE=1`, default on)**: Uses a dedicated non-blocking RCCL communication stream (`GPU_MAX_HW_QUEUES=2`) to overlap 4-layer gradient AllReduce buckets behind backward compute. Set `RWKV_DP_ASYNC_ALLREDUCE=0` to revert to synchronous post-backward AllReduce.
+- **`--nora-fast-bf16` (`RWKV_NORA_FAST_BF16=1`, opt-in)**: Uses a single-BF16 NoRA latent with FP32 GEMM accumulation instead of `[hi|lo]` `2×rank` doubling — halves FLOPs on 4/6 NoRA GEMMs per target, removes `split_latent`/`accum_grad` kernels, and saves ~1.1 GiB VRAM on 13.3B `rank=64`. Default is off to preserve `1e-5` FP32 parity; verified on 16× MI250 13.3B (`|Δloss| <= 0.0001`, up to `+4.9%–6.2%` steady-state speedup).
+- **Async Layer-Bucketed AllReduce Overlap (`RWKV_DP_ASYNC_ALLREDUCE=1`, opt-in; default `0`)**: Uses a dedicated non-blocking RCCL communication stream (`GPU_MAX_HW_QUEUES=2`) to overlap 4-layer gradient AllReduce buckets behind backward compute. Default is `0` because on 1 Gbps Ethernet topologies with long-context batches, concurrent RCCL kernels can contend with MFMA GEMMs for CUs; enable `=1` on IB/RoCE or communication-bound short-sequence workloads.
 - **Selective Top-K Layer Activation Cache (`RWKV_SELECTIVE_CACHE_LAYERS=auto|N`)**: Automatically caches top layers' forward activations in leftover VRAM (always reserving `>= 6 GiB` headroom) to skip recompute GEMMs on single-chunk `stride=1` SFT batches. Set `RWKV_SELECTIVE_CACHE_LAYERS=0` to disable.
 - **`--chunk` & `--micro-bsz`**: On 64 GB MI250 GCDs, set `--chunk` equal to `--ctx` (up to `32768`) when VRAM allows, and choose `--micro-bsz` (typically `2` for 13.3B `32k` or `4` for 7.2B `20k–32k`) so local micro-batches stay in the `x_stride=1` layer-input cache without spilling to `x_stride=2`.
 - **Length-bucketed JSONL**: Pre-bucketing training JSONL rows by token length (e.g., 128-row buckets shuffled at bucket granularity) minimizes intra-step rank imbalance in DP.
