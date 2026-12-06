@@ -37,6 +37,92 @@ HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model
 MiSS 和 NoRA 的推理入口在本目录独立编译。共享部分包括模型读写、服务逻辑、
 NoRA GEMM 模板及 `include/rwkv/runtime/rwkv_gpu_runtime.hpp` 中的运行时类型映射。
 
+## MI250 / CDNA2 & CDNA3 BF16 NoRA SFT 训练配置
+
+在 AMD CDNA2（`gfx90a`，MI250/MI250X）及 CDNA3（`gfx942`，MI300X）上，HIP BF16 训练后端会自动启用以下优化：
+- **Wave64 零 LDS / 零 Barrier 归约**（`is_wave64_device()` 运行时分发，RDNA `gfx1100` 自动回落 wave32）；
+- **WKV7 反向 2× CU Occupancy**（2-half `64×33` 分半 LDS 转置、`kWkvCheckpointInterval=4` 贴合 8 MB L2 缓存、4-wave 并行梯度规约）；
+- **全链路 128-bit（`uint4` `Bf16x8` / `float4`）向量化算子**（elementwise、前/反向 LayerNorm、mix/mix6、2-pass Online-Softmax 交叉熵、NoRA、AdamW）；
+- **hipBLASLt Top-8 自动调优**与 `(M % 8 == 0)` 对齐保护（`--gemm-mode auto`）；
+- **`stride=1` LPT micro-batch 分组**、**单步异步 CPU 数据预取**、**多机 32 MiB 分块 BF16 梯度 AllReduce**、以及 **>4 GiB 流式 ZIP64 checkpoint**。
+
+### 编译（ROCm + RCCL）
+
+建议同时将 `CXX` 与 `HIP` 编译器指定为 ROCm Clang（避免系统新版 GCC 的 CMake 特性表兼容问题），并按目标卡设置 `CMAKE_HIP_ARCHITECTURES`（MI250 为 `gfx90a`，MI300X 为 `gfx942`）：
+
+```sh
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DRWKV_NCCL_DP=ON
+cmake --build build-hip --target \
+  rwkv_nora_tune_dp rwkv_nora_tune rwkv_peft_weight_merge rwkv_bf16_training_test -j
+```
+
+### 推荐 ROCm 运行时环境变量
+
+```sh
+export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
+export HSA_XNACK=0
+export HSA_NO_SCRATCH_RECLAIM=1
+export HSA_FORCE_FINE_GRAIN_PCIE=1
+export HIP_FORCE_DEV_KERNARG=1
+export GPU_MAX_HW_QUEUES=2
+```
+
+### 单机 8-GCD MI250 NoRA SFT 启动示例
+
+```sh
+./build-hip/rwkv_nora_tune_dp \
+  --model /path/to/rwkv7-13.3b.pth \
+  --vocab ./assets/rwkv_vocab_v20230424.txt \
+  --data /path/to/train_bucketed.jsonl \
+  --output ./out/nora-13p3b-r64 \
+  --devices 0,1,2,3,4,5,6,7 \
+  --targets all --rank 64 --alpha 64 \
+  --ctx 32768 --chunk 32768 \
+  --batch-size 64 --micro-bsz 2 \
+  --lr 0.00002 --lr-final 0.000002 --warmup-steps 20 \
+  --save-every 100 --gemm-mode auto
+```
+
+### 多机 16-GCD MI250 DP 启动示例（TCP Rendezvous + BF16 AllReduce）
+
+各节点运行相同训练命令，仅区分 `RWKV_DP_NODE_RANK=0`（主节点）与 `1..N-1`（工作节点）。多节点（`RWKV_DP_NUM_NODES > 1`）默认自动开启 32 MiB 分块 BF16 梯度 AllReduce（跨节点以太网/RoCE 通信量减半）；如需强制 FP32 归约，可设 `RWKV_DP_BF16_ALLREDUCE=0`。
+
+```sh
+export RWKV_DP_NUM_NODES=2
+export RWKV_DP_NODE_RANK=0                 # 主节点 0，工作节点 1
+export RWKV_DP_MASTER_ADDR=192.168.40.248:29500
+export RWKV_DP_BF16_ALLREDUCE=1            # 多机默认 1，单机默认 0
+export NCCL_SOCKET_IFNAME=eth0             # 替换为节点间高速网卡名
+export NCCL_IB_DISABLE=1                   # 如已配置 IB/RoCE 可移除此行
+
+./build-hip/rwkv_nora_tune_dp \
+  --model /path/to/rwkv7-13.3b.pth \
+  --vocab ./assets/rwkv_vocab_v20230424.txt \
+  --data /path/to/train_bucketed.jsonl \
+  --output ./out/nora-13p3b-r64-16gcd \
+  --devices 0,1,2,3,4,5,6,7 \
+  --targets all --rank 64 --alpha 64 \
+  --ctx 32768 --chunk 32768 \
+  --batch-size 128 --micro-bsz 2 \
+  --lr 0.00002 --lr-final 0.000002 --warmup-steps 20 \
+  --save-every 100 --gemm-mode auto
+```
+
+### SFT 极限吞吐调优建议
+
+- **`--gemm-mode auto`**：开启 hipBLASLt BF16 MFMA + Top-8 自动调优及 NoRA Tensor Core 路径（`--gemm-mode bf16` 会强制 32 行固定分块以对齐逐 bit 一致性，速度会显著变慢）。
+- **`--chunk` 与 `--micro-bsz`**：MI250 单 GCD 64 GB HBM2e 下，显存允许时建议 `--chunk` 与 `--ctx` 对齐（最高 `32768`）；`--micro-bsz`（13.3B `32k` 推荐 `2`，7.2B `20k–32k` 推荐 `4`）应尽量保证每个 micro-batch 落在 `x_stride=1` 层输入缓存内，避免退化为 `x_stride=2` 重算。
+- **按长度分桶的 JSONL 数据**：提前按精确 token 长度做 128 行粒度分桶并在桶级别打乱，可最大化多卡负载均衡、显著压低 `reduce_wait_s`。
+- **显存预留**：超大规模多机拓扑若 RCCL 需要额外显存，可通过 `RWKV_VRAM_RESERVE_MIB`（默认约 3.5 GiB）微调窗口池预留空间。
+- **新卡验证与权重合并**：在新架构 GPU 上编译后先运行 `./build-hip/rwkv_bf16_training_test` 验证算子数值精度；训练完成后使用 `./build-hip/rwkv_peft_weight_merge --method nora ...` 离线合并用于推理。
+
 ## 状态微调
 
 `RWKV7_STATE_TUNING=ON`（默认）也会在 HIP 下构建 `rwkv_state_tune`。

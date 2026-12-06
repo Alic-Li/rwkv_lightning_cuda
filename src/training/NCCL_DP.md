@@ -23,12 +23,21 @@ cmake --build build --target \
 
 `89` 适用于 RTX 4090。其他 GPU 按实际架构设置。非系统安装的 NCCL 可以传 `-DNCCL_ROOT=/path/to/nccl`，或显式设置 `NCCL_INCLUDE_DIR`、`NCCL_LIBRARY`。
 
-AMD GPU 安装 ROCm 和 RCCL 开发包后可以使用以下命令。
+AMD GPU 安装 ROCm 和 RCCL 开发包后可以使用以下命令（MI250 使用 `gfx90a`，MI300X 使用 `gfx942`）：
 
 ```bash
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
-cmake --build build-hip -j
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DRWKV_NCCL_DP=ON
+cmake --build build-hip --target \
+  rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp rwkv_peft_weight_merge -j
 ```
+
+更多 MI250/CDNA2 环境变量与 SFT 调优配置见 [`hip/README.zh-CN.md`](../../hip/README.zh-CN.md)。
 
 默认的 `RWKV_NCCL_DP=AUTO` 会在找到对应后端的通信库时构建多卡目标。`ON` 在缺少依赖时报告配置错误，`OFF` 只构建单卡训练目标。自定义 RCCL 安装可用 `-Drccl_DIR=/path/to/lib/cmake/rccl` 指向包含 `rccl-config.cmake` 的目录。
 
@@ -54,7 +63,21 @@ cd /home/no22/rwkv_lightning_cuda
 
 `--batch-size` 是**全局**样本数，`--micro-bsz` 是**每卡**最多并行的 packed lanes。32 样本在四卡上合计仍是一次 32 样本更新，而不是 128。根据样本长度和 micro-batch 的 chunk sweep 开销，各卡分到的样本数可以不同；每个样本只由一张卡计算，原有全局 batch 顺序、有效 token 数、学习率步数保持不变。没有 padding 样本、重复补样本或丢弃尾批次。特别小的全局 batch 会自动限制分配的 lanes，空闲 rank 以零梯度参与归约。
 
-MiSS 使用对应 `_dp` 程序和相同 adapter 参数。State 使用 `rwkv_state_tune_dp`，不接受 `--rank/--alpha/--targets`；学习率沿用 State 训练自己的设置。
+MiSS 使用对应 `_dp` 程序和相同 adapter 参数。State 使用 `rwkv_state_tune_dp`，不接受 `--rank/--alpha/--targets`；学习率沿用 State 训练自己的设置。追求最高 SFT 吞吐时建议使用 `--gemm-mode auto`。
+
+## 多机多卡 DP（TCP Rendezvous + BF16 梯度 AllReduce）
+
+通过以下环境变量即可把单机 `_dp` 扩展为多机多卡数据并行（CUDA/NCCL 与 HIP/RCCL 通用）：
+
+```bash
+export RWKV_DP_NUM_NODES=2
+export RWKV_DP_NODE_RANK=0                 # 主节点 0，其余节点 1..N-1
+export RWKV_DP_MASTER_ADDR=<master_ip>:29500
+export RWKV_DP_BF16_ALLREDUCE=1            # 多机默认 1（32 MiB 分块 BF16 归约，通信减半）；单机默认 0（FP32）
+```
+
+- 各节点执行相同的训练命令与数据集，主节点负责分发 NCCL/RCCL unique ID 并由全局 rank 0 写 checkpoint；任一节点异常时父进程通过控制通道广播中止，避免其他节点永久挂死在通信等待中。
+- 训练主循环同时内置 1-step 异步 CPU 批预取，与 GPU 前反向及 AllReduce 重叠执行。
 
 ## 梯度、检查点和错误处理
 

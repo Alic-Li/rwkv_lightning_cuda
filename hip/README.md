@@ -36,6 +36,92 @@ cmake --build build-hip --target rwkv_lighting_cuda -j6
 HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model.pth --port 8100
 ```
 
+## MI250 / CDNA2 & CDNA3 BF16 NoRA SFT Training
+
+On CDNA2 (`gfx90a`, MI250/MI250X) and CDNA3 (`gfx942`, MI300X), the HIP BF16 training backend automatically enables:
+- **Wave64 zero-LDS / zero-barrier reductions** (`is_wave64_device()`) with automatic fallback to wave32 on RDNA (`gfx1100`),
+- **2× CU occupancy WKV7 backward** (2-half `64×33` LDS transpose, `kWkvCheckpointInterval=4` for 8 MB L2 residency),
+- **128-bit (`uint4` `Bf16x8` / `float4`) vectorized elementwise, LayerNorm, mix/mix6, online-softmax CE, NoRA, and AdamW kernels**,
+- **hipBLASLt Top-8 auto-tuning** with `(M % 8 == 0)` alignment guard (`--gemm-mode auto`),
+- **`stride=1` LPT micro-batching**, **1-step async CPU batch prefetch**, **chunked BF16 gradient AllReduce** for multi-node DP, and **streaming ZIP64 checkpoints (>4 GiB)**.
+
+### Build (ROCm + RCCL)
+
+Use ROCm Clang for both `CXX` and `HIP` compilers (avoids CMake feature-table mismatches with newer system GCC) and set `CMAKE_HIP_ARCHITECTURES` to your target (`gfx90a` for MI250, `gfx942` for MI300X):
+
+```sh
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DRWKV_NCCL_DP=ON
+cmake --build build-hip --target \
+  rwkv_nora_tune_dp rwkv_nora_tune rwkv_peft_weight_merge rwkv_bf16_training_test -j
+```
+
+### Recommended ROCm Runtime Environment
+
+```sh
+export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
+export HSA_XNACK=0
+export HSA_NO_SCRATCH_RECLAIM=1
+export HSA_FORCE_FINE_GRAIN_PCIE=1
+export HIP_FORCE_DEV_KERNARG=1
+export GPU_MAX_HW_QUEUES=2
+```
+
+### Single-Node 8-GCD MI250 NoRA SFT Launch
+
+```sh
+./build-hip/rwkv_nora_tune_dp \
+  --model /path/to/rwkv7-13.3b.pth \
+  --vocab ./assets/rwkv_vocab_v20230424.txt \
+  --data /path/to/train_bucketed.jsonl \
+  --output ./out/nora-13p3b-r64 \
+  --devices 0,1,2,3,4,5,6,7 \
+  --targets all --rank 64 --alpha 64 \
+  --ctx 32768 --chunk 32768 \
+  --batch-size 64 --micro-bsz 2 \
+  --lr 0.00002 --lr-final 0.000002 --warmup-steps 20 \
+  --save-every 100 --gemm-mode auto
+```
+
+### Multi-Node 16-GCD MI250 DP Launch (TCP Rendezvous + BF16 AllReduce)
+
+Run the same command on each node with `RWKV_DP_NODE_RANK=0` (master) and `1..N-1` (workers). Multi-node DP (`RWKV_DP_NUM_NODES > 1`) automatically enables 32 MiB chunked BF16 gradient AllReduce (halving inter-node Ethernet/RoCE traffic); set `RWKV_DP_BF16_ALLREDUCE=0` to force FP32 AllReduce.
+
+```sh
+export RWKV_DP_NUM_NODES=2
+export RWKV_DP_NODE_RANK=0                 # 0 on master, 1 on worker
+export RWKV_DP_MASTER_ADDR=192.168.40.248:29500
+export RWKV_DP_BF16_ALLREDUCE=1            # default 1 when NUM_NODES > 1, 0 on single-node
+export NCCL_SOCKET_IFNAME=eth0             # match your high-speed NIC
+export NCCL_IB_DISABLE=1                   # remove if InfiniBand / RoCE is configured
+
+./build-hip/rwkv_nora_tune_dp \
+  --model /path/to/rwkv7-13.3b.pth \
+  --vocab ./assets/rwkv_vocab_v20230424.txt \
+  --data /path/to/train_bucketed.jsonl \
+  --output ./out/nora-13p3b-r64-16gcd \
+  --devices 0,1,2,3,4,5,6,7 \
+  --targets all --rank 64 --alpha 64 \
+  --ctx 32768 --chunk 32768 \
+  --batch-size 128 --micro-bsz 2 \
+  --lr 0.00002 --lr-final 0.000002 --warmup-steps 20 \
+  --save-every 100 --gemm-mode auto
+```
+
+### SFT Performance Tuning Tips
+
+- **`--gemm-mode auto`**: Required to unlock hipBLASLt BF16 MFMA + Top-8 auto-tuning and tensor-core NoRA projections (`--gemm-mode bf16` pins fixed 32-row tiles for bitwise consistency and is much slower).
+- **`--chunk` & `--micro-bsz`**: On 64 GB MI250 GCDs, set `--chunk` equal to `--ctx` (up to `32768`) when VRAM allows, and choose `--micro-bsz` (typically `2` for 13.3B `32k` or `4` for 7.2B `20k–32k`) so local micro-batches stay in the `x_stride=1` layer-input cache without spilling to `x_stride=2`.
+- **Length-bucketed JSONL**: Pre-bucketing training JSONL rows by token length (e.g., 128-row buckets shuffled at bucket granularity) minimizes intra-step rank imbalance in DP.
+- **VRAM headroom**: Adjust `RWKV_VRAM_RESERVE_MIB` (default ~3.5 GiB) if RCCL requires extra buffer space on very large multi-node topologies.
+- **Verification & offline merge**: Run `./build-hip/rwkv_bf16_training_test` after building on a new GPU architecture, and merge exported BF16 adapters for inference with `./build-hip/rwkv_peft_weight_merge --method nora ...`.
+
 ## State tuning
 
 `RWKV7_STATE_TUNING=ON` (the default) also builds `rwkv_state_tune` on HIP.
