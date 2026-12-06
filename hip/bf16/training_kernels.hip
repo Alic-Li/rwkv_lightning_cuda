@@ -101,34 +101,82 @@ static inline bool aligned16_tk(const void *p) {
   return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0;
 }
 
-__device__ __forceinline__ float block_reduce_hip(float value, float *scratch,
-                                                  bool maximum) {
+struct OnlineSoftmax {
+  float m;
+  float s;
+};
+__device__ __forceinline__ OnlineSoftmax online_combine(OnlineSoftmax a,
+                                                        OnlineSoftmax b) {
+  if (a.m == -FLT_MAX)
+    return b;
+  if (b.m == -FLT_MAX)
+    return a;
+  if (a.m >= b.m)
+    return {a.m, a.s + b.s * expf(b.m - a.m)};
+  return {b.m, b.s + a.s * expf(a.m - b.m)};
+}
+__device__ __forceinline__ OnlineSoftmax
+block_online_softmax_hip(OnlineSoftmax acc, float *sm, float *ss) {
 #if defined(__GFX8__) || defined(__GFX9__)
-  __syncthreads();
 #pragma unroll
   for (int offset = 32; offset > 0; offset >>= 1) {
-    const float other = __shfl_down(value, offset, 64);
-    value = maximum ? fmaxf(value, other) : (value + other);
+    const OnlineSoftmax other{__shfl_down(acc.m, offset, 64),
+                              __shfl_down(acc.s, offset, 64)};
+    acc = online_combine(acc, other);
   }
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x >> 6;
-  if (lane == 0)
-    scratch[wave] = value;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    float v = scratch[0];
-    v = maximum ? fmaxf(v, scratch[1]) : (v + scratch[1]);
-    v = maximum ? fmaxf(v, scratch[2]) : (v + scratch[2]);
-    v = maximum ? fmaxf(v, scratch[3]) : (v + scratch[3]);
-    scratch[0] = v;
+  if (lane == 0) {
+    sm[wave] = acc.m;
+    ss[wave] = acc.s;
   }
   __syncthreads();
-  return scratch[0];
+  if (threadIdx.x == 0) {
+    OnlineSoftmax tot{sm[0], ss[0]};
+    tot = online_combine(tot, {sm[1], ss[1]});
+    tot = online_combine(tot, {sm[2], ss[2]});
+    tot = online_combine(tot, {sm[3], ss[3]});
+    sm[0] = tot.m;
+    ss[0] = tot.s;
+  }
+  __syncthreads();
+  return {sm[0], ss[0]};
 #else
-  return block_reduce(value, scratch, maximum);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const OnlineSoftmax other{__shfl_down(acc.m, offset, 32),
+                              __shfl_down(acc.s, offset, 32)};
+    acc = online_combine(acc, other);
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) {
+    sm[warp] = acc.m;
+    ss[warp] = acc.s;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    OnlineSoftmax v = (threadIdx.x < (blockDim.x >> 5))
+                          ? OnlineSoftmax{sm[lane], ss[lane]}
+                          : OnlineSoftmax{-FLT_MAX, 0.0f};
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const OnlineSoftmax other{__shfl_down(v.m, offset, 32),
+                                __shfl_down(v.s, offset, 32)};
+      v = online_combine(v, other);
+    }
+    if (threadIdx.x == 0) {
+      sm[0] = v.m;
+      ss[0] = v.s;
+    }
+  }
+  __syncthreads();
+  return {sm[0], ss[0]};
 #endif
 }
 
+// 2-pass online-softmax Cross-Entropy (fuses max + exp-sum into a single HBM
+// read over vocab logits, cutting HBM traffic 25% and block barriers 2x).
 __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     int vocab, const bf16 *__restrict__ logits,
     const int *__restrict__ targets, int ignore_index, float scale,
@@ -141,7 +189,8 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
   const int vocab8 = vocab >> 3;
   const bool unit_temp = (temperature == 1.0f);
   const bool ignored = (target == ignore_index || scale == 0.0f);
-  __shared__ float scratch[8];
+  __shared__ float scratch_m[8];
+  __shared__ float scratch_s[8];
 
   if (ignored) {
     if (d_logits == logits)
@@ -155,33 +204,29 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     return;
   }
 
-  float local_max = -FLT_MAX;
+  OnlineSoftmax acc{-FLT_MAX, 0.0f};
   for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
     const Bf16x8Tk v =
         ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+    float vals[8];
+    float m8 = -FLT_MAX;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       float lv = to_float(v.v[k]);
       if (!unit_temp)
         lv /= temperature;
-      local_max = fmaxf(local_max, lv);
+      vals[k] = lv;
+      m8 = fmaxf(m8, lv);
     }
-  }
-  const float max_logit = block_reduce_hip(local_max, scratch, true);
-
-  float local_sum = 0.0f;
-  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
-    const Bf16x8Tk v =
-        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+    float s8 = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      float lv = to_float(v.v[k]);
-      if (!unit_temp)
-        lv /= temperature;
-      local_sum += expf(lv - max_logit);
-    }
+    for (int k = 0; k < 8; ++k)
+      s8 += expf(vals[k] - m8);
+    acc = online_combine(acc, {m8, s8});
   }
-  const float sum = block_reduce_hip(local_sum, scratch, false);
+  const OnlineSoftmax tot = block_online_softmax_hip(acc, scratch_m, scratch_s);
+  const float max_logit = tot.m;
+  const float sum = tot.s;
   const float inv_sum = 1.0f / sum;
   const float target_logit = to_float(logits[base + target]);
   if (d_logits == logits)
@@ -212,6 +257,7 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
   }
 }
 
+// Single-pass online-softmax target logprob (2x less HBM traffic over logits).
 __global__ __launch_bounds__(kThreads) void target_logprob_kernel_v8(
     int vocab, const bf16 *__restrict__ logits,
     const int *__restrict__ targets, float *__restrict__ out,
@@ -220,38 +266,33 @@ __global__ __launch_bounds__(kThreads) void target_logprob_kernel_v8(
   const long long base = static_cast<long long>(row) * vocab;
   const int vocab8 = vocab >> 3;
   const bool unit_temp = (temperature == 1.0f);
-  __shared__ float scratch[8];
+  __shared__ float scratch_m[8];
+  __shared__ float scratch_s[8];
 
-  float local_max = -FLT_MAX;
+  OnlineSoftmax acc{-FLT_MAX, 0.0f};
   for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
     const Bf16x8Tk v =
         ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+    float vals[8];
+    float m8 = -FLT_MAX;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       float lv = to_float(v.v[k]);
       if (!unit_temp)
         lv /= temperature;
-      local_max = fmaxf(local_max, lv);
+      vals[k] = lv;
+      m8 = fmaxf(m8, lv);
     }
-  }
-  const float max_logit = block_reduce_hip(local_max, scratch, true);
-
-  float local_sum = 0.0f;
-  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
-    const Bf16x8Tk v =
-        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+    float s8 = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      float lv = to_float(v.v[k]);
-      if (!unit_temp)
-        lv /= temperature;
-      local_sum += expf(lv - max_logit);
-    }
+    for (int k = 0; k < 8; ++k)
+      s8 += expf(vals[k] - m8);
+    acc = online_combine(acc, {m8, s8});
   }
-  const float sum = block_reduce_hip(local_sum, scratch, false);
+  const OnlineSoftmax tot = block_online_softmax_hip(acc, scratch_m, scratch_s);
   if (threadIdx.x == 0) {
     const float tl = to_float(logits[base + targets[row]]);
-    out[row] = (unit_temp ? tl : (tl / temperature)) - max_logit - logf(sum);
+    out[row] = (unit_temp ? tl : (tl / temperature)) - tot.m - logf(tot.s);
   }
 }
 

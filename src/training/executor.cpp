@@ -184,7 +184,7 @@ int wkv_sm_waves(int lanes, int heads, const DeviceHwInfo &hw) {
 
 } // namespace
 struct Executor::Impl {
-  static constexpr int kOutputTileRows = 1024;
+  static constexpr int kOutputTileRows = 4096;
   int L, C, H, V, chunk, B, capacity, last_time = 0;
   size_t lane, states, shift_count;
   cudaStream_t stream;
@@ -243,7 +243,7 @@ struct Executor::Impl {
     for (auto *b : {&shifts, &shift_grad, &terminal_shift})
       b->resize(shift_count, "executor shifts");
     replay_shifts.resize(size_t(4) * B * C, "executor layer replay shifts");
-    const int logit_rows = std::max(chunk, std::min(capacity, kOutputTileRows));
+    const int logit_rows = std::min(capacity, kOutputTileRows);
     logits.resize(size_t(logit_rows) * V, "executor tiled logits");
     targets.resize(capacity, "executor targets");
     weights.resize(capacity, "CE row weights");
@@ -607,6 +607,8 @@ struct Executor::Impl {
         t.doc_initial_state = nullptr;
       }
     }
+    if (mode == LogitsMode::All && logits.n < size_t(T) * V)
+      logits.resize(size_t(T) * V, "executor forward logits");
     final_block = model_forward_state_tuning_bf16(
         stream, L, 1, T, m.blocks.data(), tapes.data(), input.p, carried.p,
         shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
@@ -818,8 +820,7 @@ struct Executor::Impl {
             t.x = shared_owned.x.p;
           // Advance each block explicitly with B_arg active lanes while keeping
           // full [L, B, ...] strides on carried and shifts.
-          copy(ping.p, input.p, size_t(ch.rows) * C * sizeof(bf16));
-          const bf16 *cur_act = ping.p;
+          const bf16 *cur_act = input.p;
           bf16 *nxt_act = pong.p;
           for (int l = 0; l < L; ++l) {
             float *wkv_state = carried.p + size_t(l) * B * lane;
@@ -858,8 +859,7 @@ struct Executor::Impl {
             ch.packed ? ch.offsets.data() : nullptr,
             ch.packed ? (B_arg + 1) : 0, dev_offs,
             ch.has_doc_start ? ch.doc_start.data() : nullptr, dev_doc);
-        copy(ping.p, input.p, size_t(ch.rows) * C * sizeof(bf16));
-        const bf16 *cur_act = ping.p;
+        const bf16 *cur_act = input.p;
         bf16 *nxt_act = pong.p;
         for (int l = 0; l < L; ++l) {
           float *wkv_state = carried.p + size_t(l) * B * lane;
@@ -899,9 +899,12 @@ struct Executor::Impl {
         const uint8_t *dev_doc =
             ch.has_doc_start ? win_doc_ptr(r_off) : nullptr;
 
-        upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr, 0,
-                                      nullptr);
-        copy(gping.p, win_dout_ptr(r_off), size_t(ch.rows) * C * sizeof(bf16));
+        // The last forward chunk (j == c_end - 1) is already resident in input.p,
+        // avoiding a redundant CPU gather + PCIe H2D upload on single-chunk batches.
+        if (j != c_end - 1) {
+          upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr,
+                                        0, nullptr);
+        }
         if (L > 1) {
           zero(first_grad.p, size_t(ch.rows) * C * sizeof(bf16));
           compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows, input.p,
@@ -925,7 +928,7 @@ struct Executor::Impl {
               tapes[l], workspace.p, workspace.n, l == 0, dev_offs, true,
               dev_doc);
         };
-        const bf16 *cur_grad = gping.p;
+        const bf16 *cur_grad = win_dout_ptr(r_off);
         bf16 *nxt_grad = gpong.p;
         if (x_stride == 1) {
           for (int l = L - 1; l >= 0; --l) {

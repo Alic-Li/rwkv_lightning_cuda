@@ -565,6 +565,23 @@ void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
+    if (h.cache.size() >= 2048) {
+      for (auto it_c = h.cache.begin(); it_c != h.cache.end();) {
+        if (!it_c->second.tuned) {
+          if (it_c->second.lc)
+            hipblasLtMatrixLayoutDestroy(it_c->second.lc);
+          if (it_c->second.lb)
+            hipblasLtMatrixLayoutDestroy(it_c->second.lb);
+          if (it_c->second.la)
+            hipblasLtMatrixLayoutDestroy(it_c->second.la);
+          if (it_c->second.desc)
+            hipblasLtMatmulDescDestroy(it_c->second.desc);
+          it_c = h.cache.erase(it_c);
+        } else {
+          ++it_c;
+        }
+      }
+    }
     auto key = std::make_tuple(M, K, N, orig);
     auto [it, fresh] = h.cache.try_emplace(key);
     HipLtPlan &plan = it->second;

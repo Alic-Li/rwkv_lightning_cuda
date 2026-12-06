@@ -103,7 +103,8 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
       for (int j = 0; j < kSlice; ++j)
         chk_ptr[j * kN] = state[j];
     }
-    __syncthreads();
+    // No barrier needed here: prior token's final __syncthreads() already
+    // completed all reads of r/w/k/a/b, and red[1] is disjoint.
     if (wy == 0) {
       r[value] = as_float(r_ptr[token + value]);
       w[value] = effective_w(as_float(w_ptr[token + value]));
@@ -237,21 +238,27 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
             before[j * kN] = pref[j];
         }
         const long long token = (static_cast<long long>(t) * H + head) * kN;
-        __syncthreads();
+        // Double-buffer w/k/a/b across existing unused LDS slots (w_sig/r/v/dy)
+        // so consecutive recompute steps avoid a leading __syncthreads().
+        const bool alt = ((t - first) & 1) != 0;
+        float *wt = alt ? w_sig : w;
+        float *kt = alt ? r : k;
+        float *at = alt ? v : a;
+        float *bt = alt ? dy : b;
         if (wy == 0) {
-          w[value] = effective_w(as_float(w_ptr[token + value]));
-          k[value] = as_float(k_ptr[token + value]);
+          wt[value] = effective_w(as_float(w_ptr[token + value]));
+          kt[value] = as_float(k_ptr[token + value]);
         } else if (wy == 1) {
-          a[value] = as_float(a_ptr[token + value]);
-          b[value] = as_float(b_ptr[token + value]);
+          at[value] = as_float(a_ptr[token + value]);
+          bt[value] = as_float(b_ptr[token + value]);
         }
         const float vv = as_float(v_ptr[token + value]);
         __syncthreads();
         float sa0 = 0.0f, sa1 = 0.0f;
 #pragma unroll 4
         for (int j = 0; j < kSlice; j += 2) {
-          sa0 += pref[j] * a[k0 + j];
-          sa1 += pref[j + 1] * a[k0 + j + 1];
+          sa0 += pref[j] * at[k0 + j];
+          sa1 += pref[j + 1] * at[k0 + j + 1];
         }
         red[0][wy][value] = sa0 + sa1;
         __syncthreads();
@@ -264,8 +271,8 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
         }
 #pragma unroll 4
         for (int j = 0; j < kSlice; ++j)
-          pref[j] = next_state(pref[j], w[k0 + j], state_sa, b[k0 + j],
-                               k[k0 + j], vv);
+          pref[j] = next_state(pref[j], wt[k0 + j], state_sa, bt[k0 + j],
+                               kt[k0 + j], vv);
       }
     }
 
@@ -320,6 +327,7 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
       if (wy == 0) {
         dsa[value] = red[0][0][value] + red[0][1][value] +
                      red[0][2][value] + red[0][3][value];
+      } else if (wy == 1) {
         const float dv_tot = red[1][0][value] + red[1][1][value] +
                              red[1][2][value] + red[1][3][value];
         dv_ptr[token + value] = from_float<IO>(dv_tot);
@@ -389,16 +397,19 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
       if (wy == 0) {
         const float dr_tot = red[0][0][value] + red[0][1][value] + red[0][2][value] + red[0][3][value];
         const float dw_eff = red[1][0][value] + red[1][1][value] + red[1][2][value] + red[1][3][value];
-        const float dk_tot = red[2][0][value] + red[2][1][value] + red[2][2][value] + red[2][3][value];
-        const float db_tot = red[3][0][value] + red[3][1][value] + red[3][2][value] + red[3][3][value];
-        const float da_tot = red[4][0][value] + red[4][1][value] + red[4][2][value] + red[4][3][value];
         const float sig = w_sig[value];
         dr_ptr[token + value] = from_float<IO>(dr_tot);
         dw_ptr[token + value] =
             from_float<IO>(kWScale * dw_eff * wv * sig * (1.0f - sig));
+      } else if (wy == 1) {
+        const float dk_tot = red[2][0][value] + red[2][1][value] + red[2][2][value] + red[2][3][value];
         dk_ptr[token + value] = from_float<IO>(dk_tot);
-        da_ptr[token + value] = from_float<IO>(da_tot);
+      } else if (wy == 2) {
+        const float db_tot = red[3][0][value] + red[3][1][value] + red[3][2][value] + red[3][3][value];
         db_ptr[token + value] = from_float<IO>(db_tot);
+      } else {
+        const float da_tot = red[4][0][value] + red[4][1][value] + red[4][2][value] + red[4][3][value];
+        da_ptr[token + value] = from_float<IO>(da_tot);
       }
 
       const float dsa_v = dsa[value];

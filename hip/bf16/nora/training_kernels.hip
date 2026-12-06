@@ -224,15 +224,34 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
              int K, float alpha, const bf16 *a, int lda, const bf16 *b, int ldb,
              float beta, C *c) {
   constexpr bool out_f32 = std::is_same_v<C, float>;
-  if (M >= 64 && N >= 64 && K >= 64 && (M & 7) == 0 && (N & 7) == 0 &&
+  if (M >= 16 && N >= 16 && K >= 16 && (M & 7) == 0 && (N & 7) == 0 &&
       (K & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
         reinterpret_cast<uintptr_t>(c)) &
        15u) == 0) {
+    if (bl.lt_cache.size() >= 2048) {
+      for (auto it_c = bl.lt_cache.begin(); it_c != bl.lt_cache.end();) {
+        if (!it_c->second.tuned) {
+          if (it_c->second.lc)
+            hipblasLtMatrixLayoutDestroy(it_c->second.lc);
+          if (it_c->second.lb)
+            hipblasLtMatrixLayoutDestroy(it_c->second.lb);
+          if (it_c->second.la)
+            hipblasLtMatrixLayoutDestroy(it_c->second.la);
+          if (it_c->second.desc)
+            hipblasLtMatmulDescDestroy(it_c->second.desc);
+          it_c = bl.lt_cache.erase(it_c);
+        } else {
+          ++it_c;
+        }
+      }
+    }
     auto key = std::make_tuple(M, N, K, lda, ldb, ta, tb, out_f32);
     auto [it, fresh] = bl.lt_cache.try_emplace(key);
     NoraHipLtPlan &plan = it->second;
-    const bool want_tune = (beta == 0.0f) && (M >= 64 && N >= 64 && K >= 256);
+    const bool want_tune =
+        (beta == 0.0f) && (M >= 256 || N >= 256 || K >= 256) &&
+        ((M >= 512 && (M % 256 == 0)) || (K >= 512 && (K % 256 == 0)));
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
       hipblasLtMatmulPreference_t pref = nullptr;
       const hipblasOperation_t op_b = tb ? HIPBLAS_OP_T : HIPBLAS_OP_N;
@@ -561,6 +580,7 @@ void backward_target(hipStream_t stream,
                           : target == 2 ? t.xv
                           : target == 3 ? t.att_post
                           : target == 4 ? t.ffn_mixed
+                          : target == 5 ? t.ffn_act
                                         : nullptr;
   const bf16 *x_in = cached_in;
   if (!t.nora_ds || (a.gradient_a && !x_in && !t.nora_input))

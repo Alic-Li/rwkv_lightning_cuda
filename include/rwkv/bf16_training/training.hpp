@@ -169,6 +169,7 @@ struct BlockTapeView {
   bf16 *xv = nullptr;
   bf16 *att_post = nullptr;
   bf16 *ffn_mixed = nullptr;
+  const bf16 *ffn_act = nullptr; // optional cached relu_square(ffn_hid) for NoRA target 5
   WkvTapeView wkv;
   // Optional replay mode: owned initial state and shared final-state scratch.
   // wkv storage may be shared by blocks executed sequentially on one stream.

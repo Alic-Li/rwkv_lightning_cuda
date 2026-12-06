@@ -264,6 +264,7 @@ void backward_target(cudaStream_t stream,
                           : target == 2 ? t.xv
                           : target == 3 ? t.att_post
                           : target == 4 ? t.ffn_mixed
+                          : target == 5 ? t.ffn_act
                                         : nullptr;
   const bf16 *x_in = cached_in;
   if (!t.nora_ds || (a.gradient_a && !x_in && !t.nora_input))
