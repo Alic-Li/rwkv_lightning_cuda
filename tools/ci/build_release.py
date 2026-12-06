@@ -170,6 +170,7 @@ def main():
                  bundle / "router.config.example.toml")
     shutil.copytree(ROOT / "RWKV_Lightning_CUDA_Launcher/dist", bundle / "dist")
     shutil.copy2(ROOT / "assets/rwkv_vocab_v20230424.txt", bundle)
+    shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     (bundle / "tools").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "tools/online_rl.py", bundle / "tools")
     (bundle / "docs").mkdir(exist_ok=True)

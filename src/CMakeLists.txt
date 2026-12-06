@@ -117,6 +117,7 @@ if(Drogon_FOUND)
   rwkv_strip_release_binary(rwkv_lighting_cuda)
   rwkv_configure_runtime_bundle(rwkv_lighting_cuda
     ASSETS ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt
+           ${PROJECT_SOURCE_DIR}/docs/licenses/RWKV-Infer4CUDA-LICENSE.txt
   )
 else()
   message(WARNING "Drogon not found. 'rwkv_lighting_cuda' target will not be built.")

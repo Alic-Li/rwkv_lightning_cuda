@@ -2,7 +2,7 @@
   <img src="assets/banner.png" alt="RWKV Lightning CUDA — Inference · State Tuning · Quantization · Web UI" width="820">
 
   [![CI and Release](https://github.com/Alic-Li/rwkv_lightning_cuda/actions/workflows/ci.yml/badge.svg)](https://github.com/Alic-Li/rwkv_lightning_cuda/actions/workflows/ci.yml)
-  ![C++ 20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+  ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
   ![CUDA](https://img.shields.io/badge/CUDA-12.9%20%C2%B7%2013.2-76B900?logo=nvidia&logoColor=white)
   ![ROCm](https://img.shields.io/badge/ROCm-7.2.5-ed1c24?logo=amd&logoColor=white&style=flat&height=20)
   [![Release](https://img.shields.io/github/v/tag/Alic-Li/rwkv_lightning_cuda?sort=semver&label=release)](https://github.com/Alic-Li/rwkv_lightning_cuda/releases)
@@ -13,27 +13,28 @@
 [中文说明](README_zh.md)
 [知乎文章](https://zhuanlan.zhihu.com/p/2084593015339991309)
 
-High-performance RWKV-7 inference server for NVIDIA CUDA GPUs, with an AMD HIP
-fallback path. It ships OpenAI-style and native batch APIs with streaming SSE,
-an L1/L2/SQLite session state cache, W8A16 / SB6 W4/W6 quantized serving, standalone
-state tuning, a multi-backend Go router, and a Go desktop launcher with a Web UI.
+RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. The inference server loads supported BlinkDL `.pth` checkpoints directly and provides OpenAI-compatible chat, native batch generation, and SSE streaming. The release includes a Go router and a launcher with a Web UI.
 
-- **Fast prefill and decode** — chunked prefill with VRAM-adaptive admission control, SSE streaming with configurable chunk size.
-- **Session state cache** — reuse conversation states across L1 VRAM, L2 RAM, and SQLite persistence; uploaded `.pth` states work with every generation endpoint.
-- **Quantization** — W8A16 / SB6 W4/W6 `.rwkvq` checkpoints with packed weights on device.
-- **State tuning** — train `time_state` blocks standalone from JSONL data without touching linear weights.
-- **MiSS adapters&peft** — train one compact `D` matrix per target linear, then load adapters per request without modifying shared model weights.
-- **Batteries included** — weighted least-inflight load-balancing router and a desktop launcher with Web UI.
+- **Serving** — FP16 and W8A16 inference on CUDA and HIP, plus SB6 W4/W6 on CUDA. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.zh-CN.md)
+- **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](src/backend/rwkv7_fast_v4.cu)
+- **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/README.md)
 
-Both training binaries use the independent [BF16 training backbone](src/training/README.md), with streamed base loading, native state passing and BF16 exports. Inference keeps its existing FP16/quantized paths.
+## Inference, PEFT, and online RL
 
-[NoRA-init tuning](src/nora/README.md) adds `rwkv_nora_tune` and `rwkv_nora_tune_server`, with random column-normalized A, trainable A/B, fixed `alpha/rank=1`, and dynamic adapter loading in the inference engine.
+The **standalone inference server** uses an FP16 or quantized backend. Upload a MiSS or NoRA inference adapter and select it per request with `adapter_id`. Requests can also select an `adapter_version` and supply an `adapter_scale`. The shared base weights stay frozen. [MiSS adapters](src/miss/README.md) · [NoRA adapters](src/nora/README.md)
 
-The standalone `rwkv_miss_tune_server`, `rwkv_state_tune_server` and `rwkv_nora_tune_server` add persistent BF16 online RL (MiSS, State and NoRA modes, GRPO or Dr.GRPO advantages): batch rollouts, signed-advantage train steps, versioned actor snapshots, and shared prefix caching. See the [online RL guide](docs/online-rl.md).
+The **PEFT and online RL servers** (`rwkv_miss_tune_server`, `rwkv_state_tune_server`, `rwkv_nora_tune_server`) share a separate BF16 model backbone between rollout and gradient updates. Each process runs both on its GPU worker and publishes versioned actor snapshots with a shared prefix-cache pool. Publishing within one process avoids cross-process NCCL or CUDA IPC weight transfers. BF16 model execution retains FP32 accumulation, recurrent WKV state, and optimizer state where required. The optional Python client computes GRPO or Dr.GRPO advantages and sends signed advantages to the server. [Training backbone](src/training/README.md) · [Online RL guide](docs/online-rl.md)
+
+MiSS and NoRA both expose `--rank` and `--alpha` in the training CLI and the online RL server. Fresh runs default to rank 16 and alpha equal to rank. MiSS supports a distinct alpha. NoRA-init requires alpha to equal rank, and the inference loader enforces that requirement for NoRA packages. An online RL server initialized from an adapter package can infer omitted settings from its metadata. [Training CLI](src/app/rwkv_tune.cpp) · [Online RL server](src/online_rl/server.cpp) · [Adapter loader](src/miss/adapter.cpp)
+
+## Prefix caching and session state
+
+- **Automatic tiered prefix cache** — the inference and online RL servers reserve VRAM and RAM pools via `--prefix-cache-capacity "vram:0G,ram:2G"` by default. Matching token prefixes can be reused without a `session_id`. Set either tier to zero to disable that tier. When both tiers are enabled, evicted VRAM snapshots move to RAM and RAM hits can promote to VRAM. Online RL policy versions share the pool while keeping their entries isolated. [Inference scheduler](docs/continuous-batching.zh-CN.md) · [Online RL cache](docs/online-rl.md)
+- **Explicit session state persistence** — the inference API saves and resumes recurrent conversation state by `session_id` across L1 VRAM, L2 RAM, and L3 SQLite. Load a compatible `.pth` state and select it with `state_id` to start a conversation or initialize multiple branches from a common state. [HTTP API](docs/http-api.md)
 
 ## Benchmark
 
-RWKV-7 7.2B on an RTX PRO 6000 Blackwell: up to **+45.7%** throughput over
+RWKV-7 7.2B on an RTX PRO 6000 Blackwell: up to **+45.7%** HTTP throughput at batch 1 over
 [irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256),
 **10,890 tok/s** end to end at batch 256 (peak decode 12,896 tok/s) in ~14.2 GB
 VRAM. A 16 GB RTX 4060 Ti reference is included as a mainstream-card baseline.
@@ -42,43 +43,65 @@ VRAM. A 16 GB RTX 4060 Ti reference is included as a mainstream-card baseline.
 
 Full tables, TTFT/latency charts, test conditions and raw data: [benchmark](docs/benchmark.md).
 
-After loading a model, the inference and online RL servers reserve their prefix cache with `--prefix-cache-capacity "vram:0G,ram:2G"` (default). Set RAM to zero for VRAM-only caching or both tiers to zero to disable it. With both enabled, hot prefixes occupy VRAM and displaced entries move to RAM.
+### Ecosystem Comparison
+
+The throughput row uses the published RTX PRO 6000 Blackwell comparison for RWKV-7 7.2B with BF16 source weights. The largest relative gain was measured at batch 1. The throughput figures at batch 256 describe a different point on the same curve. Albatross publishes separate CUDA kernel and model benchmarks. [Benchmark protocol and results](docs/benchmark.md)
+
+| Dimension | rwkv_lightning_cuda | irwkv (vLLM-based) | Albatross | transformers-rwkv |
+| --- | --- | --- | --- | --- |
+| Runtime and deployment | C++17 GPU server with ready-to-run standalone binaries, bundled runtime libraries, and a Web UI launcher. Development workflows can use Python or PyTorch as needed. **Built on the core Albatross inference implementation**. | Python, vLLM, pinned PyTorch and FlashRWKV2 dependencies. Source installation and an optional Rust frontend. | PyTorch/CUDA implementations and a standalone C++/CUDA variant. | Transformers and PyTorch model library for inference and training. |
+| Measured throughput | Up to **+45.7%** HTTP throughput at batch 1. At batch 256, **10,890 tok/s end to end** and **12,896 tok/s decode**. | Same test baseline, **8,462 tok/s end to end** at batch 256. | Project microbenchmarks at fixed batch and sequence sizes. | Reference model execution. |
+| Quantization and VRAM | Native W8A16 on CUDA/HIP and SB6 W4/W6 on CUDA. | The documented RWKV path uses BF16 weights with configurable recurrent-state precision. | Optimized floating-point CUDA examples. | PyTorch dtype and device selection. |
+| Weight format | Direct BlinkDL `.pth` loading and native `.rwkvq` archives. | Canonical Transformers safetensors, tokenizer, and configs. | Official `.pth`. | Transformers checkpoints and safetensors. |
+| Hardware and OS | NVIDIA CUDA release targets `sm_75`, `80`, `86`, `87`, `89`, `90`, `100`, `120` on Linux/Windows. AMD ROCm/HIP source builds on Linux and Windows with the corresponding toolchain. The repository documents runtime validation on Linux. HIP is distributed as source because the ROCm runtime bundle is large. | Documented NVIDIA CUDA deployment on Linux only. | NVIDIA CUDA implementations. | PyTorch devices, with accelerated kernels dependent on the selected backend. |
+| Scheduling and execution | Continuous batching, interleaved chunked prefill, VRAM-adaptive admission, eligible CUDA Graph decode, and requst level cache/loading mixed base/adapter batches. | vLLM continuous batching, chunked prefill, CUDA Graphs, and structured outputs with grammar backends such as xgrammar and llguidance. | Explicit batch execution, fused kernels, and CUDA Graph variants. | Transformers generation and caller-managed batching. |
+| Prefix cache and state | Automatic VRAM/RAM prefix reuse, plus explicit VRAM/RAM/SQLite session state and `.pth` initialization. | Opt-in state-aligned prefix sharing with copy-on-write and recurrent continuation. | Recurrent-state APIs in inference examples. | Recurrent cache and continuation through the model API. |
+| PEFT and online RL | Dedicated online RL servers for MiSS, NoRA-init, and State Tuning. Rollout and gradient updates share an in-process BF16 backend. The server publishes versioned actor snapshots with a shared prefix-cache pool and accepts signed GRPO or Dr.GRPO advantages from the client. | PEFT LoRA/NoRA serving and checkpoint updates from external trainers via NCCL or IPC. | Inference examples and CUDA kernels. | Transformers training and PEFT workflows. |
+| Multi-GPU and APIs | Weighted replica routing, session affinity, and state fan-out through the Go router. OpenAI-compatible chat and native batch/session APIs. | Two-stage pipeline parallelism and vLLM data-parallel replicas. OpenAI-compatible Chat/Responses, reasoning parsing, and RWKV tool-call parsing. | In-process demos and APIs. | Python model and generation APIs. |
+
+- *Good infrastructure earns adoption through users’ own choices. Comparisons should be objective and comprehensive, avoid cherry-picking or deliberate misrepresentation, and respect the work of other projects.*
 
 ## Quick Start
 
-For Ubuntu 24.04 LTS，Use the following command to install the dependencies:
-```bash
-sudo apt install -y libpq-dev libmariadb-dev libjsoncpp-dev uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libbrotli-dev libhiredis-dev libyaml-cpp-dev libnccl2 libnccl-dev
-```
-Than install Drogon
-```bash
-git clone --branch v1.9.14 --recurse-submodules \
-  https://github.com/drogonframework/drogon.git \
-  drogon-1.9.14-git
-mkdir build
-cd build
-cmake ..
-make -j && sudo make install
-```
-```bash
-cmake -S . -B ./build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
-cmake --build ./build -j --config Release --target bundle_all
+### Prebuilt Binaries
 
-./build/bundle/rwkv_lighting_cuda \
-  --model-path /path/to/model.pth \
-  --vocab-path ./assets/rwkv_vocab_v20230424.txt \
-  --host 127.0.0.1 \
-  --port 8000
-```
+Download and extract a Linux or Windows CUDA archive from [GitHub Releases](https://github.com/Alic-Li/rwkv_lightning_cuda/releases). Keep its bundled libraries and vocabulary with the executable. Running the server requires a compatible NVIDIA driver and model weights. Python and PyTorch are unnecessary for serving.
 
-Verify the server is up:
+From the extracted directory on Linux:
 
 ```bash
-curl -sS "http://127.0.0.1:8000/v1/server/status"
+./rwkv_lighting_cuda --model-path /path/to/model.pth \
+  --vocab-path ./rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 8000
+curl -sS http://127.0.0.1:8000/v1/server/status
 ```
 
-All build variants (Windows, AMD ROCm, the quantization tool, the Go launcher)
-are described in the [build guide](docs/build.md).
+On Windows, run `.\rwkv_lighting_cuda.exe` with the same options and Windows paths. To configure and launch a server from the Web UI, open the bundled `rwkv_launcher` or `rwkv_launcher.exe`. [Launcher guide](RWKV_Lightning_CUDA_Launcher/README.md)
+
+### Build from Source
+
+On Ubuntu 24.04, install the host development dependencies for a source build:
+
+```bash
+sudo apt install -y build-essential cmake pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
+```
+
+If your system does not provide a suitable Drogon package, build it from source:
+
+```bash
+git clone --branch v1.9.14 --recurse-submodules https://github.com/drogonframework/drogon.git
+cmake -S drogon -B drogon/build -DCMAKE_BUILD_TYPE=Release
+cmake --build drogon/build -j
+sudo cmake --install drogon/build
+```
+
+From the RWKV Lightning CUDA repository, configure and bundle the CUDA targets:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
+cmake --build build -j --config Release --target bundle_all
+```
+
+For the complete toolchain and dependency setup, including Windows and AMD ROCm, see the [build guide](docs/build.md). NCCL development libraries are needed when enabling the optional NCCL data-parallel training targets.
 
 ## Documentation
 
@@ -88,7 +111,8 @@ are described in the [build guide](docs/build.md).
 | [Run](docs/run.md) | Server flags, Windows runtime, dynamic model loading, standalone state tuning |
 | [HTTP API](docs/http-api.md) | curl examples for every endpoint; complete reference in [rwkv_lightning_api_doc.md](rwkv_lightning_api_doc.md) |
 | [Launcher integration (Chinese)](RWKV_Lightning_CUDA_Launcher/docs/integration-guide.md) | Client / Agent, control APIs, authentication and multi-backend integration |
-| [MiSS adapters&peft](src/miss/README.md) | Frozen-base adapter training, checkpoint/resume, export, dynamic serving, caches, and validation |
+| [MiSS adapters and PEFT](src/miss/README.md) | Frozen-base adapter training, checkpoint/resume, export, dynamic serving, caches, and validation |
+| [Online RL](docs/online-rl.md) | BF16 rollout, signed-advantage updates, and actor publishing |
 | [State tuning](src/state_tuning/README.md) | Standalone `time_state` training and checkpoint format |
 | [Router](RWKV_Lightning_CUDA_router/README.md) | Multi-backend load-balancing reverse proxy with session affinity and state fan-out |
 | [Quantization](quant/README.md) / [measured results](quant/VALIDATION.zh-CN.md) | Original W8A16, SB6 W4/W6, calibration, performance and FP16 accuracy comparison |
@@ -118,3 +142,16 @@ The root `CMakeLists.txt` only selects the GPU backend and composes these module
 ## Continuous batching
 
 The server merges concurrent requests into one persistent GPU decode scheduler, with independent row sampling; base and MiSS/NoRA adapter rows share one batch. `--decode-batch-size` caps active decode rows (default 64); `--chunk-size` controls interleaved prefill chunks. See the [scheduler notes](docs/continuous-batching.zh-CN.md) and [`tools/bench_continuous_http.py`](tools/bench_continuous_http.py) for configuration and benchmarking.
+
+## Acknowledgments
+
+This project builds on and draws from the following projects.
+
+- [Albatross](https://github.com/BlinkDL/Albatross)
+- [RWKV-CUDA](https://github.com/BlinkDL/RWKV-CUDA)
+- [Rapid-Sampling](https://github.com/Triang-jyed-driung/Rapid-Sampling)
+- [Drogon](https://github.com/drogonframework/drogon)
+
+We also thank the RWKV community for its help and AMD for sponsoring cloud compute and GPUs.
+
+*If I have seen further, it is by standing on the shoulders of giants.* — Isaac Newton

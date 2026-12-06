@@ -955,16 +955,43 @@ __global__ __launch_bounds__(256, 2) void cmix_sparse_spmv_relu_rows_t512_kernel
       acc);
 }
 
-__device__ __forceinline__ __half2 load_i8_pair_as_half2(
+// Fast exact int8 -> float2 dequantization via IEEE-754 FP16 magic constant bit-trick:
+// maps signed int8 q in [-128,127] to uint8 (q ^ 0x80) = q + 128 in [0,255], inserts
+// into FP16 [1024..1279] (exact integers), subtracts 1152.0 (0x6480), then converts
+// to float2. Completely avoids I2F.S8 / F2FP on the slow XU pipe while remaining
+// bit-for-bit identical to static_cast<float>(q).
+__device__ __forceinline__ float2 load_i8_pair_as_float2_fast(
     const std::int8_t* value_i8, std::int64_t index) {
-  const char2 q = *reinterpret_cast<const char2*>(value_i8 + index);
-  return __floats2half2_rn(static_cast<float>(q.x), static_cast<float>(q.y));
+  const std::uint16_t raw = *reinterpret_cast<const std::uint16_t*>(value_i8 + index);
+  const std::uint32_t u = static_cast<std::uint32_t>(raw) ^ 0x8080u;
+  const std::uint32_t lo_bits = __byte_perm(u, 0x64646464u, 0x4140u);
+  constexpr std::uint32_t kMagic1152 = 0x64806480u;
+  const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&lo_bits),
+                            *reinterpret_cast<const __half2*>(&kMagic1152));
+  return __half22float2(h);
 }
 
-__device__ __forceinline__ float2 load_i8_pair_as_float2(
-    const std::int8_t* value_i8, std::int64_t index) {
-  const char2 q = *reinterpret_cast<const char2*>(value_i8 + index);
-  return make_float2(static_cast<float>(q.x), static_cast<float>(q.y));
+__device__ __forceinline__ void accumulate_i8_word_fma(
+    std::uint32_t raw_word,
+    float vec,
+    float& acc0,
+    float& acc1,
+    float& acc2,
+    float& acc3) {
+  const std::uint32_t u = raw_word ^ 0x80808080u;
+  const std::uint32_t lo_bits = __byte_perm(u, 0x64646464u, 0x4140u);
+  const std::uint32_t hi_bits = __byte_perm(u, 0x64646464u, 0x4342u);
+  constexpr std::uint32_t kMagic1152 = 0x64806480u;
+  const __half2 h0 = __hsub2(*reinterpret_cast<const __half2*>(&lo_bits),
+                             *reinterpret_cast<const __half2*>(&kMagic1152));
+  const __half2 h1 = __hsub2(*reinterpret_cast<const __half2*>(&hi_bits),
+                             *reinterpret_cast<const __half2*>(&kMagic1152));
+  const float2 f0 = __half22float2(h0);
+  const float2 f1 = __half22float2(h1);
+  acc0 = fmaf(vec, f0.x, acc0);
+  acc1 = fmaf(vec, f0.y, acc1);
+  acc2 = fmaf(vec, f1.x, acc2);
+  acc3 = fmaf(vec, f1.y, acc3);
 }
 
 __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_one_i8_kernel(
@@ -1018,8 +1045,8 @@ __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_one
   for (int i = 0; i < nnz_count; ++i) {
     const int actual_f = start_f + nnz_ids[i];
     const float vec = __half2float(vec_slice[nnz_ids[i]]);
-    const float2 mat = __half22float2(load_i8_pair_as_half2(
-        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2));
+    const float2 mat = load_i8_pair_as_float2_fast(
+        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2);
     acc.x = fmaf(vec, mat.x, acc.x);
     acc.y = fmaf(vec, mat.y, acc.y);
   }
@@ -1082,8 +1109,8 @@ __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_row
   for (int i = 0; i < nnz_count; ++i) {
     const int actual_f = start_f + nnz_ids[i];
     const float vec = __half2float(vec_slice[nnz_ids[i]]);
-    const float2 mat = __half22float2(load_i8_pair_as_half2(
-        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2));
+    const float2 mat = load_i8_pair_as_float2_fast(
+        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2);
     acc.x = fmaf(vec, mat.x, acc.x);
     acc.y = fmaf(vec, mat.y, acc.y);
   }
@@ -1158,8 +1185,8 @@ __global__ __launch_bounds__(256, 2) void cmix_sparse_spmv_relu_rows_t512_i8_ker
     const int local_f = nnz_ids[i];
     const int actual_f = start_f + local_f;
     const float vec = __half2float(vec_slice[local_f]);
-    const float2 mat = __half22float2(load_i8_pair_as_half2(
-        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2));
+    const float2 mat = load_i8_pair_as_float2_fast(
+        value_i8, static_cast<std::int64_t>(actual_f) * C + c_base + tid * 2);
     acc.x = fmaf(vec, mat.x, acc.x);
     acc.y = fmaf(vec, mat.y, acc.y);
   }
@@ -1174,7 +1201,7 @@ constexpr int kT1024MinBlocksPerSm = 4;
 #else
 constexpr int kT1024MinBlocksPerSm = 6;
 #endif
-template <int F_TILE, int C_TILE, bool DirectFloatWeights = false>
+template <int F_TILE, int C_TILE>
 __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_relu_rows_t1024_i8_kernel(
     int C,
     int F,
@@ -1196,7 +1223,9 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
   const int lane = tid & 31;
   const int warp_id = tid >> 5;
   const int start_f = f_block * TILE;
-  constexpr int C_PARTS = C_TILE / (2 * THREADS);
+  constexpr int ELEMS_PER_THREAD = C_TILE / THREADS;
+  static_assert(ELEMS_PER_THREAD == 2 || ELEMS_PER_THREAD == 8 || ELEMS_PER_THREAD == 16,
+                "C_TILE must yield 2, 8, or 16 elements per thread");
   const int c_base = c_block * C_TILE;
   const dtype* pre_row = preact + static_cast<std::int64_t>(row) * F;
 #pragma unroll
@@ -1237,34 +1266,134 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
     if (nonzero) nnz_ids[warp_prefix[group] + local_pos] = local_f;
   }
   __syncthreads();
-  float2 acc[C_PARTS];
+
+  if constexpr (ELEMS_PER_THREAD == 16) {
+    const int c_offset = c_base + tid * 16;
+    float acc[16];
 #pragma unroll
-  for (int part = 0; part < C_PARTS; ++part) acc[part] = make_float2(0.0f, 0.0f);
-  for (int i = 0; i < nnz_count; ++i) {
-    const int local_f = nnz_ids[i];
-    const int actual_f = start_f + local_f;
-    const float vec = __half2float(vec_slice[local_f]);
-#pragma unroll
-    for (int part = 0; part < C_PARTS; ++part) {
-      const int c_offset = c_base + part * (2 * THREADS) + tid * 2;
-      float2 mat;
-      if constexpr (DirectFloatWeights) {
-        mat = load_i8_pair_as_float2(
-            value_i8, static_cast<std::int64_t>(actual_f) * C + c_offset);
-      } else {
-        mat = __half22float2(load_i8_pair_as_half2(
-            value_i8, static_cast<std::int64_t>(actual_f) * C + c_offset));
-      }
-      acc[part].x = fmaf(vec, mat.x, acc[part].x);
-      acc[part].y = fmaf(vec, mat.y, acc[part].y);
+    for (int p = 0; p < 16; ++p) acc[p] = 0.0f;
+    int i = 0;
+    for (; i + 1 < nnz_count; i += 2) {
+      const int local_f0 = nnz_ids[i];
+      const int local_f1 = nnz_ids[i + 1];
+      const float vec0 = __half2float(vec_slice[local_f0]);
+      const float vec1 = __half2float(vec_slice[local_f1]);
+      const uint4 q0 = *reinterpret_cast<const uint4*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f0) * C + c_offset);
+      const uint4 q1 = *reinterpret_cast<const uint4*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f1) * C + c_offset);
+      accumulate_i8_word_fma(q0.x, vec0, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q0.y, vec0, acc[4], acc[5], acc[6], acc[7]);
+      accumulate_i8_word_fma(q0.z, vec0, acc[8], acc[9], acc[10], acc[11]);
+      accumulate_i8_word_fma(q0.w, vec0, acc[12], acc[13], acc[14], acc[15]);
+      accumulate_i8_word_fma(q1.x, vec1, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q1.y, vec1, acc[4], acc[5], acc[6], acc[7]);
+      accumulate_i8_word_fma(q1.z, vec1, acc[8], acc[9], acc[10], acc[11]);
+      accumulate_i8_word_fma(q1.w, vec1, acc[12], acc[13], acc[14], acc[15]);
     }
-  }
+    if (i < nnz_count) {
+      const int local_f = nnz_ids[i];
+      const float vec = __half2float(vec_slice[local_f]);
+      const uint4 q = *reinterpret_cast<const uint4*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f) * C + c_offset);
+      accumulate_i8_word_fma(q.x, vec, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q.y, vec, acc[4], acc[5], acc[6], acc[7]);
+      accumulate_i8_word_fma(q.z, vec, acc[8], acc[9], acc[10], acc[11]);
+      accumulate_i8_word_fma(q.w, vec, acc[12], acc[13], acc[14], acc[15]);
+    }
+    // Stage FP32 outputs through dead nnz_ids SMEM (4096B = 1024 floats) in 4 passes
+    // so scale reads and __half2 global atomicAdds are 100% warp-coalesced (8x fewer atomics).
+    float* smem_f = reinterpret_cast<float*>(nnz_ids);
+    dtype* row_out = out + static_cast<std::int64_t>(row) * C;
 #pragma unroll
-  for (int part = 0; part < C_PARTS; ++part) {
-    const int c_offset = c_base + part * (2 * THREADS) + tid * 2;
+    for (int q = 0; q < 4; ++q) {
+      __syncthreads();
+      if (tid >= q * 64 && tid < (q + 1) * 64) {
+        const int local_t = tid - q * 64;
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+          smem_f[local_t * 16 + p] = acc[p];
+        }
+      }
+      __syncthreads();
+      const int q_base = c_base + q * 1024;
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int c_off = u * 512 + tid * 2;
+        const float v0 = smem_f[c_off];
+        const float v1 = smem_f[c_off + 1];
+        const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
+        atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
+                  __floats2half2_rn(v0 * s2.x, v1 * s2.y));
+      }
+    }
+  } else if constexpr (ELEMS_PER_THREAD == 8) {
+    const int c_offset = c_base + tid * 8;
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    int i = 0;
+    for (; i + 1 < nnz_count; i += 2) {
+      const int local_f0 = nnz_ids[i];
+      const int local_f1 = nnz_ids[i + 1];
+      const float vec0 = __half2float(vec_slice[local_f0]);
+      const float vec1 = __half2float(vec_slice[local_f1]);
+      const uint2 q0 = *reinterpret_cast<const uint2*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f0) * C + c_offset);
+      const uint2 q1 = *reinterpret_cast<const uint2*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f1) * C + c_offset);
+      accumulate_i8_word_fma(q0.x, vec0, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q0.y, vec0, acc[4], acc[5], acc[6], acc[7]);
+      accumulate_i8_word_fma(q1.x, vec1, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q1.y, vec1, acc[4], acc[5], acc[6], acc[7]);
+    }
+    if (i < nnz_count) {
+      const int local_f = nnz_ids[i];
+      const float vec = __half2float(vec_slice[local_f]);
+      const uint2 q = *reinterpret_cast<const uint2*>(
+          value_i8 + static_cast<std::int64_t>(start_f + local_f) * C + c_offset);
+      accumulate_i8_word_fma(q.x, vec, acc[0], acc[1], acc[2], acc[3]);
+      accumulate_i8_word_fma(q.y, vec, acc[4], acc[5], acc[6], acc[7]);
+    }
+    float* smem_f = reinterpret_cast<float*>(nnz_ids);
+    dtype* row_out = out + static_cast<std::int64_t>(row) * C;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      __syncthreads();
+      if (tid >= q * 128 && tid < (q + 1) * 128) {
+        const int local_t = tid - q * 128;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+          smem_f[local_t * 8 + p] = acc[p];
+        }
+      }
+      __syncthreads();
+      const int q_base = c_base + q * 1024;
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int c_off = u * 512 + tid * 2;
+        const float v0 = smem_f[c_off];
+        const float v1 = smem_f[c_off + 1];
+        const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
+        atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
+                  __floats2half2_rn(v0 * s2.x, v1 * s2.y));
+      }
+    }
+  } else {
+    const int c_offset = c_base + tid * 2;
+    float2 acc = make_float2(0.0f, 0.0f);
+    for (int i = 0; i < nnz_count; ++i) {
+      const int local_f = nnz_ids[i];
+      const int actual_f = start_f + local_f;
+      const float vec = __half2float(vec_slice[local_f]);
+      const float2 mat = load_i8_pair_as_float2_fast(
+          value_i8, static_cast<std::int64_t>(actual_f) * C + c_offset);
+      acc.x = fmaf(vec, mat.x, acc.x);
+      acc.y = fmaf(vec, mat.y, acc.y);
+    }
     const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + c_offset));
     atomicAdd(reinterpret_cast<__half2*>(out + static_cast<std::int64_t>(row) * C + c_offset),
-              __floats2half2_rn(acc[part].x * s2.x, acc[part].y * s2.y));
+              __floats2half2_rn(acc.x * s2.x, acc.y * s2.y));
   }
 }
 
@@ -1549,13 +1678,11 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
     cmix_sparse_spmv_relu_rows_t512_i8_kernel<<<dim3(F / 512, C / 512, rows), 256, 0, stream>>>(
         C, F, preact, value_i8, scale, out);
   } else if (rows >= 64 && (C % 4096) == 0) {
-    if (rows > 64) {
-      cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 4096, true><<<dim3(F / 1024, C / 4096, rows), 256, 0, stream>>>(
-          C, F, preact, value_i8, scale, out);
-    } else {
-      cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 4096><<<dim3(F / 1024, C / 4096, rows), 256, 0, stream>>>(
-          C, F, preact, value_i8, scale, out);
-    }
+    cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 4096><<<dim3(F / 1024, C / 4096, rows), 256, 0, stream>>>(
+        C, F, preact, value_i8, scale, out);
+  } else if (rows >= 16 && (C % 2048) == 0) {
+    cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 2048><<<dim3(F / 1024, C / 2048, rows), 256, 0, stream>>>(
+        C, F, preact, value_i8, scale, out);
   } else {
     cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 512><<<dim3(F / 1024, C / 512, rows), 256, 0, stream>>>(
         C, F, preact, value_i8, scale, out);
