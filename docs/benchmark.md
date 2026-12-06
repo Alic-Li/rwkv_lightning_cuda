@@ -105,3 +105,44 @@ prefill admission only reserves VRAM for ~95 rows at a time, so the rest
 queue. On this card VRAM, not compute, is the limit.
 
 Raw data: [`test/benchmark/result/rtx4060ti`](../test/benchmark/result/rtx4060ti).
+
+## RTX 5070 Ti Laptop 12 GB (mobile Blackwell reference)
+
+Reference results on a 12 GB mobile Blackwell GPU with `v1.8.17` (after merging the CUDA inference optimizations), using the same model and scripts.
+
+- **Hardware**: NVIDIA GeForce RTX 5070 Ti Laptop GPU 12 GB (192-bit GDDR7, 672 GB/s),
+  140 W power limit, Windows 11, driver 581.80. SM ran at ~2.86 GHz, memory at 9001 MHz (~124–138 W under load).
+- **Software**: `v1.8.17` (`windows-x64-cuda13.0`, `sm_120`), `RWKV_CUDA_GRAPH=1`, server started with
+  `--decode-batch-size 256`, other flags default (default prefix cache `vram:0G,ram:2G`).
+- **Model**: RWKV-7 7.2B (`rwkv7-g1l-7.2b-20261031`)
+
+### W8A16 (recommended on 12 GB)
+
+BF16 weights take 13.4 GB and do not fit in 12 GB VRAM. `rwkv_quantize --format w8a16` shrinks weights to
+7.16 GB (~9.5 GB total GPU memory used with desktop), capping a single batch request at **bsz 63**.
+
+| Batch | E2E latency (s) | TTFT (ms) | Throughput (tok/s) | Decode (tok/s) | vs PRO 6000 BF16 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.655 | 5.1 | 97.7 | 98.5 | 70.4% |
+| 8 | 0.997 | 21.9 | 513.8 | 532.1 | 53.9% |
+| 16 | 1.188 | 35.4 | 862.0 | 888.2 | 57.7% |
+| 32 | 1.550 | 70.4 | 1,321.5 | 1,380.4 | 47.3% |
+| 48 | 1.856 | 116.1 | 1,655.5 | 1,741.6 | — |
+
+bsz 64 exceeds the per-request admission limit (`Max bsz=63`) and is rejected.
+
+Concurrent single-row requests (`benchmark_8060_concurrent.py`):
+
+| Concurrency | `/v1/batch/completions` (tok/s) | P50 / P90 latency (s) | `/v1/chat/completions` (tok/s) | P90 latency (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 90.1 | 0.71 / 0.71 | 96.4 | 0.66 |
+| 8 | 552.8 | 0.92 / 0.92 | 479.4 | 1.07 |
+| 16 | 905.3 | 1.13 / 1.13 | 751.8 | 1.36 |
+| 32 | 1,303.0 | 1.54 / 1.57 | 1,034.4 | 1.98 |
+| 64 | 1,245.6 | 1.95 / 3.27 | 1,089.2 | 3.75 |
+| 128 | 1,233.4 | 3.85 / 5.63 | 1,081.7 | 7.53 |
+| 256 | 1,353.7 | 7.08 / 10.64 | 846.3 | 18.31 |
+
+All 256 concurrent requests succeed, but throughput plateaus past 32: on 12 GB VRAM, prefill admission reserves memory for ~48–63 rows at once while remaining requests queue. As on the 4060 Ti, high-concurrency scaling is VRAM-bound rather than compute-bound, while single-row speed reaches **2.03×** and bsz 32 throughput reaches **1.46×** the unlocked RTX 4060 Ti.
+
+Raw data: [`test/benchmark/result/rtx5070ti_laptop`](../test/benchmark/result/rtx5070ti_laptop).
