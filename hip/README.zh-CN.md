@@ -118,6 +118,9 @@ export NCCL_IB_DISABLE=1                   # 如已配置 IB/RoCE 可移除此�
 ### SFT 极限吞吐调优建议
 
 - **`--gemm-mode auto`**：开启 hipBLASLt BF16 MFMA + Top-8 自动调优及 NoRA Tensor Core 路径（`--gemm-mode bf16` 会强制 32 行固定分块以对齐逐 bit 一致性，速度会显著变慢）。
+- **`--nora-fast-bf16`（或 `RWKV_NORA_FAST_BF16=1`，可选加速）**：采用单 BF16 latent + FP32 累加替代 `[hi|lo]` `2×rank` 双宽拆分，可将 4/6 个 NoRA GEMM 计算量直接减半、消去 `split_latent`/`accum_grad` 算子并省约 1.1 GiB 显存（13.3B `rank=64`）。默认关闭以保持与 FP32 `1e-5` 精度对齐，建议在新卡验证 loss 一致后再开启。
+- **反向逐层异步 AllReduce Overlap（`RWKV_DP_ASYNC_ALLREDUCE=1`，默认开启）**：独立非阻塞 RCCL 通信流（配合 `GPU_MAX_HW_QUEUES=2`）每 4 层异步归约 NoRA 梯度，与剩余层反向计算完全重叠；可设 `RWKV_DP_ASYNC_ALLREDUCE=0` 退回同步归约。
+- **选择性顶层激活缓存（`RWKV_SELECTIVE_CACHE_LAYERS=auto|N`）**：在单 chunk `stride=1` SFT 批次中自动利用多余显存（严格保留 `>= 6 GiB` 安全余量）缓存顶层 `K` 层前向激活，直接跳过这些层的反向重算 GEMM；可设 `0` 关闭。
 - **`--chunk` 与 `--micro-bsz`**：MI250 单 GCD 64 GB HBM2e 下，显存允许时建议 `--chunk` 与 `--ctx` 对齐（最高 `32768`）；`--micro-bsz`（13.3B `32k` 推荐 `2`，7.2B `20k–32k` 推荐 `4`）应尽量保证每个 micro-batch 落在 `x_stride=1` 层输入缓存内，避免退化为 `x_stride=2` 重算。
 - **按长度分桶的 JSONL 数据**：提前按精确 token 长度做 128 行粒度分桶并在桶级别打乱，可最大化多卡负载均衡、显著压低 `reduce_wait_s`。
 - **显存预留**：超大规模多机拓扑若 RCCL 需要额外显存，可通过 `RWKV_VRAM_RESERVE_MIB`（默认约 3.5 GiB）微调窗口池预留空间。
