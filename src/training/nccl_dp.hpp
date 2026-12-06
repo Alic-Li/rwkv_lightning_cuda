@@ -22,6 +22,8 @@ public:
   Group(const Group &) = delete;
   Group &operator=(const Group &) = delete;
   void sum(float *values, size_t count, cudaStream_t stream);
+  void sum_grads(float *values, size_t count, cudaStream_t stream);
+  bool bf16_allreduce() const { return bf16_allreduce_; }
   float sum_loss(float value, cudaStream_t stream);
   float sum_loss_and_times(float local_loss, float local_compute_s,
                            std::vector<float> &rank_compute_s,
@@ -30,7 +32,9 @@ public:
 
 private:
   ncclComm_t comm_ = nullptr;
+  bool bf16_allreduce_ = false;
   rwkv_bf16_training::DeviceBuffer<float> scalar_;
+  rwkv_bf16_training::DeviceBuffer<bf16> bf16_buf_;
 };
 // Deterministic longest-first assignment balancing tokens, chunk sweeps, and
 // optional measured per-rank inverse speed factors (relative sec/unit-load).

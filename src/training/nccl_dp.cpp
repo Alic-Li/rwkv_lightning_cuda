@@ -1,4 +1,5 @@
 #include "nccl_dp.hpp"
+#include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -459,7 +460,13 @@ Group::Group() {
   bind_numa_cpu_affinity(device);
   check(ncclCommInitRank(&comm_, world, unique_id, worker_rank));
   scalar_.resize(1 + size_t(world), "DP collective scalars");
-  std::fprintf(stderr, "DP rank=%d/%d device=%d\n", worker_rank, world, device);
+  if (const char *env = std::getenv("RWKV_DP_BF16_ALLREDUCE"); env && *env) {
+    bf16_allreduce_ = std::string(env) != "0";
+  } else if (const char *nn = std::getenv("RWKV_DP_NUM_NODES"); nn && *nn) {
+    bf16_allreduce_ = std::stoi(nn) > 1;
+  }
+  std::fprintf(stderr, "DP rank=%d/%d device=%d bf16_allreduce=%d\n",
+               worker_rank, world, device, bf16_allreduce_ ? 1 : 0);
 }
 Group::~Group() {
   if (comm_) {
@@ -472,6 +479,23 @@ Group::~Group() {
 void Group::sum(float *values, size_t count, cudaStream_t stream) {
   check(
       ncclAllReduce(values, values, count, ncclFloat, ncclSum, comm_, stream));
+}
+void Group::sum_grads(float *values, size_t count, cudaStream_t stream) {
+  if (!bf16_allreduce_ || count < 1024) {
+    sum(values, count, stream);
+    return;
+  }
+  constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch
+  const size_t buf_elems = std::min(count, kChunk);
+  if (bf16_buf_.n < buf_elems)
+    bf16_buf_.resize(buf_elems, "DP BF16 allreduce scratch");
+  for (size_t off = 0; off < count; off += buf_elems) {
+    const size_t n = std::min(buf_elems, count - off);
+    rwkv_bf16_training::cast_f32_to_bf16(stream, values + off, bf16_buf_.p, n);
+    check(ncclAllReduce(bf16_buf_.p, bf16_buf_.p, n, ncclBfloat16, ncclSum,
+                        comm_, stream));
+    rwkv_bf16_training::cast_bf16_to_f32(stream, bf16_buf_.p, values + off, n);
+  }
 }
 float Group::sum_loss(float value, cudaStream_t stream) {
   using rwkv_bf16_training::gpu_check;
