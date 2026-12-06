@@ -5,6 +5,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 namespace rwkv_bf16_training {
@@ -85,10 +86,178 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
   }
 }
 
-__global__ void gradient_norm_check_kernel(const float *__restrict__ grad,
-                                           std::size_t elements,
-                                           double *__restrict__ norm_sq,
-                                           int *__restrict__ bad_flag) {
+struct alignas(16) Bf16x8Tk {
+  bf16 v[8];
+};
+__device__ __forceinline__ Bf16x8Tk ld8_tk(const bf16 *p) {
+  Bf16x8Tk out;
+  *reinterpret_cast<uint4 *>(&out) = *reinterpret_cast<const uint4 *>(p);
+  return out;
+}
+__device__ __forceinline__ void st8_tk(bf16 *p, Bf16x8Tk val) {
+  *reinterpret_cast<uint4 *>(p) = *reinterpret_cast<const uint4 *>(&val);
+}
+static inline bool aligned16_tk(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0;
+}
+
+__device__ __forceinline__ float block_reduce_hip(float value, float *scratch,
+                                                  bool maximum) {
+#if defined(__GFX8__) || defined(__GFX9__)
+  __syncthreads();
+#pragma unroll
+  for (int offset = 32; offset > 0; offset >>= 1) {
+    const float other = __shfl_down(value, offset, 64);
+    value = maximum ? fmaxf(value, other) : (value + other);
+  }
+  const int lane = threadIdx.x & 63;
+  const int wave = threadIdx.x >> 6;
+  if (lane == 0)
+    scratch[wave] = value;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float v = scratch[0];
+    v = maximum ? fmaxf(v, scratch[1]) : (v + scratch[1]);
+    v = maximum ? fmaxf(v, scratch[2]) : (v + scratch[2]);
+    v = maximum ? fmaxf(v, scratch[3]) : (v + scratch[3]);
+    scratch[0] = v;
+  }
+  __syncthreads();
+  return scratch[0];
+#else
+  return block_reduce(value, scratch, maximum);
+#endif
+}
+
+__global__ __launch_bounds__(kThreads) void xent_kernel_v8(
+    int vocab, const bf16 *__restrict__ logits,
+    const int *__restrict__ targets, int ignore_index, float scale,
+    float *__restrict__ loss, bf16 *__restrict__ d_logits,
+    const float *row_weights, float temperature) {
+  const int row = blockIdx.x;
+  const int target = targets[row];
+  scale *= row_weights ? row_weights[row] : 1.0f;
+  const long long base = static_cast<long long>(row) * vocab;
+  const int vocab8 = vocab >> 3;
+  const bool unit_temp = (temperature == 1.0f);
+  const bool ignored = (target == ignore_index || scale == 0.0f);
+  __shared__ float scratch[8];
+
+  if (ignored) {
+    if (d_logits == logits)
+      __syncthreads();
+    Bf16x8Tk zeros;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      zeros.v[k] = to_bf16(0.0f);
+    for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x)
+      st8_tk(d_logits + base + (static_cast<long long>(t8) << 3), zeros);
+    return;
+  }
+
+  float local_max = -FLT_MAX;
+  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
+    const Bf16x8Tk v =
+        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float lv = to_float(v.v[k]);
+      if (!unit_temp)
+        lv /= temperature;
+      local_max = fmaxf(local_max, lv);
+    }
+  }
+  const float max_logit = block_reduce_hip(local_max, scratch, true);
+
+  float local_sum = 0.0f;
+  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
+    const Bf16x8Tk v =
+        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float lv = to_float(v.v[k]);
+      if (!unit_temp)
+        lv /= temperature;
+      local_sum += expf(lv - max_logit);
+    }
+  }
+  const float sum = block_reduce_hip(local_sum, scratch, false);
+  const float inv_sum = 1.0f / sum;
+  const float target_logit = to_float(logits[base + target]);
+  if (d_logits == logits)
+    __syncthreads();
+
+  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
+    const long long tok_base = static_cast<long long>(t8) << 3;
+    const Bf16x8Tk v = ld8_tk(logits + base + tok_base);
+    Bf16x8Tk out;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float lv = to_float(v.v[k]);
+      if (!unit_temp)
+        lv /= temperature;
+      const float prob = expf(lv - max_logit) * inv_sum;
+      const int tok = static_cast<int>(tok_base) + k;
+      float g = (prob - (tok == target ? 1.0f : 0.0f)) * scale;
+      if (!unit_temp)
+        g /= temperature;
+      out.v[k] = to_bf16(g);
+    }
+    st8_tk(d_logits + base + tok_base, out);
+  }
+  if (threadIdx.x == 0) {
+    const float t_scaled =
+        unit_temp ? target_logit : (target_logit / temperature);
+    atomicAdd(loss, (logf(sum) + max_logit - t_scaled) * scale);
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void target_logprob_kernel_v8(
+    int vocab, const bf16 *__restrict__ logits,
+    const int *__restrict__ targets, float *__restrict__ out,
+    float temperature) {
+  const int row = blockIdx.x;
+  const long long base = static_cast<long long>(row) * vocab;
+  const int vocab8 = vocab >> 3;
+  const bool unit_temp = (temperature == 1.0f);
+  __shared__ float scratch[8];
+
+  float local_max = -FLT_MAX;
+  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
+    const Bf16x8Tk v =
+        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float lv = to_float(v.v[k]);
+      if (!unit_temp)
+        lv /= temperature;
+      local_max = fmaxf(local_max, lv);
+    }
+  }
+  const float max_logit = block_reduce_hip(local_max, scratch, true);
+
+  float local_sum = 0.0f;
+  for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x) {
+    const Bf16x8Tk v =
+        ld8_tk(logits + base + (static_cast<long long>(t8) << 3));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float lv = to_float(v.v[k]);
+      if (!unit_temp)
+        lv /= temperature;
+      local_sum += expf(lv - max_logit);
+    }
+  }
+  const float sum = block_reduce_hip(local_sum, scratch, false);
+  if (threadIdx.x == 0) {
+    const float tl = to_float(logits[base + targets[row]]);
+    out[row] = (unit_temp ? tl : (tl / temperature)) - max_logit - logf(sum);
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void gradient_norm_check_kernel(
+    const float *__restrict__ grad, std::size_t elements,
+    double *__restrict__ norm_sq, int *__restrict__ bad_flag) {
   __shared__ double s_sq[kThreads];
   __shared__ int s_bad;
   if (threadIdx.x == 0)
@@ -97,13 +266,39 @@ __global__ void gradient_norm_check_kernel(const float *__restrict__ grad,
   double local_sq = 0.0;
   int local_bad = 0;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < elements; i += stride) {
-    const float x = grad[i];
-    if (!isfinite(x) || fabsf(x) > 1.0e18f)
-      local_bad = 1;
-    else
-      local_sq += static_cast<double>(x) * static_cast<double>(x);
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if ((reinterpret_cast<std::uintptr_t>(grad) & 15u) == 0) {
+    const std::size_t n4 = elements >> 2;
+    const float4 *g4 = reinterpret_cast<const float4 *>(grad);
+    for (std::size_t i4 = tid; i4 < n4; i4 += stride) {
+      const float4 v = g4[i4];
+      const float arr[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float x = arr[k];
+        if (!isfinite(x) || fabsf(x) > 1.0e18f)
+          local_bad = 1;
+        else
+          local_sq += static_cast<double>(x) * static_cast<double>(x);
+      }
+    }
+    const std::size_t tail = n4 << 2;
+    if (tid < elements - tail) {
+      const float x = grad[tail + tid];
+      if (!isfinite(x) || fabsf(x) > 1.0e18f)
+        local_bad = 1;
+      else
+        local_sq += static_cast<double>(x) * static_cast<double>(x);
+    }
+  } else {
+    for (std::size_t i = tid; i < elements; i += stride) {
+      const float x = grad[i];
+      if (!isfinite(x) || fabsf(x) > 1.0e18f)
+        local_bad = 1;
+      else
+        local_sq += static_cast<double>(x) * static_cast<double>(x);
+    }
   }
   if (local_bad)
     atomicExch(&s_bad, 1);
@@ -145,6 +340,24 @@ __global__ void target_logprob_kernel(int vocab, const bf16 *__restrict__ logits
                logf(sum);
 }
 
+__global__ __launch_bounds__(kThreads) void reduce_state_kernel_v4(
+    int B, std::size_t lane4, const float4 *__restrict__ source4,
+    float4 *__restrict__ destination4, bool accumulate) {
+  const std::size_t i4 =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i4 >= lane4)
+    return;
+  float4 acc = accumulate ? destination4[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int batch = 0; batch < B; ++batch) {
+    const float4 v = source4[static_cast<std::size_t>(batch) * lane4 + i4];
+    acc.x += v.x;
+    acc.y += v.y;
+    acc.z += v.z;
+    acc.w += v.w;
+  }
+  destination4[i4] = acc;
+}
+
 __global__ void reduce_state_kernel(int B, std::size_t lane,
                                     const float *__restrict__ source,
                                     float *__restrict__ destination,
@@ -158,6 +371,39 @@ __global__ void reduce_state_kernel(int B, std::size_t lane,
     value += source[static_cast<std::size_t>(batch) * lane + i];
   }
   destination[i] = value;
+}
+
+__global__ __launch_bounds__(kThreads) void adam_kernel_v4(
+    float4 *__restrict__ parameter4, float4 *__restrict__ gradient4,
+    float4 *__restrict__ moment14, float4 *__restrict__ moment24,
+    std::size_t elements4, float lr, float beta1, float beta2, float inv_bias1,
+    float inv_bias2, float epsilon, float weight_decay, bool zero_gradient) {
+  const std::size_t i4 =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i4 >= elements4)
+    return;
+  float4 p = parameter4[i4];
+  float4 g = gradient4[i4];
+  float4 m = moment14[i4];
+  float4 v = moment24[i4];
+  const float one_m_b1 = 1.0f - beta1;
+  const float one_m_b2 = 1.0f - beta2;
+  auto step1 = [&](float &pi, float gi, float &mi, float &vi) {
+    if (weight_decay != 0.0f)
+      gi += weight_decay * pi;
+    mi = beta1 * mi + one_m_b1 * gi;
+    vi = beta2 * vi + one_m_b2 * gi * gi;
+    pi -= lr * (mi * inv_bias1) / (sqrtf(vi * inv_bias2) + epsilon);
+  };
+  step1(p.x, g.x, m.x, v.x);
+  step1(p.y, g.y, m.y, v.y);
+  step1(p.z, g.z, m.z, v.z);
+  step1(p.w, g.w, m.w, v.w);
+  moment14[i4] = m;
+  moment24[i4] = v;
+  parameter4[i4] = p;
+  if (zero_gradient)
+    gradient4[i4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 __global__ void adam_kernel(float *__restrict__ parameter,
@@ -279,6 +525,12 @@ void cross_entropy_forward_backward_bf16(hipStream_t stream, int rows,
     if (error != hipSuccess)
       throw std::runtime_error(hipGetErrorString(error));
   }
+  if ((vocab & 7) == 0 && aligned16_tk(logits) && aligned16_tk(d_logits)) {
+    xent_kernel_v8<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
+        d_logits, row_weights, temperature);
+    return;
+  }
   xent_kernel<<<rows, kThreads, 0, stream>>>(
       vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
       d_logits, row_weights, temperature);
@@ -306,6 +558,11 @@ void target_logprobs_bf16(hipStream_t stream, int rows, int vocab,
       !std::isfinite(temperature) || temperature <= 0) {
     throw std::invalid_argument("invalid target log-probability arguments");
   }
+  if ((vocab & 7) == 0 && aligned16_tk(logits)) {
+    target_logprob_kernel_v8<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, out, temperature);
+    return;
+  }
   target_logprob_kernel<<<rows, kThreads, 0, stream>>>(vocab, logits, targets,
                                                        out, temperature);
 }
@@ -319,6 +576,14 @@ void reduce_state_gradient_f32(hipStream_t stream, int batch, int heads,
   }
   const std::size_t lane =
       static_cast<std::size_t>(heads) * head_size * head_size;
+  if ((lane & 3) == 0 && aligned16_tk(per_batch_gradient) &&
+      aligned16_tk(state_gradient)) {
+    const std::size_t lane4 = lane >> 2;
+    reduce_state_kernel_v4<<<blocks(lane4), kThreads, 0, stream>>>(
+        batch, lane4, reinterpret_cast<const float4 *>(per_batch_gradient),
+        reinterpret_cast<float4 *>(state_gradient), accumulate);
+    return;
+  }
   reduce_state_kernel<<<blocks(lane), kThreads, 0, stream>>>(
       batch, lane, per_batch_gradient, state_gradient, accumulate);
 }
@@ -355,6 +620,19 @@ void adam_update_state_f32(hipStream_t stream, float *time_state,
       1.0f / (1.0f - std::pow(config.beta1, static_cast<float>(step)));
   const float inv_bias2 =
       1.0f / (1.0f - std::pow(config.beta2, static_cast<float>(step)));
+  if ((elements & 3) == 0 && aligned16_tk(time_state) &&
+      aligned16_tk(gradient) && aligned16_tk(moment1) &&
+      aligned16_tk(moment2)) {
+    const std::size_t elements4 = elements >> 2;
+    adam_kernel_v4<<<blocks(elements4), kThreads, 0, stream>>>(
+        reinterpret_cast<float4 *>(time_state),
+        reinterpret_cast<float4 *>(gradient),
+        reinterpret_cast<float4 *>(moment1),
+        reinterpret_cast<float4 *>(moment2), elements4, config.learning_rate,
+        config.beta1, config.beta2, inv_bias1, inv_bias2, config.epsilon,
+        config.weight_decay, zero_gradient);
+    return;
+  }
   adam_kernel<<<blocks(elements), kThreads, 0, stream>>>(
       time_state, gradient, moment1, moment2, elements, config.learning_rate,
       config.beta1, config.beta2, inv_bias1, inv_bias2, config.epsilon,

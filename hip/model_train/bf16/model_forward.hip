@@ -13,6 +13,16 @@ namespace {
 constexpr int kThreads = 256;
 constexpr float kLnEps = 1.0e-5f;
 
+__global__ __launch_bounds__(kThreads) void broadcast_state_kernel_v4(
+    int B, std::size_t lane4, const float4 *__restrict__ source4,
+    float4 *__restrict__ destination4) {
+  const std::size_t i4 =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total4 = static_cast<std::size_t>(B) * lane4;
+  if (i4 < total4)
+    destination4[i4] = source4[i4 % lane4];
+}
+
 __global__ void broadcast_state_kernel(int B, std::size_t lane,
                                        const float *__restrict__ source,
                                        float *__restrict__ destination) {
@@ -83,12 +93,24 @@ const bf16 *model_forward_state_tuning_bf16(
     if (carried_states) {
       initial = carried_states + static_cast<std::size_t>(layer) * B * state_lane;
       final_out = initial;
-    } else
-      broadcast_state_kernel<<<blocks(static_cast<std::size_t>(B) * state_lane),
-                               kThreads, 0, stream>>>(
-          B, state_lane,
-          time_state + static_cast<std::size_t>(layer) * state_lane,
-          state_batch);
+    } else {
+      const float *src_state =
+          time_state + static_cast<std::size_t>(layer) * state_lane;
+      if ((state_lane & 3) == 0 &&
+          ((reinterpret_cast<std::uintptr_t>(src_state) |
+            reinterpret_cast<std::uintptr_t>(state_batch)) &
+           15u) == 0) {
+        const std::size_t lane4 = state_lane >> 2;
+        broadcast_state_kernel_v4<<<
+            blocks(static_cast<std::size_t>(B) * lane4), kThreads, 0, stream>>>(
+            B, lane4, reinterpret_cast<const float4 *>(src_state),
+            reinterpret_cast<float4 *>(state_batch));
+      } else {
+        broadcast_state_kernel<<<
+            blocks(static_cast<std::size_t>(B) * state_lane), kThreads, 0,
+            stream>>>(B, state_lane, src_state, state_batch);
+      }
+    }
     bf16 *att_shift = shifts + static_cast<std::size_t>(layer) * 2 * B * C;
     bf16 *ffn_shift = att_shift + static_cast<std::size_t>(B) * C;
     block_forward_state_tuning_bf16(
