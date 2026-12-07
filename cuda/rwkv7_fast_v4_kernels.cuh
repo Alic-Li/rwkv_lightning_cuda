@@ -59,6 +59,8 @@ void rwkv7_v4_copy_state_slice_launch(
     const int* src_elapsed,
     int* dst_elapsed);
 
+bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H);
+
 void rwkv7_wkv_fp16_seq_launch(
     cudaStream_t stream, int B, int T, int C, int H,
     half* state, const half* r, const half* w, const half* k, const half* v,
