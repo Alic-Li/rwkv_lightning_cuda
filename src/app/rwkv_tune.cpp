@@ -46,13 +46,16 @@ constexpr const char *program_name =
 #endif
     ;
 
-// Target i of a sample predicts tokens[i + 1]; train[i + 1] says whether it
-// contributes to the loss. Untrained prefixes still run forward and backward
-// because the tuned initial state receives its gradient through them.
+// Target i of a sample predicts tokens[i + 1]; weights[i + 1] gives its signed
+// supervision weight (0 = masked, >0 = SFT / weighted RKL, <0 = soft-damped
+// Unlikelihood). Untrained prefixes still run forward and backward because the
+// tuned initial state receives its gradient through them.
 struct Sample {
   std::vector<int> tokens;
   std::vector<int> labels;
-  std::vector<unsigned char> train;
+  std::vector<float> weights;
+  std::vector<rwkv_bf16_training::TokenRklMeta> rkl;
+  bool has_rkl = false;
 };
 
 struct Options {
@@ -91,6 +94,7 @@ struct Options {
   std::uint64_t warmup_steps = 10;
   std::uint64_t save_every = 0;
   std::uint64_t seed = 1234;
+  float rkl_clip = 2.0f;
 };
 
 [[noreturn]] void usage(const char *program, const std::string &error = {}) {
@@ -156,10 +160,14 @@ struct Options {
       << "  --warmup-steps N      linear warmup updates (default 10)\n"
       << "  --save-every N        periodic checkpoint interval (default 0)\n"
       << "  --seed N              deterministic run seed (default 1234)\n"
+      << "  --rkl-clip FLOAT      Reverse-KL advantage clip bound in nats/token "
+         "(default 2.0)\n"
       << "  --version, -v         print the version and exit\n"
       << "JSONL rows: {\"text\": ...} trains every token; "
-         "{\"segments\": [{\"text\": ..., \"train\": bool}, ...]}\n"
-      << "computes loss only on tokens from train=true segments\n";
+         "{\"segments\": [{\"text\": ..., \"train\": bool, ...}, ...]}\n"
+      << "supports optional signed \"weight\"/\"advantage\" (negative = "
+         "soft-damped Unlikelihood)\n"
+      << "and optional \"teacher_logp\" (<= 0, online byte-span Reverse-KL)\n";
   std::exit(error.empty() ? 0 : 2);
 }
 
@@ -264,6 +272,8 @@ Options parse(int argc, char **argv) {
           integer<std::uint64_t>(value(i, argc, argv), "save-every");
     else if (arg == "--seed")
       out.seed = integer<std::uint64_t>(value(i, argc, argv), "seed");
+    else if (arg == "--rkl-clip")
+      out.rkl_clip = real(value(i, argc, argv), "rkl-clip");
     else
       usage(argv[0], "unknown option: " + arg);
   }
@@ -276,8 +286,8 @@ Options parse(int argc, char **argv) {
     usage(argv[0], "--model, --data and --output are required");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||
       out.batch_size <= 0 || out.micro_bsz <= 0 || out.lr <= 0 ||
-      out.lr_final <= 0)
-    usage(argv[0], "ctx/chunk/epochs/batch/lr values must be positive");
+      out.lr_final <= 0 || out.rkl_clip <= 0)
+    usage(argv[0], "ctx/chunk/epochs/batch/lr/rkl-clip values must be positive");
   out.micro_bsz = std::min(out.micro_bsz, out.batch_size);
   if (static_cast<long long>(std::min(out.ctx, out.chunk)) * out.micro_bsz >
       65535)
@@ -412,6 +422,8 @@ int main(int argc, char **argv) {
     config["planned_steps"] = Json::UInt64(planned);
     config["seed"] = Json::UInt64(options.seed);
     config["training_dtype"] = "bfloat16";
+    if (options.rkl_clip != 2.0f)
+      config["rkl_clip"] = options.rkl_clip;
 #ifdef RWKV_NCCL_DP
     config["dp_world_size"] = rwkv_dp::size();
     config["dp_micro_bsz"] = micro_bsz;
@@ -525,30 +537,43 @@ int main(int argc, char **argv) {
             break;
           }
           ++data_row;
-          // Segments are tokenized independently so the mask follows their
-          // boundaries exactly.
+          // Segments are tokenized independently so the mask and byte-span
+          // Reverse-KL boundaries align exactly.
           Sample sample;
           std::vector<std::size_t> eos_positions;
+          const rwkv_bf16_training::TokenRklMeta no_rkl{};
           for (const auto &segment : segments) {
             const auto encoded = tokenizer.encode(segment.text);
             sample.tokens.insert(sample.tokens.end(), encoded.begin(),
                                  encoded.end());
-            sample.train.insert(sample.train.end(), encoded.size(),
-                                segment.train ? 1 : 0);
-            if (segment.end_target == 0) eos_positions.push_back(sample.tokens.size());
+            const float seg_w = segment.train ? segment.weight : 0.0f;
+            sample.weights.insert(sample.weights.end(), encoded.size(), seg_w);
+            if (segment.train && seg_w != 0.0f && segment.has_teacher_logp &&
+                !encoded.empty()) {
+              sample.has_rkl = true;
+              const int span_len = static_cast<int>(encoded.size());
+              for (int k = 0; k < span_len; ++k)
+                sample.rkl.push_back({segment.teacher_logp, span_len, k});
+            } else {
+              sample.rkl.insert(sample.rkl.end(), encoded.size(), no_rkl);
+            }
+            if (segment.end_target == 0)
+              eos_positions.push_back(sample.tokens.size());
           }
           sample.labels = sample.tokens;
           for (const auto position : eos_positions) {
-            if (position >= sample.tokens.size() || sample.train[position])
+            if (position >= sample.tokens.size() ||
+                sample.weights[position] != 0.0f)
               throw std::runtime_error("EOS label collides with trained input or missing boundary");
             sample.labels[position] = 0;
-            sample.train[position] = 1;
+            sample.weights[position] = 1.0f;
+            sample.rkl[position] = no_rkl;
           }
           if (sample.tokens.size() > static_cast<std::size_t>(options.ctx) + 1)
             throw std::runtime_error("Training row exceeds ctx; use a longer context bucket (truncation forbidden)");
           std::size_t count = sample.tokens.size();
           // Positions after the last trained target carry no gradient.
-          while (count >= 2 && !sample.train[count - 1])
+          while (count >= 2 && sample.weights[count - 1] == 0.0f)
             --count;
           if (count < 2) {
             ++skipped;
@@ -556,9 +581,14 @@ int main(int argc, char **argv) {
           }
           sample.tokens.resize(count);
           sample.labels.resize(count);
-          sample.train.resize(count);
+          sample.weights.resize(count);
+          if (sample.has_rkl)
+            sample.rkl.resize(count);
+          else
+            sample.rkl.clear();
           batch_tokens += static_cast<std::size_t>(
-              std::count(sample.train.begin() + 1, sample.train.end(), 1));
+              std::count_if(sample.weights.begin() + 1, sample.weights.end(),
+                            [](float w) { return w != 0.0f; }));
           batch_positions += count - 1;
           batch.push_back(std::move(sample));
         }
@@ -612,24 +642,41 @@ int main(int argc, char **argv) {
 #else
             static_cast<std::size_t>(micro_bsz);
 #endif
+        rwkv_bf16_training::BackwardOptions bwd_opts;
+        bwd_opts.soft_unlikelihood = true;
+        bwd_opts.rkl_clip = options.rkl_clip;
         for (std::size_t first = 0; first < batch.size(); first += step_bsz) {
           const std::size_t last =
               std::min(batch.size(), first + step_bsz);
           if (micro_bsz == 1) {
             const auto &sample = batch[first];
-            std::vector<float> weights(sample.train.begin(), sample.train.end());
-            batch_loss += executor.backward(frozen, sample.tokens, weights,
-                                             time_state.p, batch_tokens, 1.0f, &sample.labels);
+            batch_loss += executor.backward(
+                frozen, sample.tokens, sample.weights, time_state.p,
+                batch_tokens, 1.0f, &sample.labels,
+                sample.has_rkl ? &sample.rkl : nullptr, bwd_opts);
           } else {
             std::vector<std::vector<int>> tokens, labels;
             std::vector<std::vector<float>> weights;
+            bool any_rkl = false;
             for (std::size_t i = first; i < last; ++i) {
               tokens.push_back(batch[i].tokens);
               labels.push_back(batch[i].labels);
-              weights.emplace_back(batch[i].train.begin(), batch[i].train.end());
+              weights.push_back(batch[i].weights);
+              any_rkl |= batch[i].has_rkl;
             }
-            batch_loss += executor.backward_packed(frozen, tokens, weights,
-                                                    time_state.p, batch_tokens, 1.0f, &labels);
+            std::vector<std::vector<rwkv_bf16_training::TokenRklMeta>> rkl_batch;
+            if (any_rkl) {
+              rkl_batch.reserve(last - first);
+              for (std::size_t i = first; i < last; ++i) {
+                if (batch[i].has_rkl)
+                  rkl_batch.push_back(batch[i].rkl);
+                else
+                  rkl_batch.emplace_back(batch[i].tokens.size());
+              }
+            }
+            batch_loss += executor.backward_packed(
+                frozen, tokens, weights, time_state.p, batch_tokens, 1.0f,
+                &labels, any_rkl ? &rkl_batch : nullptr, bwd_opts);
           }
 #if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE)
 #ifdef RWKV_NCCL_DP

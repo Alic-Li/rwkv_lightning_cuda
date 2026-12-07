@@ -1,4 +1,5 @@
 #pragma once
+#include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/bf16_training/training.hpp"
 #include <memory>
 
@@ -45,7 +46,9 @@ public:
   float backward(const FrozenModelView &, const std::vector<int> &tokens,
                  const std::vector<float> &weights, const float *initial,
                  size_t normalizer, float temperature = 1.0f,
-                 const std::vector<int> *label_ids = nullptr);
+                 const std::vector<int> *label_ids = nullptr,
+                 const std::vector<TokenRklMeta> *rkl_meta = nullptr,
+                 const BackwardOptions &options = {});
   // Teacher-forced log softmax(logits / temperature) of tokens[i + 1] given
   // tokens[0..i], for every i: tokens.size() - 1 values. Starts from
   // `initial` with zero shifts and uses the same forward as backward().
@@ -54,12 +57,13 @@ public:
   // back; finished lanes contribute no rows. Equals the sum of backward() over
   // the samples with the same initial state and normalizer, up to summation
   // order. Returns the summed loss.
-  float backward_packed(const FrozenModelView &,
-                        const std::vector<std::vector<int>> &tokens,
-                        const std::vector<std::vector<float>> &weights,
-                        const float *initial, size_t normalizer,
-                        float temperature = 1.0f,
-                        const std::vector<std::vector<int>> *label_ids = nullptr);
+  float backward_packed(
+      const FrozenModelView &, const std::vector<std::vector<int>> &tokens,
+      const std::vector<std::vector<float>> &weights, const float *initial,
+      size_t normalizer, float temperature = 1.0f,
+      const std::vector<std::vector<int>> *label_ids = nullptr,
+      const std::vector<std::vector<TokenRklMeta>> *rkl_meta = nullptr,
+      const BackwardOptions &options = {});
   std::vector<float> score(const FrozenModelView &,
                            const std::vector<int> &tokens, const float *initial,
                            float temperature = 1.0f);

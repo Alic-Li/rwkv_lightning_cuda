@@ -1,8 +1,10 @@
 #include "rwkv/bf16_training/training.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -534,9 +536,154 @@ int main() {
       }
     }
     near(download(loss)[0],expected_loss,2e-6,"signed CE loss");
+
+    // Soft-damped Unlikelihood (soft_unlikelihood=true): negative rows minimize
+    // |w| * p_target with exact gradient w * p_target * (p - onehot) / T.
+    {
+      CrossEntropyOptions ul_opts;
+      ul_opts.soft_unlikelihood = true;
+      cross_entropy_forward_backward_bf16(
+          nullptr, 3, 64, masked_logits.p, masked_labels.p, -1, loss.p,
+          masked_dlogits.p, 1.0f, row_weights.p, 0.7f, false, ul_opts);
+      auto ul_grad = download(masked_dlogits);
+      double ul_expected_loss = 0.0;
+      for (int row = 0; row < 3; ++row) {
+        double sum = 0.0;
+        for (int i = 0; i < 64; ++i)
+          sum += std::exp(to_float(signed_logits[row * 64 + i]) / 0.7);
+        const int target = std::array<int, 3>{3, 7, 11}[row];
+        const double rw = std::array<double, 3>{1.5, -2.0, 0.0}[row];
+        const double base_scale = 1.0 / 3.0;
+        const double p_target =
+            std::exp(to_float(signed_logits[row * 64 + target]) / 0.7) / sum;
+        const double eff_scale =
+            rw < 0.0 ? (base_scale * rw * p_target) : (base_scale * rw);
+        if (rw > 0.0) {
+          ul_expected_loss +=
+              (std::log(sum) - to_float(signed_logits[row * 64 + target]) / 0.7) *
+              eff_scale;
+        } else if (rw < 0.0) {
+          ul_expected_loss += (-rw) * p_target * base_scale;
+        }
+        for (int i = 0; i < 64; ++i) {
+          const double p =
+              std::exp(to_float(signed_logits[row * 64 + i]) / 0.7) / sum;
+          const double expected_g = eff_scale * (p - (i == target)) / 0.7;
+          near(to_float(ul_grad[row * 64 + i]), expected_g,
+               1e-6 + std::abs(expected_g) * 4e-3,
+               "soft unlikelihood CE gradient");
+        }
+      }
+      near(download(loss)[0], ul_expected_loss, 2e-5,
+           "soft unlikelihood CE loss");
+    }
+
+    // Online Reverse-KL (single-token m==1 and exact multi-token span m==3):
+    // verifies zero-variance equilibrium on heterogeneous multi-token spans
+    // plus exact positive/negative/clipped advantages in a mixed tile.
+    {
+      constexpr int V = 64;
+      constexpr int R = 6;
+      // Row 0: SFT (non-RKL)
+      // Row 1: single-token RKL (positive unclipped adv)
+      // Rows 2..4: 3-token RKL span at exact equilibrium (row 2 hard, rows 3..4
+      //            easy, teacher_logp == sum student_lp -> zero gradient!)
+      // Row 5: single-token RKL (negative adv -> target_prob damped, clipped)
+      std::vector<bf16> rkl_logits(R * V, to_bf16(0.0f));
+      std::vector<int> rkl_targets = {5, 6, 7, 8, 9, 10};
+      // Make row 2 hard (low target logit), rows 3 & 4 easy (high target logit),
+      // and row 5 confident so teacher_lp << student_lp triggers negative adv.
+      for (int i = 0; i < V; ++i) {
+        rkl_logits[0 * V + i] = to_bf16(0.02f * i - 0.5f);
+        rkl_logits[1 * V + i] = to_bf16(0.01f * i - 0.3f);
+        rkl_logits[2 * V + i] = to_bf16(0.0f);
+        rkl_logits[3 * V + i] = to_bf16(-3.0f);
+        rkl_logits[4 * V + i] = to_bf16(-3.0f);
+        rkl_logits[5 * V + i] = to_bf16(-2.0f);
+      }
+      rkl_logits[2 * V + 7] = to_bf16(-1.5f);
+      rkl_logits[3 * V + 8] = to_bf16(4.0f);
+      rkl_logits[4 * V + 9] = to_bf16(4.0f);
+      rkl_logits[5 * V + 10] = to_bf16(3.0f);
+
+      auto row_student_lp = [&](int row) {
+        double m = -1e30;
+        for (int i = 0; i < V; ++i)
+          m = std::max(m, double(to_float(rkl_logits[row * V + i])));
+        double s = 0.0;
+        for (int i = 0; i < V; ++i)
+          s += std::exp(double(to_float(rkl_logits[row * V + i])) - m);
+        return double(to_float(rkl_logits[row * V + rkl_targets[row]])) - m -
+               std::log(s);
+      };
+      const double s2 = row_student_lp(2);
+      const double s3 = row_student_lp(3);
+      const double s4 = row_student_lp(4);
+      const float eq_span_teacher = static_cast<float>(s2 + s3 + s4);
+
+      const float nan_f = std::numeric_limits<float>::quiet_NaN();
+      std::vector<float> h_weights = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+      std::vector<float> h_teacher = {
+          nan_f, -1.0f, eq_span_teacher, eq_span_teacher, eq_span_teacher,
+          -5.0f};
+      std::vector<int> h_span_start = {0, 1, 2, 2, 2, 5};
+      std::vector<int> h_span_len = {0, 1, 3, 3, 3, 1};
+
+      DeviceBuffer<bf16> d_rkl_logits, d_rkl_grad;
+      DeviceBuffer<int> d_rkl_targets, d_span_start, d_span_len;
+      DeviceBuffer<float> d_rkl_weights, d_teacher, d_scratch;
+      upload(d_rkl_logits, rkl_logits);
+      upload(d_rkl_targets, rkl_targets);
+      upload(d_rkl_weights, h_weights);
+      upload(d_teacher, h_teacher);
+      upload(d_span_start, h_span_start);
+      upload(d_span_len, h_span_len);
+      d_rkl_grad.resize(R * V, "rkl dlogits");
+      d_scratch.resize(R, "rkl student lp scratch");
+
+      CrossEntropyOptions rkl_opts;
+      rkl_opts.soft_unlikelihood = true;
+      rkl_opts.teacher_logprobs = d_teacher.p;
+      rkl_opts.span_start = d_span_start.p;
+      rkl_opts.span_len = d_span_len.p;
+      rkl_opts.rkl_clip = 1.5f;
+      rkl_opts.student_logprobs_scratch = d_scratch.p;
+      rkl_opts.has_multi_token_rkl_spans = true;
+
+      cross_entropy_forward_backward_bf16(
+          nullptr, R, V, d_rkl_logits.p, d_rkl_targets.p, -1, loss.p,
+          d_rkl_grad.p, float(R), d_rkl_weights.p, 1.0f, false, rkl_opts);
+      const auto rkl_grad = download(d_rkl_grad);
+      // Equilibrium 3-token span (rows 2..4) must have ~0 gradient on ALL rows!
+      for (int row : {2, 3, 4}) {
+        for (int i = 0; i < V; ++i)
+          near(to_float(rkl_grad[row * V + i]), 0.0, 1e-4,
+               "multi-token RKL equilibrium zero gradient");
+      }
+      // Verify single-token positive (row 1) and negative clipped+damped (row 5).
+      for (int row : {1, 5}) {
+        const double slp = row_student_lp(row);
+        const double diff = double(h_teacher[row]) - slp;
+        const double adv = std::max(-1.5, std::min(1.5, diff));
+        const double eff = adv < 0.0 ? adv * std::exp(slp) : adv;
+        double m = -1e30, s = 0.0;
+        for (int i = 0; i < V; ++i)
+          m = std::max(m, double(to_float(rkl_logits[row * V + i])));
+        for (int i = 0; i < V; ++i)
+          s += std::exp(double(to_float(rkl_logits[row * V + i])) - m);
+        for (int i = 0; i < V; ++i) {
+          const double p =
+              std::exp(double(to_float(rkl_logits[row * V + i])) - m) / s;
+          const double exp_g = eff * (p - (i == rkl_targets[row]));
+          near(to_float(rkl_grad[row * V + i]), exp_g,
+               1e-5 + std::abs(exp_g) * 5e-3, "single-token RKL gradient");
+        }
+      }
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
-                 "long-batch and masked CE passed\n";
+                 "long-batch, masked, soft-UL and RKL CE passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -46,14 +46,23 @@ __device__ float block_reduce(float value, float *scratch, bool maximum) {
   return scratch[0];
 }
 
-__global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
-                            const int *__restrict__ targets, int ignore_index,
-                            float scale, float *__restrict__ loss,
-                            bf16 *__restrict__ d_logits,
-                            const float *row_weights, float temperature) {
+__global__ void multi_span_logprob_kernel(
+    int vocab, const bf16 *__restrict__ logits,
+    const int *__restrict__ targets, int ignore_index,
+    const float *__restrict__ row_weights,
+    const float *__restrict__ teacher_logprobs, const int *__restrict__ span_len,
+    float *__restrict__ out, float temperature) {
   const int row = blockIdx.x;
+  if (span_len[row] <= 1)
+    return;
   const int target = targets[row];
-  scale *= row_weights ? row_weights[row] : 1.0f;
+  const float rw = row_weights ? row_weights[row] : 1.0f;
+  const float raw_teacher_lp = teacher_logprobs[row];
+  if (target == ignore_index || rw == 0.0f || isnan(raw_teacher_lp)) {
+    if (threadIdx.x == 0)
+      out[row] = 0.0f;
+    return;
+  }
   const long long base = static_cast<long long>(row) * vocab;
   __shared__ float scratch[8];
   float local_max = -FLT_MAX;
@@ -66,9 +75,74 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
     local_sum += expf((to_float(logits[base + token]) / temperature) - max_logit);
   }
   const float sum = block_reduce(local_sum, scratch, false);
-  const bool ignored = target == ignore_index || scale == 0.0f;
+  if (threadIdx.x == 0) {
+    out[row] = to_float(logits[base + target]) / temperature - max_logit -
+               logf(sum);
+  }
+}
+
+__global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
+                            const int *__restrict__ targets, int ignore_index,
+                            float base_scale, float *__restrict__ loss,
+                            bf16 *__restrict__ d_logits,
+                            const float *row_weights, float temperature,
+                            bool soft_unlikelihood,
+                            const float *teacher_logprobs,
+                            const int *span_start, const int *span_len,
+                            const float *student_logprobs_scratch,
+                            float rkl_clip) {
+  const int row = blockIdx.x;
+  const int target = targets[row];
+  const float rw = row_weights ? row_weights[row] : 1.0f;
+  const bool ignored =
+      target == ignore_index || rw == 0.0f || base_scale == 0.0f;
+  const bool has_t = !ignored && teacher_logprobs != nullptr;
+  const float raw_teacher_lp = has_t ? teacher_logprobs[row] : 0.0f;
+  const bool rkl_mode = has_t && !isnan(raw_teacher_lp);
+  const long long base = static_cast<long long>(row) * vocab;
+  __shared__ float scratch[8];
+  float local_max = -FLT_MAX;
+  for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
+    local_max = fmaxf(local_max, (to_float(logits[base + token]) / temperature));
+  }
+  const float max_logit = block_reduce(local_max, scratch, true);
+  float local_sum = 0.0f;
+  for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
+    local_sum += expf((to_float(logits[base + token]) / temperature) - max_logit);
+  }
+  const float sum = block_reduce(local_sum, scratch, false);
   const float target_logit =
       ignored ? 0.0f : to_float(logits[base + target]);
+  const float student_lp =
+      ignored ? 0.0f : (target_logit / temperature - max_logit - logf(sum));
+  float eff_scale = 0.0f;
+  float row_loss = 0.0f;
+  if (!ignored) {
+    if (rkl_mode) {
+      float diff = raw_teacher_lp - student_lp;
+      if (span_len && span_start && student_logprobs_scratch) {
+        const int m = span_len[row];
+        if (m > 1) {
+          const int s0 = span_start[row];
+          float span_student_lp = 0.0f;
+          for (int j = 0; j < m; ++j)
+            span_student_lp += student_logprobs_scratch[s0 + j];
+          diff = (raw_teacher_lp - span_student_lp) / static_cast<float>(m);
+        }
+      }
+      const float adv = fmaxf(-rkl_clip, fminf(rkl_clip, diff));
+      const float damped_adv = (adv < 0.0f) ? (adv * expf(student_lp)) : adv;
+      eff_scale = base_scale * rw * damped_adv;
+      row_loss = (-student_lp) * (base_scale * rw);
+    } else if (soft_unlikelihood && rw < 0.0f) {
+      const float target_prob = expf(student_lp);
+      eff_scale = base_scale * rw * target_prob;
+      row_loss = (-rw) * target_prob * base_scale;
+    } else {
+      eff_scale = base_scale * rw;
+      row_loss = (-student_lp) * eff_scale;
+    }
+  }
   if (d_logits == logits)
     __syncthreads();
   for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
@@ -76,12 +150,12 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
         expf((to_float(logits[base + token]) / temperature) - max_logit) / sum;
     const float gradient =
         ignored ? 0.0f
-                : (probability - (token == target ? 1.0f : 0.0f)) * scale / temperature;
+                : (probability - (token == target ? 1.0f : 0.0f)) * eff_scale /
+                      temperature;
     d_logits[base + token] = to_bf16(gradient);
   }
   if (threadIdx.x == 0 && !ignored) {
-    atomicAdd(loss, (logf(sum) + max_logit - target_logit / temperature) *
-                        scale);
+    atomicAdd(loss, row_loss);
   }
 }
 
@@ -261,27 +335,43 @@ int blocks(std::size_t n) {
 
 } // namespace
 
-void cross_entropy_forward_backward_bf16(hipStream_t stream, int rows,
-                                         int vocab, const bf16 *logits,
-                                         const int *targets, int ignore_index,
-                                         float *loss, bf16 *d_logits,
-                                         float gradient_scale,
-                                         const float *row_weights,
-                                         float temperature,
-                                         bool accumulate_loss) {
+void cross_entropy_forward_backward_bf16(
+    hipStream_t stream, int rows, int vocab, const bf16 *logits,
+    const int *targets, int ignore_index, float *loss, bf16 *d_logits,
+    float gradient_scale, const float *row_weights, float temperature,
+    bool accumulate_loss, const CrossEntropyOptions &options) {
   if (rows <= 0 || vocab <= 0 || !logits || !targets || !loss || !d_logits ||
       !std::isfinite(gradient_scale) || gradient_scale <= 0 ||
-      !std::isfinite(temperature) || temperature <= 0) {
+      !std::isfinite(temperature) || temperature <= 0 ||
+      !std::isfinite(options.rkl_clip) || options.rkl_clip <= 0.0f ||
+      (options.span_start != nullptr) != (options.span_len != nullptr)) {
     throw std::invalid_argument("invalid cross entropy arguments");
+  }
+  if (options.has_multi_token_rkl_spans &&
+      (!options.teacher_logprobs || !options.span_start || !options.span_len ||
+       !options.student_logprobs_scratch)) {
+    throw std::invalid_argument(
+        "multi-token RKL spans require teacher_logprobs, span_start, span_len, "
+        "and student_logprobs_scratch");
   }
   if (!accumulate_loss) {
     const hipError_t error = hipMemsetAsync(loss, 0, sizeof(float), stream);
     if (error != hipSuccess)
       throw std::runtime_error(hipGetErrorString(error));
   }
+  if (options.has_multi_token_rkl_spans) {
+    multi_span_logprob_kernel<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, ignore_index, row_weights,
+        options.teacher_logprobs, options.span_len,
+        options.student_logprobs_scratch, temperature);
+  }
   xent_kernel<<<rows, kThreads, 0, stream>>>(
       vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-      d_logits, row_weights, temperature);
+      d_logits, row_weights, temperature, options.soft_unlikelihood,
+      options.teacher_logprobs, options.span_start, options.span_len,
+      options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
+                                        : nullptr,
+      options.rkl_clip);
 }
 
 void gradient_norm_and_check_f32(hipStream_t stream, const float *gradient,

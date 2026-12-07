@@ -1,0 +1,102 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace rwkv_bf16_training {
+
+// Per-token Reverse-KL span metadata aligned 1:1 with sample tokens (index 0
+// unused; index i applies to target tokens[i] predicted from tokens[i - 1]).
+// - Non-RKL token: teacher_logp is NaN, span_len == 0.
+// - Single-token RKL span (m == 1): teacher_logp <= 0, span_len == 1,
+//   span_offset == 0.
+// - Multi-token RKL span (m > 1): every token k in [0, m) of the span stores
+//   the span's total teacher_logp <= 0, span_len == m, and span_offset == k.
+struct TokenRklMeta {
+  float teacher_logp = std::numeric_limits<float>::quiet_NaN();
+  int span_len = 0;
+  int span_offset = 0;
+};
+
+// Optional training-objective settings for Executor::backward / backward_packed.
+struct BackwardOptions {
+  // When true, negative row weights use target_prob-damped soft Unlikelihood
+  // (L = |w| * p_target) instead of undamped signed REINFORCE.
+  bool soft_unlikelihood = false;
+  // Symmetric clip bound for online Reverse-KL advantage (nats per token, > 0).
+  float rkl_clip = 2.0f;
+};
+
+// Summary of resolved RKL spans for one output-head tile.
+struct RklTileSummary {
+  bool has_rkl = false;
+  bool has_multi_token_spans = false;
+};
+
+// Resolves per-token RKL span metadata for one contiguous output-head tile of
+// `cnt` active rows.
+// - Complete multi-token spans [r, r + m) contained inside [0, cnt) keep exact
+//   span-level teacher_logp and tile-local span_start = r, span_len = m.
+// - Partial spans that crossed a chunk, tile, or sample-start boundary fall
+//   back gracefully to per-token teacher_logp / m with span_len = 1.
+// - Single-token spans (m == 1) and non-RKL rows stay on the zero-overhead
+//   single-pass path.
+inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
+                                             float *out_teacher_lp,
+                                             int *out_span_start,
+                                             int *out_span_len) {
+  RklTileSummary summary;
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  int r = 0;
+  while (r < cnt) {
+    const TokenRklMeta &meta = in[r];
+    if (!std::isfinite(meta.teacher_logp) || meta.span_len <= 0) {
+      out_teacher_lp[r] = nan_val;
+      out_span_start[r] = r;
+      out_span_len[r] = 0;
+      ++r;
+      continue;
+    }
+    summary.has_rkl = true;
+    const int m = meta.span_len;
+    if (m == 1) {
+      out_teacher_lp[r] = std::clamp(meta.teacher_logp, -50.0f, 0.0f);
+      out_span_start[r] = r;
+      out_span_len[r] = 1;
+      ++r;
+      continue;
+    }
+    bool complete = (meta.span_offset == 0 && r + m <= cnt);
+    if (complete) {
+      for (int j = 1; j < m; ++j) {
+        if (in[r + j].span_len != m || in[r + j].span_offset != j ||
+            !std::isfinite(in[r + j].teacher_logp)) {
+          complete = false;
+          break;
+        }
+      }
+    }
+    if (complete) {
+      summary.has_multi_token_spans = true;
+      const float span_t_lp =
+          std::clamp(meta.teacher_logp, -50.0f * static_cast<float>(m), 0.0f);
+      for (int j = 0; j < m; ++j) {
+        out_teacher_lp[r + j] = span_t_lp;
+        out_span_start[r + j] = r;
+        out_span_len[r + j] = m;
+      }
+      r += m;
+    } else {
+      const float per_tok =
+          std::clamp(meta.teacher_logp / static_cast<float>(m), -50.0f, 0.0f);
+      out_teacher_lp[r] = per_tok;
+      out_span_start[r] = r;
+      out_span_len[r] = 1;
+      ++r;
+    }
+  }
+  return summary;
+}
+
+} // namespace rwkv_bf16_training

@@ -1,7 +1,9 @@
 #include "dataset.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -124,6 +126,45 @@ void expect(const std::string &line, std::size_t &at, char c,
   whitespace(line, at);
 }
 
+float json_number(const std::string &line, std::size_t &at) {
+  whitespace(line, at);
+  const std::size_t start = at;
+  if (at < line.size() && line[at] == '-')
+    ++at;
+  if (at >= line.size())
+    throw std::runtime_error("unexpected end of JSON number");
+  if (line[at] == '0') {
+    ++at;
+  } else if (line[at] >= '1' && line[at] <= '9') {
+    while (at < line.size() && line[at] >= '0' && line[at] <= '9')
+      ++at;
+  } else {
+    throw std::runtime_error("invalid JSON number");
+  }
+  if (at < line.size() && line[at] == '.') {
+    ++at;
+    if (at >= line.size() || line[at] < '0' || line[at] > '9')
+      throw std::runtime_error("invalid fractional JSON number");
+    while (at < line.size() && line[at] >= '0' && line[at] <= '9')
+      ++at;
+  }
+  if (at < line.size() && (line[at] == 'e' || line[at] == 'E')) {
+    ++at;
+    if (at < line.size() && (line[at] == '+' || line[at] == '-'))
+      ++at;
+    if (at >= line.size() || line[at] < '0' || line[at] > '9')
+      throw std::runtime_error("invalid exponent in JSON number");
+    while (at < line.size() && line[at] >= '0' && line[at] <= '9')
+      ++at;
+  }
+  const std::string token = line.substr(start, at - start);
+  char *end = nullptr;
+  const float val = std::strtof(token.c_str(), &end);
+  if (end != token.c_str() + token.size() || !std::isfinite(val))
+    throw std::runtime_error("invalid finite JSON number");
+  return val;
+}
+
 bool json_bool(const std::string &line, std::size_t &at) {
   if (line.compare(at, 4, "true") == 0) {
     at += 4;
@@ -141,6 +182,8 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
   bool has_text = false;
   bool has_train = false;
   bool has_end_target = false;
+  bool has_weight = false;
+  bool has_teacher_logp = false;
   TextSegment segment;
   while (true) {
     const std::string key = json_string(line, at);
@@ -156,6 +199,16 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
         throw std::runtime_error("end_target must be EOS token 0");
       segment.end_target = 0;
       has_end_target = true;
+    } else if ((key == "weight" || key == "advantage") && !has_weight) {
+      segment.weight = json_number(line, at);
+      has_weight = true;
+    } else if (key == "teacher_logp" && !has_teacher_logp) {
+      const float lp = json_number(line, at);
+      if (lp > 1.0e-4f)
+        throw std::runtime_error("teacher_logp must be <= 0");
+      segment.teacher_logp = lp > 0.0f ? 0.0f : lp;
+      segment.has_teacher_logp = true;
+      has_teacher_logp = true;
     } else {
       throw std::runtime_error("unknown or duplicate segment field");
     }
@@ -171,6 +224,9 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
     throw std::runtime_error("segment requires both text and train");
   if (has_end_target && (!segment.train || segment.text.empty()))
     throw std::runtime_error("end_target requires a nonempty trained segment");
+  if (has_teacher_logp && has_weight && segment.weight < 0.0f)
+    throw std::runtime_error(
+        "teacher_logp cannot be combined with a negative weight");
   return segment;
 }
 
@@ -239,7 +295,9 @@ bool JsonlTextReader::next(std::string &text) {
   std::vector<TextSegment> segments;
   if (!next(segments))
     return false;
-  if (segments.size() != 1 || !segments[0].train || segments[0].end_target != -1)
+  if (segments.size() != 1 || !segments[0].train ||
+      segments[0].end_target != -1 || segments[0].weight != 1.0f ||
+      segments[0].has_teacher_logp)
     throw std::runtime_error(path_ + ":" + std::to_string(line_number_) +
                              ": expected a plain text row");
   text = std::move(segments[0].text);
