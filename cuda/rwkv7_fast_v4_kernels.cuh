@@ -226,6 +226,8 @@ void rwkv7_v3a_linear_t_act_f16_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, int act, half* y);
 
+bool rwkv7_v3a_lowrank_mma_supported();
+
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,

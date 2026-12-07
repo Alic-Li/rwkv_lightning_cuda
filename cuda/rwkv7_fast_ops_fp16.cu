@@ -1397,6 +1397,141 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr int kT1024C2560MinBlocksPerSm = 3;
+#else
+constexpr int kT1024C2560MinBlocksPerSm = 4;
+#endif
+// Dedicated C_TILE=2560 (320 threads = 10 warps x 8B uint2 = 2560B) sparse FFN value
+// kernel for 2.9B-class (C=2560) multi-row decode: 1 C-block covers all 2560 output
+// channels with 1x preact/nnz scan and 100% coalesced 8B loads + staged half2 atomics.
+__global__ __launch_bounds__(320, kT1024C2560MinBlocksPerSm) void cmix_sparse_spmv_relu_rows_t1024_c2560_i8_kernel(
+    int C,
+    int F,
+    const dtype* __restrict__ preact,
+    const std::int8_t* __restrict__ value_i8,
+    const dtype* __restrict__ scale,
+    dtype* __restrict__ out) {
+  constexpr int THREADS = 320;
+  constexpr int TILE = 1024;
+  constexpr int C_TILE = 2560;
+  __shared__ __align__(256) __half vec_slice[TILE];
+  __shared__ __align__(256) int nnz_ids[TILE];
+  __shared__ int nnz_count;
+  __shared__ int warp_counts[TILE / 32];
+  __shared__ int warp_prefix[TILE / 32];
+
+  const int f_block = blockIdx.x;
+  const int c_block = blockIdx.y;
+  const int row = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp_id = tid >> 5;
+  const int start_f = f_block * TILE;
+  const int c_base = c_block * C_TILE;
+  const dtype* pre_row = preact + static_cast<std::int64_t>(row) * F;
+
+  for (int pair = tid; pair < TILE / 2; pair += THREADS) {
+    const int local_f = pair * 2;
+    const float2 values = __half22float2(load_h2(pre_row + start_f + local_f));
+    const float relu0 = fmaxf(values.x, 0.0f);
+    const float relu1 = fmaxf(values.y, 0.0f);
+    vec_slice[local_f] = __float2half_rn(relu0 * relu0);
+    vec_slice[local_f + 1] = __float2half_rn(relu1 * relu1);
+  }
+  __syncthreads();
+
+  for (int w = warp_id; w < TILE / 32; w += THREADS / 32) {
+    const int local_f = w * 32 + lane;
+    const bool nonzero = bool(__half_as_ushort(vec_slice[local_f]) << 1);
+    const unsigned mask = __ballot_sync(0xffffffffu, nonzero);
+    if (lane == 0) warp_counts[w] = __popc(mask);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int s = 0;
+#pragma unroll
+    for (int w = 0; w < TILE / 32; ++w) {
+      warp_prefix[w] = s;
+      s += warp_counts[w];
+    }
+    nnz_count = s;
+  }
+  __syncthreads();
+
+  for (int w = warp_id; w < TILE / 32; w += THREADS / 32) {
+    const int local_f = w * 32 + lane;
+    const bool nonzero = bool(__half_as_ushort(vec_slice[local_f]) << 1);
+    const unsigned mask = __ballot_sync(0xffffffffu, nonzero);
+    const int local_pos = __popc(mask & ((1u << lane) - 1u));
+    if (nonzero) nnz_ids[warp_prefix[w] + local_pos] = local_f;
+  }
+  __syncthreads();
+
+  const int c_offset = c_base + tid * 8;
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  int i = 0;
+  for (; i + 1 < nnz_count; i += 2) {
+    const int local_f0 = nnz_ids[i];
+    const int local_f1 = nnz_ids[i + 1];
+    const float vec0 = __half2float(vec_slice[local_f0]);
+    const float vec1 = __half2float(vec_slice[local_f1]);
+    const uint2 q0 = *reinterpret_cast<const uint2*>(
+        value_i8 + static_cast<std::int64_t>(start_f + local_f0) * C + c_offset);
+    const uint2 q1 = *reinterpret_cast<const uint2*>(
+        value_i8 + static_cast<std::int64_t>(start_f + local_f1) * C + c_offset);
+    accumulate_i8_word_fma(q0.x, vec0, acc[0], acc[1], acc[2], acc[3]);
+    accumulate_i8_word_fma(q0.y, vec0, acc[4], acc[5], acc[6], acc[7]);
+    accumulate_i8_word_fma(q1.x, vec1, acc[0], acc[1], acc[2], acc[3]);
+    accumulate_i8_word_fma(q1.y, vec1, acc[4], acc[5], acc[6], acc[7]);
+  }
+  if (i < nnz_count) {
+    const int local_f = nnz_ids[i];
+    const float vec = __half2float(vec_slice[local_f]);
+    const uint2 q = *reinterpret_cast<const uint2*>(
+        value_i8 + static_cast<std::int64_t>(start_f + local_f) * C + c_offset);
+    accumulate_i8_word_fma(q.x, vec, acc[0], acc[1], acc[2], acc[3]);
+    accumulate_i8_word_fma(q.y, vec, acc[4], acc[5], acc[6], acc[7]);
+  }
+
+  // Stage 320 x 8 = 2560 FP32 outputs through dead nnz_ids SMEM (1024 floats)
+  // in 3 passes (1024 + 1024 + 512) for 100% coalesced scale reads & half2 atomics.
+  float* smem_f = reinterpret_cast<float*>(nnz_ids);
+  dtype* row_out = out + static_cast<std::int64_t>(row) * C;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    __syncthreads();
+    if (tid >= q * 128 && tid < (q + 1) * 128) {
+      const int local_t = tid - q * 128;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) smem_f[local_t * 8 + p] = acc[p];
+    }
+    __syncthreads();
+    const int q_base = c_base + q * 1024;
+    for (int pair = tid; pair < 512; pair += THREADS) {
+      const int c_off = pair * 2;
+      const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
+      atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
+                __floats2half2_rn(smem_f[c_off] * s2.x, smem_f[c_off + 1] * s2.y));
+    }
+  }
+  __syncthreads();
+  if (tid >= 256) {
+    const int local_t = tid - 256;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) smem_f[local_t * 8 + p] = acc[p];
+  }
+  __syncthreads();
+  if (tid < 256) {
+    const int q_base = c_base + 2048;
+    const int c_off = tid * 2;
+    const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
+    atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
+              __floats2half2_rn(smem_f[c_off] * s2.x, smem_f[c_off + 1] * s2.y));
+  }
+}
+
 __global__ void cmix_stats_relu2_kernel(
     const dtype* __restrict__ preact,
     unsigned long long* __restrict__ nonzero,
@@ -1679,6 +1814,9 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
         C, F, preact, value_i8, scale, out);
   } else if (rows >= 64 && (C % 4096) == 0) {
     cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 4096><<<dim3(F / 1024, C / 4096, rows), 256, 0, stream>>>(
+        C, F, preact, value_i8, scale, out);
+  } else if (rows >= 8 && (C % 2560) == 0) {
+    cmix_sparse_spmv_relu_rows_t1024_c2560_i8_kernel<<<dim3(F / 1024, C / 2560, rows), 320, 0, stream>>>(
         C, F, preact, value_i8, scale, out);
   } else if (rows >= 16 && (C % 2048) == 0) {
     cmix_sparse_spmv_relu_rows_t1024_i8_kernel<1024, 2048><<<dim3(F / 1024, C / 2048, rows), 256, 0, stream>>>(

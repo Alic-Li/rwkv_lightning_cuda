@@ -1511,6 +1511,15 @@ std::vector<int> measured_cmix_sparse_rows_by_layer(const ModelDims& dims) {
         64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 32, 16,
         16, 16, 16, 16, 16, 16, 16, 32, 16, 64, 64, 64, 64, 32, 32, 16};
     rows.assign(std::begin(measured), std::end(measured));
+  } else if (dims.layers == 32 && dims.channels == 2560 && dims.ffn == 10240) {
+    // Measured per-layer ReLU^2 nonzero ratios on 2.9B:
+    // L0-5 (1.5-3.7%): <=64; L6-10 & L23-25 (4.3-10.5%): <=32;
+    // L14-19 (22.7-28.3%): <=12; remaining middle/late layers (11-19%): <=16.
+    static constexpr int measured[] = {
+        64, 64, 64, 64, 64, 64, 32, 32, 32, 32, 32, 16,
+        16, 16, 12, 12, 12, 12, 12, 12, 16, 16, 16, 32,
+        32, 32, 16, 16, 16, 16, 16, 16};
+    rows.assign(std::begin(measured), std::end(measured));
   }
   return rows;
 }
@@ -1929,9 +1938,14 @@ void configure_w8a16_tuning(
       rwkv7_w8a16_tuning_set(record.K, record.N, record.layout, record.m_bucket, record.split_k);
     }
     weights.cmix_sparse_max_rows = cache.sparse_max_rows;
-    weights.cmix_sparse_max_rows_by_layer = cache.sparse_max_rows_by_layer.empty()
-        ? measured_cmix_sparse_rows_by_layer(weights.dims)
-        : cache.sparse_max_rows_by_layer;
+    const bool uniform_default_sparse =
+        !cache.sparse_max_rows_by_layer.empty() &&
+        std::all_of(cache.sparse_max_rows_by_layer.begin(), cache.sparse_max_rows_by_layer.end(),
+                    [](int v) { return v == kDefaultQuantizedCmixSparseMaxRows; });
+    weights.cmix_sparse_max_rows_by_layer =
+        (cache.sparse_max_rows_by_layer.empty() || uniform_default_sparse)
+            ? measured_cmix_sparse_rows_by_layer(weights.dims)
+            : cache.sparse_max_rows_by_layer;
     std::cout << "w8a16_tune_cache hit path=" << cache_path
               << " gpu=\"" << gpu_name << "\" sparse_max_rows="
               << weights.cmix_sparse_max_rows << "\n";
@@ -2293,12 +2307,17 @@ void run_backend_forward(
       bool v_done = false;
 
       const int lr_limit = lowrank_rows_limit(C);
+      const bool use_lr_mma =
+          rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
+          (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
+          (layer == 0 || (Rv % 32 == 0)) &&
+          rwkv7_v3a_lowrank_mma_supported();
       const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
-      if (C >= kLowrankFusedMinC && rows <= lr_limit && layer != 0) {
+      if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
             hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-      } else if (C >= kLowrankFusedMinC && rows <= lr_limit) {
+      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
       } else {
@@ -2309,14 +2328,14 @@ void run_backend_forward(
       profiler.end(stream, profile_att_lowrank);
 
       const int profile_att_lowrank_out = profiler.begin(stream, "att_lowrank_out");
-      if (C >= kLowrankFusedMinC && rows <= lr_limit && layer != 0) {
+      if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
             hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
             v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
         v_use = v_out;
         v_done = true;
-      } else if (C >= kLowrankFusedMinC && rows <= lr_limit) {
+      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
       } else {
@@ -2382,8 +2401,13 @@ void run_backend_forward(
               ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
               : weights.cmix_sparse_max_rows;
       CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
+      static const bool allow_sparse_2560 = []() {
+        const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
+        return !(env && env[0] == '0' && env[1] == '\0');
+      }();
+      const int sparse_min_c = allow_sparse_2560 ? 2560 : 4096;
       if (run.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-          w.ffn_value_w->is_int8() && C >= 4096 && rows <= layer_sparse_max_rows) {
+          w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
         cmix_mode = CmixMode::NoFcRows2;
       }
       const int profile_ffn_value = profiler.begin(stream, "ffn_value");
