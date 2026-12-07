@@ -15,6 +15,12 @@ struct TextSegment {
   bool train = true;
   // Optional training label after this segment; never inserted into inputs.
   int end_target = -1;
+  // Optional signed per-segment loss weight / advantage (default 1.0 for
+  // standard SFT; negative values select soft-damped Unlikelihood; 0 masks).
+  float weight = 1.0f;
+  // Optional teacher log-probability (<= 0) for online byte-span Reverse-KL.
+  bool has_teacher_logp = false;
+  float teacher_logp = 0.0f;
 };
 
 class JsonlTextReader {

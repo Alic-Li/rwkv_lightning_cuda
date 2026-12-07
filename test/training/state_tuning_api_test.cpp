@@ -1,13 +1,16 @@
 #include "dataset.hpp"
+#include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/bf16_training/training.hpp"
 
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 int main() {
   using namespace rwkv7_state_tuning;
@@ -127,7 +130,16 @@ int main() {
           "{\"segments\":[{\"text\":\"a\",\"train\":true,\"x\":1}]}",
           "{\"segments\":[{\"text\":\"a\",\"text\":\"b\",\"train\":true}]}",
           "{\"segments\":{\"text\":\"a\",\"train\":true}}",
-          "{\"text\":\"a\",\"segments\":[]}"}) {
+          "{\"text\":\"a\",\"segments\":[]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":1.0,\"advantage\":1.0}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"teacher_logp\":0.1}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":-0.5,\"teacher_logp\":-1.0}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":NaN}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":Infinity}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":+1.0}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":.5}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":1.}]}",
+          "{\"segments\":[{\"text\":\"a\",\"train\":true,\"weight\":1e}]}"}) {
       const auto bad = std::filesystem::temp_directory_path() /
                        "rwkv_state_tuning_bad_dataset_test.jsonl";
       {
@@ -145,6 +157,123 @@ int main() {
       std::filesystem::remove(bad);
       if (!rejected_row)
         throw std::runtime_error(std::string("accepted bad row: ") + row);
+    }
+
+    // Multi-mode segment parsing: SFT + signed weight/advantage + online RKL
+    // freely mixed inside one JSONL line.
+    const auto multimode = std::filesystem::temp_directory_path() /
+                           "rwkv_state_tuning_multimode_dataset_test.jsonl";
+    {
+      std::ofstream file(multimode);
+      file << "{\"segments\":["
+              "{\"text\":\"Prompt:\",\"train\":false},"
+              "{\"text\":\" good\",\"train\":true,\"weight\":1.5},"
+              "{\"text\":\" bad\",\"train\":true,\"advantage\":-0.75},"
+              "{\"text\":\" skip\",\"train\":true,\"weight\":0},"
+              "{\"text\":\" rkl\",\"train\":true,\"teacher_logp\":-1.25},"
+              "{\"text\":\" clamp\",\"train\":true,\"teacher_logp\":5e-5},"
+              "{\"text\":\" wrkl\",\"train\":true,\"weight\":0.5,\"teacher_logp\":-2.5}"
+              "]}\n";
+    }
+    {
+      rwkv7_state_tuning::JsonlTextReader reader(multimode.string());
+      std::vector<TextSegment> segs;
+      if (!reader.next(segs) || segs.size() != 7)
+        throw std::runtime_error("multi-mode segment count mismatch");
+      if (segs[0].train || segs[0].weight != 1.0f || segs[0].has_teacher_logp)
+        throw std::runtime_error("masked segment mismatch");
+      if (!segs[1].train || std::abs(segs[1].weight - 1.5f) > 1e-6f ||
+          segs[1].has_teacher_logp)
+        throw std::runtime_error("weighted SFT segment mismatch");
+      if (!segs[2].train || std::abs(segs[2].weight + 0.75f) > 1e-6f ||
+          segs[2].has_teacher_logp)
+        throw std::runtime_error("advantage segment mismatch");
+      if (!segs[3].train || segs[3].weight != 0.0f)
+        throw std::runtime_error("zero-weight segment mismatch");
+      if (!segs[4].train || segs[4].weight != 1.0f || !segs[4].has_teacher_logp ||
+          std::abs(segs[4].teacher_logp + 1.25f) > 1e-6f)
+        throw std::runtime_error("RKL segment mismatch");
+      if (!segs[5].has_teacher_logp || segs[5].teacher_logp != 0.0f)
+        throw std::runtime_error("tiny positive teacher_logp was not clamped to 0");
+      if (std::abs(segs[6].weight - 0.5f) > 1e-6f || !segs[6].has_teacher_logp ||
+          std::abs(segs[6].teacher_logp + 2.5f) > 1e-6f)
+        throw std::runtime_error("weighted RKL segment mismatch");
+    }
+    std::filesystem::remove(multimode);
+
+    // Host-side RKL span tile resolution: single-token fast path, exact
+    // multi-token spans, adjacent same-length spans, and tile-boundary splits.
+    {
+      using namespace rwkv_bf16_training;
+      const TokenRklMeta none{};
+      std::vector<TokenRklMeta> tile = {
+          // Row 0..1: split tail of a 3-token span from previous tile
+          {-3.0f, 3, 1},
+          {-3.0f, 3, 2},
+          // Row 2: non-RKL SFT token
+          none,
+          // Row 3: single-token RKL span
+          {-1.2f, 1, 0},
+          // Row 4..6: complete 3-token RKL span
+          {-3.6f, 3, 0},
+          {-3.6f, 3, 1},
+          {-3.6f, 3, 2},
+          // Row 7..8: complete 2-token RKL span
+          {-0.8f, 2, 0},
+          {-0.8f, 2, 1},
+          // Row 9..10: adjacent complete 2-token RKL span
+          {-1.4f, 2, 0},
+          {-1.4f, 2, 1},
+          // Row 11..12: split head of a 3-token span crossing end of tile
+          {-6.0f, 3, 0},
+          {-6.0f, 3, 1},
+      };
+      const int n = static_cast<int>(tile.size());
+      std::vector<float> out_lp(n);
+      std::vector<int> out_start(n), out_len(n);
+      const auto summary = resolve_rkl_tile_spans(
+          tile.data(), n, out_lp.data(), out_start.data(), out_len.data());
+      if (!summary.has_rkl || !summary.has_multi_token_spans)
+        throw std::runtime_error("expected multi-token RKL tile summary");
+      // Split prefix falls back to per-token -3.0/3 = -1.0, span_len = 1.
+      for (int r : {0, 1}) {
+        if (out_len[r] != 1 || out_start[r] != r ||
+            std::abs(out_lp[r] + 1.0f) > 1e-6f)
+          throw std::runtime_error("split prefix fallback mismatch");
+      }
+      if (!std::isnan(out_lp[2]) || out_len[2] != 0)
+        throw std::runtime_error("non-RKL row mismatch");
+      if (out_len[3] != 1 || out_start[3] != 3 ||
+          std::abs(out_lp[3] + 1.2f) > 1e-6f)
+        throw std::runtime_error("single-token RKL row mismatch");
+      for (int r : {4, 5, 6}) {
+        if (out_len[r] != 3 || out_start[r] != 4 ||
+            std::abs(out_lp[r] + 3.6f) > 1e-6f)
+          throw std::runtime_error("3-token span resolution mismatch");
+      }
+      for (int r : {7, 8}) {
+        if (out_len[r] != 2 || out_start[r] != 7 ||
+            std::abs(out_lp[r] + 0.8f) > 1e-6f)
+          throw std::runtime_error("first 2-token span resolution mismatch");
+      }
+      for (int r : {9, 10}) {
+        if (out_len[r] != 2 || out_start[r] != 9 ||
+            std::abs(out_lp[r] + 1.4f) > 1e-6f)
+          throw std::runtime_error("second 2-token span resolution mismatch");
+      }
+      for (int r : {11, 12}) {
+        if (out_len[r] != 1 || out_start[r] != r ||
+            std::abs(out_lp[r] + 2.0f) > 1e-6f)
+          throw std::runtime_error("split suffix fallback mismatch");
+      }
+      // Single-token-only tile must keep has_multi_token_spans == false.
+      std::vector<TokenRklMeta> single_tile = {none, {-0.5f, 1, 0}, none};
+      std::vector<float> s_lp(3);
+      std::vector<int> s_start(3), s_len(3);
+      const auto s_summary = resolve_rkl_tile_spans(
+          single_tile.data(), 3, s_lp.data(), s_start.data(), s_len.data());
+      if (!s_summary.has_rkl || s_summary.has_multi_token_spans)
+        throw std::runtime_error("single-token tile set multi-token flag");
     }
   } catch (const std::exception &error) {
     std::cerr << "state_tuning_api_test failed: " << error.what() << '\n';

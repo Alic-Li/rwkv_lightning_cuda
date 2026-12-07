@@ -225,6 +225,34 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                bf16 *workspace, std::size_t workspace_elements,
                                bool layer_zero);
 
+// Optional per-row supervision controls for multi-mode training (mixed SFT,
+// soft-damped Unlikelihood, and online byte-span Reverse-KL distillation).
+// All pointer fields are optional device arrays of length `rows`.
+struct CrossEntropyOptions {
+  // When true, negative row_weights use target_prob-damped soft Unlikelihood
+  // (loss = |w| * p_target, dL/dz = w * p_target * (p - onehot) / T) instead
+  // of raw signed REINFORCE.
+  bool soft_unlikelihood = false;
+  // Optional device array [rows]: finite value <= 0 enables online Reverse-KL
+  // for that row; NaN (or null pointer) selects standard SFT / signed-weight
+  // mode for that row.
+  const float *teacher_logprobs = nullptr;
+  // Optional device arrays [rows]: for multi-token RKL spans (m > 1) contained
+  // within the tile, span_len[row] == m and span_start[row] is the tile-local
+  // first row of the span, while teacher_logprobs[row] holds the span's total
+  // teacher log-probability. Single-token RKL (m <= 1) and non-RKL rows run in
+  // one fused pass with zero extra overhead.
+  const int *span_start = nullptr;
+  const int *span_len = nullptr;
+  // Symmetric clip bound for Reverse-KL advantage (nats per token, > 0).
+  float rkl_clip = 2.0f;
+  // Optional device scratch [rows] for multi-token RKL span student log-probs.
+  // Required only when has_multi_token_rkl_spans is true.
+  float *student_logprobs_scratch = nullptr;
+  // Host hint: true only when at least one row in this tile has span_len > 1.
+  bool has_multi_token_rkl_spans = false;
+};
+
 // Cross entropy over rows. loss must point to one FP32 device scalar and is
 // overwritten with the sum over kept rows of (row loss * gradient_scale /
 // rows). Rows whose target equals ignore_index add no loss and get zero
@@ -232,14 +260,14 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
 // tokens across chunks/samples pass rows / kept. gradient_scale is not loss
 // scaling. d_logits is BF16. Optional signed row_weights multiply CE and its
 // derivative (REINFORCE); temperature applies to logits and its chain rule.
-void cross_entropy_forward_backward_bf16(cudaStream_t stream, int rows,
-                                         int vocab, const bf16 *logits,
-                                         const int *targets, int ignore_index,
-                                         float *loss, bf16 *d_logits,
-                                         float gradient_scale = 1.0f,
-                                         const float *row_weights = nullptr,
-                                         float temperature = 1.0f,
-                                         bool accumulate_loss = false);
+// Optional CrossEntropyOptions enables soft-damped Unlikelihood and online
+// single-/multi-token byte-span Reverse-KL distillation per row.
+void cross_entropy_forward_backward_bf16(
+    cudaStream_t stream, int rows, int vocab, const bf16 *logits,
+    const int *targets, int ignore_index, float *loss, bf16 *d_logits,
+    float gradient_scale = 1.0f, const float *row_weights = nullptr,
+    float temperature = 1.0f, bool accumulate_loss = false,
+    const CrossEntropyOptions &options = {});
 
 void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
                                  std::size_t elements, double *out_norm_sq,
