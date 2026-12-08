@@ -1,5 +1,7 @@
 # CPU MiSS / NoRA 权重合并
 
+[English](peft-weight-merge.md)
+
 `rwkv_peft_weight_merge` 是独立的离线 CPU 工具。合并逻辑和流式 ZIP64 写入代码位于
 `src/rwkv_peft_weight_merge.cpp`，复用仓库的 CPU PTH 读取与指纹函数，不链接推理 Server、
 训练库、CUDA/HIP 或 libtorch。一次将一个 MiSS 或 NoRA Adapter 合入其训练基模，输出可直接
@@ -91,21 +93,9 @@ optimizer、梯度或初始 State。没有内嵌 metadata 的旧 checkpoint 应�
 CPU 数值与文件回归使用 PyTorch 作为独立参照（仅测试需要 Python/PyTorch）：
 
 ```bash
-python test/peft_weight_merge_test.py --binary build-peft-cpu/rwkv_peft_weight_merge -v
+python test/training/peft_weight_merge_test.py --binary build-peft-cpu/rwkv_peft_weight_merge -v
 ```
 
 覆盖两种算法、三种基模 dtype、两种 Adapter dtype、导出文件/训练 checkpoint、共享 storage、
 非零 offset、ragged rank、rank 大于输入宽度、默认/覆盖/零/负 scale、ZIP CRC、错误指纹、
 错误 method、内容损坏、溢出与输出保护。
-
-2026-11-07 本机验收：
-
-- 无 GPU SDK 构建路径与常规工程目标均构建成功，`ldd` 无 CUDA/HIP/libtorch 依赖。
-- 10 项 CPU 回归通过，数值矩阵额外包含 24 种 method/dtype/checkpoint 组合。
-- 正式 `rwkv7-g1l-7.2b-20261031-ctx34304.pth` 分别合并 MiSS 和 NoRA，均输出
-  14,400,007,704 字节文件。每种结果的 192 个目标张量均抽查首/中/末行，与 PyTorch
-  FP32 公式舍入结果完全一致；870 个非目标张量全量逐值相等。ZIP CRC 和 `torch.load` 通过。
-- 两种合并模型均通过 10/10 原生 HTTP 冒烟检查：Chat/Batch、普通/SSE、动态 State、
-  混合连续批处理及清理。未比较稀疏 FFN 的逐 token 一致性。
-- 详细报告及测试产物位于 `build/peft-merge-validation/`，包括 `unit.log`、
-  `real-model-report.json`、`miss-http/report.json`、`nora-http/report.json`。

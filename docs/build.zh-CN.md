@@ -4,7 +4,7 @@
 
 ## 前置依赖
 
-- CMake 3.24 或更新版本，以及支持 C++20 的 C++ 编译器。
+- CMake 3.24 或更新版本，以及支持 C++17 的 C++ 编译器。
 - GPU 工具链二选一：NVIDIA CUDA Toolkit（项目 CI 覆盖 CUDA 12.9 和 13.2）；或 ROCm 7.2.5，以及 AMD 后端所需的 HIP、hipBLAS、hipBLASLt 和 hipRAND。
 - SQLite3、OpenSSL、JsonCpp 和 zlib 的开发文件。CMake 会优先通过 JsonCpp 的 config 包查找；回退时使用 `pkg-config`（只有回退路径需要安装 `pkg-config`）。
 - 构建 `rwkv_lighting_cuda` HTTP 服务端目标需要 Drogon。未安装 Drogon 时，CMake 仍会构建其他可用目标，但会跳过服务端。
@@ -43,7 +43,7 @@ cmake --build ./build -j --config Release --target bundle_all
 SB6 W4/W6 使用 Python 离线 AW/最小二乘校准，再由 C++ 验证并打包。
 参考[量化指南](../quant/README.zh-CN.md)的完整命令。Python 校准需要 PyTorch；
 C++ 导出与推理不依赖 PyTorch。CUDA 自动识别 `.rwkvq` 中的 W8/SB6 权重。
-HIP 仅支持 W8 量化推理，详见 [HIP 支持说明](../hip/QUANTIZATION.zh-CN.md)。
+HIP 仅支持 W8 量化推理，详见 [HIP 支持说明](../hip/doc/quantization/w8a16.zh-CN.md)。
 旧对称 W4 与 SB6 W5 文件不再支持，需从来源 PTH 重新导出。
 
 ## Windows

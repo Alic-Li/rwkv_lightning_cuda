@@ -1,5 +1,7 @@
 # RWKV Lightning Launcher
 
+[English](README.en.md)
+
 Go Launcher + React / TypeScript 静态 WebUI，使用 Vite 构建、Tailwind CSS 4 设计令牌、Bun 管理依赖与测试。多后端控制台包含节点总览、Runtime 运维、Chat、并行翻译、State / MiSS 训练、量化与设置，默认跟随系统外观，可显式选择深色 / 浅色，并支持中英界面切换。
 
 ## 文档入口
@@ -7,7 +9,6 @@ Go Launcher + React / TypeScript 静态 WebUI，使用 Vite 构建、Tailwind CS
 - [前端与第三方联调指南](docs/integration-guide.md)：接入方式、鉴权、curl / SDK 示例、错误与 SSE。
 - [控制面 API 参考](docs/control-plane-api.md)：完整路由、请求体、返回值与兼容约定。
 - [前端开发指南](docs/frontend-development.md)：工程结构、Tailwind 接入、多后端架构、Bun 与测试。
-- [未决事项](docs/open-items.md)：已知但未修的问题、需要先做决定的兼容性取舍、尚未实机验收的范围。
 - [原生推理 API](../rwkv_lightning_api_doc.md)：C++ server 的生成、模型、state、adapter 接口。
 
 前端框架是 React，样式为 Tailwind CSS 4（CSS-first `@theme` 令牌 + shadcn 风格自建组件 + Radix primitives），不使用 HeroUI；Bun 用于依赖管理、脚本执行和测试。
@@ -65,9 +66,9 @@ rwkv_launcher --client                         # 控制台：仅 Client（本机
 | `--token` | 空 | 控制/推理全部路径的 Bearer token（含 `/v1` 反代） |
 | `--client` | false | 纯 Client：WebUI + 后端注册表，不管理本地进程 |
 | `--config` | `~/.rwkv_launcher/launcher.json` | 后端注册表落盘位置（JSON，0600） |
-| `--card` | 空 | 本 Agent 默认选卡，注入 `CUDA_VISIBLE_DEVICES`（AMD 为 `HIP/ROCR_VISIBLE_DEVICES`） |
+| `--card` | 空 | 固定 Agent 的设备集合，注入 `CUDA_VISIBLE_DEVICES`（AMD 为 `HIP/ROCR_VISIBLE_DEVICES`） |
 
-`visible_devices`（字符串，如 `0`、`0,1`、空串=显式不注入）可出现在 Runtime / Tuning / Quantization 三个请求体里，优先级：请求体 > `--card` > 继承的 `CUDA_VISIBLE_DEVICES` > 不注入。训练与推理的互斥相应从全局改为按卡：显式选卡且设备集无交集时可并行，不可判定时保守拦截。
+Runtime 和 Tuning 使用字符串 `visible_devices` 选卡。省略时由 Agent 按固定设备、继承环境和自动选卡规则解析。空串表示显式不注入。两个任务的设备集明确无交集时，训练与推理可以并行。量化使用 CPU。
 
 `dist/` 是纯静态输出，使用 `//go:embed dist/*` 编入 Go 二进制。生产环境不需要 Bun 或 Node.js。
 
@@ -92,7 +93,7 @@ Vite 将 `/api` 和 `/v1` 转发到 `127.0.0.1:10721`，并把请求的 `Origin`
 - **节点总览**：注册表里每个后端的可达性、推理 / 训练 / 量化进程状态、GPU 占用与运行中任务；可逐个或全部重新探测、切换当前节点、从详情面板的 ⋯ 菜单编辑（名字、地址、token）或移除节点（`local` 保留）。切换节点后所有页面跟随该节点。
 - **侧栏节点卡片**：常驻在侧栏底部，显示当前节点的推理服务状态、利用率与显存，以及 GPU 热力格（高度是显存、深浅是利用率、斜线是其他进程占用的显存）；点开可切换节点或添加后端。侧栏可折叠。
 - **Runtime**：输入真实模型和词表路径，可浏览远端白名单目录，宿主机对话框仅在节点宣告 `host_dialog` 时出现。Start 使用当前表单；Restart 使用实际运行配置。配置修改在下次 Stop → Start 后生效。
-- 选卡是三态字符串：缺省沿用 Agent `--card` / 继承环境、空串显式不注入、显式值如 `0,1`；Runtime / 训练 / 量化共用同一控件。
+- 选卡是三态字符串：缺省由 Agent 解析、空串显式不注入、显式值如 `0,1`。Runtime 和训练页面提供选卡。
 - 动态加载时，模型路径必须为目录。启动服务后，在模型列表中选择并 Load，再开始 Chat / Translate。Ready 表示 HTTP 服务已就绪，模型是否加载另行判断。
 - **Chat**：真实 SSE 增量输出，支持 Markdown、代码高亮、表格、Stop、重新生成、HTML 预览。思考开关为「自动 / 关 / 开」三档。右侧生成参数面板调整 temperature / top_p / top_k / max_tokens 与重复惩罚，并选择 State 与 MiSS adapter。会话按 backend ID 隔离；停止或网络中断保留部分输出。
 - **并行翻译**：按非空行生成原始续写任务，直接调用 `/v1/batch/completions`，每批 1–128 行非流式执行并按 `choices[].index` 合并。任务栏放语言、batch 与开始 / 停止，不能开始时直接写明原因；译文逐行显示状态（等待 / 进行中 / 完成 / 失败），失败行显示错误原因，可重试失败行、继续被停止的剩余行。结果记录所属节点，切换节点不会串结果。
@@ -200,17 +201,7 @@ WebUI 使用 [新控制面 API](docs/control-plane-api.md)：浏览器只与本�
 
 新控制面（`/api/v1`）：`/api/v1/node`、`/api/v1/node/metrics`、`/api/v1/node/fs`、`/api/v1/node/dialog/{file,directory,reveal}`、`/api/v1/runtime`（+ `start/stop/restart/load/state/import/logs`）、`/api/v1/jobs`（+ `/{id}`、`/tuning`、`/tuning/validate`、`/quantization`、`/{id}/stop`、`/{id}/logs`）、`/api/v1/backends`（Client：增删改查 + `/{id}/probe` + `/{id}/api/v1/*`、`/{id}/v1/*` 转发）。
 
-**没有旧路径 alias。** `/api/v1` 是唯一的控制面。pre-v1 的 `/api/status`、
-`/api/start`、`/api/stop`、`/api/restart`、`/api/tuning/*`、
-`/api/quantization/*`、`/api/pick-file`、`/api/pick-directory`、
-`/api/tuning/open-folder` 和 `/logs` 全部移除，未知 `/api` 路径一律返回
-JSON 404。连带移除的还有"连接旧版 Agent"的转发适配（原 `legacy.go`）：
-探测阶梯现在只有 `/api/v1/node` → `/v1/server/status` 两级，只会说 pre-v1
-协议的主机不再被识别成 agent。
-
-这意味着 **Client 与 Agent 必须同版本部署**。这是有意的取舍——本次重做从干净
-版本起步，不承担混版本兼容的负担。跨版本策略见
-[未决事项](docs/open-items.md)。
+控制面使用 `/api/v1`。Client 与 Agent 使用同一版本部署。Client 先通过 `/api/v1/node` 探测 Agent，再通过 `/v1/server/status` 探测直连推理服务。未知控制面路径返回 JSON 404。
 
 请求体 TypeScript 类型与默认值见 `src/lib/api/types.ts` 与 `src/lib/api/launcher.ts`；完整字段以 [API 参考](docs/control-plane-api.md) 为准。推理接口沿用项目文档，没有新增原生 CLI flag（选卡走环境变量注入）。loopback 形态验证 Host / Origin；非 loopback 的 Agent 以 `--token` 鉴权并保留 same-origin 浏览器检查。Markdown 不直接解析原始 HTML；助手输出完整 HTML 或闭合的 `html` fence 时会出现新标签页预览按钮，生成内容运行在不带同源权限的 sandbox iframe 中。
 

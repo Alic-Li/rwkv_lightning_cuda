@@ -1,6 +1,8 @@
 # NCCL / RCCL 单机多 GPU 训练
 
-`feature/nccl-dp` 在共享 BF16 训练器上增加三个独立程序：
+[English](NCCL_DP.en.md)
+
+共享 BF16 训练器提供三个单机多卡程序。
 
 - `rwkv_state_tune_dp`：initial state，支持 Adam / Muon。
 - `rwkv_miss_tune_dp`：MiSS D 参数，支持 Adam。
@@ -35,12 +37,11 @@ cmake --build build-hip -j
 ## 四卡启动
 
 ```bash
-cd /home/no22/rwkv_lightning_cuda
 ./build/rwkv_nora_tune_dp \
-  --model /home/no22/rwkv-models/rwkv7-g1k-2.9b-20260930-ctx25600.pth \
+  --model /path/to/model.pth \
   --vocab ./assets/rwkv_vocab_v20230424.txt \
-  --data /home/no22/segments-2-3.jsonl \
-  --output train-2-3-g1k/g1k-nora-r16-lr2e-5-e2 \
+  --data /path/to/train.jsonl \
+  --output ./nora-dp-output \
   --targets all --ctx 16384 --chunk 512 --wkv_tape \
   --batch-size 32 --micro-bsz 6 --devices 0,1,2,3 \
   --warmup-steps 10 --save-every 186 \
@@ -48,9 +49,9 @@ cd /home/no22/rwkv_lightning_cuda
   --gemm-mode bf16
 ```
 
-原命令没有 `--epochs 2`，因此仍使用默认 **1 epoch**；输出目录名中的 `e2` 不会改变训练轮数。如需两轮训练，显式添加 `--epochs 2`。
+默认训练一轮。使用 `--epochs` 指定轮数。
 
-`--devices` 是当前 CUDA 可见设备的索引；设置 `CUDA_VISIBLE_DEVICES` 后按映射后的编号填写。默认仅使用 `0`。GPU 不可重复，非法设备会让整个作业退出。
+`--devices` 使用当前进程可见的逻辑设备索引。设置 `CUDA_VISIBLE_DEVICES` 或 `HIP_VISIBLE_DEVICES` 后，按映射后的编号填写。默认仅使用 `0`。GPU 不可重复，非法设备会让整个作业退出。
 
 `--batch-size` 是**全局**样本数，`--micro-bsz` 是**每卡**最多并行的 packed lanes。32 样本在四卡上合计仍是一次 32 样本更新，而不是 128。根据样本长度和 micro-batch 的 chunk sweep 开销，各卡分到的样本数可以不同；每个样本只由一张卡计算，原有全局 batch 顺序、有效 token 数、学习率步数保持不变。没有 padding 样本、重复补样本或丢弃尾批次。特别小的全局 batch 会自动限制分配的 lanes，空闲 rank 以零梯度参与归约。
 
@@ -97,12 +98,10 @@ python tools/check_nccl_dp.py --build build \
 
 ```bash
 python tools/check_nccl_dp.py \
-  --build /home/no22/rwkv_lightning_cuda/build \
+  --build /path/to/remote/build \
   --work /tmp/rwkv-dp-qa-remote-new --devices 0,1,2,3 \
-  --host no22@100.64.0.4 --remote-work /home/no22/dp-qa-new \
+  --host user@gpu-host --remote-work /tmp/rwkv-dp-qa-new \
   --ssh-socket /tmp/rwkv-nccl-ssh
 ```
 
 已有 `rwkv_bf16_training_test` 和 `rwkv_packed_batch_test MODEL.pth` 继续验证 BF16 算子、chunk 梯度传递和 packed 执行器。
-
-本次机器上的测试结果、吞吐、功耗和显存采样见 [验证记录](NCCL_DP_VALIDATION.md)。

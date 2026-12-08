@@ -4,10 +4,9 @@ The adapter endpoints and generation adapter fields also accept [NoRA-init packa
 
 [English](http-api.md) | [简体中文](http-api.zh-CN.md) | [Back to README](../README.md)
 
-This page covers the native inference service. For Launcher Client/Agent control, authentication and backend forwarding, see the [integration guide (Chinese)](../RWKV_Lightning_CUDA_Launcher/docs/integration-guide.md).
+This page covers the native inference service. For Launcher Client/Agent control, authentication and backend forwarding, see the [integration guide](../RWKV_Lightning_CUDA_Launcher/docs/integration-guide.en.md).
 
-The complete endpoint reference (in Chinese) lives in
-[rwkv_lightning_api_doc.md](../rwkv_lightning_api_doc.md). The examples below
+See the [endpoint reference](../rwkv_lightning_api_doc.en.md) for all request and response fields. The examples below
 assume the server is running on port `8000`.
 If the server was started with `--password`, pass either a Bearer token header or the `password` field in JSON:
 
@@ -21,10 +20,10 @@ Run the examples in Bash after setting `AUTH_HEADER` in the same terminal.
 Run the serial endpoint smoke test from the repository root:
 
 ```bash
-./test/api_endpoints_test.sh
+./test/e2e/api_endpoints_test.sh
 
 # Custom host, port, or password:
-BASE_URL=http://127.0.0.1:8000 PASSWORD=rwkv7_7.2b ./test/api_endpoints_test.sh
+BASE_URL=http://127.0.0.1:8000 PASSWORD=rwkv7_7.2b ./test/e2e/api_endpoints_test.sh
 ```
 
 ## Service status
@@ -62,6 +61,8 @@ curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/tokens/count" \
 ```
 
 ## Initial state files: upload, list, and delete
+
+See [uploaded states and model compatibility](state-upload-compatibility.md) for tensor requirements and upload lifetime.
 
 Upload a serialized RWKV state first, then pass the returned filename as `state_id`
 to a chat request. Uploaded files are validated as PyTorch state archives and

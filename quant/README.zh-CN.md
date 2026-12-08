@@ -45,7 +45,7 @@ Launcher 同样只提供这三种格式，SB6 需要填写离线生成的 `manif
 本项目容器魔数保持 `RWKVQ\0\1\0`，dtype 0/1 为 BF16/FP16，2 为 W8，4/6 为 SB6 W4/W6。
 旧 dtype 3、5 已退役，读取时明确拒绝，编号不复用。旧模型需从来源 PTH 重新导出。
 旧对称 W4 G32/G128、SB6 W5、Autopick、GPTQ 入口均已删除。已有 W8 文件继续兼容。
-HIP 仅保留 W8 量化推理，参见 [HIP 支持说明](../hip/QUANTIZATION.zh-CN.md)。
+HIP 仅保留 W8 量化推理，参见 [HIP 支持说明](../hip/doc/quantization/w8a16.zh-CN.md)。
 
 `artifacts/quantization/` 不进入 Git：`models/` 只保存三个最终模型及身份/策略文件，
 `data/` 保存可复用的 AW 统计与独立评测语料，`validation/` 保存本轮原始测量。

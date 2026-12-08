@@ -15,7 +15,7 @@
 
 - **推理服务**支持 CUDA 和 HIP 上的 FP16、W8A16，以及 CUDA 上的 SB6 W4/W6。调度器合并并发请求，交错执行分块 prefill 和 decode，并按可用显存控制 prefill 准入。基模与挂载 MiSS/NoRA 的请求可共用一个 decode batch。[调度说明](docs/continuous-batching.zh-CN.md)
 - **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](src/backend/rwkv7_fast_v4.cu)
-- **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/README.zh-CN.md)
+- **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/doc/README.zh-CN.md)
 
 ## 推理、参数高效微调与在线 RL
 
@@ -103,29 +103,17 @@ cmake --build build -j --config Release --target bundle_all
 
 ## 中文文档
 
-| 文档 | 内容 |
-|---|---|
-| [构建](docs/build.zh-CN.md) | CUDA、ROCm、Windows、量化工具和打包方式 |
-| [运行](docs/run.zh-CN.md) | 服务参数、动态模型加载、state tuning 和运行示例 |
-| [HTTP API](docs/http-api.zh-CN.md) | 生成、流式、批量、state 和管理接口 |
-| [Launcher 前端与第三方联调](RWKV_Lightning_CUDA_Launcher/docs/integration-guide.md) | Client / Agent、控制面、鉴权与多后端接入 |
-| [MiSS 适配器与参数高效微调](src/miss/README.zh-CN.md) | 训练、续训、导出、动态加载、缓存和验收 |
-| [在线 RL](docs/online-rl.zh-CN.md) | BF16 rollout、带符号 advantage 更新与 actor 发布 |
-| [状态微调](src/state_tuning/README.zh-CN.md) | `time_state` 训练与检查点说明 |
-| [MiSS 验证记录](src/miss/VALIDATION.zh-CN.md) / [优化计划](src/miss/OPTIMIZATION_PLAN.zh-CN.md) | 数值验证、实测性能和后续优化目标 |
-| [HIP 后端](hip/README.zh-CN.md) / [移植验证](hip/VALIDATION.zh-CN.md) | AMD 构建、状态微调与验证范围 |
-| [W8A16 / SB6 W4/W6 量化](quant/README.zh-CN.md) / [HIP 量化支持](hip/QUANTIZATION.zh-CN.md) | 量化格式及[统一精度、吞吐报告](quant/VALIDATION.zh-CN.md) |
-| [多后端路由器](RWKV_Lightning_CUDA_router/README.zh-CN.md) | 负载均衡、会话亲和和状态文件广播 |
-| [Windows 构建与运行](docs/windows-build-run.zh-CN.md) | Windows 环境、编译、打包和启动 |
-| [性能评测](docs/benchmark.zh-CN.md) | RTX PRO 6000 对比 irwkv、RTX 4060 Ti 16 GB 参考成绩、脚本与原始数据 |
-| [CI 与版本发布](docs/releasing.zh-CN.md) | CI 检查、安装包和版本发布流程 |
-| [桌面启动器](RWKV_Lightning_CUDA_Launcher/README.md) | Web 界面、模型管理、聊天和训练 |
-| [SB6 CUDA 算子](quant/SB6.md) / [算子审计](docs/kernel-audit-2026-09-12.md) | 量化算子实现、优化与验证 |
-| [W7900 风扇控制](docs/w7900-fan-control.zh-CN.md) | Linux 下的 AMD 风扇配置 |
+从下载发布包、启动服务到微调的完整流程见 [RWKV 社区教程](https://www.rwkv.cn/tutorials/intermediate/rwkv_lightning)。下表按使用场景索引本仓库的实现文档。[English documentation](README.md#documentation)
 
-完整接口字段还可参考 [API 参考](rwkv_lightning_api_doc.md)。英文主文档中的
-[Documentation](README.md#documentation) 只列英文页面，中文入口统一放在本页，
-避免两种语言混在同一个目录表中。
+| 场景 | 指南 |
+|---|---|
+| 安装并启动推理 | [源码构建](docs/build.zh-CN.md) · [Windows 构建与运行](docs/windows-build-run.zh-CN.md) · [AMD ROCm/HIP](hip/doc/README.zh-CN.md) · [运行服务端](docs/run.zh-CN.md) |
+| 接入 API | [HTTP 示例](docs/http-api.zh-CN.md) · [接口参考](rwkv_lightning_api_doc.md) |
+| 多后端部署 | [桌面启动器](RWKV_Lightning_CUDA_Launcher/README.md) · [多后端路由器](RWKV_Lightning_CUDA_router/README.zh-CN.md) · [连续批处理](docs/continuous-batching.zh-CN.md) |
+| 量化与评测 | [W8A16 和 SB6 W4/W6](quant/README.zh-CN.md) · [性能评测](docs/benchmark.zh-CN.md) |
+| 微调与部署 | [State](src/state_tuning/README.zh-CN.md) · [MiSS](src/miss/README.zh-CN.md) · [NoRA（英文）](src/nora/README.md) · [合并适配器](docs/peft-weight-merge.zh-CN.md) |
+| 多卡训练与在线 RL | [NCCL/RCCL 单机多卡](src/training/NCCL_DP.md) · [在线 RL](docs/online-rl.zh-CN.md) |
+| 开发与发布 | [源码目录（英文）](src/README.md) · [BF16 训练后端和数据格式（英文）](src/training/README.md) · [发布流程](docs/releasing.zh-CN.md) |
 
 ## 项目目录
 

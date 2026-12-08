@@ -30,7 +30,7 @@ accumulates later-layer value-residual gradients and consumes them in layer 0.
 - CUDA or ROCm/HIP, head size 64.
 - BF16 compute with FP32 WKV state, master parameters and optimizer tensors.
 - No W8A16/INT8 training path.
-- Samples are truncated only at `--ctx`. `--chunk` controls activation memory.
+- The CLI rejects rows exceeding `--ctx` prediction positions. `--chunk` controls activation memory.
   Forward saves WKV and attention/FFN shift states at chunk boundaries.
   Backward recomputes each chunk in reverse order and carries all three state
   gradients across boundaries, without detaching the recurrent graph.
@@ -87,11 +87,10 @@ tokens from segments with `"train": true` are loss targets:
   boundary is natural (for example right after `Assistant:`).
 - Loss and gradient are averaged over trained tokens in the batch. Untrained prefixes
   still run forward and backward, because the initial state gets its gradient through
-  them; tokens after the last trained token are dropped. Rows with no trained token
-  inside `--ctx` are skipped.
+  them. The trainer drops tokens after the last trained target and skips rows with no remaining prediction targets.
 - The progress line reports `tokens=` (positions run through the model, used for
   tok/s) and `trained=` (loss targets).
-- `rwkv_miss_tune` reads the same format.
+- MiSS and NoRA use the same [dataset format](../training/README.md#jsonl-datasets-and-training-objectives).
 
 State exports contain only BF16 `blocks.N.att.time_state` tensors in PyTorch
 `[H,V,K]` layout. The writer validates each archive with the same PTH parser
@@ -102,8 +101,8 @@ The GPU regression test checks WKV input/state derivatives against CPU double
 finite differences and verifies the chunk boundary adjoint. Full model
 PyTorch gradient alignment remains a separate validation task.
 
-For ROCm build commands and a tested training example, see [HIP backend](../../hip/README.md).
-Use `--chunk-load` to bound weight-loading staging buffers for large models.
+For ROCm build commands and a tested training example, see [HIP backend](../../hip/doc/README.md).
+The CLI streams model weights through bounded staging buffers.
 
 ### Optimizer selection
 
@@ -124,9 +123,7 @@ an existing training command as a starting point for tuning.
 
 ### Shared WKV tape
 
-Append `--wkv_tape` to enable layer-shared FP32 WKV tape, independently of
-`--optimizer adam|muon`. Without this flag the original per-layer tape path
-remains active.
+The trainer always uses a layer-shared FP32 WKV tape with both Adam and Muon. It accepts `--wkv_tape` for compatibility.
 
 Forward saves each layer's chunk initial WKV state and skips per-token WKV
 state recording. Immediately before each block backward, its WKV recurrence
@@ -147,8 +144,5 @@ very small chunks or a single layer may not benefit.
 ```bash
 ./build/rwkv_state_tune --model /path/to/model.pth \
   --data /path/to/train.jsonl --output ./state_output \
-  --ctx 2048 --chunk 256 --optimizer adam --wkv_tape
+  --ctx 2048 --chunk 256 --optimizer adam
 ```
-
-See the [FP16 gradient precision investigation](../../docs/training-precision-investigation.md)
-for real-model failure reproduction and validation.

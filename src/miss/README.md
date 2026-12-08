@@ -13,10 +13,7 @@ and [reference project](https://github.com/Joluck/MiSS), with no stored or train
 - [Inference package](#inference-package)
 - [HTTP API and caches](#http-api-and-caches)
 - [Profiling](#profiling)
-- [Validation and current limits](#validation-and-current-limits)
-
-The measured large-model baseline and staged performance work are tracked in
-[OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md).
+- [Validation](#validation)
 
 ## Math and target placement
 
@@ -90,17 +87,16 @@ working directory. A production-sized example is:
 | `--state` | Optional frozen initial WKV state; attention and FFN shifts still start at zero |
 | `--lr`, `--lr-final`, `--warmup-steps` | Adam learning-rate schedule |
 | `--ctx`, `--chunk` | Maximum tokens per sample and state-passing chunk length |
-| `--batch-size` | Number of independent samples accumulated before one optimizer update |
+| `--batch-size` | Number of samples per optimizer update |
+| `--micro-bsz` | Samples processed together in packed lanes (default 1) |
 | `--epochs`, `--max-steps` | Dataset passes and optional optimizer-update limit |
 | `--save-every`, `--resume` | Periodic resumable checkpoint interval and checkpoint directory |
-| `--wkv_tape` | Share the WKV replay tape across layers, trading extra WKV recomputation for lower memory |
+| `--wkv_tape` | Compatibility flag. Shared WKV replay is always enabled. |
 
 Defaults are `epochs=1`, `rank=16`, `alpha=rank`, `ctx=128`, `chunk=64`, and
 `batch-size=1`. Steps count optimizer updates, not chunks. The learning-rate
 horizon comes from epochs and dataset size; changing only `--max-steps` for an
-interrupted run preserves that horizon. Batch size currently processes samples
-sequentially and accumulates valid-token-weighted gradients. It is not a
-parallel GPU batch, which can limit utilization on large GPUs.
+interrupted run preserves that horizon. Samples assigned to each micro-batch are packed without padding. Gradients are normalized by the number of trained tokens in the update.
 
 BF16 training uses unscaled backward with no `--loss-scale` option; intermediate
 gradients remain BF16 and parameter gradients accumulate in FP32. The backbone
@@ -159,8 +155,7 @@ uses a separate native BF16 backbone with streamed BF16/FP32/FP16 input conversi
 ## HTTP API and caches
 
 Registration, listing, deletion, authentication, and generation request examples
-are maintained in the [HTTP API guide](../../docs/http-api.zh-CN.md#miss-适配器注册列表与删除)
-([English](../../docs/http-api.md)). Registration reads an inference directory on
+are maintained in the [HTTP API guide](../../docs/http-api.md#miss-adapter-lifecycle-and-request-fields). Registration reads an inference directory on
 the server or accepts a multipart PTH upload at `POST /v1/adapters`. Existing request
 handles survive deletion, while new lookups of deleted versions fail.
 
@@ -211,7 +206,7 @@ on the HTTP worker pool, and the base-model fingerprint is hashed in the
 background after load, so cold switches do not stall other streams.
 
 RTX 4060 Ti, 1.5B FP16, rank 16, all targets, 256 greedy tokens per request
-(`test/adapter_hotswap_bench.py`), aggregate tokens/s:
+(`test/e2e/adapter_hotswap_bench.py`), aggregate tokens/s:
 
 | Concurrency | Base | MiSS | NoRA | Base + MiSS | Base + MiSS + NoRA |
 |---|---:|---:|---:|---:|---:|
@@ -249,43 +244,14 @@ Nsight Compute gives kernel-level achieved throughput only when the driver
 allows access to GPU performance counters; otherwise it fails with
 `ERR_NVGPUCTRPERM`.
 
-## Validation and current limits
+## Validation
+
+Run from the repository root with PyTorch available. Use a fresh work directory for each run.
 
 ```bash
 ctest --test-dir build --output-on-failure
-python tools/check_miss.py --build build --work /tmp/miss-acceptance
-python tools/check_miss_http.py --build build --work /tmp/miss-acceptance
+python tools/check_miss.py --build build --work /tmp/miss-training-check
+python tools/check_miss_http.py --build build --work /tmp/miss-http-check
 ```
 
-The work directory must be new. Tests cover explicit A/autograd dD/dX, finite
-differences, ragged blocks, gradient accumulation, two-layer full-model autograd,
-full versus chunked gradients, sequential batch accumulation, shared WKV tape,
-loss decrease, bitwise checkpoint resume/export,
-no-adapter versus zero-scale outputs, concurrent versions/scales, SQLite identity round trips, GPU admission/LRU/reload,
-no repeated decode upload, and dynamic FP16/W8A16/SB6 W4/W6 inference.
-
-On RTX PRO 6000 Blackwell, the two-layer test's loss decreased from 5.2124 to
-2.9414 in 16 updates. CUDA numerical and runtime tests passed. HIP uses the
-same MiSS kernel source and equivalent hooks, but **has not been built or run
-on AMD hardware in this environment**.
-
-Decode reduction/projection/add is one kernel with no global workspace. Small
-training projections also save S in that kernel; larger training projections
-use separate reduction and projection to avoid redundant input reduction.
-Backward selects per-parameter threads for short chunks and shared-memory
-16×16 G/S tiles for longer, wide projections, with deterministic reductions
-and no full A or delta-W. These are correctness-first kernels, not yet Tensor
-Core tiled large-prefill/dD kernels.
-The inherited sequential microbatch/WKV path also limits utilization.
-
-Nsight Systems training traces were collected. Nsight Compute failed with
-`ERR_NVGPUCTRPERM` on this machine; hardware performance counters require an
-administrator's driver configuration. No claim of saturated GPU FLOPs or HIP
-performance parity is made. Large-model throughput tuning and AMD execution
-remain acceptance work.
-
-See [the validation record](VALIDATION.md) for measured errors, microbenchmark
-results and the exact remaining acceptance limits.
-
-See the [FP16 gradient precision investigation](../../docs/training-precision-investigation.md)
-for real-model failure reproduction and validation.
+The training check covers gradient agreement, chunked execution and exact resume. The HTTP check covers package registration, adapter versions and scales, and inference with floating-point and quantized bases. See the [BF16 training guide](../training/README.md) for dataset fields and packed micro-batches.

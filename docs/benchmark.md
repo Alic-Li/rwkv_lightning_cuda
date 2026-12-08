@@ -71,7 +71,7 @@ its streaming step.
 
 ### W8A16 (recommended on 16 GB)
 
-These are historical RTX 4060 Ti measurements. The current three-format comparison is maintained in the [unified quantization report](../quant/VALIDATION.zh-CN.md).
+These are historical RTX 4060 Ti measurements. The current three-format comparison is maintained in the [unified quantization report](../quant/VALIDATION.md).
 
 `rwkv_quantize --format w8a16` shrinks the weights to 7.7 GB (7.8 GB resident),
 which lifts one batch request to **bsz 138** and nearly doubles single-row
@@ -146,3 +146,16 @@ Concurrent single-row requests (`benchmark_8060_concurrent.py`):
 All 256 concurrent requests succeed, but throughput plateaus past 32: on 12 GB VRAM, prefill admission reserves memory for ~48–63 rows at once while remaining requests queue. As on the 4060 Ti, high-concurrency scaling is VRAM-bound rather than compute-bound, while single-row speed reaches **2.03×** and bsz 32 throughput reaches **1.46×** the unlocked RTX 4060 Ti.
 
 Raw data: [`test/benchmark/result/rtx5070ti_laptop`](../test/benchmark/result/rtx5070ti_laptop).
+
+## Continuous batching server throughput
+
+Measured on 2026-10-16 using an RTX PRO 6000 Blackwell, `rwkv7-g1k-7.2b-20260930-ctx25600.pth`, FP16 state, `--cmix-sparse off --chunk-size 128` and 64 active-row slots. The baseline was commit `d09ea70`. Each row generated 256 tokens. Values are median end-to-end throughput across three runs.
+
+| Request pattern | Baseline tok/s | Continuous batching tok/s | Ratio |
+|---|---:|---:|---:|
+| One single-row request | 106.3 | 106.2 | 1.00× |
+| Eight concurrent single-row requests | 120.2 | 783.5 | 6.52× |
+| 32 concurrent single-row requests | 122.5 | 2883.4 | 23.53× |
+| One 64-row request | 5435.3 | 5370.6 | 0.99× |
+
+See [continuous batching](continuous-batching.md) for the benchmark command and scheduler settings.

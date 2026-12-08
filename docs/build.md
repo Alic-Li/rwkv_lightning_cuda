@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-- CMake 3.24 or newer and a C++20-capable compiler.
+- CMake 3.24 or newer and a C++17-capable compiler.
 - One GPU toolchain: NVIDIA CUDA Toolkit (the project CI covers CUDA 12.9 and 13.2), or ROCm 7.2.5 with HIP, hipBLAS, hipBLASLt, and hipRAND for the AMD backend.
 - SQLite3, OpenSSL, JsonCpp, and zlib development files. CMake discovers JsonCpp through its config package or, as a fallback, `pkg-config` (`pkg-config` is only needed for that fallback).
 - Drogon is needed to build the `rwkv_lighting_cuda` HTTP server target. Without it, CMake still builds the other available targets but skips the server.
@@ -40,7 +40,7 @@ SB6 W4/W6 uses offline Python AW/least-squares calibration followed by the C++
 archive writer. See the [quantization guide](../quant/README.md) for commands.
 Only offline calibration needs PyTorch; the C++ exporter and runtime do not.
 CUDA detects W8/SB6 tensors automatically. HIP quantized inference supports W8
-only; see [HIP support](../hip/QUANTIZATION.md). Retired symmetric W4 and SB6 W5
+only; see [HIP support](../hip/doc/quantization/w8a16.md). Retired symmetric W4 and SB6 W5
 archives must be exported again from the source checkpoint.
 
 ## Windows
@@ -64,7 +64,7 @@ cmake --build build-hip -j
 
 ## Go Web Frontend (launcher)
 
-Run from `RWKV_Lightning_CUDA_Launcher/`. Install Bun first; see the [frontend guide](../RWKV_Lightning_CUDA_Launcher/docs/frontend-development.md). Build the frontend before compiling Go:
+Run from `RWKV_Lightning_CUDA_Launcher/`. Install Bun first; see the [frontend guide](../RWKV_Lightning_CUDA_Launcher/docs/frontend-development.en.md). Build the frontend before compiling Go:
 
 ```bash
 bun install --frozen-lockfile

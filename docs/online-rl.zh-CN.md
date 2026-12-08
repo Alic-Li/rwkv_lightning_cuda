@@ -524,7 +524,7 @@ Actions 会编译三个 Server、打包依赖并在打包目录执行 `--help`�
 HTTP 验收脚本可加 `--check-idle-timeout`，对每种 Server 检查同一条连接静默 75 秒后
 仍能得到响应，然后执行 rollout/train/publish/冷启动闭环。
 
-- `src/miss_tune_server/`、`src/state_tune_server/`：独立 main 和 CMake Target。
+- `src/miss_tune_server/`、`src/state_tune_server/` 和 `src/nora_tune_server/` 提供各训练服务的入口与构建目标。
 - `src/online_rl/`：公共 Drogon 路由、常驻 Learner、版本快照及调度。
 - `bf16_training::Executor`：从原 CLI 提取的共享 Chunk 执行器；CLI 和 Server 都调用它，保留 WKV 与 attention/FFN shift 的跨 Chunk 反向 adjoint。
 - `inference/prefix_cache_pool.hpp`：预分配双层快照池与按前缀长度查询的 SHA-256 索引。
@@ -540,11 +540,10 @@ uv run --with torch --with numpy python tools/check_miss.py \
 build/test/rwkv_online_rl_training_test /tmp/miss-acceptance/tiny.pth
 build/test/rwkv_online_rl_forward_test /tmp/miss-acceptance/tiny.pth \
   /tmp/miss-acceptance/learn/adapter-final.pth /tmp/miss-acceptance/initial.pth
-python3 test/online_rl_http_test.py --build build \
+python3 test/training/online_rl_http_test.py --build build \
   --model /tmp/miss-acceptance/tiny.pth --vocab /tmp/miss-acceptance/vocab.txt \
   --adapter /tmp/miss-acceptance/learn/adapter-final.pth \
   --state /tmp/miss-acceptance/initial.pth --work /tmp/online-http
 ```
 
 测试覆盖 Signed CE/temperature 与 FP64 softmax 对照、全长与跨 Chunk 梯度、早期 Masked 上下文梯度、正负梯度反转、最长前缀/分层 LRU 随机对照、原 Batch Cache、合批解码与 batch=1 逐位一致、教师强制 logprob，以及 HTTP 多轮、并发、合批采样、字符串/Token 序列 stop、冻结 Actor、旧版本隔离、参考策略、连续更新、导出重载和 `--resume` 恢复。
-CUDA 实测记录见 [验证记录](online-rl-validation.zh-CN.md)。HIP 路径保留同一套源代码和构建依赖，此次未在 AMD 硬件验证。

@@ -1,0 +1,47 @@
+# Single-node multi-GPU training with NCCL or RCCL
+
+[简体中文](NCCL_DP.md) · [BF16 training](README.md)
+
+Linux builds can provide `rwkv_state_tune_dp` (Adam or Muon), `rwkv_miss_tune_dp` (Adam) and `rwkv_nora_tune_dp` (Adam). The backends use NCCL on CUDA and RCCL on HIP.
+
+## Build
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DRWKV_NCCL_DP=ON
+cmake --build build -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
+
+cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP \
+  -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
+cmake --build build-hip -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
+```
+
+Set the CUDA architecture for the deployment GPU. Install the matching NCCL or RCCL development package. CMake accepts `NCCL_ROOT`, `NCCL_INCLUDE_DIR` and `NCCL_LIBRARY` for custom NCCL installations, or `rccl_DIR` for RCCL. The default `RWKV_NCCL_DP=AUTO` adds the targets when the library is found. `ON` requires the dependency. `OFF` disables the multi-GPU targets.
+
+## Launch four workers
+
+```bash
+./build/rwkv_nora_tune_dp --model /path/to/model.pth \
+  --vocab assets/rwkv_vocab_v20230424.txt --data /path/to/train.jsonl \
+  --output nora-dp-output --targets all --ctx 16384 --chunk 512 \
+  --batch-size 32 --micro-bsz 6 --devices 0,1,2,3 \
+  --warmup-steps 10 --save-every 186 --rank 16 --alpha 16 \
+  --lr 0.00002 --lr-final 0.000002 --gemm-mode bf16
+```
+
+`--devices` lists distinct visible logical devices and defaults to `0`. `--batch-size` is the global sample count per update. `--micro-bsz` controls packed work per device. The default is one epoch. Use the MiSS executable with the corresponding adapter settings. The State executable accepts State optimization settings in place of adapter rank, alpha and target options.
+
+## Updates, recovery and profiling
+
+Each worker holds the frozen model and an optimizer replica. Samples are assigned based on token count and packed chunk cost. Empty ranks contribute zero. Gradients are normalized by the global count of trained tokens, then summed in FP32 across ranks. All ranks apply the update. Rank 0 writes the outputs.
+
+MiSS and NoRA resume with `--resume checkpoint-N`. Resume checks world size, packing and GEMM configuration. State exports contain the state tensors for inference. If any worker fails or the launcher receives SIGINT/SIGTERM, the launcher stops and reaps the workers.
+
+The trainer reserves chunk-boundary checkpoints using the configured context and reuses them. Memory also depends on the frozen model and per-lane activations. Use `--dp-profile` for per-rank samples, tokens, compute time, reduction wait and memory. Reduction wait includes time spent waiting for other ranks.
+
+```bash
+python tools/check_nccl_dp.py --build build \
+  --work /tmp/rwkv-dp-qa-new --devices 0,1,2,3
+```
+
+The test driver needs PyTorch and a fresh work directory. It compares single-device and multi-device training, exercises masked and ragged batches, checks adapter resume, and checks cleanup after errors and cancellation. The driver also accepts `--host`, `--remote-work` and `--ssh-socket` when the test binaries run on a remote machine.

@@ -1,5 +1,7 @@
 # 连续批处理
 
+[English](continuous-batching.md)
+
 服务默认启用连续批处理。每个服务实例在当前 CUDA/HIP 设备上，为已加载模型启动一个常驻 GPU 调度线程。动态切换模型时，现有请求的 model lease 先结束，再释放旧调度器和模型。多卡部署沿用每卡独立后端进程的方式。
 
 ```sh
@@ -32,7 +34,7 @@ ctest --test-dir build \
   -R 'rwkv_(sampler|inference_engine|prompt_cache|continuous_batching)_test' \
   --output-on-failure
 
-python test/string_stop_http_test.py --url http://127.0.0.1:8000
+python test/e2e/string_stop_http_test.py --url http://127.0.0.1:8000
 
 python tools/bench_continuous_http.py \
   --urls http://127.0.0.1:8000 http://127.0.0.1:8001 \
@@ -43,22 +45,4 @@ python tools/bench_continuous_http.py \
 
 逐行贪心采样在最大 logits 并列时固定选择较小的 token ID。默认 `no-fc` 稀疏 Cmix 路径的浮点归约可能有数值波动；要求逐字比较的真实模型回归可使用 `--cmix-sparse off`。不同 batch 大小也可能产生浮点舍入差异，不能把所有文本差异直接视为 state 串扰。
 
-## 本机验证记录（2026-10-16）
-
-RTX PRO 6000 Blackwell，`rwkv7-g1k-7.2b-20260930-ctx25600.pth`，FP16 state，`--cmix-sparse off --chunk-size 128`，新版本使用默认 64 槽位。基线为提交 `d09ea70`；每行 256 token，三轮端到端吞吐中位数：
-
-| 请求方式 | 改动前 tok/s | 连续批处理 tok/s | 倍率 |
-| --- | ---: | ---: | ---: |
-| 1 个单行请求 | 106.3 | 106.2 | 1.00× |
-| 8 个单行请求并发 | 120.2 | 783.5 | 6.52× |
-| 32 个单行请求并发 | 122.5 | 2883.4 | 23.53× |
-| 1 个 64 行请求 | 5435.3 | 5370.6 | 0.99× |
-
-验证结果：
-
-- 8 个相关 CTest 目标通过，涵盖逐行采样、RNG/惩罚搬移、持续接纳、预填充交错、adapter/初始 state 隔离、取消、慢消费者恢复，以及分配/复制/前向异常后的恢复。
-- 0.1B 模型 dense Cmix 的 HTTP 文本停止回归：187 项通过、0 项失败。
-- 7.2B 模型配合仓库的 `latest-state.pth` 和 `adapter-final.pth`：完整 HTTP 回归 147 项通过、4 项失败；新增混合 adapter/scale/state/采样参数并发用例通过。4 项失败均为 `SSE Connection: close` 的三个端点及其遗留 active-request 检查，在未修改的基线上也复现（基线 146 项通过、同样 4 项失败），本次未修改该协议问题。
-- CUDA 已编译并在真实 GPU 上验证；HIP 采样实现已同步修改，但本机没有进行 HIP 编译或运行验证。
-
-以上数字只代表此模型和本机配置；不同量化方式、adapter 数量、prompt 长度和显存条件需要重新测量。
+历史吞吐对照见[性能评测](benchmark.zh-CN.md#连续批处理服务吞吐)。

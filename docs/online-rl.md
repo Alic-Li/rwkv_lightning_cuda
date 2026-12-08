@@ -334,6 +334,5 @@ Updating the server executable requires restarting the process.
 
 CI validates compilation, CPU tests, bundled dependencies and relocated `--help`.
 Hosted runners have no GPU; GPU training is not exercised there. Local HTTP tests
-in `test/online_rl_http_test.py` cover all three modes; `--check-idle-timeout` adds a
-75-second silent-connection check per mode. See the
-[GPU validation record](online-rl-validation.zh-CN.md).
+in `test/training/online_rl_http_test.py` cover all three modes when run with `--modes miss state nora`. `--check-idle-timeout` adds a
+75-second silent-connection check per mode.

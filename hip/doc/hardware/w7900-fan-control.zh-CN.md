@@ -1,5 +1,7 @@
 # Radeon Pro W7900 在 Linux 下的风扇控制：排查记录与 systemd 配置
 
+[English](w7900-fan-control.md)
+
 本文记录 Radeon Pro W7900（Navi 31，PCI ID `1002:7448`）在 Arch Linux 上升级内核和 AMDGPU 固件后，风扇控制接口消失或设置被恢复的问题，以及当前已经验证可用的解决方案。
 
 当前方案实现以下行为：

@@ -106,7 +106,7 @@ rate. The state tuning server can also use a frozen NoRA adapter.
 ctest --test-dir build --output-on-failure
 python tools/check_nora.py --build build --work /tmp/nora-acceptance
 python tools/check_miss_http.py --method nora --build build --work /tmp/nora-acceptance
-python test/online_rl_http_test.py --modes nora --build build \
+python test/training/online_rl_http_test.py --modes nora --build build \
   --model /tmp/nora-acceptance/tiny.pth --vocab /tmp/nora-acceptance/vocab.txt \
   --adapter /tmp/nora-acceptance/learn/adapter-final.pth --work /tmp/nora-online-acceptance
 ```

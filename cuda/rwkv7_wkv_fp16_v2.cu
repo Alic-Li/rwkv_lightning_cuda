@@ -671,7 +671,6 @@ __device__ __forceinline__ void dplr_tf32_mm16x16(
     D[(g + 8) * kMatStride + n0 + 1] = c[nb][3];
   }
 }
-#endif
 
 // Zero-bank-conflict 16B-chunk XOR swizzles (zero extra SMEM bytes):
 // 1) [16][64] float: 64 floats/row; XOR bits 2..4 of col with (row & 7)
@@ -732,6 +731,7 @@ __device__ __forceinline__ void prefetch_chunk16_swz(
   cp_async<16>(raw_base + 5 * 1024 + dst, w_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
   cp_commit(RWKV_ASYNC_PIPE_PASS);
 }
+#endif
 
 // Single-kernel persistent-state Chunkwise DPLR Tensor Core WKV-7 kernel (v3):
 // - Double-buffered 12 KiB cp.async input pipeline (45.0 KiB static SMEM, 2 CTAs/SM)
