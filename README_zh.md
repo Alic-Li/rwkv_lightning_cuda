@@ -14,7 +14,7 @@
 原生 C++17 GPU 后端，提供 RWKV-7 推理和参数高效微调。推理服务可直接读取受支持的 BlinkDL `.pth` 权重，提供 OpenAI 兼容聊天接口、原生批量接口及 SSE 流式输出。发布包附带 Go 路由器和带 Web UI 的启动器。
 
 - **推理服务**支持 CUDA 和 HIP 上的 FP16、W8A16，以及 CUDA 上的 SB6 W4/W6。调度器合并并发请求，交错执行分块 prefill 和 decode，并按可用显存控制 prefill 准入。基模与挂载 MiSS/NoRA 的请求可共用一个 decode batch。[调度说明](docs/continuous-batching.zh-CN.md)
-- **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](src/backend/rwkv7_fast_v4.cu)
+- **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](cuda/modeling_rwkv7/forward/forward.cu)
 - **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/doc/README.zh-CN.md)
 
 ## 推理、参数高效微调与在线 RL
@@ -118,7 +118,7 @@ cmake --build build -j --config Release --target bundle_all
 ## 项目目录
 
 - `include/rwkv/`：公共头文件。
-- `src/backend/`：CUDA 推理后端。HIP 推理和训练算子位于 `hip/`。
+- `cuda/rwkv7_fast_v4.cu` 和 `hip/rwkv7_fast_v4.hip` 是模型推理后端入口，各自调用同级 `modeling_rwkv7/` 下的模块。
 - `src/inference/`：分词、采样和生成编排。
 - `src/io/`：PTH 与张量读写。
 - `src/server/`：HTTP API、模型路由、准入和 state 存储。

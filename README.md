@@ -16,7 +16,7 @@
 RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. The inference server loads supported BlinkDL `.pth` checkpoints directly and provides OpenAI-compatible chat, native batch generation, and SSE streaming. The release includes a Go router and a launcher with a Web UI.
 
 - **Serving** — FP16 and W8A16 inference on CUDA and HIP, plus SB6 W4/W6 on CUDA. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.md)
-- **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](src/backend/rwkv7_fast_v4.cu)
+- **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](cuda/modeling_rwkv7/forward/forward.cu)
 - **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/doc/README.md)
 
 ## Inference, PEFT, and online RL
@@ -127,7 +127,7 @@ publish a new Release with Linux/Windows binaries and SHA-256 checksums; see
 ## Project layout
 
 - `include/rwkv/`: public headers grouped into `common`, `io`, `runtime`, `inference`, and `server` APIs.
-- `src/backend/`: CUDA inference backend integration. HIP inference and training kernels live under `hip/`.
+- `cuda/rwkv7_fast_v4.cu` and `hip/rwkv7_fast_v4.hip` are the model backend entry points. Each uses the modules in its sibling `modeling_rwkv7/` directory.
 - `src/inference/`: tokenization, sampling, and generation orchestration.
 - `src/io/`: PTH archive and tensor readers.
 - `src/server/`: HTTP API, model routing, admission control, and state storage.

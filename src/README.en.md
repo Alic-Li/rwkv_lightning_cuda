@@ -9,7 +9,7 @@
 | `model_train/bf16/` | BF16 RWKV model and block forward/backward execution, CUDA training kernels and workspace layout. |
 | `../hip/model_train/bf16/` | HIP model and block execution, including WKV workspace sizing. |
 | `../hip/bf16/` | HIP BF16 GPU primitives, backward operators, loss and optimizer kernels. |
-| `backend/` | Inference backends. |
+| `../cuda/modeling_rwkv7/`, `../hip/modeling_rwkv7/` | Model weight loading, forward execution, state management and inference kernels. |
 | `io/` | PTH archives, tensors and fingerprints. The BF16 loader streams frozen weights, the state reader/writer handles state PTHs, and the adapter writer encodes adapter archives. |
 | `miss/`, `nora/` | Adapter algorithms and their inference and BF16 training kernels. |
 | `state_tuning/` | Dataset parsing and State Tuning documentation. |

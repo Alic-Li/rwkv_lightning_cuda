@@ -1,0 +1,45 @@
+#include "backend_impl.hpp"
+#include "rwkv/io/fingerprint.hpp"
+#include "rwkv_quantized.hpp"
+#include <filesystem>
+
+namespace rwkv7_server {
+
+using namespace modeling;
+
+ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
+                         std::string cmix_sparse_)
+    : model_path(std::move(path)),
+      model_name(std::filesystem::path(model_path).stem().string()),
+      use_wkv32(use_wkv32_), chunk_load(chunk_load_),
+      cmix_sparse(std::move(cmix_sparse_)),
+      weights(load_backend_weights(model_path, chunk_load)) {
+  check_hip(hipGetDevice(&device), "query backend device");
+  hipDeviceProp_t props{};
+  check_hip(hipGetDeviceProperties(&props, device), "query backend architecture");
+  weights.gfx90a = std::string(props.gcnArchName).substr(0, 6) == "gfx90a";
+  // Hash the base model off the request path so the first adapter request
+  // does not wait for it; failures surface again on first adapter use.
+  fingerprint_job = std::async(std::launch::async, [this] {
+    try {
+      fingerprint();
+    } catch (...) {
+    }
+  });
+}
+
+ModelBackend::Impl::~Impl() {
+  if (copy_stream != nullptr) rwkv_gpu::check_cleanup(hipStreamDestroy(copy_stream), "hipStreamDestroy");
+  if (copy_ready != nullptr) rwkv_gpu::check_cleanup(hipEventDestroy(copy_ready), "hipEventDestroy");
+}
+
+const std::string& ModelBackend::Impl::fingerprint() const {
+  std::call_once(fingerprint_once, [this] {
+    fingerprint_value = llm_infer::is_quantized_archive(model_path)
+                            ? rwkv7_miss::source_fingerprint(model_path)
+                            : rwkv7_miss::fingerprint_file(model_path);
+  });
+  return fingerprint_value;
+}
+
+}  // namespace rwkv7_server

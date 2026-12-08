@@ -1,0 +1,16 @@
+#pragma once
+
+#include "weights.hpp"
+#include "rwkv/runtime/rwkv_server_backend.hpp"
+
+namespace rwkv7_server::modeling {
+
+void run_backend_forward(
+    const CudaWeights& weights,
+    const std::vector<std::vector<int64_t>>& token_batches,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    GenerationState& state,
+    DeviceLogits& out);
+
+}  // namespace rwkv7_server::modeling

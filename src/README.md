@@ -11,7 +11,7 @@
 | `model_train/bf16/` | RWKV block/model 的 BF16 前向、反向组合、CUDA 训练算子与工作区布局 |
 | `../hip/model_train/bf16/` | HIP 模型和 block 前后向执行、WKV 工作区大小计算 |
 | `../hip/bf16/` | HIP BF16 基础 GPU 算子、反向算子、损失与优化器内核；不负责文件或 CLI |
-| `backend/` | 现有推理后端实现 |
+| `../cuda/modeling_rwkv7/`、`../hip/modeling_rwkv7/` | 模型权重加载、前向计算、状态管理和推理算子 |
 | `io/` | PTH 档案、张量、指纹；`bf16_model_loader.cpp` 流式加载冻结基模，`bf16_state.cpp` 读写 state，`bf16_adapter_writer.cpp` 编码适配器格式 |
 | `miss/`、`nora/` | 各适配器算法；`kernels.cu` 用于推理，`training_kernels.cu` 用于 BF16 训练 |
 | `state_tuning/` | 训练数据集加载与使用文档 |

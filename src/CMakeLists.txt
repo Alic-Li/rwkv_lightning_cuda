@@ -29,7 +29,7 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
   )
 else()
   set(RWKV_CORE_GPU_SOURCES
-    backend/rwkv7_fast_v4.cu
+    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_fast_v4.cu
     utils/sampling.cu
     miss/kernels.cu
     nora/kernels.cu
