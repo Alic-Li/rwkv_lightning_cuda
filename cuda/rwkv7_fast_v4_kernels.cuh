@@ -59,6 +59,8 @@ void rwkv7_v4_copy_state_slice_launch(
     const int* src_elapsed,
     int* dst_elapsed);
 
+bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H);
+
 void rwkv7_wkv_fp16_seq_launch(
     cudaStream_t stream, int B, int T, int C, int H,
     half* state, const half* r, const half* w, const half* k, const half* v,
@@ -223,6 +225,8 @@ void rwkv7_v3a_linear_orig_rows_exact_f16_launch(
 void rwkv7_v3a_linear_t_act_f16_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, int act, half* y);
+
+bool rwkv7_v3a_lowrank_mma_supported();
 
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
