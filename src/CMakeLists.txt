@@ -26,12 +26,6 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
     ${PROJECT_SOURCE_DIR}/hip/rwkv7_fast_v4.hip
     ${PROJECT_SOURCE_DIR}/hip/quant/rwkv_quantized.hip
     ${PROJECT_SOURCE_DIR}/hip/sampling.hip
-    ${PROJECT_SOURCE_DIR}/hip/miss_kernels.hip
-    ${PROJECT_SOURCE_DIR}/hip/nora_kernels.hip
-    ${PROJECT_SOURCE_DIR}/hip/rwkv7_v3a_ops.hip
-    ${PROJECT_SOURCE_DIR}/hip/rwkv7_fast_ops_fp16.hip
-    ${PROJECT_SOURCE_DIR}/hip/rwkv7_wkv_fp16_v2.hip
-    ${PROJECT_SOURCE_DIR}/hip/rwkv7_wkv_fp32_v2.hip
   )
 else()
   set(RWKV_CORE_GPU_SOURCES
@@ -39,10 +33,6 @@ else()
     utils/sampling.cu
     miss/kernels.cu
     nora/kernels.cu
-    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_v3a_ops.cu
-    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_fast_ops_fp16.cu
-    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_wkv_fp16_v2.cu
-    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_wkv_fp32_v2.cu
     ${PROJECT_SOURCE_DIR}/quant/gemmv/rwkv_w8a16.cu
     ${PROJECT_SOURCE_DIR}/quant/gemmv/rwkv_asym_a16.cu
   )
@@ -52,6 +42,7 @@ add_library(rwkv7_fast_backend_core STATIC
   ${RWKV_CORE_HOST_SOURCES}
   ${RWKV_CORE_GPU_SOURCES}
 )
+add_subdirectory("${RWKV_MODELING_DIR}" modeling_rwkv7)
 add_library(rwkv::backend ALIAS rwkv7_fast_backend_core)
 target_link_libraries(rwkv7_fast_backend_core PUBLIC ${RWKV_JSON_TARGET} OpenSSL::Crypto)
 
@@ -69,14 +60,12 @@ target_compile_definitions(rwkv7_fast_backend_core PRIVATE
 )
 
 if(RWKV_GPU_BACKEND STREQUAL "HIP")
-  target_include_directories(rwkv7_fast_backend_core PRIVATE ${PROJECT_SOURCE_DIR}/hip)
   target_include_directories(rwkv7_fast_backend_core PUBLIC ${PROJECT_SOURCE_DIR}/hip/include)
   target_compile_definitions(rwkv7_fast_backend_core PUBLIC RWKV_USE_HIP)
   target_link_libraries(rwkv7_fast_backend_core PUBLIC
     hip::host roc::hipblas roc::hipblaslt hip::hiprand ${RWKV_SQLITE_TARGET}
   )
 else()
-  target_include_directories(rwkv7_fast_backend_core PRIVATE ${PROJECT_SOURCE_DIR}/cuda)
   target_link_libraries(rwkv7_fast_backend_core PUBLIC
     CUDA::cublas CUDA::cublasLt ${RWKV_SQLITE_TARGET}
   )

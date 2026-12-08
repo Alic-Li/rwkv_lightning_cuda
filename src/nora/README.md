@@ -21,7 +21,7 @@ One input/latent-adjoint workspace is shared across layers, avoiding an extra
 full activation per layer and projection. No dense base dW or delta-W is created.
 
 CUDA training and inference kernels use `include/rwkv/runtime/nora_gemm.cuh`.
-HIP training (`hip/bf16/nora/`) and inference (`hip/nora_kernels.hip`) use
+HIP training (`hip/bf16/nora/`) and inference (`hip/modeling_rwkv7/adapters/nora/nora_kernels.hip`) use
 their own tiled product and fused kernels in `hip/include/rwkv/hip/nora_gemm.hpp`.
 Adapter views, serialization, the trainer and request/cache lifecycle reuse
 the MiSS infrastructure. A non-null A selects NoRA.

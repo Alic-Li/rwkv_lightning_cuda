@@ -1,0 +1,13 @@
+target_sources(rwkv7_fast_backend_core PRIVATE
+  kernels/linear/projection.cu
+  kernels/mixing/sparse_ffn.cu
+  kernels/mixing/time_channel_mix.cu
+  kernels/normalization/layer_norm.cu
+  kernels/tensor/elementwise.cu
+  kernels/tensor/transform.cu
+  kernels/wkv/rwkv7_wkv_fp16_v2.cu
+  kernels/wkv/rwkv7_wkv_fp32_v2.cu
+  quantization/i8_pack.cu
+  state/copy_slice.cu
+)
+target_include_directories(rwkv7_fast_backend_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")

@@ -1,0 +1,29 @@
+#pragma once
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+#include <cstddef>
+
+void rwkv7_cmix_sparse_one_launch(
+    hipStream_t stream, int C, int F,
+    const half* x, half* shift_state, const half* x_k,
+    const half* key_fc, const half* value_fc,
+    half* act_scratch, half* out);
+
+void rwkv7_cmix_sparse_rows_launch(
+    hipStream_t stream, int B, int T, int C, int F,
+    const half* x, half* shift_state, const half* x_k,
+    const half* key_fc, const half* value_fc,
+    half* act_scratch, half* out);
+
+void rwkv7_cmix_sparse_down_relu_one_launch(
+    hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out, bool gfx90a);
+
+void rwkv7_cmix_sparse_down_relu_rows_launch(
+    hipStream_t stream, int B, int T, int C, int F,
+    const half* preact, const half* value_fc, half* out);
+
+void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
+    hipStream_t stream, int B, int T, int C, int F,
+    const half* preact, const half* value_fc, half* out);

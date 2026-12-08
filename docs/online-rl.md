@@ -129,7 +129,7 @@ drop on retirement, but never exceeds the budget. Each `policies[]` item adds
 `reference_cache_bytes` and `reference_cache_enabled` expose the reference cache;
 while reference is retained, these overlap its policy counters, not extra storage.
 
-Both modes directly reuse `cuda/rwkv7_statepassing_clampw.cu`: BF16 sequence
+Both modes directly reuse `cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`: BF16 sequence
 inputs/outputs and gradients, FP32 recurrent state and state adjoints. `/health`
 reports the GEMM mode, kernel and dtypes. Prefill computes only the final output
 head. Checkpoint sweeps and masked-only chunks skip unnecessary output heads,

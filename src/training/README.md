@@ -23,7 +23,7 @@ implement the same RWKV ordering with BF16 inputs and outputs.
   current checkpoint configuration exactly; legacy fields are not migrated.
 
 WKV is **not forked here**. CUDA directly compiles and calls
-[`cuda/rwkv7_statepassing_clampw.cu`](../../cuda/rwkv7_statepassing_clampw.cu) and
+[`cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`](../../cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu) and
 [its shape helper](../model_train/bf16/rwkv7_statepassing_clampw.cpp), selecting
 `IoType::BF16`. HIP uses the existing corresponding HIP operator. The shared
 operator retains its FP16 specialization, but training execution only selects

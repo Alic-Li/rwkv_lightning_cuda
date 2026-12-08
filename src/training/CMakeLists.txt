@@ -25,7 +25,7 @@ else()
     ${RWKV_MODEL_TRAIN_DIR}/model_forward.cu
     ${RWKV_TRAINING_SOURCE_ROOT}/miss/training_kernels.cu
     ${RWKV_TRAINING_SOURCE_ROOT}/nora/training_kernels.cu
-    ${PROJECT_SOURCE_DIR}/cuda/rwkv7_statepassing_clampw.cu
+    ${PROJECT_SOURCE_DIR}/cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu
   )
 endif()
 

@@ -3,7 +3,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 function(rwkv_add_tool target_name source_file)
   add_executable(${target_name} ${source_file})
   target_include_directories(${target_name} PRIVATE
-    ${PROJECT_SOURCE_DIR}/cuda
+    ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
     ${PROJECT_SOURCE_DIR}/quant/gemmv
