@@ -95,6 +95,7 @@ struct Options {
   std::uint64_t save_every = 0;
   std::uint64_t seed = 1234;
   float rkl_clip = 2.0f;
+  float max_grad_norm = 1.0f;
 };
 
 [[noreturn]] void usage(const char *program, const std::string &error = {}) {
@@ -162,6 +163,9 @@ struct Options {
       << "  --seed N              deterministic run seed (default 1234)\n"
       << "  --rkl-clip FLOAT      Reverse-KL advantage clip bound in nats/token "
          "(default 2.0)\n"
+      << "  --max-grad-norm FLOAT global FP32 L2 gradient clip norm (default "
+         "1.0;\n"
+         "                        0 disables; or RWKV_MAX_GRAD_NORM)\n"
       << "  --version, -v         print the version and exit\n"
       << "JSONL rows: {\"text\": ...} trains every token; "
          "{\"segments\": [{\"text\": ..., \"train\": bool, ...}, ...]}\n"
@@ -208,6 +212,8 @@ float real(const std::string &text, const char *name) {
 
 Options parse(int argc, char **argv) {
   Options out;
+  if (const char *env = std::getenv("RWKV_MAX_GRAD_NORM"); env && *env)
+    out.max_grad_norm = real(env, "RWKV_MAX_GRAD_NORM");
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--help" || arg == "-h")
@@ -274,6 +280,8 @@ Options parse(int argc, char **argv) {
       out.seed = integer<std::uint64_t>(value(i, argc, argv), "seed");
     else if (arg == "--rkl-clip")
       out.rkl_clip = real(value(i, argc, argv), "rkl-clip");
+    else if (arg == "--max-grad-norm")
+      out.max_grad_norm = real(value(i, argc, argv), "max-grad-norm");
     else
       usage(argv[0], "unknown option: " + arg);
   }
@@ -286,8 +294,10 @@ Options parse(int argc, char **argv) {
     usage(argv[0], "--model, --data and --output are required");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||
       out.batch_size <= 0 || out.micro_bsz <= 0 || out.lr <= 0 ||
-      out.lr_final <= 0 || out.rkl_clip <= 0)
-    usage(argv[0], "ctx/chunk/epochs/batch/lr/rkl-clip values must be positive");
+      out.lr_final <= 0 || out.rkl_clip <= 0 || out.max_grad_norm < 0)
+    usage(argv[0],
+          "ctx/chunk/epochs/batch/lr/rkl-clip must be positive and "
+          "max-grad-norm >= 0");
   out.micro_bsz = std::min(out.micro_bsz, out.batch_size);
   if (static_cast<long long>(std::min(out.ctx, out.chunk)) * out.micro_bsz >
       65535)
@@ -679,31 +689,38 @@ int main(int argc, char **argv) {
                 &labels, any_rkl ? &rkl_batch : nullptr, bwd_opts);
           }
 #if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE)
+          const bool use_reduced_state_grad =
+              micro_bsz == 1 ||
+              !rwkv_bf16_training::consistent_forward_enabled();
 #ifdef RWKV_NCCL_DP
-          // Accumulate on-device in sample order; avoid copying every lane's
-          // state adjoint to the CPU between micro-batches.
-          for (int l = 0; l < L; ++l)
-            rwkv_bf16_training::reduce_state_gradient_f32(
-                stream.value, int(last - first), H, N,
-                executor.lane_state_gradients() +
-                    size_t(l) * executor.lanes() * state_lane,
-                state_gradient.p + size_t(l) * state_lane, true);
+          // In consistent mode, accumulate per-lane gradients in sample order;
+          // in auto mode (LPT virtual-stream packing), executor.state_gradient()
+          // already holds the exact reduced sum across all virtual streams.
+          if (use_reduced_state_grad) {
+            for (int l = 0; l < L; ++l)
+              rwkv_bf16_training::reduce_state_gradient_f32(
+                  stream.value, 1, H, N,
+                  executor.state_gradient() + size_t(l) * state_lane,
+                  state_gradient.p + size_t(l) * state_lane, true);
+          } else {
+            for (int l = 0; l < L; ++l)
+              rwkv_bf16_training::reduce_state_gradient_f32(
+                  stream.value, int(last - first), H, N,
+                  executor.lane_state_gradients() +
+                      size_t(l) * executor.lanes() * state_lane,
+                  state_gradient.p + size_t(l) * state_lane, true);
+          }
 #else
-          // Per-sample gradients [L,lanes,H,K,V] are added in sample order,
-          // exactly like single-sample steps, so --micro-bsz changes no bits.
-          const std::size_t lanes = executor.lanes();
-          host_gradient.resize(state_count * lanes);
-          check(cudaMemcpyAsync(host_gradient.data(),
-                                executor.lane_state_gradients(),
-                                host_gradient.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream.value),
-                "validate initial state gradient");
-          check(cudaStreamSynchronize(stream.value), "read state gradient");
-          for (std::size_t b = 0; b < last - first; ++b)
+          if (use_reduced_state_grad) {
+            host_gradient.resize(state_count);
+            check(cudaMemcpyAsync(host_gradient.data(),
+                                  executor.state_gradient(),
+                                  host_gradient.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream.value),
+                  "validate initial state gradient");
+            check(cudaStreamSynchronize(stream.value), "read state gradient");
             for (std::size_t i = 0; i < state_count; ++i) {
-              const float g =
-                  host_gradient[(i / state_lane * lanes + b) * state_lane +
-                                i % state_lane];
+              const float g = host_gradient[i];
               if (!std::isfinite(g))
                 throw std::runtime_error("nonfinite dState at layer " +
                                          std::to_string(i / state_lane) +
@@ -715,6 +732,34 @@ int main(int argc, char **argv) {
                 throw std::runtime_error(
                     "batch gradient overflow before optimizer");
             }
+          } else {
+            // Per-sample gradients [L,lanes,H,K,V] are added in sample order,
+            // exactly like single-sample steps, so --micro-bsz changes no bits.
+            const std::size_t lanes = executor.lanes();
+            host_gradient.resize(state_count * lanes);
+            check(cudaMemcpyAsync(host_gradient.data(),
+                                  executor.lane_state_gradients(),
+                                  host_gradient.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream.value),
+                  "validate initial state gradient");
+            check(cudaStreamSynchronize(stream.value), "read state gradient");
+            for (std::size_t b = 0; b < last - first; ++b)
+              for (std::size_t i = 0; i < state_count; ++i) {
+                const float g =
+                    host_gradient[(i / state_lane * lanes + b) * state_lane +
+                                  i % state_lane];
+                if (!std::isfinite(g))
+                  throw std::runtime_error("nonfinite dState at layer " +
+                                           std::to_string(i / state_lane) +
+                                           "; optimizer not executed");
+                accumulated[i] += g;
+                if (!std::isfinite(accumulated[i]) ||
+                    std::abs(accumulated[i]) >
+                        std::sqrt(std::numeric_limits<float>::max()))
+                  throw std::runtime_error(
+                      "batch gradient overflow before optimizer");
+              }
+          }
 #endif
 #endif
         }
@@ -772,17 +817,30 @@ int main(int argc, char **argv) {
         }
 #endif
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-        miss.update(lr, next_step);
+        (void)miss.update(lr, next_step, options.max_grad_norm);
 #else
+        double state_grad_norm_sq = 0.0;
+        for (float g : accumulated)
+          state_grad_norm_sq += static_cast<double>(g) * g;
+        const double state_grad_norm = std::sqrt(state_grad_norm_sq);
+        const float state_grad_scale =
+            (options.max_grad_norm > 0.0f &&
+             state_grad_norm > static_cast<double>(options.max_grad_norm))
+                ? static_cast<float>(
+                      static_cast<double>(options.max_grad_norm) /
+                      state_grad_norm)
+                : 1.0f;
         if (options.optimizer == "muon") {
           rwkv_bf16_training::MuonConfig muon;
           muon.learning_rate = lr;
+          muon.grad_scale = state_grad_scale;
           rwkv_bf16_training::muon_update_state_f32(stream.value, time_state.p,
                                                     state_gradient.p, adam_m.p,
                                                     state_count, muon, true);
         } else {
           rwkv_bf16_training::AdamConfig adam;
           adam.learning_rate = lr;
+          adam.grad_scale = state_grad_scale;
           rwkv_bf16_training::adam_update_state_f32(
               stream.value, time_state.p, state_gradient.p, adam_m.p, adam_v.p,
               state_count, next_step, adam, true);

@@ -1077,6 +1077,11 @@ struct Executor::Impl {
               "read chunk losses");
     const float *grad_src = any_doc_start ? doc_state_grad.p : state_gradient.p;
     if (B > 1) {
+      if (any_doc_start) {
+        // Mirror doc_state_grad into state_gradient so callers reading
+        // lane_state_gradients() never observe silent zeros under LPT packing.
+        copy(state_gradient.p, doc_state_grad.p, states * sizeof(float));
+      }
       float *summed = reduced_gradient.p;
       for (int l = 0; l < L; ++l)
         reduce_state_gradient_f32(stream, B, H, 64,

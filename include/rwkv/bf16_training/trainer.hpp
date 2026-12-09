@@ -9,7 +9,7 @@ public:
           const std::string &targets, int time, Json::Value config,
           cudaStream_t stream);
   void bind_tapes(std::vector<rwkv_bf16_training::BlockTapeView> &);
-  double update(float lr, std::uint64_t step);
+  double update(float lr, std::uint64_t step, float max_grad_norm = 0.0f);
   void zero_gradient();
   // Contiguous FP32 trainable gradients, reduced before optimizer execution.
   float *gradient_data() { return gradient_.p; }

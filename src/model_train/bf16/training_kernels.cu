@@ -240,19 +240,21 @@ __global__ void adam_kernel(float *__restrict__ parameter,
                             float *__restrict__ moment2, std::size_t elements,
                             float lr, float beta1, float beta2, float inv_bias1,
                             float inv_bias2, float epsilon, float weight_decay,
-                            bool zero_gradient) {
+                            float grad_scale, bool zero_gradient) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= elements)
     return;
-  float g = gradient[i];
-  if (weight_decay != 0.0f)
-    g += weight_decay * parameter[i];
+  const float g = gradient[i] * grad_scale;
   const float m = beta1 * moment1[i] + (1.0f - beta1) * g;
   const float v = beta2 * moment2[i] + (1.0f - beta2) * g * g;
   moment1[i] = m;
   moment2[i] = v;
-  parameter[i] -= lr * (m * inv_bias1) / (sqrtf(v * inv_bias2) + epsilon);
+  // Decoupled AdamW weight decay (does not pollute first/second moments).
+  float p = parameter[i];
+  if (weight_decay != 0.0f)
+    p *= (1.0f - lr * weight_decay);
+  parameter[i] = p - lr * (m * inv_bias1) / (sqrtf(v * inv_bias2) + epsilon);
   if (zero_gradient)
     gradient[i] = 0.0f;
 }
@@ -266,7 +268,7 @@ __global__ void muon_kernel(float *parameter, float *gradient, float *momentum,
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * 4096;
   float maximum = 0.0f;
   for (int i = threadIdx.x; i < 4096; i += kThreads) {
-    const float g = gradient[base + i];
+    const float g = gradient[base + i] * config.grad_scale;
     const float m =
         config.momentum * momentum[base + i] + (1.0f - config.momentum) * g;
     momentum[base + i] = m;
@@ -422,7 +424,8 @@ void muon_update_state_f32(cudaStream_t stream, float *time_state,
       !std::isfinite(config.learning_rate) || config.learning_rate <= 0.0f ||
       !std::isfinite(config.momentum) || config.momentum < 0.0f ||
       config.momentum >= 1.0f || config.ns_steps <= 0 ||
-      !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f)
+      !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f ||
+      !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f)
     throw std::invalid_argument("invalid state Muon arguments");
   muon_kernel<<<static_cast<int>(elements / 4096), kThreads, 0, stream>>>(
       time_state, gradient, momentum, config, zero_gradient);
@@ -436,9 +439,12 @@ void adam_update_state_f32(cudaStream_t stream, float *time_state,
                            std::size_t elements, std::uint64_t step,
                            const AdamConfig &config, bool zero_gradient) {
   if (!time_state || !gradient || !moment1 || !moment2 || elements == 0 ||
-      step == 0 || config.learning_rate <= 0.0f || config.beta1 < 0.0f ||
+      step == 0 || !std::isfinite(config.learning_rate) ||
+      config.learning_rate <= 0.0f || config.beta1 < 0.0f ||
       config.beta1 >= 1.0f || config.beta2 < 0.0f || config.beta2 >= 1.0f ||
-      config.epsilon <= 0.0f) {
+      !std::isfinite(config.epsilon) || config.epsilon <= 0.0f ||
+      !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f ||
+      !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f) {
     throw std::invalid_argument("invalid state Adam arguments");
   }
   const float inv_bias1 =
@@ -448,7 +454,7 @@ void adam_update_state_f32(cudaStream_t stream, float *time_state,
   adam_kernel<<<blocks(elements), kThreads, 0, stream>>>(
       time_state, gradient, moment1, moment2, elements, config.learning_rate,
       config.beta1, config.beta2, inv_bias1, inv_bias2, config.epsilon,
-      config.weight_decay, zero_gradient);
+      config.weight_decay, config.grad_scale, zero_gradient);
 }
 
 } // namespace rwkv_bf16_training

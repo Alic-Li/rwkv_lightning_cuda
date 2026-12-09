@@ -47,12 +47,15 @@ void group_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
 
 // Backward of branches of x + (prev-x)*mix. d_shift may be null. With device
 // offsets[batch + 1], batch is the lane count and time the packed row count.
+// When final_d_shift is provided, empty packed lanes pass final_d_shift through
+// unchanged into d_shift (exact adjoint of forward's identity on empty lanes).
 void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
                                   int channels, int branches,
                                   const bf16 *const *branch_grads,
                                   const bf16 *const *frozen_mixes, bf16 *dx,
                                   bf16 *d_shift, const int *offsets = nullptr,
-                                  const std::uint8_t *doc_start = nullptr);
+                                  const std::uint8_t *doc_start = nullptr,
+                                  const bf16 *final_d_shift = nullptr);
 
 void relu_square_backward_input_bf16(cudaStream_t stream, const bf16 *x,
                                      const bf16 *dy, bf16 *dx,
@@ -338,6 +341,7 @@ struct MuonConfig {
   int ns_steps = 5;
   bool nesterov = true;
   float weight_decay = 0.0f;
+  float grad_scale = 1.0f;
 };
 
 void muon_update_state_f32(cudaStream_t stream, float *time_state,
@@ -351,6 +355,7 @@ struct AdamConfig {
   float beta2 = 0.999f;
   float epsilon = 1.0e-8f;
   float weight_decay = 0.0f;
+  float grad_scale = 1.0f;
 };
 
 // The optimizer owns no model weights: only time_state, its gradient and the
