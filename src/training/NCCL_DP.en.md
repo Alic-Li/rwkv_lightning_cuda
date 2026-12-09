@@ -7,11 +7,11 @@ Linux builds can provide `rwkv_state_tune_dp` (Adam or Muon), `rwkv_miss_tune_dp
 ## Build
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=89 -DRWKV_NCCL_DP=ON
 cmake --build build -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
 
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP \
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP \
   -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
 cmake --build build-hip -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
 ```

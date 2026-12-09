@@ -51,10 +51,14 @@ void register_batch_routes(
           return;
         }
         const bool metrics_requested = parse_metrics_requested(*json);
+        std::vector<int> prompt_lengths;
+        prompt_lengths.reserve(prompts.size());
         int prompt_tokens = 0;
-        if (metrics_requested) {
-          for (const auto& prompt : prompts) {
-            prompt_tokens += engine.count_tokens(prompt);
+        for (const auto& prompt : prompts) {
+          const int len = std::max(1, engine.count_tokens(prompt));
+          prompt_lengths.push_back(len);
+          if (metrics_requested) {
+            prompt_tokens += len;
           }
         }
         const auto model = (*json).get("model", engine.model_name()).asString();
@@ -65,7 +69,7 @@ void register_batch_routes(
             prompt_tokens);
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
         if ((*json).get("stream", false).asBool()) {
-          cb(make_sse_response([lease, admission, active, finish_guard, prompts, state_id, options, model, metrics_requested,
+          cb(make_sse_response([lease, admission, active, finish_guard, prompts, prompt_lengths, state_id, options, model, metrics_requested,
                                 chunk_size = parse_chunk_size(*json, 8)](
                                    ResponseStreamPtr stream) {
             auto matched_stops = std::make_shared<std::vector<std::string>>(prompts.size());
@@ -74,23 +78,27 @@ void register_batch_routes(
                 active->id,
                 model,
                 static_cast<int>(prompts.size()),
-                [lease, admission, active, prompts, state_id, options, chunk_size, metrics_requested, matched_stops](const InferenceEngine::StreamCallback& emit) {
+                [lease, admission, active, prompts, prompt_lengths, state_id, options, chunk_size, metrics_requested, matched_stops](const InferenceEngine::StreamCallback& emit) {
                   auto& engine = lease->engine();
                   auto permit = admission->acquire(
-                      static_cast<int>(prompts.size()),
-                      "batch.completions",
+                      PrefillRequest{
+                          static_cast<int>(prompts.size()),
+                          prompt_lengths,
+                          true,
+                          "batch.completions"},
                       [active]() {
                         return active->stop_requested.load() || active->pause_requested.load();
                       });
                   if (!permit.has_value()) {
                     return cancelled_generation(static_cast<int>(prompts.size()));
                   }
-                  InferenceEngine::StatsCallback on_prefill_complete;
-                  if (metrics_requested) {
-                    on_prefill_complete = [active](const InferenceEngine::GenerationStats& stats) {
+                  auto on_prefill_complete = [&permit, active, metrics_requested](
+                                                 const InferenceEngine::GenerationStats& stats) {
+                    permit->release();
+                    if (metrics_requested) {
                       record_generation_stats(active, stats);
-                    };
-                  }
+                    }
+                  };
                   auto state = create_request_state(
                       engine, state_id, static_cast<int>(prompts.size()));
                   const auto stats = engine.batch_generate_stream_with_state(
@@ -131,8 +139,11 @@ void register_batch_routes(
         std::optional<PrefillAdmissionController::Permit> permit;
         try {
           permit = admission->acquire(
-              static_cast<int>(prompts.size()),
-              "batch.completions",
+              PrefillRequest{
+                  static_cast<int>(prompts.size()),
+                  prompt_lengths,
+                  true,
+                  "batch.completions"},
               [active]() {
                 return active->stop_requested.load() || active->pause_requested.load();
               });
@@ -164,7 +175,11 @@ void register_batch_routes(
               },
               [active]() {
                 return active->stop_requested.load() || active->pause_requested.load();
-              }, {}, state_id);
+              },
+              [&permit](const InferenceEngine::GenerationStats&) {
+                permit->release();
+              },
+              state_id);
         } catch (const std::exception& error) {
           RequestRegistry::instance().finish(active);
           cb(json_response(make_error(error.what()), k400BadRequest));

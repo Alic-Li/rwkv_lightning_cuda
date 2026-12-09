@@ -6,7 +6,7 @@ This directory contains the ROCm/HIP port of the inference backend and its GPU k
 Configure it with:
 
 ```sh
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
 cmake --build build-hip -j
 ctest --test-dir build-hip --output-on-failure
 ```
@@ -28,7 +28,7 @@ down projection for a single decode row (`B = T = 1`). Multiple decode rows and
 multi-token prefill use the dense projection. Use `--cmix-sparse off` for dense FFN at all sizes.
 
 ```sh
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DRWKV7_STATE_TUNING=OFF

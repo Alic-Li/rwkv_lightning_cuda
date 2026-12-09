@@ -725,4 +725,10 @@ cudaStream_t backend_workspace_stream(const DeviceLogits& out) {
   return resources ? resources->stream : nullptr;
 }
 
+WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace) {
+  if (!workspace) return {};
+  auto resources = std::static_pointer_cast<ForwardResources>(workspace);
+  return {resources->arena.storage.n * sizeof(half), resources->lt_workspace.n};
+}
+
 }  // namespace rwkv7_server::modeling

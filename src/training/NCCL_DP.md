@@ -28,7 +28,7 @@ cmake --build build --target \
 AMD GPU 安装 ROCm 和 RCCL 开发包后可以使用以下命令。
 
 ```bash
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
 cmake --build build-hip -j
 ```
 

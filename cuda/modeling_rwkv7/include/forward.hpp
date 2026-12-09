@@ -16,5 +16,6 @@ void run_backend_forward(
 
 void sync_backend_workspace(const DeviceLogits& out);
 cudaStream_t backend_workspace_stream(const DeviceLogits& out);
+WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace);
 
 }  // namespace rwkv7_server::modeling

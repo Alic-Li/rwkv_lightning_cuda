@@ -51,7 +51,7 @@ and HIP. JsonCpp and OpenSSL are needed for manifests and SHA-256 identities.
 Python/PyTorch is needed only for the independent validation scripts.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j 6
 ./build/rwkv_miss_tune --model model.pth --data train.jsonl --output miss_output \
   --vocab ./assets/rwkv_vocab_v20230424.txt \

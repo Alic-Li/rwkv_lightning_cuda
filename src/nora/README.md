@@ -32,7 +32,7 @@ the MiSS infrastructure. A non-null A selects NoRA.
 `rwkv_nora_tune_server`. Both are included in runtime/release bundles.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j 4
 
 ./build/rwkv_nora_tune \

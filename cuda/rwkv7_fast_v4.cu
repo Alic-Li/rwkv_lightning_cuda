@@ -92,6 +92,10 @@ cudaStream_t ModelBackend::decode_stream(const DeviceLogits& logits) const {
   return backend_workspace_stream(logits);
 }
 
+WorkspaceFootprint ModelBackend::workspace_footprint(const std::shared_ptr<void>& workspace) const {
+  return backend_workspace_footprint(workspace);
+}
+
 int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
 }

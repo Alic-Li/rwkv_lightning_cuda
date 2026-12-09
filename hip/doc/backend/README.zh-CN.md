@@ -5,7 +5,7 @@
 本目录包含推理后端及 GPU 算子的 ROCm/HIP 移植实现。配置方式如下：
 
 ```sh
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
 cmake --build build-hip -j
 ctest --test-dir build-hip --output-on-failure
 ```
@@ -24,7 +24,7 @@ ctest --test-dir build-hip --output-on-failure
 多行 decode 和多 token prefill 均使用稠密下投影。`--cmix-sparse off` 可在所有规模下启用稠密路径。
 
 ```sh
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DRWKV7_STATE_TUNING=OFF
