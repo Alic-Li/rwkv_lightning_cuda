@@ -302,7 +302,7 @@ struct InferenceEngine::Scheduler {
   Scheduler(std::shared_ptr<IModelBackend> m, std::shared_ptr<TrieTokenizer> t, int limit,
             int prefill_chunk_size)
       : model(std::move(m)), tokenizer(std::move(t)), max_rows(limit),
-        prefill_token_budget(std::max(4096, 8 * prefill_chunk_size)) {
+        prefill_token_budget(4 * prefill_chunk_size) {
     if (const char* env = std::getenv("RWKV_PREFILL_TOKEN_BUDGET"); env && *env) {
       const int v = std::atoi(env);
       if (v >= prefill_chunk_size) prefill_token_budget = v;
