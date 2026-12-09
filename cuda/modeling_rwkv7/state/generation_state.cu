@@ -59,14 +59,29 @@ GenerationState ModelBackend::create_state(int batch_size) const {
     state.wkv_state.resize(state_elems, "alloc backend wkv state");
   }
   state.elapsed.resize(batch_size, "alloc backend elapsed");
-  state.shift.zero("zero backend shift");
-  if (impl_->use_wkv32) {
-    check_cuda(cudaMemset(state.wkv_state32.p, 0, state.wkv_state32.n * sizeof(float)), "zero backend wkv32");
-  } else {
-    state.wkv_state.zero("zero backend wkv");
+  {
+    // Use the dedicated non-blocking copy stream instead of legacy stream 0
+    // and global cudaDeviceSynchronize() so concurrent HTTP request arrival
+    // never collides with an active thread-local CUDA Graph stream capture.
+    std::lock_guard<std::mutex> lock(impl_->copy_mutex);
+    check_cuda(cudaSetDevice(impl_->device), "select state init device");
+    if (impl_->copy_stream == nullptr) {
+      check_cuda(cudaStreamCreateWithFlags(&impl_->copy_stream, cudaStreamNonBlocking), "create copy stream");
+      check_cuda(cudaEventCreateWithFlags(&impl_->copy_ready, cudaEventDisableTiming), "create copy event");
+    }
+    check_cuda(cudaMemsetAsync(state.shift.p, 0, state.shift.n * sizeof(half), impl_->copy_stream),
+               "zero backend shift");
+    if (impl_->use_wkv32) {
+      check_cuda(cudaMemsetAsync(state.wkv_state32.p, 0, state.wkv_state32.n * sizeof(float), impl_->copy_stream),
+                 "zero backend wkv32");
+    } else {
+      check_cuda(cudaMemsetAsync(state.wkv_state.p, 0, state.wkv_state.n * sizeof(half), impl_->copy_stream),
+                 "zero backend wkv");
+    }
+    check_cuda(cudaMemsetAsync(state.elapsed.p, 0, static_cast<std::size_t>(batch_size) * sizeof(int), impl_->copy_stream),
+               "zero backend elapsed");
+    check_cuda(cudaStreamSynchronize(impl_->copy_stream), "sync backend state init");
   }
-  check_cuda(cudaMemset(state.elapsed.p, 0, static_cast<std::size_t>(batch_size) * sizeof(int)), "zero backend elapsed");
-  check_cuda(cudaDeviceSynchronize(), "sync backend state init");
   return state;
 }
 
