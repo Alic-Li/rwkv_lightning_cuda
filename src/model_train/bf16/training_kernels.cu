@@ -5,6 +5,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 namespace rwkv_bf16_training {
@@ -78,6 +79,226 @@ __global__ void multi_span_logprob_kernel(
   if (threadIdx.x == 0) {
     out[row] = to_float(logits[base + target]) / temperature - max_logit -
                logf(sum);
+  }
+}
+
+__device__ __forceinline__ void online_softmax_merge(float &m, float &s,
+                                                     float om, float os) {
+  const float nm = fmaxf(m, om);
+  s = (m > -FLT_MAX ? s * expf(m - nm) : 0.0f) +
+      (om > -FLT_MAX ? os * expf(om - nm) : 0.0f);
+  m = nm;
+}
+
+__device__ __forceinline__ void block_reduce_online_softmax(
+    float &m, float &s, float *sm, float *ss) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float om = __shfl_down_sync(0xffffffffu, m, offset);
+    const float os = __shfl_down_sync(0xffffffffu, s, offset);
+    online_softmax_merge(m, s, om, os);
+  }
+  if (lane == 0) {
+    sm[warp] = m;
+    ss[warp] = s;
+  }
+  __syncthreads();
+  const int nwarps = blockDim.x >> 5;
+  m = (threadIdx.x < nwarps) ? sm[lane] : -FLT_MAX;
+  s = (threadIdx.x < nwarps) ? ss[lane] : 0.0f;
+  if (warp == 0) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float om = __shfl_down_sync(0xffffffffu, m, offset);
+      const float os = __shfl_down_sync(0xffffffffu, s, offset);
+      online_softmax_merge(m, s, om, os);
+    }
+    if (threadIdx.x == 0) {
+      sm[0] = m;
+      ss[0] = s;
+    }
+  }
+  __syncthreads();
+  m = sm[0];
+  s = ss[0];
+}
+
+__global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
+                               const int *__restrict__ targets,
+                               int ignore_index, float base_scale,
+                               float *__restrict__ loss,
+                               bf16 *__restrict__ d_logits,
+                               const float *row_weights, float temperature,
+                               bool soft_unlikelihood,
+                               const float *teacher_logprobs,
+                               const int *span_start, const int *span_len,
+                               const float *student_logprobs_scratch,
+                               float rkl_clip) {
+  const int row = blockIdx.x;
+  const int target = targets[row];
+  const float rw = row_weights ? row_weights[row] : 1.0f;
+  const bool ignored =
+      target == ignore_index || rw == 0.0f || base_scale == 0.0f;
+  const int vocab8 = vocab >> 3;
+  const long long base8 = static_cast<long long>(row) * vocab8;
+  uint4 *__restrict__ d4 = reinterpret_cast<uint4 *>(d_logits) + base8;
+  if (ignored) {
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    for (int v = threadIdx.x; v < vocab8; v += blockDim.x)
+      d4[v] = zero;
+    return;
+  }
+  const uint4 *__restrict__ l4 =
+      reinterpret_cast<const uint4 *>(logits) + base8;
+  const float inv_temp = 1.0f / temperature;
+  const bool has_t = teacher_logprobs != nullptr;
+  const float raw_teacher_lp = has_t ? teacher_logprobs[row] : 0.0f;
+  const bool rkl_mode = has_t && !isnan(raw_teacher_lp);
+
+  // Pass 1 (Single 128-bit HBM sweep): fused online max + exp-sum
+  float local_m = -FLT_MAX;
+  float local_s = 0.0f;
+  for (int v = threadIdx.x; v < vocab8; v += blockDim.x) {
+    const uint4 pack = l4[v];
+    __nv_bfloat162 h[4];
+    h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+    h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+    h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+    h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+    float vals[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(h[k]);
+      vals[2 * k] = f.x * inv_temp;
+      vals[2 * k + 1] = f.y * inv_temp;
+    }
+    float bm = fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
+                     fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7])));
+    const float nm = fmaxf(local_m, bm);
+    local_s = (local_m > -FLT_MAX) ? (local_s * expf(local_m - nm)) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      local_s += expf(vals[k] - nm);
+    local_m = nm;
+  }
+  __shared__ float sm[8], ss[8];
+  block_reduce_online_softmax(local_m, local_s, sm, ss);
+  const float max_logit = local_m;
+  const float sum = local_s;
+  const float inv_sum = 1.0f / sum;
+  const long long base = static_cast<long long>(row) * vocab;
+  const float target_logit = to_float(logits[base + target]);
+  const float student_lp = target_logit * inv_temp - max_logit - logf(sum);
+
+  float eff_scale = 0.0f;
+  float row_loss = 0.0f;
+  if (rkl_mode) {
+    float diff = raw_teacher_lp - student_lp;
+    if (span_len && span_start && student_logprobs_scratch) {
+      const int m = span_len[row];
+      if (m > 1) {
+        const int s0 = span_start[row];
+        float span_student_lp = 0.0f;
+        for (int j = 0; j < m; ++j)
+          span_student_lp += student_logprobs_scratch[s0 + j];
+        diff = (raw_teacher_lp - span_student_lp) / static_cast<float>(m);
+      }
+    }
+    const float adv = fmaxf(-rkl_clip, fminf(rkl_clip, diff));
+    const float damped_adv = (adv < 0.0f) ? (adv * expf(student_lp)) : adv;
+    eff_scale = base_scale * rw * damped_adv;
+    row_loss = (-student_lp) * (base_scale * rw);
+  } else if (soft_unlikelihood && rw < 0.0f) {
+    const float target_prob = expf(student_lp);
+    eff_scale = base_scale * rw * target_prob;
+    row_loss = (-rw) * target_prob * base_scale;
+  } else {
+    eff_scale = base_scale * rw;
+    row_loss = (-student_lp) * eff_scale;
+  }
+
+  if (d_logits == logits)
+    __syncthreads();
+  const float grad_mul = eff_scale * inv_temp;
+  const int target_vec = target >> 3;
+  const int target_lane = target & 7;
+  // Pass 2 (128-bit vectorized load + store)
+  for (int v = threadIdx.x; v < vocab8; v += blockDim.x) {
+    const uint4 pack = l4[v];
+    __nv_bfloat162 h[4];
+    h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+    h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+    h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+    h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+    uint4 out_pack;
+    __nv_bfloat162 out_h[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(h[k]);
+      float g0 = expf(f.x * inv_temp - max_logit) * inv_sum;
+      float g1 = expf(f.y * inv_temp - max_logit) * inv_sum;
+      if (v == target_vec) {
+        if (2 * k == target_lane)
+          g0 -= 1.0f;
+        if (2 * k + 1 == target_lane)
+          g1 -= 1.0f;
+      }
+      out_h[k] = __floats2bfloat162_rn(g0 * grad_mul, g1 * grad_mul);
+    }
+    out_pack.x = *reinterpret_cast<const unsigned int *>(&out_h[0]);
+    out_pack.y = *reinterpret_cast<const unsigned int *>(&out_h[1]);
+    out_pack.z = *reinterpret_cast<const unsigned int *>(&out_h[2]);
+    out_pack.w = *reinterpret_cast<const unsigned int *>(&out_h[3]);
+    d4[v] = out_pack;
+  }
+  if (threadIdx.x == 0)
+    atomicAdd(loss, row_loss);
+}
+
+__global__ void target_logprob_kernel_v8(int vocab,
+                                         const bf16 *__restrict__ logits,
+                                         const int *__restrict__ targets,
+                                         float *__restrict__ out,
+                                         float temperature) {
+  const int row = blockIdx.x;
+  const int vocab8 = vocab >> 3;
+  const uint4 *__restrict__ l4 =
+      reinterpret_cast<const uint4 *>(logits) +
+      static_cast<long long>(row) * vocab8;
+  const float inv_temp = 1.0f / temperature;
+  float local_m = -FLT_MAX;
+  float local_s = 0.0f;
+  for (int v = threadIdx.x; v < vocab8; v += blockDim.x) {
+    const uint4 pack = l4[v];
+    __nv_bfloat162 h[4];
+    h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+    h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+    h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+    h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+    float vals[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(h[k]);
+      vals[2 * k] = f.x * inv_temp;
+      vals[2 * k + 1] = f.y * inv_temp;
+    }
+    float bm = fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
+                     fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7])));
+    const float nm = fmaxf(local_m, bm);
+    local_s = (local_m > -FLT_MAX) ? (local_s * expf(local_m - nm)) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      local_s += expf(vals[k] - nm);
+    local_m = nm;
+  }
+  __shared__ float sm[8], ss[8];
+  block_reduce_online_softmax(local_m, local_s, sm, ss);
+  if (threadIdx.x == 0) {
+    const long long base = static_cast<long long>(row) * vocab;
+    out[row] = to_float(logits[base + targets[row]]) * inv_temp - local_m -
+               logf(local_s);
   }
 }
 
@@ -367,13 +588,27 @@ void cross_entropy_forward_backward_bf16(
         options.teacher_logprobs, options.span_len,
         options.student_logprobs_scratch, temperature);
   }
-  xent_kernel<<<rows, kThreads, 0, stream>>>(
-      vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-      d_logits, row_weights, temperature, options.soft_unlikelihood,
-      options.teacher_logprobs, options.span_start, options.span_len,
-      options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
-                                        : nullptr,
-      options.rkl_clip);
+  const bool aligned8 =
+      ((vocab & 7) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) &&
+      ((reinterpret_cast<std::uintptr_t>(d_logits) & 15u) == 0u);
+  if (aligned8) {
+    xent_kernel_v8<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
+        d_logits, row_weights, temperature, options.soft_unlikelihood,
+        options.teacher_logprobs, options.span_start, options.span_len,
+        options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
+                                          : nullptr,
+        options.rkl_clip);
+  } else {
+    xent_kernel<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
+        d_logits, row_weights, temperature, options.soft_unlikelihood,
+        options.teacher_logprobs, options.span_start, options.span_len,
+        options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
+                                          : nullptr,
+        options.rkl_clip);
+  }
 }
 
 void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
@@ -398,8 +633,16 @@ void target_logprobs_bf16(cudaStream_t stream, int rows, int vocab,
       !std::isfinite(temperature) || temperature <= 0) {
     throw std::invalid_argument("invalid target log-probability arguments");
   }
-  target_logprob_kernel<<<rows, kThreads, 0, stream>>>(vocab, logits, targets,
-                                                       out, temperature);
+  const bool aligned8 =
+      ((vocab & 7) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u);
+  if (aligned8) {
+    target_logprob_kernel_v8<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, out, temperature);
+  } else {
+    target_logprob_kernel<<<rows, kThreads, 0, stream>>>(vocab, logits, targets,
+                                                         out, temperature);
+  }
 }
 
 void reduce_state_gradient_f32(cudaStream_t stream, int batch, int heads,
