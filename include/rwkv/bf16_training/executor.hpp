@@ -85,6 +85,10 @@ public:
   BatchDecoder(const BatchDecoder &) = delete;
   BatchDecoder &operator=(const BatchDecoder &) = delete;
   int rows() const;
+  int capacity() const;
+  void reset_rows(int rows);
+  // Compacts active rows in-place to keep_rows.size() dense rows [0..new_B-1].
+  void compact(const std::vector<int> &keep_rows);
   // Copies one sequence's [L,H,K,V] state and [L,2,C] shifts (device memory,
   // e.g. Executor::state()/shifts()) into `row`.
   void load(int row, const float *state, const bf16 *shifts);
@@ -92,11 +96,12 @@ public:
   void download(int row, std::vector<float> &state,
                 std::vector<bf16> &shifts) const;
   void copy_snapshot_row(int row, void* state, void* shifts, bool device) const;
-  // Advances every row by tokens[row]. Callers feed any valid token to rows
-  // they no longer read.
+  // Advances every active row by tokens[row].
   void forward(const FrozenModelView &, const int *tokens);
   // rows * vocab logits of the last forward, row-major.
   std::vector<float> logits() const;
+  // Pinned-host BF16 view of rows * vocab logits of the last forward.
+  const bf16 *logits_bf16() const;
 
 private:
   struct Impl;

@@ -1495,40 +1495,55 @@ std::vector<float> Executor::score(const FrozenModelView &m,
 }
 
 struct BatchDecoder::Impl {
-  int L, C, H, V, B;
+  int L, C, H, V, B, cap_B;
   size_t lane;
   cudaStream_t stream;
-  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, first, workspace;
-  DeviceBuffer<float> carried, state_batch, state_final;
+  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, shifts_tmp, first, workspace;
+  DeviceBuffer<float> carried, carried_tmp, state_batch, state_final;
   std::vector<OwnedTape> owned;
   std::vector<BlockTapeView> tapes;
-  std::vector<uint16_t> host_input;
+  uint16_t *pinned_input = nullptr;
+  bf16 *pinned_logits = nullptr;
   bool ready = false;
   Impl(const FrozenModelView &m, int rows, cudaStream_t s)
-      : L(m.layers), C(m.channels), H(m.heads), V(m.vocab), B(rows),
+      : L(m.layers), C(m.channels), H(m.heads), V(m.vocab), B(rows), cap_B(rows),
         lane(size_t(H) * 4096), stream(s) {
     if (rows <= 0 || L <= 0 || H <= 0 || C != H * 64 || V <= 0)
       throw std::invalid_argument("invalid BF16 batch decoder dimensions");
-    const size_t activations = size_t(B) * C;
+    const size_t activations = size_t(cap_B) * C;
     for (auto *b : {&input, &ping, &pong, &norm, &first})
       b->resize(activations, "decoder activations");
-    logits.resize(size_t(B) * V, "decoder logits");
-    shifts.resize(size_t(L) * 2 * B * C, "decoder shifts");
-    carried.resize(size_t(L) * B * lane, "decoder states");
+    logits.resize(size_t(cap_B) * V, "decoder logits");
+    shifts.resize(size_t(L) * 2 * cap_B * C, "decoder shifts");
+    carried.resize(size_t(L) * cap_B * lane, "decoder states");
     for (auto *b : {&state_batch, &state_final})
-      b->resize(size_t(B) * lane, "decoder state scratch");
+      b->resize(size_t(cap_B) * lane, "decoder state scratch");
     carried.zero("zero decoder states");
     shifts.zero("zero decoder shifts");
     owned.resize(L);
     tapes.resize(L);
     size_t scratch = 0;
     for (int l = 0; l < L; ++l) {
-      owned[l].allocate(B, m.blocks[l], first.p, nullptr, 0, false);
+      owned[l].allocate(cap_B, m.blocks[l], first.p, nullptr, 0, false);
       tapes[l] = owned[l].view;
       scratch = std::max(
-          scratch, block_forward_workspace_bf16_elements(B, 1, m.blocks[l]));
+          scratch, block_forward_workspace_bf16_elements(cap_B, 1, m.blocks[l]));
     }
     workspace.resize(scratch, "decoder block workspace");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_input),
+                            size_t(cap_B) * C * sizeof(uint16_t),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder input");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_logits),
+                            size_t(cap_B) * V * sizeof(bf16),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder logits");
+  }
+  ~Impl() {
+    if (pinned_input)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_input), "cudaFreeHost");
+    if (pinned_logits)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_logits), "cudaFreeHost");
   }
   void sync() const {
     gpu_check(cudaStreamSynchronize(stream), "BF16 batch decode");
@@ -1538,6 +1553,55 @@ BatchDecoder::BatchDecoder(const FrozenModelView &m, int rows, cudaStream_t s)
     : impl_(std::make_unique<Impl>(m, rows, s)) {}
 BatchDecoder::~BatchDecoder() = default;
 int BatchDecoder::rows() const { return impl_->B; }
+int BatchDecoder::capacity() const { return impl_->cap_B; }
+void BatchDecoder::reset_rows(int rows) {
+  auto &w = *impl_;
+  if (rows <= 0 || rows > w.cap_B)
+    throw std::invalid_argument("decoder reset_rows out of range");
+  w.B = rows;
+  w.ready = false;
+}
+void BatchDecoder::compact(const std::vector<int> &keep_rows) {
+  auto &w = *impl_;
+  const int new_B = static_cast<int>(keep_rows.size());
+  if (new_B <= 0 || new_B > w.B)
+    throw std::invalid_argument("decoder compact keep_rows out of range");
+  if (new_B == w.B) {
+    bool identity = true;
+    for (int i = 0; i < new_B; ++i)
+      if (keep_rows[i] != i) {
+        identity = false;
+        break;
+      }
+    if (identity)
+      return;
+  }
+  w.carried_tmp.resize(size_t(w.L) * w.cap_B * w.lane, "decoder compact states");
+  w.shifts_tmp.resize(size_t(w.L) * 2 * w.cap_B * w.C, "decoder compact shifts");
+  for (int dst = 0; dst < new_B; ++dst) {
+    const int src = keep_rows[dst];
+    if (src < 0 || src >= w.B)
+      throw std::invalid_argument("decoder compact row index");
+    gpu_check(cudaMemcpy2DAsync(w.carried_tmp.p + size_t(dst) * w.lane,
+                                size_t(new_B) * w.lane * 4,
+                                w.carried.p + size_t(src) * w.lane,
+                                size_t(w.B) * w.lane * 4,
+                                w.lane * 4, w.L, cudaMemcpyDeviceToDevice,
+                                w.stream),
+              "compact decoder states");
+    gpu_check(cudaMemcpy2DAsync(w.shifts_tmp.p + size_t(dst) * w.C,
+                                size_t(new_B) * w.C * 2,
+                                w.shifts.p + size_t(src) * w.C,
+                                size_t(w.B) * w.C * 2,
+                                size_t(w.C) * 2, size_t(w.L) * 2,
+                                cudaMemcpyDeviceToDevice, w.stream),
+              "compact decoder shifts");
+  }
+  std::swap(w.carried, w.carried_tmp);
+  std::swap(w.shifts, w.shifts_tmp);
+  w.B = new_B;
+  w.ready = false;
+}
 void BatchDecoder::load(int row, const float *state, const bf16 *shifts) {
   auto &w = *impl_;
   if (row < 0 || row >= w.B || !state || !shifts)
@@ -1580,15 +1644,14 @@ void BatchDecoder::copy_snapshot_row(int row, void* state, void* shifts, bool de
 }
 void BatchDecoder::forward(const FrozenModelView &m, const int *tokens) {
   auto &w = *impl_;
-  w.host_input.resize(size_t(w.B) * w.C);
   for (int b = 0; b < w.B; ++b) {
     if (tokens[b] < 0 || tokens[b] >= w.V)
       throw std::invalid_argument("token out of range");
     std::copy_n(m.cpu_emb_ln0_bf16 + size_t(tokens[b]) * w.C, w.C,
-                w.host_input.data() + size_t(b) * w.C);
+                w.pinned_input + size_t(b) * w.C);
   }
-  gpu_check(cudaMemcpyAsync(w.input.p, w.host_input.data(),
-                            w.host_input.size() * 2, cudaMemcpyHostToDevice,
+  gpu_check(cudaMemcpyAsync(w.input.p, w.pinned_input,
+                            size_t(w.B) * w.C * 2, cudaMemcpyHostToDevice,
                             w.stream),
             "upload decoder embeddings");
   model_forward_state_tuning_bf16(
@@ -1600,17 +1663,23 @@ void BatchDecoder::forward(const FrozenModelView &m, const int *tokens) {
   w.ready = true;
   w.sync();
 }
-std::vector<float> BatchDecoder::logits() const {
+const bf16 *BatchDecoder::logits_bf16() const {
   auto &w = *impl_;
   if (!w.ready)
     throw std::logic_error("no decoder logits");
-  std::vector<bf16> bits(size_t(w.B) * w.V);
-  gpu_check(cudaMemcpyAsync(bits.data(), w.logits.p, bits.size() * 2,
+  gpu_check(cudaMemcpyAsync(w.pinned_logits, w.logits.p,
+                            size_t(w.B) * w.V * sizeof(bf16),
                             cudaMemcpyDeviceToHost, w.stream),
             "download decoder logits");
   w.sync();
-  std::vector<float> result(bits.size());
-  for (size_t i = 0; i < bits.size(); ++i)
+  return w.pinned_logits;
+}
+std::vector<float> BatchDecoder::logits() const {
+  auto &w = *impl_;
+  const bf16 *bits = logits_bf16();
+  const size_t total = size_t(w.B) * w.V;
+  std::vector<float> result(total);
+  for (size_t i = 0; i < total; ++i)
     result[i] = to_float(bits[i]);
   return result;
 }

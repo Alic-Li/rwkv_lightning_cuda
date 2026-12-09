@@ -325,21 +325,45 @@ struct Rollout {
 };
 std::pair<int, float> sample(const float *logits, int vocab, float temperature,
                              std::mt19937_64 &rng) {
-  // Ordinary softmax on the CPU: no sampler kernel, filters or penalties.
-  const float maximum = *std::max_element(logits, logits + vocab);
-  std::vector<float> weights(vocab);
-  double sum = 0;
+  float maximum = -std::numeric_limits<float>::infinity();
   for (int i = 0; i < vocab; ++i) {
-    if (!std::isfinite(logits[i]))
+    const float v = logits[i];
+    if (!std::isfinite(v))
       throw std::runtime_error("nonfinite rollout logits");
-    weights[i] = std::exp((logits[i] - maximum) / temperature);
-    sum += weights[i];
+    if (v > maximum)
+      maximum = v;
   }
-  std::discrete_distribution<int> distribution(weights.begin(), weights.end());
-  int id = distribution(rng);
+  thread_local std::vector<double> cdf;
+  if (static_cast<int>(cdf.size()) != vocab)
+    cdf.resize(vocab);
+  const float inv_t = 1.0f / temperature;
+  double sum = 0.0;
+  for (int i = 0; i < vocab; ++i) {
+    sum += std::exp(double(logits[i] - maximum) * inv_t);
+    cdf[i] = sum;
+  }
+  const double target = std::generate_canonical<double, 53>(rng) * sum;
+  auto it = std::lower_bound(cdf.begin(), cdf.end(), target);
+  int id = it == cdf.end() ? (vocab - 1) : int(it - cdf.begin());
   float logprob =
-      float((double(logits[id]) - maximum) / temperature - std::log(sum));
+      float(double(logits[id] - maximum) * inv_t - std::log(sum));
   return {id, logprob};
+}
+std::pair<int, float> sample_bf16(const bf16 *logits, int vocab,
+                                  float temperature, std::mt19937_64 &rng) {
+  float maximum = -std::numeric_limits<float>::infinity();
+  thread_local std::vector<float> f32;
+  if (static_cast<int>(f32.size()) != vocab)
+    f32.resize(vocab);
+  for (int i = 0; i < vocab; ++i) {
+    const float v = to_float(logits[i]);
+    if (!std::isfinite(v))
+      throw std::runtime_error("nonfinite rollout logits");
+    f32[i] = v;
+    if (v > maximum)
+      maximum = v;
+  }
+  return sample(f32.data(), vocab, temperature, rng);
 }
 // Runs f(0..n-1) on up to hardware_concurrency threads; rethrows the first
 // exception after all threads finish. f must only touch its own index.
@@ -880,9 +904,13 @@ public:
     const int V = learner_.vocab, B = int(rows.size());
     // Prefill each prompt with the batch=1 executor (and its prefix cache),
     // then move its state into decoder row i.
-    if (max_new > 0 && (!decoder_ || decoder_->rows() != B)) {
-      decoder_.reset();
-      decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+    if (max_new > 0) {
+      if (!decoder_ || decoder_->capacity() < B) {
+        decoder_.reset();
+        decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+      } else {
+        decoder_->reset_rows(B);
+      }
     }
     std::vector<float> logits(size_t(B) * V);
     for (int i = 0; i < B; ++i) {
@@ -927,29 +955,43 @@ public:
         decoder_->load(i, actor_exec_->state().p, actor_exec_->shifts().p);
     }
     sync();
+    std::vector<int> slot_to_row(B);
+    std::iota(slot_to_row.begin(), slot_to_row.end(), 0);
     std::vector<int> feed(B, 0);
+    std::vector<bf16> compacted_logits;
+    std::vector<float> cache_logits_f32;
+    const bf16 *step_bf16_logits = nullptr;
     for (int j = 0; j < max_new && active; ++j) {
-      parallel_for(rows.size(), [&](size_t i) {
-        auto &row = rows[i];
-        if (row.active)
-          std::tie(row.next, row.next_logprob) =
-              sample(logits.data() + i * V, V, temperature, row.rng);
-      });
-      for (int i = 0; i < B; ++i) {
+      parallel_for(slot_to_row.size(), [&](size_t s) {
+        const int i = slot_to_row[s];
         auto &row = rows[i];
         if (!row.active)
-          continue; // finished rows keep stepping on their last token
+          return;
+        if (step_bf16_logits == nullptr)
+          std::tie(row.next, row.next_logprob) =
+              sample(logits.data() + size_t(i) * V, V, temperature, row.rng);
+        else
+          std::tie(row.next, row.next_logprob) =
+              sample_bf16(step_bf16_logits + s * V, V, temperature, row.rng);
+      });
+      feed.resize(slot_to_row.size());
+      for (size_t s = 0; s < slot_to_row.size(); ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (!row.active) {
+          feed[s] = row.next;
+          continue;
+        }
         row.generated.push_back(row.next);
         row.logprobs.push_back(row.next_logprob);
         row.prefix.push_back(row.next);
-        feed[i] = row.next;
+        feed[s] = row.next;
       }
       // Advance through the FINAL generated token too: the cached state and
       // next-token logits must describe the entire returned token history.
       decoder_->forward(p->view, feed.data());
-      logits = decoder_->logits();
-      for (int i = 0; i < B; ++i) {
-        auto &row = rows[i];
+      step_bf16_logits = decoder_->logits_bf16();
+      for (size_t s = 0; s < slot_to_row.size(); ++s) {
+        auto &row = rows[slot_to_row[s]];
         if (!row.active)
           continue;
         const bool stop = stopped(rules, matcher, row);
@@ -958,9 +1000,37 @@ public:
         if (stop || int(row.generated.size()) == row.limit) {
           row.active = false;
           --active;
-          if (use_cache)
-            cache_put(*p, row.prefix, logits.data() + size_t(i) * V, i);
+          if (use_cache) {
+            cache_logits_f32.resize(V);
+            const bf16 *src = step_bf16_logits + s * V;
+            for (int v = 0; v < V; ++v)
+              cache_logits_f32[v] = to_float(src[v]);
+            cache_put(*p, row.prefix, cache_logits_f32.data(), int(s));
+          }
         }
+      }
+      // Compact finished rows out of BatchDecoder so short sequences stop
+      // wasting dense GEMM/WKV compute and D2H logits bandwidth.
+      const int cur_slots = int(slot_to_row.size());
+      if (active > 0 && active < cur_slots &&
+          (cur_slots - active >= 2 || active <= 4)) {
+        std::vector<int> keep_slots;
+        std::vector<int> next_slot_to_row;
+        keep_slots.reserve(active);
+        next_slot_to_row.reserve(active);
+        compacted_logits.resize(size_t(active) * V);
+        for (int s = 0; s < cur_slots; ++s) {
+          if (rows[slot_to_row[s]].active) {
+            const int dst = int(keep_slots.size());
+            std::copy_n(step_bf16_logits + size_t(s) * V, V,
+                        compacted_logits.data() + size_t(dst) * V);
+            keep_slots.push_back(s);
+            next_slot_to_row.push_back(slot_to_row[s]);
+          }
+        }
+        decoder_->compact(keep_slots);
+        slot_to_row = std::move(next_slot_to_row);
+        step_bf16_logits = compacted_logits.data();
       }
     }
     Json::Value out;
