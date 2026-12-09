@@ -169,6 +169,55 @@ int main(int argc, char **argv) {
       for (const char *method : {"state", "miss", "nora"})
         check(view, method, 1e-5);
     }
+    // Regression test for Defect #1: State Tuning under --gemm-mode auto with
+    // micro-bsz > 1 triggers LPT virtual-stream packing (doc_start[0] = 1).
+    // Verify BOTH state_gradient() AND lane_state_gradients() are non-zero and
+    // match per-sample backward().
+    {
+      set_consistent_forward(false, true);
+      constexpr int chunk = 16, lanes = 4;
+      Executor single(view, chunk, nullptr), packed(view, chunk, nullptr, lanes);
+      const size_t states = size_t(view.layers) * view.heads * 4096;
+      const size_t lane_elems = size_t(view.heads) * 4096;
+      DeviceBuffer<float> initial;
+      initial.resize(states, "auto state test");
+      std::vector<float> host(states);
+      for (size_t i = 0; i < host.size(); ++i)
+        host[i] = .02f * std::sin(i * .07f);
+      gpu_check(cudaMemcpy(initial.p, host.data(), host.size() * 4,
+                           cudaMemcpyHostToDevice),
+                "auto initial");
+      // 6 samples into 4 lanes forces best_S < valid_idx.size() -> doc_start=1.
+      const auto batch = make_batch({29, 14, 41, 9, 23, 19}, view.vocab, 19);
+      std::vector<float> expected_state(states, 0.0f);
+      float expected_loss = 0.0f;
+      for (size_t i = 0; i < batch.tokens.size(); ++i) {
+        expected_loss += single.backward(view, batch.tokens[i], batch.weights[i],
+                                         initial.p, batch.normalizer);
+        const auto g = read(single.state_gradient(), states);
+        for (size_t j = 0; j < states; ++j)
+          expected_state[j] += g[j];
+      }
+      const float loss = packed.backward_packed(
+          view, batch.tokens, batch.weights, initial.p, batch.normalizer);
+      std::cout << "auto state LPT loss " << expected_loss << " vs " << loss
+                << '\n';
+      if (!std::isfinite(loss) ||
+          std::abs(loss - expected_loss) > 0.05 * std::abs(expected_loss))
+        throw std::runtime_error("auto state LPT loss mismatch");
+      const auto got_reduced = read(packed.state_gradient(), states);
+      compare(expected_state, got_reduced, 0.05, "auto state LPT reduced dState");
+      const auto raw_lanes =
+          read(packed.lane_state_gradients(), states * size_t(lanes));
+      std::vector<float> summed_lanes(states, 0.0f);
+      for (int l = 0; l < view.layers; ++l)
+        for (int b = 0; b < lanes; ++b)
+          for (size_t k = 0; k < lane_elems; ++k)
+            summed_lanes[size_t(l) * lane_elems + k] +=
+                raw_lanes[(size_t(l) * lanes + b) * lane_elems + k];
+      compare(got_reduced, summed_lanes, 1e-5,
+              "auto state LPT lane_state_gradients mirror");
+    }
     std::cout << "Packed micro-batch matches per-sample accumulation\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

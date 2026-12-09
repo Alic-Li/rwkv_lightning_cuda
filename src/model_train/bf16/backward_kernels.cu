@@ -222,13 +222,15 @@ __global__ void time_mix_backward_kernel(int B, int T, int C,
   dx[idx] = to_bf16(value);
 }
 
-// An empty packed lane gets zero: callers only leave lanes empty while their
-// terminal shift adjoint is still zero.
+// An empty packed lane keeps shift unchanged in forward (shift_out = shift_in),
+// so exact backward passes final_d_shift straight through (0 if null).
+// A doc_start boundary resets shift_in to 0, so its d_shift is always 0.
 __global__ void shift_backward_kernel(int B, int T, int C,
                                       const int *__restrict__ offsets,
                                       const std::uint8_t *__restrict__ doc_start,
                                       int branches, SixPointers grads,
                                       SixPointers mixes,
+                                      const bf16 *__restrict__ final_d_shift,
                                       bf16 *__restrict__ d_shift) {
   const long long idx =
       static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -239,8 +241,11 @@ __global__ void shift_backward_kernel(int B, int T, int C,
   const int batch = static_cast<int>(idx / C);
   const long long first_row =
       offsets ? offsets[batch] : static_cast<long long>(batch) * T;
-  if ((offsets && offsets[batch + 1] == offsets[batch]) ||
-      (doc_start && doc_start[first_row])) {
+  if (offsets && offsets[batch + 1] == offsets[batch]) {
+    d_shift[idx] = final_d_shift ? final_d_shift[idx] : to_bf16(0.0f);
+    return;
+  }
+  if (doc_start && doc_start[first_row]) {
     d_shift[idx] = to_bf16(0.0f);
     return;
   }
@@ -400,7 +405,8 @@ void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
                                   const bf16 *const *branch_grads,
                                   const bf16 *const *frozen_mixes, bf16 *dx,
                                   bf16 *d_shift, const int *offsets,
-                                  const std::uint8_t *doc_start) {
+                                  const std::uint8_t *doc_start,
+                                  const bf16 *final_d_shift) {
   if (batch <= 0 || time <= 0 || channels <= 0 || branches <= 0 ||
       branches > 6 || !branch_grads || !frozen_mixes || !dx) {
     throw std::invalid_argument("invalid time-mix backward arguments");
@@ -416,7 +422,7 @@ void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
         static_cast<std::size_t>(batch) * channels;
     shift_backward_kernel<<<blocks_for(shift_elements), kThreads, 0, stream>>>(
         batch, time, channels, offsets, doc_start, branches, grads, mixes,
-        d_shift);
+        final_d_shift, d_shift);
   }
 }
 

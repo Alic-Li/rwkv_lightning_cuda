@@ -681,9 +681,89 @@ int main() {
       }
     }
 
+    // Regression test for Defect #7 (decoupled AdamW) and Defect #4 (grad_scale).
+    {
+      DeviceBuffer<float> param, grad, m1, m2;
+      upload(param, std::vector<float>{2.0f, -4.0f});
+      upload(grad, std::vector<float>{0.0f, 3.0f});
+      upload(m1, std::vector<float>{0.0f, 0.0f});
+      upload(m2, std::vector<float>{0.0f, 0.0f});
+      AdamConfig cfg;
+      cfg.learning_rate = 0.1f;
+      cfg.weight_decay = 0.5f;
+      cfg.grad_scale = 0.5f;
+      adam_update_state_f32(nullptr, param.p, grad.p, m1.p, m2.p, 2, 1, cfg,
+                            true);
+      const auto p_out = download(param);
+      const auto m_out = download(m1);
+      const auto v_out = download(m2);
+      const auto g_out = download(grad);
+      // Element 0 (grad=0): decoupled AdamW decays param without polluting m/v.
+      near(m_out[0], 0.0, 0.0, "decoupled AdamW zero-grad m1");
+      near(v_out[0], 0.0, 0.0, "decoupled AdamW zero-grad m2");
+      near(p_out[0], 2.0 * (1.0 - 0.1 * 0.5), 1e-6,
+           "decoupled AdamW zero-grad param decay");
+      // Element 1 (grad=3, grad_scale=0.5 -> g_eff=1.5): exact decoupled AdamW.
+      const double g_eff = 1.5;
+      const double exp_m = (1.0 - cfg.beta1) * g_eff;
+      const double exp_v = (1.0 - cfg.beta2) * g_eff * g_eff;
+      const double m_hat = exp_m / (1.0 - cfg.beta1);
+      const double v_hat = exp_v / (1.0 - cfg.beta2);
+      const double exp_p = -4.0 * (1.0 - 0.1 * 0.5) -
+                           0.1 * m_hat / (std::sqrt(v_hat) + cfg.epsilon);
+      near(m_out[1], exp_m, 1e-6, "decoupled AdamW scaled m1");
+      near(v_out[1], exp_v, 1e-6, "decoupled AdamW scaled m2");
+      near(p_out[1], exp_p, 1e-5, "decoupled AdamW scaled param");
+      near(g_out[0], 0.0, 0.0, "AdamW zero_gradient[0]");
+      near(g_out[1], 0.0, 0.0, "AdamW zero_gradient[1]");
+    }
+
+    // Regression test for Defect #8: empty packed lane passes final_d_shift
+    // straight through into d_shift instead of zeroing it.
+    {
+      constexpr int B = 3, C = 8, rows = 5;
+      const std::vector<int> h_offsets = {0, 2, 2, 5}; // lane 1 is empty!
+      const std::vector<std::uint8_t> h_doc = {0, 0, 1, 0, 0}; // lane 2 resets!
+      std::vector<bf16> h_grad(rows * C), h_mix(C), h_final_ds(B * C);
+      for (int i = 0; i < rows * C; ++i)
+        h_grad[i] = to_bf16(0.25f * ((i % 7) - 3));
+      for (int c = 0; c < C; ++c)
+        h_mix[c] = to_bf16(0.5f);
+      for (int i = 0; i < B * C; ++i)
+        h_final_ds[i] = to_bf16(0.125f * (i + 1));
+      DeviceBuffer<int> d_offsets;
+      DeviceBuffer<std::uint8_t> d_doc;
+      DeviceBuffer<bf16> d_grad, d_mix, d_dx, d_final_ds, d_ds;
+      upload(d_offsets, h_offsets);
+      upload(d_doc, h_doc);
+      upload(d_grad, h_grad);
+      upload(d_mix, h_mix);
+      upload(d_final_ds, h_final_ds);
+      d_dx.resize(rows * C, "shift test dx");
+      d_ds.resize(B * C, "shift test d_shift");
+      const bf16 *grads_arr[] = {d_grad.p};
+      const bf16 *mixes_arr[] = {d_mix.p};
+      time_mix_backward_input_bf16(nullptr, B, rows, C, 1, grads_arr, mixes_arr,
+                                   d_dx.p, d_ds.p, d_offsets.p, d_doc.p,
+                                   d_final_ds.p);
+      const auto got_ds = download(d_ds);
+      for (int c = 0; c < C; ++c) {
+        // Lane 0 (non-empty, no doc_start): grad[0,c] * mix[c].
+        near(to_float(got_ds[0 * C + c]),
+             to_float(h_grad[0 * C + c]) * to_float(h_mix[c]), 1e-3,
+             "non-empty lane shift grad");
+        // Lane 1 (empty): exact passthrough of final_d_shift[1, c].
+        near(to_float(got_ds[1 * C + c]), to_float(h_final_ds[1 * C + c]), 0.0,
+             "empty packed lane shift grad passthrough");
+        // Lane 2 (non-empty, doc_start[first_row]=1): zero.
+        near(to_float(got_ds[2 * C + c]), 0.0, 0.0,
+             "doc_start lane shift grad reset");
+      }
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
-                 "long-batch, masked, soft-UL and RKL CE passed\n";
+                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip and empty-lane shift passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

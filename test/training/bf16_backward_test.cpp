@@ -277,6 +277,13 @@ void check_tiled_head_and_grad_norm(cudaStream_t stream) {
   }
   require(norm > 0.0 && std::sqrt(err / norm) <= 1e-5,
           "tiled cross-entropy adapter gradient mismatch");
+  // Verify Trainer::update honors max_grad_norm while returning pre-clip norm.
+  const double expected_preclip = std::sqrt(norm);
+  const double reported_norm = trainer.update(0.01f, 1, 1e-4f);
+  require(std::isfinite(reported_norm) &&
+              std::abs(reported_norm - expected_preclip) <=
+                  1e-5 * expected_preclip,
+          "Trainer::update clipped pre-clip grad_norm mismatch");
 
   // Exercise device-side gradient_norm_and_check_f32 finite & NaN paths.
   DeviceBuffer<float> gbuf;
