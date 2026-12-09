@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 namespace rwkv_bf16_training {
 namespace {
@@ -467,6 +468,191 @@ void rwkv7_act_sigmoid_launch(cudaStream_t s, const bf16 *x, bf16 *y,
 void rwkv7_relu_square_launch(cudaStream_t s, const bf16 *x, bf16 *y,
                               long long n) {
   element<<<(n + 255) / 256, 256, 0, s>>>(x, nullptr, y, n, 0, 3);
+}
+namespace {
+__global__ __launch_bounds__(128, 4) void cmix_sparse_down_relu_bf16_kernel(
+    int C, int F, const bf16 *__restrict__ preact,
+    const bf16 *__restrict__ value_fc, float *__restrict__ out_f32) {
+  constexpr int kThreads = 128;
+  constexpr int kTile = 512;
+  constexpr int kWarps = kTile / 32; // 16
+  __shared__ float vec_slice[kTile];
+  __shared__ int nnz_ids[kTile];
+  __shared__ int warp_counts[kWarps];
+  __shared__ int warp_prefix[kWarps];
+  __shared__ int nnz_count;
+
+  const int f_block = blockIdx.x;
+  const int c_block = blockIdx.y;
+  const int row = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp_id = tid >> 5;
+  const int start_f = f_block * kTile;
+  const bf16 *pre_row = preact + static_cast<std::size_t>(row) * F;
+
+  for (int idx = tid; idx < kTile; idx += kThreads) {
+    const int actual_f = start_f + idx;
+    float v = 0.0f;
+    if (actual_f < F) {
+      const float x = to_float(pre_row[actual_f]);
+      if (x > 0.0f)
+        v = to_float(to_bf16(x * x));
+    }
+    vec_slice[idx] = v;
+  }
+  __syncthreads();
+
+  for (int w = warp_id; w < kWarps; w += kThreads / 32) {
+    const int local_f = w * 32 + lane;
+    const bool nz = vec_slice[local_f] > 0.0f;
+    const unsigned mask = __ballot_sync(0xffffffffu, nz);
+    if (lane == 0)
+      warp_counts[w] = __popc(mask);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int total = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      warp_prefix[w] = total;
+      total += warp_counts[w];
+    }
+    nnz_count = total;
+  }
+  __syncthreads();
+
+  if (nnz_count == 0)
+    return;
+
+  for (int w = warp_id; w < kWarps; w += kThreads / 32) {
+    const int local_f = w * 32 + lane;
+    const bool nz = vec_slice[local_f] > 0.0f;
+    const unsigned mask = __ballot_sync(0xffffffffu, nz);
+    const int pos = __popc(mask & ((1u << lane) - 1u));
+    if (nz)
+      nnz_ids[warp_prefix[w] + pos] = local_f;
+  }
+  __syncthreads();
+
+  const int c_offset = c_block * (kThreads * 4) + tid * 4;
+  if (c_offset + 3 >= C)
+    return;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  int i = 0;
+  for (; i + 1 < nnz_count; i += 2) {
+    const int lf0 = nnz_ids[i];
+    const int lf1 = nnz_ids[i + 1];
+    const float v0 = vec_slice[lf0];
+    const float v1 = vec_slice[lf1];
+    const uint2 raw0 = *reinterpret_cast<const uint2 *>(
+        value_fc + static_cast<std::size_t>(start_f + lf0) * C + c_offset);
+    const uint2 raw1 = *reinterpret_cast<const uint2 *>(
+        value_fc + static_cast<std::size_t>(start_f + lf1) * C + c_offset);
+    const float2 w00 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw0.x));
+    const float2 w01 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw0.y));
+    const float2 w10 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw1.x));
+    const float2 w11 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw1.y));
+    acc0 = fmaf(v0, w00.x, acc0);
+    acc1 = fmaf(v0, w00.y, acc1);
+    acc2 = fmaf(v0, w01.x, acc2);
+    acc3 = fmaf(v0, w01.y, acc3);
+    acc0 = fmaf(v1, w10.x, acc0);
+    acc1 = fmaf(v1, w10.y, acc1);
+    acc2 = fmaf(v1, w11.x, acc2);
+    acc3 = fmaf(v1, w11.y, acc3);
+  }
+  if (i < nnz_count) {
+    const int lf = nnz_ids[i];
+    const float v = vec_slice[lf];
+    const uint2 raw = *reinterpret_cast<const uint2 *>(
+        value_fc + static_cast<std::size_t>(start_f + lf) * C + c_offset);
+    const float2 w0 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+    const float2 w1 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+    acc0 = fmaf(v, w0.x, acc0);
+    acc1 = fmaf(v, w0.y, acc1);
+    acc2 = fmaf(v, w1.x, acc2);
+    acc3 = fmaf(v, w1.y, acc3);
+  }
+
+  float *dst = out_f32 + static_cast<std::size_t>(row) * C + c_offset;
+  atomicAdd(dst + 0, acc0);
+  atomicAdd(dst + 1, acc1);
+  atomicAdd(dst + 2, acc2);
+  atomicAdd(dst + 3, acc3);
+}
+__global__ void f32_to_bf16_scalar_kernel(const float *__restrict__ src,
+                                          bf16 *__restrict__ dst,
+                                          std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    dst[i] = to_bf16(src[i]);
+}
+__global__ void f32_to_bf16_vec4_kernel(const float *__restrict__ src,
+                                        bf16 *__restrict__ dst,
+                                        std::size_t n_vec4) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec4)
+    return;
+  const float4 v = reinterpret_cast<const float4 *>(src)[i];
+  const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+  const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int *>(&lo);
+  out.y = *reinterpret_cast<const unsigned int *>(&hi);
+  reinterpret_cast<uint2 *>(dst)[i] = out;
+}
+} // namespace
+int rl_cmix_sparse_max_rows() {
+  static const int cached = []() {
+    if (const char *env = std::getenv("RWKV_RL_CMIX_SPARSE_MAX_B");
+        env && *env) {
+      return std::max(0, std::atoi(env));
+    }
+    if (const char *env = std::getenv("RWKV_RL_CMIX_SPARSE"); env && *env) {
+      const std::string v(env);
+      if (v == "0" || v == "off" || v == "false")
+        return 0;
+    }
+    return 12;
+  }();
+  return cached;
+}
+void rwkv7_cmix_sparse_down_relu_bf16_launch(cudaStream_t s, int rows, int C,
+                                             int F, const bf16 *preact,
+                                             const bf16 *value_fc, bf16 *out,
+                                             float *fp32_scratch) {
+  if (rows <= 0 || C <= 0 || F <= 0 || (C % 4) != 0 || !preact || !value_fc ||
+      !out || !fp32_scratch)
+    throw std::invalid_argument("invalid sparse BF16 CMix arguments");
+  const std::size_t total = static_cast<std::size_t>(rows) * C;
+  gpu_check(cudaMemsetAsync(fp32_scratch, 0, total * sizeof(float), s),
+            "zero sparse CMix FP32 accumulator");
+  const int f_blocks = (F + 511) / 512;
+  const int c_blocks = (C + 511) / 512;
+  cmix_sparse_down_relu_bf16_kernel<<<dim3(f_blocks, c_blocks, rows), 128, 0,
+                                      s>>>(C, F, preact, value_fc,
+                                           fp32_scratch);
+  const bool aligned = ((reinterpret_cast<std::uintptr_t>(fp32_scratch) & 15u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u);
+  if (aligned) {
+    const std::size_t n_vec4 = total / 4;
+    f32_to_bf16_vec4_kernel<<<static_cast<int>((n_vec4 + 255) / 256), 256, 0,
+                              s>>>(fp32_scratch, out, n_vec4);
+  } else {
+    f32_to_bf16_scalar_kernel<<<static_cast<int>((total + 255) / 256), 256, 0,
+                                s>>>(fp32_scratch, out, total);
+  }
 }
 void rwkv7_add_vec_launch(cudaStream_t s, int C, const bf16 *x, const bf16 *v,
                           bf16 *y, long long n) {
