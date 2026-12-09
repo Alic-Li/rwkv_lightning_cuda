@@ -266,12 +266,16 @@ struct InferenceEngine::Scheduler {
     std::vector<GenerateOptions> options;
     bool wkv32 = false;
   };
-  // One prefill chunk of a request: equal-length token rows for its state.
+  // Multi-chunk prefill job owned by the scheduler until all prompt tokens
+  // finish, eliminating per-chunk HTTP thread ping-pong fragmentation across
+  // concurrent long prompts.
   struct PrefillJob {
     const std::vector<std::vector<int64_t>>* tokens = nullptr;
     GenerationState* state = nullptr;
     DeviceLogits* logits = nullptr;
-    int length = 0;
+    int offset = 0;
+    int total_length = 0;
+    int chunk_size = 0;
     std::exception_ptr error;
     std::promise<void> done;
   };
@@ -299,6 +303,10 @@ struct InferenceEngine::Scheduler {
             int prefill_chunk_size)
       : model(std::move(m)), tokenizer(std::move(t)), max_rows(limit),
         prefill_token_budget(4 * prefill_chunk_size) {
+    if (const char* env = std::getenv("RWKV_PREFILL_TOKEN_BUDGET"); env && *env) {
+      const int v = std::atoi(env);
+      if (v >= prefill_chunk_size) prefill_token_budget = v;
+    }
     rwkv7_fast_v4::check_cuda(cudaGetDevice(&device), "get scheduler device");
     worker = std::thread([this] { loop(); });
   }
@@ -309,7 +317,8 @@ struct InferenceEngine::Scheduler {
   }
 
   void forward_prefill(const std::vector<std::vector<int64_t>>& tokens,
-                       GenerationState& state, DeviceLogits& logits) {
+                       GenerationState& state, DeviceLogits& logits,
+                       int chunk_size = 0) {
     if (tokens.empty() || state.batch_size != static_cast<int>(tokens.size()))
       throw std::runtime_error("state batch size mismatch");
     for (const auto& row : tokens) {
@@ -320,7 +329,9 @@ struct InferenceEngine::Scheduler {
     job->tokens = &tokens;
     job->state = &state;
     job->logits = &logits;
-    job->length = static_cast<int>(tokens.front().size());
+    job->offset = 0;
+    job->total_length = static_cast<int>(tokens.front().size());
+    job->chunk_size = chunk_size > 0 ? chunk_size : job->total_length;
     auto result = job->done.get_future();
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -374,42 +385,68 @@ struct InferenceEngine::Scheduler {
            std::to_string(reinterpret_cast<std::uintptr_t>(state.adapter_gpu.get())) +
            (state.wkv32 ? "\nfp32" : "\nfp16");
   }
+  struct PrefillPassResult {
+    std::vector<std::shared_ptr<PrefillJob>> finished;
+    std::vector<std::shared_ptr<PrefillJob>> rotated;
+  };
   // One forward for queued prefill chunks (at most one pass between decode
-  // steps). Chunks of different requests share the pass when they have the
-  // same length and use the same adapter and initial-state identity, so every
-  // request is chunked exactly as if it ran alone (the recurrent state is
-  // rounded at the same boundaries); only the row count of the pass grows.
-  // Returns the jobs that finished.
-  std::vector<std::shared_ptr<PrefillJob>> prefill_pass(
+  // steps). Multi-chunk prompts remain owned by the scheduler across chunks,
+  // packing all compatible concurrent prompts into full Tensor Core sweeps
+  // without HTTP thread ping-pong. Unfinished jobs rotate to the back of the
+  // prefill queue so concurrent multi-chunk requests advance together instead
+  // of staggering early arrivals into fragmented decode waves.
+  PrefillPassResult prefill_pass(
       const std::vector<std::shared_ptr<PrefillJob>>& queued) {
     const auto& head = queued.front();
-    const int T = head->length;
+    const int T = std::min(head->chunk_size, head->total_length - head->offset);
     const auto key = prefill_key(*head->state);
     std::vector<std::shared_ptr<PrefillJob>> picked{head};
     int rows = head->state->batch_size;
     for (std::size_t i = 1; i < queued.size(); ++i) {
       const auto& job = queued[i];
       const int n = job->state->batch_size;
-      if (job->length != T || rows + n > max_rows || (rows + n) * T > prefill_token_budget ||
+      const int job_t = std::min(job->chunk_size, job->total_length - job->offset);
+      if (job_t != T || rows + n > max_rows || (rows + n) * T > prefill_token_budget ||
           prefill_key(*job->state) != key)
         continue;
       picked.push_back(job);
       rows += n;
     }
     if (picked.size() == 1) {
-      prefill_single(*head);
+      prefill_single(*head, T);
     } else {
-      prefill_packed(picked, rows);
+      prefill_packed(picked, rows, T);
     }
-    return picked;
+    PrefillPassResult result;
+    for (const auto& job : picked) {
+      if (job->error) {
+        result.finished.push_back(job);
+      } else {
+        job->offset += T;
+        if (job->offset >= job->total_length)
+          result.finished.push_back(job);
+        else
+          result.rotated.push_back(job);
+      }
+    }
+    return result;
   }
 
-  void prefill_single(PrefillJob& job) {
+  void prefill_single(PrefillJob& job, int T) {
     try {
       auto& logits = *job.logits;
       logits.backend_workspace = std::move(prefill_workspace);
       try {
-        model->forward_prefill(*job.tokens, *job.state, logits);
+        if (job.offset == 0 && T == job.total_length) {
+          model->forward_prefill(*job.tokens, *job.state, logits);
+        } else {
+          std::vector<std::vector<int64_t>> slice;
+          slice.reserve(job.tokens->size());
+          for (const auto& row : *job.tokens) {
+            slice.emplace_back(row.begin() + job.offset, row.begin() + job.offset + T);
+          }
+          model->forward_prefill(slice, *job.state, logits);
+        }
       } catch (...) {
         prefill_workspace = std::move(logits.backend_workspace);
         throw;
@@ -420,7 +457,7 @@ struct InferenceEngine::Scheduler {
     }
   }
 
-  void prefill_packed(const std::vector<std::shared_ptr<PrefillJob>>& picked, int rows) {
+  void prefill_packed(const std::vector<std::shared_ptr<PrefillJob>>& picked, int rows, int T) {
     try {
       const auto& lead = *picked.front()->state;
       if (prefill_pack.batch_size == 0 || state_row_stride(prefill_pack) < rows ||
@@ -450,7 +487,9 @@ struct InferenceEngine::Scheduler {
           state.request_started = now;
         for (int r = 0; r < state.batch_size; ++r, ++slot) {
           queue_state_row(state, r, pack, slot, gather);
-          tokens.push_back((*job->tokens)[static_cast<std::size_t>(r)]);
+          const auto& src_row = (*job->tokens)[static_cast<std::size_t>(r)];
+          tokens.emplace_back(src_row.begin() + job->offset,
+                              src_row.begin() + job->offset + T);
         }
       }
       model->run_device_copies({gather});
@@ -472,14 +511,18 @@ struct InferenceEngine::Scheduler {
           slot += state.batch_size;
           continue;
         }
+        const bool final_chunk = (job->offset + T >= job->total_length);
         auto& logits = *job->logits;
-        logits.rows = state.batch_size;
-        logits.vocab_size = prefill_logits.vocab_size;
-        logits.values.resize(static_cast<std::size_t>(logits.rows) * logits.vocab_size,
-                             "allocate prefill logits");
+        if (final_chunk) {
+          logits.rows = state.batch_size;
+          logits.vocab_size = prefill_logits.vocab_size;
+          logits.values.resize(static_cast<std::size_t>(logits.rows) * logits.vocab_size,
+                               "allocate prefill logits");
+        }
         for (int r = 0; r < state.batch_size; ++r, ++slot) {
           queue_state_row(pack, slot, state, r, scatter);
-          queue_logits_row(prefill_logits, slot, logits, r, scatter);
+          if (final_chunk)
+            queue_logits_row(prefill_logits, slot, logits, r, scatter);
         }
         state.effective_key = pack.effective_key;
         state.adapter_identity = pack.adapter_identity;
@@ -758,18 +801,26 @@ struct InferenceEngine::Scheduler {
     rebuild(group, true);
     if (group.rows.empty()) return;
     std::vector<int> steps;
+    steps.reserve(group.rows.size());
     for (const auto& row : group.rows) {
       steps.push_back(row->step);
     }
-    const auto tokens = sample_rows(group.logits, group.sampler, group.options, steps);
+    group.logits.backend_workspace = decode_workspace;
+    const auto tokens = sample_rows(group.logits, group.sampler, group.options, steps,
+                                    model->decode_stream(group.logits));
     std::unordered_set<Request*> sampled;
-    for (const auto& row : group.rows)
-      if (sampled.insert(row->request.get()).second) row->request->metrics->token();
+    // Fast O(B) pass: filter EOS/cancelled rows immediately; heavy detokenize,
+    // TextStopMatcher, UTF-8 framing and SSE flush overlap with GPU decode!
     for (size_t i = 0; i < group.rows.size(); ++i) {
       auto& row = *group.rows[i];
       auto& req = *row.request;
+      if (sampled.insert(&req).second) req.metrics->token();
       const auto& o = req.options;
       row.token = tokens[i];
+      if (req.cancelled) {
+        row.finished = true;
+        continue;
+      }
       if (!o.stop && std::find(o.stop_tokens.begin(), o.stop_tokens.end(), row.token) != o.stop_tokens.end()) {
         req.stats.stop_token = true;
         req.stats.finish_reasons[row.index] = "stop";
@@ -778,6 +829,23 @@ struct InferenceEngine::Scheduler {
       }
       ++row.step;
       ++req.stats.generated_tokens;
+    }
+    // Remove EOS/cancelled rows before forwarding. Length/text-stop rows must
+    // consume their last visible token before exporting a resumable state.
+    rebuild(group);
+    if (group.rows.empty()) return;
+    std::vector<int64_t> decode;
+    decode.reserve(group.rows.size());
+    for (const auto& row : group.rows) decode.push_back(row->token);
+    group.logits.backend_workspace = decode_workspace;
+    model->forward_decode_async(decode, group.state, group.logits);
+    decode_workspace = group.logits.backend_workspace;
+
+    // CPU post-processing runs concurrently while GPU executes decode!
+    for (auto& row_ptr : group.rows) {
+      auto& row = *row_ptr;
+      auto& req = *row.request;
+      const auto& o = req.options;
       const auto decoded = tokenizer->decode(row.token);
       row.pending += decoded;
       ++row.buffered_tokens;
@@ -789,22 +857,13 @@ struct InferenceEngine::Scheduler {
           row.stop_tail.clear();
         }
       }
-      if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size)) flush(row, false);
+      if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size))
+        flush(row, false);
+      if (row.step >= req.options.max_tokens ||
+          req.stats.finish_reasons[row.index] == "stop")
+        row.finished = true;
     }
-    // Remove EOS/cancelled rows before forwarding. Length/text-stop rows must
-    // consume their last visible token before exporting a resumable state.
-    rebuild(group);
-    if (group.rows.empty()) return;
-    std::vector<int64_t> decode;
-    for (const auto& row : group.rows) decode.push_back(row->token);
-    group.logits.backend_workspace = decode_workspace;
-    model->forward_decode(decode, group.state, group.logits);
-    decode_workspace = group.logits.backend_workspace;
-    for (auto& row : group.rows) {
-      auto& req = *row->request;
-      if (row->step >= req.options.max_tokens ||
-          req.stats.finish_reasons[row->index] == "stop") row->finished = true;
-    }
+    model->sync_decode(group.logits);
     rebuild(group);
   }
 
@@ -882,13 +941,22 @@ struct InferenceEngine::Scheduler {
       // At most one prefill pass between decode sweeps. New long prompts
       // therefore cannot monopolize the owner while existing rows decode.
       if (!queued.empty()) {
-        const auto finished = prefill_pass(queued);
+        const auto pass = prefill_pass(queued);
         {
           std::lock_guard<std::mutex> lock(mutex);
-          for (const auto& job : finished)
-            prefill.erase(std::find(prefill.begin(), prefill.end(), job));
+          for (const auto& job : pass.finished) {
+            auto it = std::find(prefill.begin(), prefill.end(), job);
+            if (it != prefill.end()) prefill.erase(it);
+          }
+          for (const auto& job : pass.rotated) {
+            auto it = std::find(prefill.begin(), prefill.end(), job);
+            if (it != prefill.end()) {
+              prefill.erase(it);
+              prefill.push_back(job);
+            }
+          }
         }
-        for (const auto& job : finished) {
+        for (const auto& job : pass.finished) {
           if (job->error) job->done.set_exception(job->error);
           else job->done.set_value();
         }
@@ -1008,6 +1076,25 @@ void InferenceEngine::prefill_batch_chunked(
   }
   if (state.batch_size != batch_size) {
     throw std::runtime_error("prefill state batch size mismatch");
+  }
+
+  bool uniform_nonempty = true;
+  const size_t first_len = sorted_prompt_ids.front().size();
+  if (first_len == 0) {
+    uniform_nonempty = false;
+  } else {
+    for (int i = 1; i < batch_size; ++i) {
+      if (sorted_prompt_ids[static_cast<size_t>(i)].size() != first_len) {
+        uniform_nonempty = false;
+        break;
+      }
+    }
+  }
+  if (uniform_nonempty) {
+    // Submit the full multi-chunk prompt once to the scheduler so concurrent
+    // long prompts pack into full Tensor Core sweeps with zero thread ping-pong.
+    scheduler().forward_prefill(sorted_prompt_ids, state, logits, prefill_chunk_size_);
+    return;
   }
 
   std::vector<int> lengths;
