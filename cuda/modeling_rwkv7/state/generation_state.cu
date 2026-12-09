@@ -358,18 +358,29 @@ PrefillCapacity ModelBackend::query_prefill_capacity(int prefill_chunk_size) con
       (impl_->use_wkv32 ? sizeof(float) : sizeof(half));
   const std::size_t state_bytes = shift_bytes + wkv_bytes + sizeof(int);
 
-  // Match the peak allocations in run_backend_forward for one batch lane.
-  const std::size_t arena_half_elements =
+  // The single GPU worker executes one prefill pass at a time (up to 4 chunks
+  // via prefill_token_budget), while other admitted requests only reside in
+  // decode state + per-row decode scratch. Reserve the shared prefill arena
+  // once instead of multiplying it by every concurrent request.
+  const std::size_t prefill_arena_half_elements =
       tokens * channels * 21 + channels + tokens * ffn +
       tokens * static_cast<std::size_t>(kLowrankMax) * 4 + vocab;
-  const std::size_t arena_bytes = arena_half_elements * sizeof(half);
+  const std::size_t one_prefill_arena_bytes = prefill_arena_half_elements * sizeof(half);
+  const std::size_t decode_row_arena_bytes =
+      (channels * 22 + ffn + static_cast<std::size_t>(kLowrankMax) * 4 + vocab) * sizeof(half);
   const std::size_t logits_bytes = vocab * sizeof(float);
-  capacity.bytes_per_batch = state_bytes + arena_bytes + logits_bytes;
+  // Count 2x state_bytes per request (request owner + packed decode group slot).
+  capacity.bytes_per_batch = 2 * state_bytes + decode_row_arena_bytes + logits_bytes;
 
   constexpr std::size_t kMinimumReserveBytes = static_cast<std::size_t>(512) << 20;
   constexpr std::size_t kCublasLtWorkspaceBytes = static_cast<std::size_t>(128) << 20;
   capacity.reserve_vram_bytes = std::max(kMinimumReserveBytes, capacity.free_vram_bytes / 10);
-  const std::size_t unavailable = capacity.reserve_vram_bytes + kCublasLtWorkspaceBytes;
+  const std::size_t shared_prefill_bytes =
+      capacity.free_vram_bytes > capacity.reserve_vram_bytes + kCublasLtWorkspaceBytes + 4 * one_prefill_arena_bytes
+          ? 4 * one_prefill_arena_bytes
+          : one_prefill_arena_bytes;
+  const std::size_t unavailable =
+      capacity.reserve_vram_bytes + kCublasLtWorkspaceBytes + shared_prefill_bytes;
   const std::size_t usable = capacity.free_vram_bytes > unavailable
       ? capacity.free_vram_bytes - unavailable
       : 0;
