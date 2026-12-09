@@ -48,7 +48,9 @@ public:
                  size_t normalizer, float temperature = 1.0f,
                  const std::vector<int> *label_ids = nullptr,
                  const std::vector<TokenRklMeta> *rkl_meta = nullptr,
-                 const BackwardOptions &options = {});
+                 const BackwardOptions &options = {},
+                 const std::vector<TokenRlMeta> *rl_meta = nullptr,
+                 RlBackwardStats *rl_stats = nullptr);
   // Teacher-forced log softmax(logits / temperature) of tokens[i + 1] given
   // tokens[0..i], for every i: tokens.size() - 1 values. Starts from
   // `initial` with zero shifts and uses the same forward as backward().
@@ -63,7 +65,9 @@ public:
       size_t normalizer, float temperature = 1.0f,
       const std::vector<std::vector<int>> *label_ids = nullptr,
       const std::vector<std::vector<TokenRklMeta>> *rkl_meta = nullptr,
-      const BackwardOptions &options = {});
+      const BackwardOptions &options = {},
+      const std::vector<std::vector<TokenRlMeta>> *rl_meta = nullptr,
+      RlBackwardStats *rl_stats = nullptr);
   std::vector<float> score(const FrozenModelView &,
                            const std::vector<int> &tokens, const float *initial,
                            float temperature = 1.0f);

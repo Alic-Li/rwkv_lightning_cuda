@@ -125,6 +125,92 @@ __device__ __forceinline__ void block_reduce_online_softmax(
   s = ss[0];
 }
 
+struct RlKernelConfig {
+  const float *behavior_logprobs = nullptr;
+  const float *ref_logprobs = nullptr;
+  float ppo_clip_low = 0.0f;
+  float ppo_clip_high = 0.0f;
+  float tis_cap = 0.0f;
+  float kl_beta = 0.0f;
+  float kl_exp_cap = 10.0f;
+  float *rl_metrics_out = nullptr;
+};
+
+__device__ __forceinline__ void compute_rl_row_terms(
+    int row, float student_lp, float rw, float base_scale,
+    const RlKernelConfig &rl, float &eff_scale, float &row_loss,
+    bool record_metrics) {
+  const bool has_beh =
+      rl.behavior_logprobs != nullptr && !isnan(rl.behavior_logprobs[row]);
+  const bool has_ref =
+      rl.kl_beta > 0.0f && rl.ref_logprobs != nullptr &&
+      !isnan(rl.ref_logprobs[row]);
+  float pg_scale = 0.0f;
+  float pg_loss = 0.0f;
+  if (rw != 0.0f) {
+    if (has_beh) {
+      const float old_lp = rl.behavior_logprobs[row];
+      const float log_r = fminf(fmaxf(student_lp - old_lp, -20.0f), 20.0f);
+      const float ratio = expf(log_r);
+      const bool use_ppo =
+          (rl.ppo_clip_low > 0.0f || rl.ppo_clip_high > 0.0f);
+      bool clipped = false;
+      bool tis_capped = false;
+      float eff_ratio = ratio;
+      if (rl.tis_cap > 0.0f && ratio > rl.tis_cap) {
+        eff_ratio = rl.tis_cap;
+        tis_capped = true;
+      }
+      if (use_ppo) {
+        const float lo = 1.0f - rl.ppo_clip_low;
+        const float hi =
+            1.0f + (rl.ppo_clip_high > 0.0f ? rl.ppo_clip_high
+                                            : rl.ppo_clip_low);
+        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && ratio < lo);
+        const float clamped_r = fminf(fmaxf(ratio, lo), hi);
+        pg_loss = -base_scale * fminf(ratio * rw, clamped_r * rw);
+        pg_scale = clipped ? 0.0f : (base_scale * rw * eff_ratio);
+      } else if (rl.tis_cap > 0.0f) {
+        pg_scale = base_scale * rw * eff_ratio;
+        pg_loss = (-student_lp) * pg_scale;
+      } else {
+        pg_scale = base_scale * rw * ratio;
+        pg_loss = -base_scale * rw * ratio;
+      }
+      if (record_metrics && rl.rl_metrics_out) {
+        atomicAdd(rl.rl_metrics_out + 1, ratio);
+        atomicAdd(rl.rl_metrics_out + 2, 1.0f);
+        if (clipped)
+          atomicAdd(rl.rl_metrics_out + 4, 1.0f);
+        if (tis_capped)
+          atomicAdd(rl.rl_metrics_out + 5, 1.0f);
+      }
+    } else {
+      pg_scale = base_scale * rw;
+      pg_loss = (-student_lp) * pg_scale;
+    }
+  }
+  float kl_scale = 0.0f;
+  float kl_loss = 0.0f;
+  if (has_ref) {
+    const float max_delta = logf(fmaxf(rl.kl_exp_cap, 1.0f));
+    const float delta =
+        fminf(fmaxf(rl.ref_logprobs[row] - student_lp, -20.0f), max_delta);
+    const float exp_delta = expf(delta);
+    const float k3 = fmaxf(0.0f, exp_delta - delta - 1.0f);
+    // Analytic gradient of k3(ref, pi) = exp(ref - log_pi) - (ref - log_pi) - 1
+    // wrt (-log_pi) is (exp(ref - log_pi) - 1), matching xent's sign convention.
+    kl_scale = base_scale * rl.kl_beta * (exp_delta - 1.0f);
+    kl_loss = base_scale * rl.kl_beta * k3;
+    if (record_metrics && rl.rl_metrics_out) {
+      atomicAdd(rl.rl_metrics_out + 0, k3);
+      atomicAdd(rl.rl_metrics_out + 3, 1.0f);
+    }
+  }
+  eff_scale = pg_scale + kl_scale;
+  row_loss = pg_loss + kl_loss;
+}
+
 __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
                                const int *__restrict__ targets,
                                int ignore_index, float base_scale,
@@ -135,12 +221,16 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
                                const float *teacher_logprobs,
                                const int *span_start, const int *span_len,
                                const float *student_logprobs_scratch,
-                               float rkl_clip) {
+                               float rkl_clip, RlKernelConfig rl) {
   const int row = blockIdx.x;
   const int target = targets[row];
   const float rw = row_weights ? row_weights[row] : 1.0f;
+  const bool has_kl_active =
+      rl.kl_beta > 0.0f && rl.ref_logprobs != nullptr &&
+      !isnan(rl.ref_logprobs[row]);
   const bool ignored =
-      target == ignore_index || rw == 0.0f || base_scale == 0.0f;
+      target == ignore_index || base_scale == 0.0f ||
+      (rw == 0.0f && !has_kl_active);
   const int vocab8 = vocab >> 3;
   const long long base8 = static_cast<long long>(row) * vocab8;
   uint4 *__restrict__ d4 = reinterpret_cast<uint4 *>(d_logits) + base8;
@@ -214,6 +304,9 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
     const float target_prob = expf(student_lp);
     eff_scale = base_scale * rw * target_prob;
     row_loss = (-rw) * target_prob * base_scale;
+  } else if (rl.behavior_logprobs != nullptr || has_kl_active) {
+    compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
+                         row_loss, threadIdx.x == 0);
   } else {
     eff_scale = base_scale * rw;
     row_loss = (-student_lp) * eff_scale;
@@ -311,12 +404,16 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                             const float *teacher_logprobs,
                             const int *span_start, const int *span_len,
                             const float *student_logprobs_scratch,
-                            float rkl_clip) {
+                            float rkl_clip, RlKernelConfig rl) {
   const int row = blockIdx.x;
   const int target = targets[row];
   const float rw = row_weights ? row_weights[row] : 1.0f;
+  const bool has_kl_active =
+      rl.kl_beta > 0.0f && rl.ref_logprobs != nullptr &&
+      !isnan(rl.ref_logprobs[row]);
   const bool ignored =
-      target == ignore_index || rw == 0.0f || base_scale == 0.0f;
+      target == ignore_index || base_scale == 0.0f ||
+      (rw == 0.0f && !has_kl_active);
   const bool has_t = !ignored && teacher_logprobs != nullptr;
   const float raw_teacher_lp = has_t ? teacher_logprobs[row] : 0.0f;
   const bool rkl_mode = has_t && !isnan(raw_teacher_lp);
@@ -359,6 +456,9 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
       const float target_prob = expf(student_lp);
       eff_scale = base_scale * rw * target_prob;
       row_loss = (-rw) * target_prob * base_scale;
+    } else if (rl.behavior_logprobs != nullptr || has_kl_active) {
+      compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
+                           row_loss, threadIdx.x == 0);
     } else {
       eff_scale = base_scale * rw;
       row_loss = (-student_lp) * eff_scale;
@@ -567,9 +667,24 @@ void cross_entropy_forward_backward_bf16(
       !std::isfinite(gradient_scale) || gradient_scale <= 0 ||
       !std::isfinite(temperature) || temperature <= 0 ||
       !std::isfinite(options.rkl_clip) || options.rkl_clip <= 0.0f ||
+      !std::isfinite(options.ppo_clip_low) || options.ppo_clip_low < 0.0f ||
+      options.ppo_clip_low >= 1.0f ||
+      !std::isfinite(options.ppo_clip_high) || options.ppo_clip_high < 0.0f ||
+      !std::isfinite(options.tis_cap) || options.tis_cap < 0.0f ||
+      !std::isfinite(options.kl_beta) || options.kl_beta < 0.0f ||
+      !std::isfinite(options.kl_exp_cap) || options.kl_exp_cap < 1.0f ||
       (options.span_start != nullptr) != (options.span_len != nullptr)) {
     throw std::invalid_argument("invalid cross entropy arguments");
   }
+  RlKernelConfig rl_cfg;
+  rl_cfg.behavior_logprobs = options.behavior_logprobs;
+  rl_cfg.ref_logprobs = options.ref_logprobs;
+  rl_cfg.ppo_clip_low = options.ppo_clip_low;
+  rl_cfg.ppo_clip_high = options.ppo_clip_high;
+  rl_cfg.tis_cap = options.tis_cap;
+  rl_cfg.kl_beta = options.kl_beta;
+  rl_cfg.kl_exp_cap = options.kl_exp_cap;
+  rl_cfg.rl_metrics_out = options.rl_metrics_out;
   if (options.has_multi_token_rkl_spans &&
       (!options.teacher_logprobs || !options.span_start || !options.span_len ||
        !options.student_logprobs_scratch)) {
@@ -599,7 +714,7 @@ void cross_entropy_forward_backward_bf16(
         options.teacher_logprobs, options.span_start, options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
-        options.rkl_clip);
+        options.rkl_clip, rl_cfg);
   } else {
     xent_kernel<<<rows, kThreads, 0, stream>>>(
         vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
@@ -607,7 +722,7 @@ void cross_entropy_forward_backward_bf16(
         options.teacher_logprobs, options.span_start, options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
-        options.rkl_clip);
+        options.rkl_clip, rl_cfg);
   }
 }
 

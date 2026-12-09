@@ -761,9 +761,79 @@ int main() {
       }
     }
 
+    // Regression test for fused PPO/GRPO ratio clipping, SkyRL TIS cap, and
+    // Schulman k3 KL analytic gradient.
+    for (int vocab : {16, 13}) {
+      constexpr int rows = 5;
+      std::vector<bf16> h_logits(rows * vocab);
+      std::vector<int> h_targets = {2, 5, 1, 7, 3};
+      for (int r = 0; r < rows; ++r)
+        for (int v = 0; v < vocab; ++v)
+          h_logits[r * vocab + v] = to_bf16(0.2f * ((r * 3 + v) % 7 - 3));
+      DeviceBuffer<bf16> d_logits, d_grad;
+      DeviceBuffer<int> d_targets;
+      DeviceBuffer<float> d_lp, d_weights, d_beh, d_ref, d_loss, d_metrics;
+      upload(d_logits, h_logits);
+      upload(d_targets, h_targets);
+      d_lp.resize(rows, "rl ce ref student lp");
+      target_logprobs_bf16(nullptr, rows, vocab, d_logits.p, d_targets.p,
+                           d_lp.p, 1.0f);
+      const auto s_lp = download(d_lp);
+      const float nan_f = std::numeric_limits<float>::quiet_NaN();
+      std::vector<float> h_weights = {1.0f, -1.0f, 1.0f, 0.0f, 0.0f};
+      std::vector<float> h_beh = {
+          s_lp[0] - std::log(1.5f),
+          s_lp[1] - std::log(0.5f),
+          s_lp[2] - std::log(1.1f),
+          nan_f, nan_f};
+      std::vector<float> h_ref = {nan_f, nan_f, nan_f, s_lp[3] - 0.5f, s_lp[4]};
+      upload(d_weights, h_weights);
+      upload(d_beh, h_beh);
+      upload(d_ref, h_ref);
+      d_grad.resize(rows * vocab, "rl ce d_logits");
+      d_loss.resize(1, "rl ce loss");
+      d_metrics.resize(6, "rl ce metrics");
+      d_metrics.zero("zero rl ce metrics");
+      CrossEntropyOptions opts;
+      opts.behavior_logprobs = d_beh.p;
+      opts.ref_logprobs = d_ref.p;
+      opts.ppo_clip_low = 0.2f;
+      opts.ppo_clip_high = 0.28f;
+      opts.tis_cap = 2.0f;
+      opts.kl_beta = 0.5f;
+      opts.kl_exp_cap = 10.0f;
+      opts.rl_metrics_out = d_metrics.p;
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, 1.0f, false,
+                                          opts);
+      const auto g = download(d_grad);
+      const auto met = download(d_metrics);
+      for (int r : {0, 1, 4}) {
+        for (int v = 0; v < vocab; ++v)
+          near(to_float(g[r * vocab + v]), 0.0, 1e-6,
+               "clipped or zero-KL row must have zero d_logits");
+      }
+      const double p2 = std::exp(double(s_lp[2]));
+      near(to_float(g[2 * vocab + h_targets[2]]), (p2 - 1.0) * 1.1, 2e-2,
+           "unclipped PPO IS target gradient");
+      const double p3 = std::exp(double(s_lp[3]));
+      const double exp_kl_g = (p3 - 1.0) * 0.5 * (std::exp(-0.5) - 1.0);
+      near(to_float(g[3 * vocab + h_targets[3]]), exp_kl_g, 2e-2,
+           "Schulman k3 KL target gradient");
+      if (to_float(g[3 * vocab + h_targets[3]]) <= 0.0f)
+        throw std::runtime_error("Schulman k3 KL sign error when pi > ref");
+      near(met[2], 3.0, 1e-4, "RL metrics is_tokens");
+      near(met[4], 2.0, 1e-4, "RL metrics clipped_tokens");
+      near(met[3], 2.0, 1e-4, "RL metrics kl_tokens");
+      const double expected_k3 = std::exp(-0.5) - (-0.5) - 1.0;
+      near(met[0], expected_k3, 2e-3, "RL metrics kl_k3_sum");
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
-                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip and empty-lane shift passed\n";
+                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip, empty-lane shift, "
+                 "and PPO/GRPO/TIS/k3-KL passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

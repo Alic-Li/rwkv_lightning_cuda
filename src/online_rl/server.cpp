@@ -114,6 +114,8 @@ struct Options {
   rwkv7_server::PrefixCacheCapacity cache_capacity;
   float alpha = 16;
   float max_grad_norm = 1.0f;
+  float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, tis_cap = 0.0f;
+  float kl_beta = 0.0f, kl_exp_cap = 10.0f;
   bool rank_set = false, alpha_set = false, targets_set = false;
 };
 Options parse(int argc, char **argv, bool miss, bool nora) {
@@ -146,6 +148,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
              "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
+             "  --ppo-clip-low FLOAT --ppo-clip-high FLOAT --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
+             "  --kl-beta FLOAT --kl-exp-cap FLOAT (exact Schulman k3 KL penalty when ref_logprobs given)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
              "  --stop JSON (default: [\"</tool_call>\",\"</answer>\",\"\\n\\nUser:\"])\n"
@@ -209,6 +213,16 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.output = v;
     else if (key == "--gemm-mode")
       o.gemm_mode = v;
+    else if (key == "--ppo-clip-low")
+      o.ppo_clip_low = floating();
+    else if (key == "--ppo-clip-high")
+      o.ppo_clip_high = floating();
+    else if (key == "--tis-cap")
+      o.tis_cap = floating();
+    else if (key == "--kl-beta")
+      o.kl_beta = floating();
+    else if (key == "--kl-exp-cap")
+      o.kl_exp_cap = floating();
     else if (key == "--max-grad-norm")
       o.max_grad_norm = floating();
     else if (key == "--max-tokens")
@@ -252,6 +266,9 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       int64_t(o.chunk) * o.micro_bsz > 65535 || o.versions < 1 ||
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
       (o.gemm_mode != "bf16" && o.gemm_mode != "strict") ||
+      o.ppo_clip_low < 0.0f || o.ppo_clip_low >= 1.0f ||
+      o.ppo_clip_high < 0.0f || o.tis_cap < 0.0f ||
+      o.kl_beta < 0.0f || o.kl_exp_cap < 1.0f ||
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/max-tokens/max-grad-norm");
@@ -299,6 +316,8 @@ struct Policy {
 struct Sample {
   std::vector<int> tokens;
   std::vector<float> weights;
+  std::vector<TokenRlMeta> rl_meta;
+  bool has_rl_meta = false;
   float temperature;
 };
 // Stop conditions of one completions request. A row stops on the token that
@@ -1033,7 +1052,9 @@ public:
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
   }
-  float accumulate_gradients(const std::vector<Sample> &batch, size_t global_kept) {
+  float accumulate_gradients(const std::vector<Sample> &batch, size_t global_kept,
+                             const BackwardOptions &bwd_opts,
+                             RlBackwardStats *rl_stats = nullptr) {
     float loss = 0;
     if (trainer_)
       trainer_->zero_gradient();
@@ -1056,17 +1077,32 @@ public:
         ++last;
       if (lanes == 1) {
         const auto &s = batch[order[first]];
-        loss += learner_exec_->backward(learner_, s.tokens, s.weights,
-                                        initial_.p, global_kept, temperature);
+        loss += learner_exec_->backward(
+            learner_, s.tokens, s.weights, initial_.p, global_kept, temperature,
+            nullptr, nullptr, bwd_opts,
+            s.has_rl_meta ? &s.rl_meta : nullptr,
+            s.has_rl_meta ? rl_stats : nullptr);
       } else {
         std::vector<std::vector<int>> tokens;
         std::vector<std::vector<float>> weights;
+        std::vector<std::vector<TokenRlMeta>> rl_meta;
+        bool any_rl = false;
+        for (size_t i = first; i < last; ++i)
+          any_rl |= batch[order[i]].has_rl_meta;
         for (size_t i = first; i < last; ++i) {
           tokens.push_back(batch[order[i]].tokens);
           weights.push_back(batch[order[i]].weights);
+          if (any_rl) {
+            if (batch[order[i]].has_rl_meta)
+              rl_meta.push_back(batch[order[i]].rl_meta);
+            else
+              rl_meta.emplace_back(batch[order[i]].tokens.size());
+          }
         }
         loss += learner_exec_->backward_packed(
-            learner_, tokens, weights, initial_.p, global_kept, temperature);
+            learner_, tokens, weights, initial_.p, global_kept, temperature,
+            nullptr, nullptr, bwd_opts, any_rl ? &rl_meta : nullptr,
+            any_rl ? rl_stats : nullptr);
       }
       // In consistent mode add samples in request order, one lane at a time;
       // in auto mode (LPT virtual-stream packing), state_gradient() already
@@ -1104,6 +1140,12 @@ public:
     float lr = 0.0f;
     float temperature = 1.0f;
     float max_grad_norm = o_.max_grad_norm;
+    BackwardOptions bwd_opts;
+    bwd_opts.ppo_clip_low = o_.ppo_clip_low;
+    bwd_opts.ppo_clip_high = o_.ppo_clip_high;
+    bwd_opts.tis_cap = o_.tis_cap;
+    bwd_opts.kl_beta = o_.kl_beta;
+    bwd_opts.kl_exp_cap = o_.kl_exp_cap;
     std::vector<Sample> batch;
     size_t kept = 0, positions = 0;
     size_t global_kept = 0;
@@ -1124,6 +1166,13 @@ public:
       lr = real(r, "learning_rate", 0.0f, 1e-12f, 10.0f);
       temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
       max_grad_norm = real(r, "max_grad_norm", o_.max_grad_norm, 0.0f, 1e6f);
+      bwd_opts.ppo_clip_low =
+          real(r, "ppo_clip_low", o_.ppo_clip_low, 0.0f, 0.9999f);
+      bwd_opts.ppo_clip_high =
+          real(r, "ppo_clip_high", o_.ppo_clip_high, 0.0f, 100.0f);
+      bwd_opts.tis_cap = real(r, "tis_cap", o_.tis_cap, 0.0f, 1e6f);
+      bwd_opts.kl_beta = real(r, "kl_beta", o_.kl_beta, 0.0f, 100.0f);
+      bwd_opts.kl_exp_cap = real(r, "kl_exp_cap", o_.kl_exp_cap, 1.0f, 1e6f);
       for (const auto &row : rows) {
         require(row.isObject(), "sample must be an object");
         Sample s;
@@ -1138,11 +1187,29 @@ public:
               turn.isMember("advantages") ? turn["advantages"] : fallback;
           require(adv.isNumeric() || (adv.isArray() && adv.size() == ids.size()),
                   "advantages must be a signed scalar or token-aligned array");
+          const char *beh_key = turn.isMember("behavior_logprobs")
+                                    ? "behavior_logprobs"
+                                    : (turn.isMember("old_logprobs")
+                                           ? "old_logprobs"
+                                           : nullptr);
+          const bool has_beh = beh_key != nullptr && !turn[beh_key].isNull();
+          if (has_beh) {
+            require(turn[beh_key].isArray() && turn[beh_key].size() == ids.size(),
+                    std::string(beh_key) + " must align with tokens");
+          }
+          const bool has_ref =
+              turn.isMember("ref_logprobs") && !turn["ref_logprobs"].isNull();
+          if (has_ref) {
+            require(turn["ref_logprobs"].isArray() &&
+                        turn["ref_logprobs"].size() == ids.size(),
+                    "ref_logprobs must align with tokens");
+          }
           require(s.tokens.size() + ids.size() <= size_t(o_.ctx),
                   "training history of " +
                       std::to_string(s.tokens.size() + ids.size()) +
                       " tokens exceeds ctx " + std::to_string(o_.ctx) +
                       "; no truncation is performed (raise --ctx)");
+          const float nan_val = std::numeric_limits<float>::quiet_NaN();
           for (size_t i = 0; i < ids.size(); ++i) {
             const auto &m = mask[Json::ArrayIndex(i)];
             require(m.isBool() ||
@@ -1156,9 +1223,36 @@ public:
             if (selected)
               ++kept;
             float weight = selected ? a.asFloat() : 0.0f;
-            any_weight |= weight != 0;
+            TokenRlMeta rm;
+            if (selected && has_beh) {
+              const auto &bv = turn[beh_key][Json::ArrayIndex(i)];
+              if (!bv.isNull()) {
+                require(bv.isNumeric() && std::isfinite(bv.asFloat()) &&
+                            bv.asFloat() <= 1e-4f,
+                        "behavior_logprobs entries must be finite <= 0");
+                rm.behavior_logp = bv.asFloat();
+                s.has_rl_meta = true;
+              }
+            }
+            if (selected && has_ref) {
+              const auto &rv = turn["ref_logprobs"][Json::ArrayIndex(i)];
+              if (!rv.isNull()) {
+                require(rv.isNumeric() && std::isfinite(rv.asFloat()) &&
+                            rv.asFloat() <= 1e-4f,
+                        "ref_logprobs entries must be finite <= 0");
+                rm.ref_logp = rv.asFloat();
+                s.has_rl_meta = true;
+              }
+            }
+            if (!selected) {
+              rm.behavior_logp = nan_val;
+              rm.ref_logp = nan_val;
+            }
+            any_weight |= (weight != 0.0f) ||
+                          (bwd_opts.kl_beta > 0.0f && std::isfinite(rm.ref_logp));
             s.tokens.push_back(ids[i]);
             s.weights.push_back(weight);
+            s.rl_meta.push_back(rm);
           }
         };
         if (row.isMember("turns")) {
@@ -1216,12 +1310,13 @@ public:
     auto started = Clock::now();
     float loss = 0;
     double grad_norm = 0;
+    RlBackwardStats rl_stats;
     if (any_weight) {
 #ifdef RWKV_NCCL_DP
       if (dp_) {
         std::exception_ptr failure;
         try {
-          loss = accumulate_gradients(batch, global_kept);
+          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats);
           sync();
         } catch (...) {
           // Peers must reach the same collective even if a local window OOMs.
@@ -1240,7 +1335,7 @@ public:
       } else
 #endif
       {
-        loss = accumulate_gradients(batch, global_kept);
+        loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats);
         if (!std::isfinite(loss))
           throw std::runtime_error("nonfinite batch loss; optimizer not executed");
       }
@@ -1273,6 +1368,16 @@ public:
     out["grad_norm"] = grad_norm;
     out["grad_norm_clipped"] =
         (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
+    if (rl_stats.is_tokens > 0) {
+      out["mean_is_ratio"] = rl_stats.is_ratio_sum / double(rl_stats.is_tokens);
+      out["clip_fraction"] =
+          double(rl_stats.clipped_tokens) / double(rl_stats.is_tokens);
+      out["tis_capped_fraction"] =
+          double(rl_stats.tis_capped_tokens) / double(rl_stats.is_tokens);
+    }
+    if (rl_stats.kl_tokens > 0) {
+      out["mean_kl_k3"] = rl_stats.kl_k3_sum / double(rl_stats.kl_tokens);
+    }
     out["seconds"] =
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
