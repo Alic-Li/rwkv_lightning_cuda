@@ -142,6 +142,59 @@ __global__ void advance_i32_kernel(int* __restrict__ x, int amount, int64_t n) {
   }
 }
 
+__global__ void advance_i32_indexed_kernel(
+    int* __restrict__ x, const int32_t* __restrict__ slot_indices, int amount, int count) {
+  const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const int slot = slot_indices[i];
+    if (slot >= 0) x[slot] += amount;
+  }
+}
+
+__global__ void advance_i32_varlen_kernel(
+    int* __restrict__ x,
+    const int32_t* __restrict__ slot_indices,
+    const int32_t* __restrict__ cu_seqlens,
+    int num_seqs) {
+  const int s = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (s < num_seqs) {
+    const int slot = slot_indices[s];
+    if (slot >= 0) x[slot] += (cu_seqlens[s + 1] - cu_seqlens[s]);
+  }
+}
+
+__global__ void gather_emb_f16_vec_kernel(
+    int rows,
+    int c_vec,
+    const int32_t* __restrict__ token_ids,
+    const uint4* __restrict__ emb,
+    uint4* __restrict__ out) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows) return;
+  const int tok = token_ids[row];
+  const uint4* src = emb + static_cast<int64_t>(tok) * c_vec;
+  uint4* dst = out + static_cast<int64_t>(row) * c_vec;
+  for (int i = static_cast<int>(threadIdx.x); i < c_vec; i += static_cast<int>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
+__global__ void gather_emb_f16_scalar_kernel(
+    int rows,
+    int C,
+    const int32_t* __restrict__ token_ids,
+    const half* __restrict__ emb,
+    half* __restrict__ out) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows) return;
+  const int tok = token_ids[row];
+  const half* src = emb + static_cast<int64_t>(tok) * C;
+  half* dst = out + static_cast<int64_t>(row) * C;
+  for (int i = static_cast<int>(threadIdx.x); i < C; i += static_cast<int>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
 }  // namespace
 
 void rwkv7_v4_bf16_to_f16_launch(
@@ -209,4 +262,39 @@ void rwkv7_v3a_advance_i32_launch(cudaStream_t stream, int* x, int amount, long 
   constexpr int threads = 256;
   advance_i32_kernel<<<static_cast<int>(ceil_div(elems, threads)), threads, 0, stream>>>(
       x, amount, elems);
+}
+
+void rwkv7_v3a_advance_i32_indexed_launch(
+    cudaStream_t stream, int* x, const int32_t* slot_indices, int amount, int count) {
+  if (count <= 0) return;
+  constexpr int threads = 256;
+  advance_i32_indexed_kernel<<<static_cast<int>(ceil_div(count, threads)), threads, 0, stream>>>(
+      x, slot_indices, amount, count);
+}
+
+void rwkv7_v3a_advance_i32_varlen_launch(
+    cudaStream_t stream, int* x, const int32_t* slot_indices, const int32_t* cu_seqlens, int num_seqs) {
+  if (num_seqs <= 0) return;
+  constexpr int threads = 256;
+  advance_i32_varlen_kernel<<<static_cast<int>(ceil_div(num_seqs, threads)), threads, 0, stream>>>(
+      x, slot_indices, cu_seqlens, num_seqs);
+}
+
+void rwkv7_v4_gather_emb_f16_launch(
+    cudaStream_t stream, int rows, int C, const int32_t* token_ids,
+    const half* gpu_emb_ln0, half* out_x) {
+  if (rows <= 0 || C <= 0) return;
+  const bool vec_ok = ((C & 7) == 0) &&
+                      ((reinterpret_cast<std::uintptr_t>(gpu_emb_ln0) & 15u) == 0u) &&
+                      ((reinterpret_cast<std::uintptr_t>(out_x) & 15u) == 0u);
+  if (vec_ok) {
+    const int c_vec = C >> 3;
+    const int threads = c_vec >= 256 ? 256 : (c_vec >= 128 ? 128 : 64);
+    gather_emb_f16_vec_kernel<<<rows, threads, 0, stream>>>(
+        rows, c_vec, token_ids,
+        reinterpret_cast<const uint4*>(gpu_emb_ln0),
+        reinterpret_cast<uint4*>(out_x));
+    return;
+  }
+  gather_emb_f16_scalar_kernel<<<rows, 256, 0, stream>>>(rows, C, token_ids, gpu_emb_ln0, out_x);
 }

@@ -29,6 +29,7 @@ class PrefillBatchLimitExceeded : public std::runtime_error {
 class PrefillAdmissionController {
  public:
   using CapacityProvider = std::function<PrefillCapacity()>;
+  using ReservedCapacityProvider = std::function<PrefillCapacity(int)>;
   using CancelCallback = std::function<bool()>;
 
   struct Snapshot {
@@ -70,6 +71,9 @@ class PrefillAdmissionController {
   explicit PrefillAdmissionController(
       CapacityProvider capacity_provider,
       std::chrono::milliseconds idle_stall_timeout = kDefaultIdleStallTimeout);
+  explicit PrefillAdmissionController(
+      ReservedCapacityProvider capacity_provider,
+      std::chrono::milliseconds idle_stall_timeout = kDefaultIdleStallTimeout);
 
   std::optional<Permit> acquire(
       int request_batch_size,
@@ -88,7 +92,7 @@ class PrefillAdmissionController {
   void refresh_capacity_locked();
   void remove_ticket_locked(std::uint64_t ticket);
 
-  CapacityProvider capacity_provider_;
+  ReservedCapacityProvider capacity_provider_;
   std::chrono::milliseconds idle_stall_timeout_;
   mutable std::mutex mutex_;
   std::condition_variable condition_;

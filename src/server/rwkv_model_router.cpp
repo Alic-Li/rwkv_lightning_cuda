@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 
@@ -58,9 +59,39 @@ std::shared_ptr<ModelRouter::LoadedRuntime> ModelRouter::make_loaded_runtime(
   } catch (const std::exception& error) {
     std::fprintf(stderr, "[PrefillQueue] warmup generation failed: %s\n", error.what());
   }
-  auto admission = std::make_shared<PrefillAdmissionController>([engine]() {
-    return engine->model()->query_prefill_capacity(engine->prefill_chunk_size());
-  });
+  const std::size_t baseline_device_bytes =
+      rwkv7_fast_v4::live_device_buffer_bytes().load(std::memory_order_relaxed);
+  auto admission = std::make_shared<PrefillAdmissionController>(
+      PrefillAdmissionController::ReservedCapacityProvider(
+          [engine, baseline_device_bytes](int reserved_batch_size) {
+            auto cap = engine->model()->query_prefill_capacity(engine->prefill_chunk_size());
+            if (reserved_batch_size > 0 && cap.bytes_per_batch > 0) {
+              const std::size_t live_bytes =
+                  rwkv7_fast_v4::live_device_buffer_bytes().load(std::memory_order_relaxed);
+              const std::size_t extra_own_bytes =
+                  live_bytes > baseline_device_bytes ? (live_bytes - baseline_device_bytes) : 0;
+              // Re-credit VRAM already allocated by our own in-flight requests
+              // (capped at their reserved budget + shared prefill workspace) so
+              // PrefillAdmissionController does not double-subtract reserved slots,
+              // while external GPU memory pressure still shrinks capacity immediately.
+              const std::size_t max_credit =
+                  static_cast<std::size_t>(reserved_batch_size) * cap.bytes_per_batch +
+                  cap.shared_workspace_bytes;
+              const std::size_t credit = std::min(extra_own_bytes, max_credit);
+              if (credit > 0) {
+                const std::size_t effective_free = cap.free_vram_bytes + credit;
+                constexpr std::size_t kMinimumReserveBytes = static_cast<std::size_t>(512) << 20;
+                const std::size_t reserve = std::max(kMinimumReserveBytes, effective_free / 10);
+                const std::size_t unavailable = reserve + cap.shared_workspace_bytes;
+                const std::size_t usable =
+                    effective_free > unavailable ? (effective_free - unavailable) : 0;
+                const std::size_t max_batch = usable / cap.bytes_per_batch;
+                cap.max_batch_size = static_cast<int>(std::min<std::size_t>(
+                    max_batch, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+              }
+            }
+            return cap;
+          }));
   auto runtime = std::make_shared<LoadedRuntime>();
   runtime->engine = std::move(engine);
   runtime->admission = std::move(admission);

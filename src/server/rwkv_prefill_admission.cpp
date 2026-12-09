@@ -53,6 +53,17 @@ void PrefillAdmissionController::Permit::release() {
 PrefillAdmissionController::PrefillAdmissionController(
     CapacityProvider capacity_provider,
     std::chrono::milliseconds idle_stall_timeout)
+    : PrefillAdmissionController(
+          capacity_provider
+              ? ReservedCapacityProvider([provider = std::move(capacity_provider)](int) {
+                  return provider();
+                })
+              : ReservedCapacityProvider{},
+          idle_stall_timeout) {}
+
+PrefillAdmissionController::PrefillAdmissionController(
+    ReservedCapacityProvider capacity_provider,
+    std::chrono::milliseconds idle_stall_timeout)
     : capacity_provider_(std::move(capacity_provider)),
       idle_stall_timeout_(idle_stall_timeout) {
   if (!capacity_provider_) {
@@ -181,7 +192,7 @@ void PrefillAdmissionController::release(int batch_size, std::uint64_t ticket) {
 }
 
 void PrefillAdmissionController::refresh_capacity_locked() {
-  capacity_ = capacity_provider_();
+  capacity_ = capacity_provider_(reserved_batch_size_);
   dynamic_max_batch_size_ = std::max(0, capacity_.max_batch_size);
   if (hard_limit_initialized_) {
     dynamic_max_batch_size_ = std::min(dynamic_max_batch_size_, hard_max_batch_size_);

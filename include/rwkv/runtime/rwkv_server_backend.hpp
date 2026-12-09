@@ -20,6 +20,7 @@ struct PrefillCapacity {
   std::size_t free_vram_bytes = 0;
   std::size_t total_vram_bytes = 0;
   std::size_t reserve_vram_bytes = 0;
+  std::size_t shared_workspace_bytes = 0;
   std::size_t bytes_per_batch = 0;
   int max_batch_size = 0;
 };
@@ -152,6 +153,18 @@ struct DeviceLogits {
   DeviceLogits& operator=(DeviceLogits&&) noexcept = default;
 };
 
+// Variable-length 1D packed forward request supporting mixed prefill + decode
+// sequences in a single 32-layer sweep, indexing directly into a persistent
+// state/logits slot pool with zero physical state compaction.
+struct VarlenForwardBatch {
+  std::vector<int64_t> tokens;        // flat [total_tokens]
+  std::vector<int32_t> cu_seqlens;    // [num_seqs + 1], cu_seqlens[0]=0, back=total_tokens
+  std::vector<int32_t> slot_indices;  // [num_seqs], physical slot index in `state` (>=0)
+  std::vector<int32_t> output_seqs;   // sequence indices whose last token writes FP32 logits
+  std::vector<int32_t> output_slots;  // destination row in `logits.values` (empty => dense [0..N))
+  int num_decode_seqs = 0;            // first `num_decode_seqs` seqs all have length == 1
+};
+
 // Physical blocks interleave batch rows. Each shift block contains one
 // channel vector and each WKV block contains one layer's recurrent state.
 struct PrefixRowLayout {
@@ -202,6 +215,28 @@ class IModelBackend {
   }
   virtual void sync_decode(const DeviceLogits&) const {}
   virtual cudaStream_t decode_stream(const DeviceLogits&) const { return nullptr; }
+  virtual bool supports_varlen_forward() const { return false; }
+  virtual void forward_decode_indexed_async(
+      const std::vector<int64_t>& token_batch,
+      const std::vector<int32_t>& slot_indices,
+      GenerationState& state,
+      DeviceLogits& logits) const {
+    (void)token_batch; (void)slot_indices; (void)state; (void)logits;
+    throw std::runtime_error("indexed decode is not supported by this backend");
+  }
+  virtual void forward_varlen_async(
+      const VarlenForwardBatch& batch,
+      GenerationState& state,
+      DeviceLogits& logits) const {
+    (void)batch; (void)state; (void)logits;
+    throw std::runtime_error("varlen forward is not supported by this backend");
+  }
+  virtual void append_state_row_zero(
+      GenerationState& dst, int dst_row,
+      std::vector<DeviceCopy>& out) const {
+    (void)dst; (void)dst_row; (void)out;
+    throw std::runtime_error("state row zero is not supported by this backend");
+  }
   virtual void copy_state_slice(
       const GenerationState& src,
       int src_offset,
@@ -270,6 +305,19 @@ class ModelBackend final : public IModelBackend {
       DeviceLogits& logits) const override;
   void sync_decode(const DeviceLogits& logits) const override;
   cudaStream_t decode_stream(const DeviceLogits& logits) const override;
+  bool supports_varlen_forward() const override;
+  void forward_decode_indexed_async(
+      const std::vector<int64_t>& token_batch,
+      const std::vector<int32_t>& slot_indices,
+      GenerationState& state,
+      DeviceLogits& logits) const override;
+  void forward_varlen_async(
+      const VarlenForwardBatch& batch,
+      GenerationState& state,
+      DeviceLogits& logits) const override;
+  void append_state_row_zero(
+      GenerationState& dst, int dst_row,
+      std::vector<DeviceCopy>& out) const override;
   void copy_state_slice(
       const GenerationState& src,
       int src_offset,

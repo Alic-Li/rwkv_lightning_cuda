@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +100,11 @@ inline void check_hip(hipError_t err, const char* what) {
 }
 #endif
 
+inline std::atomic<std::size_t>& live_device_buffer_bytes() {
+  static std::atomic<std::size_t> bytes{0};
+  return bytes;
+}
+
 template <typename T>
 struct DeviceBuffer {
   T* p = nullptr;
@@ -116,6 +122,7 @@ struct DeviceBuffer {
       return *this;
     }
     if (p) {
+      live_device_buffer_bytes().fetch_sub(n * sizeof(T), std::memory_order_relaxed);
       rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
     }
     p = other.p;
@@ -126,7 +133,10 @@ struct DeviceBuffer {
   }
 
   ~DeviceBuffer() {
-    if (p) rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
+    if (p) {
+      live_device_buffer_bytes().fetch_sub(n * sizeof(T), std::memory_order_relaxed);
+      rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
+    }
   }
 
   void resize(std::size_t count, const char* what) {
@@ -134,10 +144,14 @@ struct DeviceBuffer {
       return;
     }
     if (p) {
+      live_device_buffer_bytes().fetch_sub(n * sizeof(T), std::memory_order_relaxed);
       check_cuda(cudaFree(p), what);
+      p = nullptr;
+      n = 0;
     }
+    check_cuda(cudaMalloc(&p, count * sizeof(T)), what);
     n = count;
-    check_cuda(cudaMalloc(&p, n * sizeof(T)), what);
+    live_device_buffer_bytes().fetch_add(n * sizeof(T), std::memory_order_relaxed);
   }
 
   void zero(const char* what) {
