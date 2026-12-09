@@ -243,6 +243,105 @@ __global__ void cmix_mix_kernel(
   store_h2(out + idx, cur.x + (prev.x - cur.x) * mix.x, cur.y + (prev.y - cur.y) * mix.y);
 }
 
+__device__ __forceinline__ uint4 mix_u4_lerp(
+    const float cur[8], const float dx[8], const uint4& m_u4) {
+  const __half2* mh = reinterpret_cast<const __half2*>(&m_u4);
+  uint4 out_u4;
+  __half2* oh = reinterpret_cast<__half2*>(&out_u4);
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const float2 mf = __half22float2(mh[p]);
+    oh[p] = __floats2half2_rn(fmaf(dx[2 * p], mf.x, cur[2 * p]),
+                              fmaf(dx[2 * p + 1], mf.y, cur[2 * p + 1]));
+  }
+  return out_u4;
+}
+
+__global__ void tmix_mix6_u4_kernel(
+    int T,
+    int C8,
+    const uint4* __restrict__ x,
+    const uint4* __restrict__ shift_state,
+    const uint4* __restrict__ x_r,
+    const uint4* __restrict__ x_w,
+    const uint4* __restrict__ x_k,
+    const uint4* __restrict__ x_v,
+    const uint4* __restrict__ x_a,
+    const uint4* __restrict__ x_g,
+    uint4* __restrict__ out_r,
+    uint4* __restrict__ out_w,
+    uint4* __restrict__ out_k,
+    uint4* __restrict__ out_v,
+    uint4* __restrict__ out_a,
+    uint4* __restrict__ out_g) {
+  const int c8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int t = static_cast<int>(blockIdx.y);
+  const int b = static_cast<int>(blockIdx.z);
+  const int64_t idx = (static_cast<int64_t>(b) * T + t) * C8 + c8;
+  const uint4 cur_u4 = x[idx];
+  const uint4 prev_u4 = (t == 0) ? shift_state[static_cast<int64_t>(b) * C8 + c8] : x[idx - C8];
+  const __half2* ch = reinterpret_cast<const __half2*>(&cur_u4);
+  const __half2* ph = reinterpret_cast<const __half2*>(&prev_u4);
+  float cur[8], dx[8];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const float2 cf = __half22float2(ch[p]);
+    const float2 pf = __half22float2(ph[p]);
+    cur[2 * p] = cf.x;
+    cur[2 * p + 1] = cf.y;
+    dx[2 * p] = pf.x - cf.x;
+    dx[2 * p + 1] = pf.y - cf.y;
+  }
+  out_r[idx] = mix_u4_lerp(cur, dx, __ldg(x_r + c8));
+  out_w[idx] = mix_u4_lerp(cur, dx, __ldg(x_w + c8));
+  out_k[idx] = mix_u4_lerp(cur, dx, __ldg(x_k + c8));
+  out_v[idx] = mix_u4_lerp(cur, dx, __ldg(x_v + c8));
+  out_a[idx] = mix_u4_lerp(cur, dx, __ldg(x_a + c8));
+  out_g[idx] = mix_u4_lerp(cur, dx, __ldg(x_g + c8));
+}
+
+__global__ void cmix_mix_u4_kernel(
+    int T,
+    int C8,
+    const uint4* __restrict__ x,
+    const uint4* __restrict__ shift_state,
+    const uint4* __restrict__ x_k,
+    uint4* __restrict__ out) {
+  const int c8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int t = static_cast<int>(blockIdx.y);
+  const int b = static_cast<int>(blockIdx.z);
+  const int64_t idx = (static_cast<int64_t>(b) * T + t) * C8 + c8;
+  const uint4 cur_u4 = x[idx];
+  const uint4 prev_u4 = (t == 0) ? shift_state[static_cast<int64_t>(b) * C8 + c8] : x[idx - C8];
+  const __half2* ch = reinterpret_cast<const __half2*>(&cur_u4);
+  const __half2* ph = reinterpret_cast<const __half2*>(&prev_u4);
+  float cur[8], dx[8];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const float2 cf = __half22float2(ch[p]);
+    const float2 pf = __half22float2(ph[p]);
+    cur[2 * p] = cf.x;
+    cur[2 * p + 1] = cf.y;
+    dx[2 * p] = pf.x - cf.x;
+    dx[2 * p + 1] = pf.y - cf.y;
+  }
+  out[idx] = mix_u4_lerp(cur, dx, __ldg(x_k + c8));
+}
+
+__global__ void update_shift_state_last_u4_kernel(
+    int T,
+    int C8,
+    const uint4* __restrict__ x,
+    uint4* __restrict__ shift_state) {
+  const int c8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int b = static_cast<int>(blockIdx.y);
+  shift_state[static_cast<int64_t>(b) * C8 + c8] =
+      x[(static_cast<int64_t>(b) * T + (T - 1)) * C8 + c8];
+}
+
 }  // namespace
 
 void rwkv7_tmix_mix6_launch(
@@ -267,6 +366,29 @@ void rwkv7_tmix_mix6_launch(
   if (B <= 0 || T <= 0 || C <= 0 || (C & 1))
     throw std::invalid_argument("time mixing requires positive dimensions and even channels");
   constexpr int threads = 256;
+  if ((C % 8 == 0) && T <= 65535 && B <= 65535 &&
+      (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(shift_state) |
+         reinterpret_cast<std::uintptr_t>(x_r) | reinterpret_cast<std::uintptr_t>(x_w) |
+         reinterpret_cast<std::uintptr_t>(x_k) | reinterpret_cast<std::uintptr_t>(x_v) |
+         reinterpret_cast<std::uintptr_t>(x_a) | reinterpret_cast<std::uintptr_t>(x_g) |
+         reinterpret_cast<std::uintptr_t>(out_r) | reinterpret_cast<std::uintptr_t>(out_w) |
+         reinterpret_cast<std::uintptr_t>(out_k) | reinterpret_cast<std::uintptr_t>(out_v) |
+         reinterpret_cast<std::uintptr_t>(out_a) | reinterpret_cast<std::uintptr_t>(out_g)) & 15u) == 0)) {
+    const int C8 = C >> 3;
+    const int bx = static_cast<int>(ceil_div(C8, threads));
+    tmix_mix6_u4_kernel<<<dim3(bx, T, B), threads, 0, stream>>>(
+        T, C8,
+        reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(shift_state),
+        reinterpret_cast<const uint4*>(x_r), reinterpret_cast<const uint4*>(x_w),
+        reinterpret_cast<const uint4*>(x_k), reinterpret_cast<const uint4*>(x_v),
+        reinterpret_cast<const uint4*>(x_a), reinterpret_cast<const uint4*>(x_g),
+        reinterpret_cast<uint4*>(out_r), reinterpret_cast<uint4*>(out_w),
+        reinterpret_cast<uint4*>(out_k), reinterpret_cast<uint4*>(out_v),
+        reinterpret_cast<uint4*>(out_a), reinterpret_cast<uint4*>(out_g));
+    update_shift_state_last_u4_kernel<<<dim3(bx, B, 1), threads, 0, stream>>>(
+        T, C8, reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(shift_state));
+    return;
+  }
   const int64_t total_pairs = static_cast<int64_t>(B) * T * (C / 2);
   tmix_mix6_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
       T, C,
@@ -354,6 +476,19 @@ void rwkv7_cmix_mix_launch(
   if (B <= 0 || T <= 0 || C <= 0 || (C & 1))
     throw std::invalid_argument("time mixing requires positive dimensions and even channels");
   constexpr int threads = 256;
+  if ((C % 8 == 0) && T <= 65535 && B <= 65535 &&
+      (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(shift_state) |
+         reinterpret_cast<std::uintptr_t>(x_k) | reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0)) {
+    const int C8 = C >> 3;
+    const int bx = static_cast<int>(ceil_div(C8, threads));
+    cmix_mix_u4_kernel<<<dim3(bx, T, B), threads, 0, stream>>>(
+        T, C8,
+        reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(shift_state),
+        reinterpret_cast<const uint4*>(x_k), reinterpret_cast<uint4*>(out));
+    update_shift_state_last_u4_kernel<<<dim3(bx, B, 1), threads, 0, stream>>>(
+        T, C8, reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(shift_state));
+    return;
+  }
   const int64_t total_pairs = static_cast<int64_t>(B) * T * (C / 2);
   cmix_mix_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
       T, C, x, shift_state, x_k, out, total_pairs);

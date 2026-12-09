@@ -39,4 +39,18 @@ void rwkv7_w8a16_linear_launch(
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0);
+
+void rwkv7_w8a16_linear_relu2_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const std::int8_t* qweight, const half* scale,
+    W8BLayout layout, half* y, void* workspace = nullptr,
+    std::size_t workspace_bytes = 0, int force_split_k = 0);
+
+// Fused 3-way PackedNK M==1 GEMV (e.g., att_receptance + att_key + att_value).
+void rwkv7_w8a16_linear_3way_m1_launch(
+    cudaStream_t stream, int K, int N,
+    const half* x0, const half* x1, const half* x2,
+    const std::int8_t* qw0, const std::int8_t* qw1, const std::int8_t* qw2,
+    const half* s0, const half* s1, const half* s2,
+    half* y0, half* y1, half* y2);
 #endif

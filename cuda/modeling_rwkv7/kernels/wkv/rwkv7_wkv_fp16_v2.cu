@@ -578,6 +578,159 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_cp_kernel(
   }
 }
 
+__device__ __forceinline__ float wkv_warp_sum(float v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffffu, v, offset);
+  }
+  return v;
+}
+
+// 3-in-1 fused T=1 Decode kernel:
+//   tmix_kk_a_gate + wkv_fp16_one_cp + tmix_lnx_rkvres_xg
+// Overlaps kk_a_gate and rkv dot-product with the 8 KiB state cp.async DMA,
+// eliminates 4 global [B, C] intermediate buffers (k2, neg_kk, kka, y) and
+// 64 kernel launches per decode step while keeping exact FP16 intermediate rounding.
+__global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w12_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ k_k_ptr,
+    const half* __restrict__ a0_ptr,
+    const half* __restrict__ a12_ptr,
+    const half* __restrict__ k_a_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ r_k_ptr,
+    const half* __restrict__ ln_x_w_ptr,
+    const half* __restrict__ ln_x_b_ptr,
+    const half* __restrict__ g_ptr,
+    half* __restrict__ y2_ptr,
+    const int* __restrict__ elapsed_t) {
+  const int bh = blockIdx.x;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+  const int i = threadIdx.x;
+  const int warp = i >> 5;
+  const int lane = i & 31;
+
+  RWKV_ASYNC_PIPE_INIT
+  half* state_base = state_ptr + static_cast<int64_t>(b_id) * C * N + h * N * N;
+
+  __shared__ __align__(128) half s_smem[N][N + 8];
+  __shared__ __align__(128) half r_s[N], w_s[N], k_s[N], a_s[N], b_s[N];
+  __shared__ float red0[2];
+  __shared__ float red1[2];
+
+  // Kick off 8 KiB state cp.async.cg DMA immediately so kk_a_gate & w_delta overlap for free.
+  const int s_row_off = i >> 3;
+  const int s_col = (i & 7) * 8;
+#pragma unroll
+  for (int chunk = 0; chunk < 8; ++chunk) {
+    const int row = chunk * 8 + s_row_off;
+    cp_async<16>(&s_smem[row][s_col], state_base + row * N + s_col, true RWKV_ASYNC_PIPE_TAIL_PASS);
+  }
+  cp_commit(RWKV_ASYNC_PIPE_PASS);
+
+  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
+  const int c_off = h * N + i;
+
+  // Stage 1: tmix_kk_a_gate (exact FP32 math + FP16 intermediate rounding)
+  const float kv = __half2float(__ldg(k_ptr + token + i));
+  const float kk_scale = __half2float(__ldg(k_k_ptr + c_off));
+  const float u = kv * kk_scale;
+  const float w_ss = wkv_warp_sum(u * u);
+  if (lane == 0) red0[warp] = w_ss;
+  __syncthreads();
+  const float inv_d = 1.0f / fmaxf(sqrtf(red0[0] + red0[1]), 1.0e-12f);
+  const float kk = u * inv_d;
+
+  const float a0v = __half2float(__ldg(a0_ptr + c_off));
+  const float a12v = __half2float(__ldg(a12_ptr + token + i));
+  const float av = 1.0f / (1.0f + expf(-(a0v + a12v)));
+  const float ka = __half2float(__ldg(k_a_ptr + c_off));
+
+  const half k2_h = __float2half_rn(kv * fmaf(av, ka, 1.0f - ka));
+  const half neg_kk_h = __float2half_rn(-kk);
+  const half kka_h = __float2half_rn(kk * av);
+  const half r_h = __ldg(r_ptr + token + i);
+  const half w_h = w_delta(__ldg(w12_ptr + token + i), w0_ptr, c_off, elapsed_t[b_id] + c_off);
+  const half v_h = __ldg(v_ptr + token + i);
+
+  r_s[i] = r_h;
+  w_s[i] = w_h;
+  k_s[i] = k2_h;
+  a_s[i] = neg_kk_h;
+  b_s[i] = kka_h;
+
+  // Precompute rkv dot-product while still overlapped with state DMA.
+  const float rkv_w = wkv_warp_sum(
+      __half2float(r_h) * __half2float(k2_h) * __half2float(__ldg(r_k_ptr + c_off)));
+  if (lane == 0) red1[warp] = rkv_w;
+
+  // Single barrier publishes state DMA, SMEM vectors, and rkv reduction together.
+  cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
+  __syncthreads();
+  const float rkv = red1[0] + red1[1];
+
+  const half2* r2 = reinterpret_cast<const half2*>(r_s);
+  const half2* w2 = reinterpret_cast<const half2*>(w_s);
+  const half2* k2 = reinterpret_cast<const half2*>(k_s);
+  const half2* a2 = reinterpret_cast<const half2*>(a_s);
+  const half2* b2 = reinterpret_cast<const half2*>(b_s);
+
+  // Stage 2: WKV-7 state update (exact wkv_fp16_one_cp_kernel math)
+  half2 sa2 = {0.0f, 0.0f};
+#pragma unroll 4
+  for (int j = 0; j < HALF2_N; ++j) {
+    const half2 sj = __halves2half2(s_smem[2 * j][i], s_smem[2 * j + 1][i]);
+    sa2 = __hfma2(a2[j], sj, sa2);
+  }
+  const half sa = sa2.x + sa2.y;
+  sa2 = {sa, sa};
+
+  const half2 vv2 = {v_h, v_h};
+  half2 y2_acc = {0.0f, 0.0f};
+#pragma unroll 4
+  for (int j = 0; j < HALF2_N; ++j) {
+    half2 s = __halves2half2(s_smem[2 * j][i], s_smem[2 * j + 1][i]);
+    s = __hfma2(s, w2[j], __hfma2(k2[j], vv2, __hfma2(sa2, b2[j], s)));
+    s_smem[2 * j][i] = s.x;
+    s_smem[2 * j + 1][i] = s.y;
+    y2_acc = __hfma2(s, r2[j], y2_acc);
+  }
+  const half y_h = y2_acc.x + y2_acc.y;
+
+  // Stage 3: tmix_lnx_rkvres_xg (exact GroupNorm eps=64e-5f + rkv*v + g)
+  const float xv = __half2float(y_h);
+  const float m_w = wkv_warp_sum(xv);
+  if (lane == 0) red0[warp] = m_w;
+  __syncthreads();  // Also makes updated s_smem visible across threads for uint4 writeback.
+  const float mean = (red0[0] + red0[1]) * (1.0f / 64.0f);
+
+  const float d = xv - mean;
+  const float v_w = wkv_warp_sum(d * d);
+  if (lane == 0) red1[warp] = v_w;
+  __syncthreads();
+  const float rstd = rsqrtf((red1[0] + red1[1]) * (1.0f / 64.0f) + 64.0e-5f);
+
+  const float ln_w = __half2float(__ldg(ln_x_w_ptr + c_off));
+  const float ln_b = __half2float(__ldg(ln_x_b_ptr + c_off));
+  const float gv = __half2float(__ldg(g_ptr + token + i));
+  y2_ptr[token + i] = __float2half_rn((d * rstd * ln_w + ln_b + rkv * __half2float(v_h)) * gv);
+
+  // Coalesced 16B state writeback.
+#pragma unroll
+  for (int chunk = 0; chunk < 8; ++chunk) {
+    const int row = chunk * 8 + s_row_off;
+    *reinterpret_cast<uint4*>(state_base + row * N + s_col) =
+        *reinterpret_cast<const uint4*>(&s_smem[row][s_col]);
+  }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t dplr_f32_to_tf32(float x) {
   uint32_t bits;
@@ -1480,4 +1633,31 @@ void rwkv7_wkv_fp16_one_w0_launch(
     wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
   }
+}
+
+void rwkv7_wkv_fp16_one_fused_launch(
+    cudaStream_t stream,
+    int B,
+    int C,
+    int H,
+    half* state,
+    const half* r,
+    const half* w12,
+    const half* w0,
+    const half* k,
+    const half* k_k,
+    const half* a0,
+    const half* a12,
+    const half* k_a,
+    const half* v,
+    const half* r_k,
+    const half* ln_x_w,
+    const half* ln_x_b,
+    const half* g,
+    half* y2,
+    const int* elapsed_t) {
+  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
+    throw std::invalid_argument("invalid WKV dimensions or grid size");
+  wkv_fp16_one_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+      C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
 }

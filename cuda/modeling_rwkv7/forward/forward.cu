@@ -60,6 +60,7 @@ struct DecodeGraphKey {
   std::uint64_t generation = 0;
   const void* head_data_ptr = nullptr;
   int B = 0;
+  int T = 0;
   int S = 0;
   bool use_wkv32 = false;
   std::string cmix_sparse;
@@ -73,7 +74,7 @@ struct DecodeGraphKey {
   bool operator==(const DecodeGraphKey& o) const {
     return generation == o.generation &&
            head_data_ptr == o.head_data_ptr &&
-           B == o.B && S == o.S && use_wkv32 == o.use_wkv32 &&
+           B == o.B && T == o.T && S == o.S && use_wkv32 == o.use_wkv32 &&
            x0_p == o.x0_p && shift_p == o.shift_p && wkv_p == o.wkv_p &&
            elapsed_p == o.elapsed_p && lt_ws_p == o.lt_ws_p &&
            out_p == o.out_p && cmix_sparse == o.cmix_sparse;
@@ -87,6 +88,12 @@ struct DecodeGraphEntry {
 
 bool cuda_graphs_enabled() {
   const char* v = std::getenv("RWKV_CUDA_GRAPH");
+  if (v == nullptr) return true;
+  return !(v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+bool prefill_graphs_enabled() {
+  const char* v = std::getenv("RWKV_PREFILL_GRAPH");
   if (v == nullptr) return true;
   return !(v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
 }
@@ -384,18 +391,40 @@ void run_backend_forward(
         pre_mix_ready = false;
       }
 
-      const int profile_att_receptance = profiler.begin(stream, "att_receptance");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
-      miss_add(0, xr, r);
-      profiler.end(stream, profile_att_receptance);
-      const int profile_att_key = profiler.begin(stream, "att_key");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
-      miss_add(1, xk, k);
-      profiler.end(stream, profile_att_key);
-      const int profile_att_value = profiler.begin(stream, "att_value");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
-      miss_add(2, xv, v_base);
-      profiler.end(stream, profile_att_value);
+      static const bool allow_3way_m1 = []() {
+        const char* env = std::getenv("RWKV_W8A16_3WAY_M1");
+        return !(env && env[0] == '0' && env[1] == '\0');
+      }();
+      const bool use_3way_rkv =
+          allow_3way_m1 && rows == 1 && !packed_adapters && !uniform_adapter &&
+          w.att_receptance_w->is_int8() && w.att_receptance_w->i8_packed &&
+          w.att_key_w->is_int8() && w.att_key_w->i8_packed &&
+          w.att_value_w->is_int8() && w.att_value_w->i8_packed;
+      if (use_3way_rkv) {
+        const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
+        rwkv7_w8a16_linear_3way_m1_launch(
+            stream, C, C,
+            xr, xk, xv,
+            w.att_receptance_w->i8.p, w.att_key_w->i8.p, w.att_value_w->i8.p,
+            reinterpret_cast<const half*>(w.att_receptance_w->scale.p),
+            reinterpret_cast<const half*>(w.att_key_w->scale.p),
+            reinterpret_cast<const half*>(w.att_value_w->scale.p),
+            r, k, v_base);
+        profiler.end(stream, profile_att_rkv);
+      } else {
+        const int profile_att_receptance = profiler.begin(stream, "att_receptance");
+        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
+        miss_add(0, xr, r);
+        profiler.end(stream, profile_att_receptance);
+        const int profile_att_key = profiler.begin(stream, "att_key");
+        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
+        miss_add(1, xk, k);
+        profiler.end(stream, profile_att_key);
+        const int profile_att_value = profiler.begin(stream, "att_value");
+        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
+        miss_add(2, xv, v_base);
+        profiler.end(stream, profile_att_value);
+      }
       half* v_use = v_base;
       bool v_done = false;
 
@@ -447,24 +476,39 @@ void run_backend_forward(
       }
       profiler.end(stream, profile_att_lowrank_out);
 
-      const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
-      rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
-      profiler.end(stream, profile_kk_gate);
-      const int profile_wkv = profiler.begin(stream, "wkv");
-      if (use_wkv32) {
-        rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-        rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
-      } else if (T <= 16) {
-        rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
+      static const bool allow_wkv_fused_one = []() {
+        const char* env = std::getenv("RWKV_WKV_FUSED_ONE");
+        return !(env && env[0] == '0' && env[1] == '\0');
+      }();
+      if (allow_wkv_fused_one && T == 1 && !use_wkv32) {
+        const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
+        rwkv7_wkv_fp16_one_fused_launch(
+            stream, B, C, H, layer_state16,
+            r, w12, hp(w.att_w0),
+            k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
+            v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
+            y2, state.elapsed.p);
+        profiler.end(stream, profile_wkv_fused);
       } else {
-        rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-        rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
-      }
-      profiler.end(stream, profile_wkv);
+        const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
+        rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
+        profiler.end(stream, profile_kk_gate);
+        const int profile_wkv = profiler.begin(stream, "wkv");
+        if (use_wkv32) {
+          rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
+          rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
+        } else if (T <= 16) {
+          rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
+        } else {
+          rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
+          rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
+        }
+        profiler.end(stream, profile_wkv);
 
-      const int profile_att_post = profiler.begin(stream, "tmix_lnx_rkvres_xg");
-      rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-      profiler.end(stream, profile_att_post);
+        const int profile_att_post = profiler.begin(stream, "tmix_lnx_rkvres_xg");
+        rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
+        profiler.end(stream, profile_att_post);
+      }
       const int profile_att_output = profiler.begin(stream, "att_output");
       linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace.p, lt_workspace.n, att_out);
       miss_add(3, y2, att_out);
@@ -480,15 +524,6 @@ void run_backend_forward(
       }
       profiler.end(stream, profile_ffn_mix);
 
-      const int profile_ffn_key = profiler.begin(stream, "ffn_key");
-      linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
-      miss_add(4, mixed, hid);
-      profiler.end(stream, profile_ffn_key);
-      if (weights.cmix_stats.enabled && T == 1) {
-        rwkv7_cmix_stats_relu2_launch(
-            stream, rows, F, hid, weights.cmix_stats.nonzero.p + layer,
-            weights.cmix_stats.total.p + layer, weights.cmix_stats.max_bits.p + layer);
-      }
       const int layer_sparse_max_rows =
           layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
               ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
@@ -502,6 +537,33 @@ void run_backend_forward(
       if (run.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
           w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
         cmix_mode = CmixMode::NoFcRows2;
+      }
+
+      static const bool allow_fuse_relu2 = []() {
+        const char* env = std::getenv("RWKV_W8A16_FUSE_RELU2");
+        return !(env && env[0] == '0' && env[1] == '\0');
+      }();
+      const bool fuse_ffn_key_relu2 =
+          allow_fuse_relu2 && cmix_mode == CmixMode::Dense &&
+          !weights.cmix_stats.enabled && !packed_adapters && !uniform_adapter &&
+          w.ffn_key_w->is_int8();
+      const int profile_ffn_key = profiler.begin(stream, "ffn_key");
+      if (fuse_ffn_key_relu2) {
+        rwkv7_w8a16_linear_relu2_launch(
+            stream, rows, C, F, mixed, w.ffn_key_w->i8.p,
+            reinterpret_cast<const half*>(w.ffn_key_w->scale.p),
+            w.ffn_key_w->i8_packed ? W8BLayout::PackedNK
+                                   : (w.ffn_key_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK),
+            hid, lt_workspace.p, lt_workspace.n);
+      } else {
+        linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
+        miss_add(4, mixed, hid);
+      }
+      profiler.end(stream, profile_ffn_key);
+      if (weights.cmix_stats.enabled && T == 1) {
+        rwkv7_cmix_stats_relu2_launch(
+            stream, rows, F, hid, weights.cmix_stats.nonzero.p + layer,
+            weights.cmix_stats.total.p + layer, weights.cmix_stats.max_bits.p + layer);
       }
       const int profile_ffn_value = profiler.begin(stream, "ffn_value");
       if (cmix_mode == CmixMode::NoFcOne) {
@@ -531,7 +593,9 @@ void run_backend_forward(
           }
         }
       } else {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
+        if (!fuse_ffn_key_relu2) {
+          rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
+        }
         if (w.ffn_value_w->is_int8()) {
           rwkv7_w8a16_linear_launch(
               stream, rows, F, C, hid, w.ffn_value_w->i8.p,
@@ -609,7 +673,8 @@ void run_backend_forward(
   };
 
   const bool graph_eligible =
-      T == 1 && !profiler.enabled && !weights.cmix_stats.enabled &&
+      (T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
+      !profiler.enabled && !weights.cmix_stats.enabled &&
       !packed_adapters && !uniform_adapter &&
       !resources->graph_capture_failed && cuda_graphs_enabled();
   if (graph_eligible) {
@@ -622,6 +687,7 @@ void run_backend_forward(
         weights.generation,
         head_data,
         B,
+        T,
         S,
         use_wkv32,
         cmix_sparse,

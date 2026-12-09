@@ -2078,6 +2078,227 @@ void linear_wagv_rank_out_mma_kernel(
 #endif
 }
 
+// Vectorized 16B uint4 compact Warp-GEMV for small-batch (M = 1..8) low-rank input
+// projection: zero wasted CTAs (active channels packed contiguously across groups),
+// zero shared memory, zero __syncthreads(), 100% coalesced 512B/warp loads.
+template <int Groups, int Rows>
+__global__ __launch_bounds__(128, 6) void linear_wagv_rank_in_vec_kernel(
+    int M,
+    int K,
+    int Rw,
+    int Ra,
+    int Rg,
+    int Rv,
+    const dtype* __restrict__ xw,
+    const dtype* __restrict__ xa,
+    const dtype* __restrict__ xg,
+    const dtype* __restrict__ xv,
+    const dtype* __restrict__ w1_t,
+    const dtype* __restrict__ a1_t,
+    const dtype* __restrict__ g1_t,
+    const dtype* __restrict__ v1_t,
+    dtype* __restrict__ w1,
+    dtype* __restrict__ a1,
+    dtype* __restrict__ g1,
+    dtype* __restrict__ v1) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int gw = static_cast<int>(blockIdx.x) * 4 + warp;
+  const int total_r = Rw + Ra + Rg + (Groups == 4 ? Rv : 0);
+  if (gw >= total_r) return;
+
+  int r = gw;
+  int R = Rw;
+  const dtype* x_ptr = xw;
+  const dtype* wt_ptr = w1_t;
+  dtype* y_ptr = w1;
+  if (gw < Rw) {
+    // group 0
+  } else if (gw < Rw + Ra) {
+    r = gw - Rw;
+    R = Ra;
+    x_ptr = xa;
+    wt_ptr = a1_t;
+    y_ptr = a1;
+  } else if (Groups == 3 || gw < Rw + Ra + Rg) {
+    r = gw - Rw - Ra;
+    R = Rg;
+    x_ptr = xg;
+    wt_ptr = g1_t;
+    y_ptr = g1;
+  } else {
+    r = gw - Rw - Ra - Rg;
+    R = Rv;
+    x_ptr = xv;
+    wt_ptr = v1_t;
+    y_ptr = v1;
+  }
+
+  float acc[Rows];
+#pragma unroll
+  for (int m = 0; m < Rows; ++m) acc[m] = 0.0f;
+
+  const int K8 = K >> 3;
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(wt_ptr + static_cast<int64_t>(r) * K);
+  for (int k8 = lane; k8 < K8; k8 += 32) {
+    const uint4 wv = __ldcs(w_u4 + k8);
+#pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+      if (Rows == 1 || m < M) {
+        const uint4 xv4 = __ldg(reinterpret_cast<const uint4*>(x_ptr + static_cast<int64_t>(m) * K) + k8);
+        acc[m] = fma_u4_h2(xv4, wv, acc[m]);
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < Rows; ++m) {
+    if (Rows == 1 || m < M) {
+      const float s = warp_sum(acc[m]);
+      if (lane == 0) {
+        *reinterpret_cast<__half*>(y_ptr + static_cast<int64_t>(m) * R + r) = __float2half_rn(s);
+      }
+    }
+  }
+}
+
+// Vectorized 16B uint4 8-lane sub-warp GEMV for small-batch (M = 1..8) low-rank output
+// projection with fused tanh (group 0), sigmoid (group 2), and vres_gate (group 3).
+// Each 8-lane sub-warp reads 128B/iter (1 exact L2 cache line) for 2 consecutive output
+// channels (reusing activations & tanh/sigmoid 2x), zero SMEM, zero __syncthreads().
+template <int Groups, int Rows>
+__global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
+    int M,
+    int C,
+    int Kw,
+    int Ka,
+    int Kg,
+    int Kv,
+    const dtype* __restrict__ w1,
+    const dtype* __restrict__ a1,
+    const dtype* __restrict__ g1,
+    const dtype* __restrict__ v1,
+    const dtype* __restrict__ w2_t,
+    const dtype* __restrict__ a2_t,
+    const dtype* __restrict__ g2_t,
+    const dtype* __restrict__ v2_t,
+    const dtype* __restrict__ v_base,
+    const dtype* __restrict__ v_first,
+    const dtype* __restrict__ v0,
+    dtype* __restrict__ w_out,
+    dtype* __restrict__ a_out,
+    dtype* __restrict__ g_out,
+    dtype* __restrict__ v_out) {
+  const int sub = threadIdx.x >> 3;  // 0..15
+  const int sl = threadIdx.x & 7;    // 0..7
+  const int n0 = static_cast<int>(blockIdx.x) * 32 + sub * 2;
+  const int group = static_cast<int>(blockIdx.z);
+  if (n0 + 1 >= C) return;
+
+  int K = Kw;
+  const dtype* x_ptr = w1;
+  const dtype* wt_ptr = w2_t;
+  dtype* y_ptr = w_out;
+  if (group == 1) {
+    K = Ka;
+    x_ptr = a1;
+    wt_ptr = a2_t;
+    y_ptr = a_out;
+  } else if (group == 2) {
+    K = Kg;
+    x_ptr = g1;
+    wt_ptr = g2_t;
+    y_ptr = g_out;
+  } else if (Groups == 4 && group == 3) {
+    K = Kv;
+    x_ptr = v1;
+    wt_ptr = v2_t;
+    y_ptr = v_out;
+  }
+
+  float acc0[Rows];
+  float acc1[Rows];
+#pragma unroll
+  for (int m = 0; m < Rows; ++m) {
+    acc0[m] = 0.0f;
+    acc1[m] = 0.0f;
+  }
+
+  const int K8 = K >> 3;
+  const uint4* w0_u4 = reinterpret_cast<const uint4*>(wt_ptr + static_cast<int64_t>(n0) * K);
+  const uint4* w1_u4 = reinterpret_cast<const uint4*>(wt_ptr + static_cast<int64_t>(n0 + 1) * K);
+
+  auto accum_act = [&](const uint4& xv, const uint4& wv0, const uint4& wv1, float& a0, float& a1) {
+    const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+    const __half2* wh0 = reinterpret_cast<const __half2*>(&wv0);
+    const __half2* wh1 = reinterpret_cast<const __half2*>(&wv1);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float2 xf = __half22float2(xh[p]);
+      if (group == 0) {
+        xf.x = tanhf(xf.x);
+        xf.y = tanhf(xf.y);
+      } else {
+        xf.x = 1.0f / (1.0f + expf(-xf.x));
+        xf.y = 1.0f / (1.0f + expf(-xf.y));
+      }
+      const float2 w0f = __half22float2(wh0[p]);
+      const float2 w1f = __half22float2(wh1[p]);
+      a0 = fmaf(xf.x, w0f.x, a0);
+      a0 = fmaf(xf.y, w0f.y, a0);
+      a1 = fmaf(xf.x, w1f.x, a1);
+      a1 = fmaf(xf.y, w1f.y, a1);
+    }
+  };
+
+  for (int k8 = sl; k8 < K8; k8 += 8) {
+    const uint4 wv0 = __ldcs(w0_u4 + k8);
+    const uint4 wv1 = __ldcs(w1_u4 + k8);
+#pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+      if (Rows == 1 || m < M) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_ptr + static_cast<int64_t>(m) * K) + k8);
+        if (group == 0 || group == 2) {
+          accum_act(xv, wv0, wv1, acc0[m], acc1[m]);
+        } else {
+          acc0[m] = fma_u4_h2(xv, wv0, acc0[m]);
+          acc1[m] = fma_u4_h2(xv, wv1, acc1[m]);
+        }
+      }
+    }
+  }
+
+  float2 v0v = make_float2(0.0f, 0.0f);
+  if (Groups == 4 && group == 3 && sl == 0) {
+    v0v = __half22float2(__ldg(reinterpret_cast<const __half2*>(v0 + n0)));
+  }
+#pragma unroll
+  for (int m = 0; m < Rows; ++m) {
+    if (Rows == 1 || m < M) {
+      float s0 = acc0[m];
+      float s1 = acc1[m];
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+      if (sl == 0) {
+        const int64_t off = static_cast<int64_t>(m) * C + n0;
+        if (Groups == 4 && group == 3) {
+          const float2 vb = __half22float2(*reinterpret_cast<const __half2*>(v_base + off));
+          const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(v_first + off));
+          const float g0 = 1.0f / (1.0f + expf(-(v0v.x + s0)));
+          const float g1 = 1.0f / (1.0f + expf(-(v0v.y + s1)));
+          *reinterpret_cast<__half2*>(y_ptr + off) =
+              __floats2half2_rn(vb.x + (vf.x - vb.x) * g0, vb.y + (vf.y - vb.y) * g1);
+        } else {
+          *reinterpret_cast<__half2*>(y_ptr + off) = __floats2half2_rn(s0, s1);
+        }
+      }
+    }
+  }
+}
+
 template <int Threads, int OutTile>
 __global__ __launch_bounds__(Threads, 2) void linear_t_vres_f16_ntile_scalar_kernel(
     int M,
@@ -2549,6 +2770,26 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     }
     return;
   }
+  if (M >= 1 && M <= 8 && (K % 8 == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
+         reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(w1_t) |
+         reinterpret_cast<std::uintptr_t>(a1_t) | reinterpret_cast<std::uintptr_t>(g1_t)) & 15u) == 0)) {
+    const int blocks = static_cast<int>(ceil_div(Rw + Ra + Rg, 4));
+    if (M == 1) {
+      linear_wagv_rank_in_vec_kernel<3, 1><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
+    } else if (M <= 2) {
+      linear_wagv_rank_in_vec_kernel<3, 2><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
+    } else if (M <= 4) {
+      linear_wagv_rank_in_vec_kernel<3, 4><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
+    } else {
+      linear_wagv_rank_in_vec_kernel<3, 8><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
+    }
+    return;
+  }
   const int Rmax = std::max(Rw, std::max(Ra, Rg));
   if (M <= 1) {
     linear_wag_rank_in_f16_kernel<256><<<dim3(Rmax, M, 3), 256, 0, stream>>>(
@@ -2587,6 +2828,27 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     }
     return;
   }
+  if (M >= 1 && M <= 8 && (K % 8 == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
+         reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(xv) |
+         reinterpret_cast<std::uintptr_t>(w1_t) | reinterpret_cast<std::uintptr_t>(a1_t) |
+         reinterpret_cast<std::uintptr_t>(g1_t) | reinterpret_cast<std::uintptr_t>(v1_t)) & 15u) == 0)) {
+    const int blocks = static_cast<int>(ceil_div(Rw + Ra + Rg + Rv, 4));
+    if (M == 1) {
+      linear_wagv_rank_in_vec_kernel<4, 1><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+    } else if (M <= 2) {
+      linear_wagv_rank_in_vec_kernel<4, 2><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+    } else if (M <= 4) {
+      linear_wagv_rank_in_vec_kernel<4, 4><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+    } else {
+      linear_wagv_rank_in_vec_kernel<4, 8><<<blocks, 128, 0, stream>>>(
+          M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+    }
+    return;
+  }
   const int Rmax = std::max(std::max(Rw, Ra), std::max(Rg, Rv));
   if (M <= 1) {
     linear_wagv_rank_in_f16_kernel<256><<<dim3(Rmax, M, 4), 256, 0, stream>>>(
@@ -2607,16 +2869,33 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     half* w, half* a, half* g) {
   if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0)) {
-    if (M <= 256) {
-      linear_wagv_rank_out_mma_kernel<3, 32, 64, 32, 3, 5>
-          <<<dim3(C / 64, ceil_div(M, 32), 3), 128, 0, stream>>>(
-              M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
-              nullptr, nullptr, nullptr, w, a, g, nullptr);
+    linear_wagv_rank_out_mma_kernel<3, 32, 64, 32, 3, 5>
+        <<<dim3(C / 64, ceil_div(M, 32), 3), 128, 0, stream>>>(
+            M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+            nullptr, nullptr, nullptr, w, a, g, nullptr);
+    return;
+  }
+  if (M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
+         reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(w2_t) |
+         reinterpret_cast<std::uintptr_t>(a2_t) | reinterpret_cast<std::uintptr_t>(g2_t)) & 15u) == 0)) {
+    const dim3 grid(static_cast<unsigned>(C / 32), 1, 3);
+    if (M == 1) {
+      linear_wagv_rank_out_vec_kernel<3, 1><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+          nullptr, nullptr, nullptr, w, a, g, nullptr);
+    } else if (M <= 2) {
+      linear_wagv_rank_out_vec_kernel<3, 2><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+          nullptr, nullptr, nullptr, w, a, g, nullptr);
+    } else if (M <= 4) {
+      linear_wagv_rank_out_vec_kernel<3, 4><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+          nullptr, nullptr, nullptr, w, a, g, nullptr);
     } else {
-      linear_wagv_rank_out_mma_kernel<3, 64, 64, 32, 3, 4>
-          <<<dim3(C / 64, ceil_div(M, 64), 3), 128, 0, stream>>>(
-              M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
-              nullptr, nullptr, nullptr, w, a, g, nullptr);
+      linear_wagv_rank_out_vec_kernel<3, 8><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+          nullptr, nullptr, nullptr, w, a, g, nullptr);
     }
     return;
   }
@@ -2640,16 +2919,34 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     half* w, half* a, half* g, half* v_out) {
   if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0) && (Kv % 32 == 0)) {
-    if (M <= 256) {
-      linear_wagv_rank_out_mma_kernel<4, 32, 64, 32, 3, 5>
-          <<<dim3(C / 64, ceil_div(M, 32), 4), 128, 0, stream>>>(
-              M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
-              v, v_first, v0, w, a, g, v_out);
+    linear_wagv_rank_out_mma_kernel<4, 32, 64, 32, 3, 5>
+        <<<dim3(C / 64, ceil_div(M, 32), 4), 128, 0, stream>>>(
+            M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+            v, v_first, v0, w, a, g, v_out);
+    return;
+  }
+  if (M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) && (Kv % 8 == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
+         reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(v1) |
+         reinterpret_cast<std::uintptr_t>(w2_t) | reinterpret_cast<std::uintptr_t>(a2_t) |
+         reinterpret_cast<std::uintptr_t>(g2_t) | reinterpret_cast<std::uintptr_t>(v2_t)) & 15u) == 0)) {
+    const dim3 grid(static_cast<unsigned>(C / 32), 1, 4);
+    if (M == 1) {
+      linear_wagv_rank_out_vec_kernel<4, 1><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+          v, v_first, v0, w, a, g, v_out);
+    } else if (M <= 2) {
+      linear_wagv_rank_out_vec_kernel<4, 2><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+          v, v_first, v0, w, a, g, v_out);
+    } else if (M <= 4) {
+      linear_wagv_rank_out_vec_kernel<4, 4><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+          v, v_first, v0, w, a, g, v_out);
     } else {
-      linear_wagv_rank_out_mma_kernel<4, 64, 64, 32, 3, 4>
-          <<<dim3(C / 64, ceil_div(M, 64), 4), 128, 0, stream>>>(
-              M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
-              v, v_first, v0, w, a, g, v_out);
+      linear_wagv_rank_out_vec_kernel<4, 8><<<grid, 128, 0, stream>>>(
+          M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+          v, v_first, v0, w, a, g, v_out);
     }
     return;
   }
