@@ -612,21 +612,21 @@ __device__ __forceinline__ void dplr_mma_m16n8k16_f16(
 __device__ __forceinline__ void dplr_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {
   uint32_t addr = __cvta_generic_to_shared(ptr);
-  asm volatile("ldmatrix.sync.aligned.x4.m8n8.b16 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
 __device__ __forceinline__ void dplr_ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {
   uint32_t addr = __cvta_generic_to_shared(ptr);
-  asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.b16 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
 __device__ __forceinline__ void dplr_ldmatrix_x2_trans(
     uint32_t& r0, uint32_t& r1, const void* ptr) {
   uint32_t addr = __cvta_generic_to_shared(ptr);
-  asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.b16 {%0,%1}, [%2];"
+  asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];"
                : "=r"(r0), "=r"(r1) : "r"(addr));
 }
 
@@ -720,7 +720,10 @@ __device__ __forceinline__ void prefetch_chunk16_swz(
   const int col_dst = (c4 ^ (row_t & 7)) * 8;
   const int tt = c_start + row_t;
   const bool valid = (tt < T);
-  const int64_t off = base_bh + static_cast<int64_t>(tt) * C + col_src;
+  // Clamp out-of-bounds tail rows to an in-bounds 16B-aligned address even when
+  // cp.async src-size=0, avoiding illegal-memory-access traps on SM89/CUDA 13.
+  const int safe_tt = valid ? tt : (T - 1);
+  const int64_t off = base_bh + static_cast<int64_t>(safe_tt) * C + col_src;
   const int dst = row_t * 64 + col_dst;
   // Slots: 0=v, 1=r, 2=k, 3=a, 4=b, 5=w
   cp_async<16>(raw_base + 0 * 1024 + dst, v_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
