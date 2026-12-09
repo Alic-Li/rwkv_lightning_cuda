@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include "rwkv/inference/prefix_cache_pool.hpp"
@@ -107,7 +108,7 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "bf16";
+  std::string gemm_mode = "auto";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, versions = 2,
       rank = 16, max_tokens = 1024, micro_bsz = 1;
@@ -145,7 +146,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode bf16|auto|strict (default: bf16 Tensor Cores)\n"
+             "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
              "  --stop JSON (default: [\"</tool_call>\",\"</answer>\",\"\\n\\nUser:\"])\n"
@@ -349,7 +350,7 @@ std::pair<int, float> sample(const float *logits, int vocab, float temperature,
       float(double(logits[id] - maximum) * inv_t - std::log(sum));
   return {id, logprob};
 }
-std::pair<int, float> sample_bf16(const bf16 *logits, int vocab,
+[[maybe_unused]] std::pair<int, float> sample_bf16(const bf16 *logits, int vocab,
                                   float temperature, std::mt19937_64 &rng) {
   float maximum = -std::numeric_limits<float>::infinity();
   thread_local std::vector<float> f32;
@@ -958,79 +959,89 @@ public:
     std::vector<int> slot_to_row(B);
     std::iota(slot_to_row.begin(), slot_to_row.end(), 0);
     std::vector<int> feed(B, 0);
-    std::vector<bf16> compacted_logits;
+    std::vector<float> u01(B, 0.0f);
+    std::vector<int> next_tok(B, 0);
+    std::vector<float> next_lp(B, 0.0f);
     std::vector<float> cache_logits_f32;
-    const bf16 *step_bf16_logits = nullptr;
+    std::uniform_real_distribution<float> unif(0.0f, 1.0f);
+    parallel_for(slot_to_row.size(), [&](size_t s) {
+      const int i = slot_to_row[s];
+      auto &row = rows[i];
+      if (!row.active)
+        return;
+      std::tie(row.next, row.next_logprob) =
+          sample(logits.data() + size_t(i) * V, V, temperature, row.rng);
+    });
     for (int j = 0; j < max_new && active; ++j) {
-      parallel_for(slot_to_row.size(), [&](size_t s) {
-        const int i = slot_to_row[s];
-        auto &row = rows[i];
-        if (!row.active)
-          return;
-        if (step_bf16_logits == nullptr)
-          std::tie(row.next, row.next_logprob) =
-              sample(logits.data() + size_t(i) * V, V, temperature, row.rng);
-        else
-          std::tie(row.next, row.next_logprob) =
-              sample_bf16(step_bf16_logits + s * V, V, temperature, row.rng);
-      });
-      feed.resize(slot_to_row.size());
-      for (size_t s = 0; s < slot_to_row.size(); ++s) {
+      const int cur_slots = int(slot_to_row.size());
+      feed.resize(cur_slots);
+      u01.resize(cur_slots);
+      next_tok.resize(cur_slots);
+      next_lp.resize(cur_slots);
+      std::vector<int> finished_slots;
+      int next_active = active;
+      for (int s = 0; s < cur_slots; ++s) {
         auto &row = rows[slot_to_row[s]];
         if (!row.active) {
           feed[s] = row.next;
+          u01[s] = 0.0f;
           continue;
         }
         row.generated.push_back(row.next);
         row.logprobs.push_back(row.next_logprob);
         row.prefix.push_back(row.next);
         feed[s] = row.next;
-      }
-      // Advance through the FINAL generated token too: the cached state and
-      // next-token logits must describe the entire returned token history.
-      decoder_->forward(p->view, feed.data());
-      step_bf16_logits = decoder_->logits_bf16();
-      for (size_t s = 0; s < slot_to_row.size(); ++s) {
-        auto &row = rows[slot_to_row[s]];
-        if (!row.active)
-          continue;
         const bool stop = stopped(rules, matcher, row);
         if (stop)
           row.finish = "stop";
         if (stop || int(row.generated.size()) == row.limit) {
           row.active = false;
-          --active;
-          if (use_cache) {
-            cache_logits_f32.resize(V);
-            const bf16 *src = step_bf16_logits + s * V;
-            for (int v = 0; v < V; ++v)
-              cache_logits_f32[v] = to_float(src[v]);
-            cache_put(*p, row.prefix, cache_logits_f32.data(), int(s));
-          }
+          --next_active;
+          if (use_cache)
+            finished_slots.push_back(s);
+        } else if (j + 1 < max_new) {
+          u01[s] = unif(row.rng);
+        }
+      }
+      active = next_active;
+      const bool need_sample = (j + 1 < max_new && active > 0);
+      // Advance through the FINAL generated token too when caching or still
+      // decoding so cached state & logits describe the entire returned history.
+      if (need_sample || !finished_slots.empty() || use_cache) {
+        decoder_->forward_and_sample(p->view, feed.data(), temperature,
+                                     u01.data(), next_tok.data(),
+                                     next_lp.data(), need_sample);
+        for (int s : finished_slots) {
+          auto &row = rows[slot_to_row[s]];
+          decoder_->row_logits_f32(s, cache_logits_f32);
+          cache_put(*p, row.prefix, cache_logits_f32.data(), s);
+        }
+      }
+      if (!need_sample)
+        break;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (row.active) {
+          row.next = next_tok[s];
+          row.next_logprob = next_lp[s];
         }
       }
       // Compact finished rows out of BatchDecoder so short sequences stop
-      // wasting dense GEMM/WKV compute and D2H logits bandwidth.
-      const int cur_slots = int(slot_to_row.size());
+      // wasting dense GEMM/WKV compute.
       if (active > 0 && active < cur_slots &&
           (cur_slots - active >= 2 || active <= 4)) {
         std::vector<int> keep_slots;
         std::vector<int> next_slot_to_row;
         keep_slots.reserve(active);
         next_slot_to_row.reserve(active);
-        compacted_logits.resize(size_t(active) * V);
         for (int s = 0; s < cur_slots; ++s) {
           if (rows[slot_to_row[s]].active) {
-            const int dst = int(keep_slots.size());
-            std::copy_n(step_bf16_logits + size_t(s) * V, V,
-                        compacted_logits.data() + size_t(dst) * V);
             keep_slots.push_back(s);
             next_slot_to_row.push_back(slot_to_row[s]);
           }
         }
         decoder_->compact(keep_slots);
         slot_to_row = std::move(next_slot_to_row);
-        step_bf16_logits = compacted_logits.data();
       }
     }
     Json::Value out;
@@ -1359,6 +1370,8 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
+      if (decoder_)
+        decoder_->invalidate_graphs();
     } else
       next = policies_.back();
     Json::Value out;

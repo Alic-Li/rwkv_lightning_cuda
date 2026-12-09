@@ -98,6 +98,17 @@ public:
   void copy_snapshot_row(int row, void* state, void* shifts, bool device) const;
   // Advances every active row by tokens[row].
   void forward(const FrozenModelView &, const int *tokens);
+  // Advances every active row by tokens[row] and (when sample_now=true) runs
+  // fused GPU online-softmax inverse-CDF sampling, returning only B token IDs
+  // and B logprobs over PCIe (zero [B, V] logits D2H). Uses Full CUDA Graph
+  // capture on CUDA streams (opt-out via RWKV_RL_CUDA_GRAPH=0).
+  void forward_and_sample(const FrozenModelView &, const int *tokens,
+                          float temperature, const float *u01, int *out_tokens,
+                          float *out_logprobs, bool sample_now = true);
+  // Downloads only one row's [vocab] logits from GPU (for prefix caching).
+  void row_logits_f32(int row, std::vector<float> &out) const;
+  // Drops any cached CUDA Graphs (call when policy adapter snapshots rotate).
+  void invalidate_graphs();
   // rows * vocab logits of the last forward, row-major.
   std::vector<float> logits() const;
   // Pinned-host BF16 view of rows * vocab logits of the last forward.
