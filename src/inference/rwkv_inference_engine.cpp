@@ -789,7 +789,7 @@ struct InferenceEngine::Scheduler {
           row.stop_tail.clear();
         }
       }
-      if (req.chunk_size > 0 && row.buffered_tokens >= req.chunk_size) flush(row, false);
+      if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size)) flush(row, false);
     }
     // Remove EOS/cancelled rows before forwarding. Length/text-stop rows must
     // consume their last visible token before exporting a resumable state.
