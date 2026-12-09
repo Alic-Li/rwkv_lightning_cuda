@@ -2750,9 +2750,14 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
     half* w1, half* a1, half* g1) {
-  if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
+  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
       (K % 64 == 0) && (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0)) {
-    if (M <= 32) {
+    if (M <= 16) {
+      const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16);
+      linear_wagv_rank_in_mma_kernel<3, 16, 16, 64, 1, 1, 3, 8>
+          <<<dim3(n_tiles, 1, 1), 32, 0, stream>>>(
+              M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
+    } else if (M <= 32) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16);
       linear_wagv_rank_in_mma_kernel<3, 32, 16, 64, 2, 1, 3, 5>
           <<<dim3(n_tiles, 1, 1), 64, 0, stream>>>(
@@ -2808,9 +2813,14 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1) {
-  if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
+  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
       (K % 64 == 0) && (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0) && (Rv % 16 == 0)) {
-    if (M <= 32) {
+    if (M <= 16) {
+      const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) + ceil_div(Rv, 16);
+      linear_wagv_rank_in_mma_kernel<4, 16, 16, 64, 1, 1, 3, 8>
+          <<<dim3(n_tiles, 1, 1), 32, 0, stream>>>(
+              M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+    } else if (M <= 32) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) + ceil_div(Rv, 16);
       linear_wagv_rank_in_mma_kernel<4, 32, 16, 64, 2, 1, 3, 5>
           <<<dim3(n_tiles, 1, 1), 64, 0, stream>>>(
@@ -2867,7 +2877,7 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     const half* w1, const half* a1, const half* g1,
     const half* w2_t, const half* a2_t, const half* g2_t,
     half* w, half* a, half* g) {
-  if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
+  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0)) {
     linear_wagv_rank_out_mma_kernel<3, 32, 64, 32, 3, 5>
         <<<dim3(C / 64, ceil_div(M, 32), 3), 128, 0, stream>>>(
@@ -2917,7 +2927,7 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
     half* w, half* a, half* g, half* v_out) {
-  if (M > 8 && rwkv7_v3a_lowrank_mma_supported() &&
+  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0) && (Kv % 32 == 0)) {
     linear_wagv_rank_out_mma_kernel<4, 32, 64, 32, 3, 5>
         <<<dim3(C / 64, ceil_div(M, 32), 4), 128, 0, stream>>>(

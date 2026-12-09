@@ -53,4 +53,14 @@ void rwkv7_w8a16_linear_3way_m1_launch(
     const std::int8_t* qw0, const std::int8_t* qw1, const std::int8_t* qw2,
     const half* s0, const half* s1, const half* s2,
     half* y0, half* y1, half* y2);
+
+// General multi-batch fused 3-way PackedNK linear (M >= 1): triples CTA parallelism
+// for att_r/k/v, eliminating split-K overhead and 2/3 of kernel launches.
+void rwkv7_w8a16_linear_3way_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x0, const half* x1, const half* x2,
+    const std::int8_t* qw0, const std::int8_t* qw1, const std::int8_t* qw2,
+    const half* s0, const half* s1, const half* s2,
+    half* y0, half* y1, half* y2,
+    void* workspace = nullptr, std::size_t workspace_bytes = 0);
 #endif

@@ -391,25 +391,28 @@ void run_backend_forward(
         pre_mix_ready = false;
       }
 
-      static const bool allow_3way_m1 = []() {
+      static const bool allow_3way_rkv = []() {
         const char* env = std::getenv("RWKV_W8A16_3WAY_M1");
-        return !(env && env[0] == '0' && env[1] == '\0');
+        if (env && env[0] == '0' && env[1] == '\0') return false;
+        const char* env2 = std::getenv("RWKV_W8A16_3WAY");
+        if (env2 && env2[0] == '0' && env2[1] == '\0') return false;
+        return true;
       }();
       const bool use_3way_rkv =
-          allow_3way_m1 && rows == 1 && !packed_adapters && !uniform_adapter &&
+          allow_3way_rkv && !packed_adapters && !uniform_adapter &&
           w.att_receptance_w->is_int8() && w.att_receptance_w->i8_packed &&
           w.att_key_w->is_int8() && w.att_key_w->i8_packed &&
           w.att_value_w->is_int8() && w.att_value_w->i8_packed;
       if (use_3way_rkv) {
         const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
-        rwkv7_w8a16_linear_3way_m1_launch(
-            stream, C, C,
+        rwkv7_w8a16_linear_3way_launch(
+            stream, rows, C, C,
             xr, xk, xv,
             w.att_receptance_w->i8.p, w.att_key_w->i8.p, w.att_value_w->i8.p,
             reinterpret_cast<const half*>(w.att_receptance_w->scale.p),
             reinterpret_cast<const half*>(w.att_key_w->scale.p),
             reinterpret_cast<const half*>(w.att_value_w->scale.p),
-            r, k, v_base);
+            r, k, v_base, lt_workspace.p, lt_workspace.n);
         profiler.end(stream, profile_att_rkv);
       } else {
         const int profile_att_receptance = profiler.begin(stream, "att_receptance");
@@ -430,7 +433,7 @@ void run_backend_forward(
 
       const int lr_limit = lowrank_rows_limit(C);
       const bool use_lr_mma =
-          rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
+          rows >= 5 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
           (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
           (layer == 0 || (Rv % 32 == 0)) &&
           rwkv7_v3a_lowrank_mma_supported();
@@ -480,10 +483,23 @@ void run_backend_forward(
         const char* env = std::getenv("RWKV_WKV_FUSED_ONE");
         return !(env && env[0] == '0' && env[1] == '\0');
       }();
+      static const bool allow_wkv_fused_seq = []() {
+        const char* env = std::getenv("RWKV_WKV_FUSED_SEQ");
+        return !(env && env[0] == '0' && env[1] == '\0');
+      }();
       if (allow_wkv_fused_one && T == 1 && !use_wkv32) {
         const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
         rwkv7_wkv_fp16_one_fused_launch(
             stream, B, C, H, layer_state16,
+            r, w12, hp(w.att_w0),
+            k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
+            v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
+            y2, state.elapsed.p);
+        profiler.end(stream, profile_wkv_fused);
+      } else if (allow_wkv_fused_seq && T > 1 && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)) {
+        const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
+        rwkv7_wkv_fp16_seq_fused_launch(
+            stream, B, T, C, H, layer_state16,
             r, w12, hp(w.att_w0),
             k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
@@ -497,7 +513,7 @@ void run_backend_forward(
         if (use_wkv32) {
           rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
           rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
-        } else if (T <= 16) {
+        } else if (T <= 16 || allow_wkv_fused_seq) {
           rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
         } else {
           rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);

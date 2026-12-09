@@ -731,6 +731,136 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   }
 }
 
+// 4-in-1 fused sequence WKV-7 kernel for short T (2 <= T < 32 or sm < 80):
+//   tmix_kk_a_gate + w0_add + wkv_fp16_seq + tmix_lnx_rkvres_xg
+// Keeps state in registers across T, eliminates 5 [B, T, C] global intermediate buffers,
+// and preserves exact FP16 intermediate rounding.
+__global__ __launch_bounds__(N, 8) void wkv_fp16_seq_v2_fused_kernel(
+    int T,
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w12_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ k_k_ptr,
+    const half* __restrict__ a0_ptr,
+    const half* __restrict__ a12_ptr,
+    const half* __restrict__ k_a_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ r_k_ptr,
+    const half* __restrict__ ln_x_w_ptr,
+    const half* __restrict__ ln_x_b_ptr,
+    const half* __restrict__ g_ptr,
+    half* __restrict__ y2_ptr,
+    const int* __restrict__ elapsed_t) {
+  const int bh = blockIdx.x;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+  const int i = threadIdx.x;
+  const int warp = i >> 5;
+  const int lane = i & 31;
+
+  half* state_base = state_ptr + static_cast<int64_t>(b_id) * C * N + h * N * N;
+  const int64_t base_bh = static_cast<int64_t>(b_id) * T * C + h * N;
+  const int c_off = h * N + i;
+  const int base_phase = elapsed_t[b_id] + c_off;
+
+  const float kk_scale = __half2float(__ldg(k_k_ptr + c_off));
+  const float a0v = __half2float(__ldg(a0_ptr + c_off));
+  const float ka = __half2float(__ldg(k_a_ptr + c_off));
+  const float rk = __half2float(__ldg(r_k_ptr + c_off));
+  const float ln_w = __half2float(__ldg(ln_x_w_ptr + c_off));
+  const float ln_b = __half2float(__ldg(ln_x_b_ptr + c_off));
+
+  half2 s_reg[HALF2_N];
+#pragma unroll
+  for (int j = 0; j < HALF2_N; ++j) {
+    s_reg[j] = load_state_kv(state_base, i, j);
+  }
+
+  __shared__ __align__(128) half r_s[N], w_s[N], k_s[N], a_s[N], b_s[N];
+  __shared__ float red0[2];
+  __shared__ float red1[2];
+
+  const half2* r2 = reinterpret_cast<const half2*>(r_s);
+  const half2* w2 = reinterpret_cast<const half2*>(w_s);
+  const half2* k2 = reinterpret_cast<const half2*>(k_s);
+  const half2* a2 = reinterpret_cast<const half2*>(a_s);
+  const half2* b2 = reinterpret_cast<const half2*>(b_s);
+
+  for (int t = 0; t < T; ++t) {
+    const int64_t tok = base_bh + static_cast<int64_t>(t) * C + i;
+    const float kv = __half2float(__ldg(k_ptr + tok));
+    const float u = kv * kk_scale;
+    const float w_ss = wkv_warp_sum(u * u);
+    if (lane == 0) red0[warp] = w_ss;
+    __syncthreads();
+    const float inv_d = 1.0f / fmaxf(sqrtf(red0[0] + red0[1]), 1.0e-12f);
+    const float kk = u * inv_d;
+
+    const float a12v = __half2float(__ldg(a12_ptr + tok));
+    const float av = 1.0f / (1.0f + expf(-(a0v + a12v)));
+    const half k2_h = __float2half_rn(kv * fmaf(av, ka, 1.0f - ka));
+    const half neg_kk_h = __float2half_rn(-kk);
+    const half kka_h = __float2half_rn(kk * av);
+    const half r_h = __ldg(r_ptr + tok);
+    const half w_h = w_delta(__ldg(w12_ptr + tok), w0_ptr, c_off, base_phase + t);
+    const half v_h = __ldg(v_ptr + tok);
+
+    r_s[i] = r_h;
+    w_s[i] = w_h;
+    k_s[i] = k2_h;
+    a_s[i] = neg_kk_h;
+    b_s[i] = kka_h;
+
+    const float rkv_w = wkv_warp_sum(__half2float(r_h) * __half2float(k2_h) * rk);
+    if (lane == 0) red1[warp] = rkv_w;
+    __syncthreads();
+    const float rkv = red1[0] + red1[1];
+
+    half2 sa2 = {0.0f, 0.0f};
+#pragma unroll 4
+    for (int j = 0; j < HALF2_N; ++j) {
+      sa2 = __hfma2(a2[j], s_reg[j], sa2);
+    }
+    const half sa = sa2.x + sa2.y;
+    sa2 = {sa, sa};
+
+    const half2 vv2 = {v_h, v_h};
+    half2 y2_acc = {0.0f, 0.0f};
+#pragma unroll 4
+    for (int j = 0; j < HALF2_N; ++j) {
+      half2 s = s_reg[j];
+      s = __hfma2(s, w2[j], __hfma2(k2[j], vv2, __hfma2(sa2, b2[j], s)));
+      s_reg[j] = s;
+      y2_acc = __hfma2(s, r2[j], y2_acc);
+    }
+    const half y_h = y2_acc.x + y2_acc.y;
+
+    const float xv = __half2float(y_h);
+    const float m_w = wkv_warp_sum(xv);
+    if (lane == 0) red0[warp] = m_w;
+    __syncthreads();
+    const float mean = (red0[0] + red0[1]) * (1.0f / 64.0f);
+
+    const float d = xv - mean;
+    const float v_w = wkv_warp_sum(d * d);
+    if (lane == 0) red1[warp] = v_w;
+    __syncthreads();
+    const float rstd = rsqrtf((red1[0] + red1[1]) * (1.0f / 64.0f) + 64.0e-5f);
+
+    const float gv = __half2float(__ldg(g_ptr + tok));
+    y2_ptr[tok] = __float2half_rn((d * rstd * ln_w + ln_b + rkv * __half2float(v_h)) * gv);
+  }
+
+#pragma unroll
+  for (int j = 0; j < HALF2_N; ++j) {
+    store_state_kv(state_base, i, j, s_reg[j]);
+  }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t dplr_f32_to_tf32(float x) {
   uint32_t bits;
@@ -1660,4 +1790,37 @@ void rwkv7_wkv_fp16_one_fused_launch(
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   wkv_fp16_one_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
       C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_seq_fused_launch(
+    cudaStream_t stream,
+    int B,
+    int T,
+    int C,
+    int H,
+    half* state,
+    const half* r,
+    const half* w12,
+    const half* w0,
+    const half* k,
+    const half* k_k,
+    const half* a0,
+    const half* a12,
+    const half* k_a,
+    const half* v,
+    const half* r_k,
+    const half* ln_x_w,
+    const half* ln_x_b,
+    const half* g,
+    half* y2,
+    const int* elapsed_t) {
+  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
+    throw std::invalid_argument("invalid WKV dimensions or grid size");
+  if (T == 1) {
+    rwkv7_wkv_fp16_one_fused_launch(
+        stream, B, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
+    return;
+  }
+  wkv_fp16_seq_v2_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+      T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
 }

@@ -145,56 +145,39 @@ __global__ void tmix_lnx_rkvres_xg_kernel(
     const dtype* __restrict__ g,
     dtype* __restrict__ out,
     int64_t bth_size) {
-  __shared__ float partial[2];
-  const int bth = blockIdx.x;
+  (void)C;
+  // 1 warp (32 lanes x half2 = 64 channels) per head, WARPS_PER_BLOCK warps/block:
+  // zero __syncthreads(), zero SMEM, 100% coalesced half2 loads/stores.
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t bth = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + warp;
   if (bth >= bth_size) {
     return;
   }
-  const int lane = threadIdx.x;
-  const int warp = lane >> 5;
-  const int warp_lane = lane & 31;
-  const int h = bth % H;
-  const int64_t base = static_cast<int64_t>(bth) * HEAD_SIZE;
-  const int64_t cbase = static_cast<int64_t>(h) * HEAD_SIZE;
-  const int64_t idx = base + lane;
-  const int64_t c = cbase + lane;
+  const int h = static_cast<int>(bth % H);
+  const int64_t idx = bth * HEAD_SIZE + static_cast<int64_t>(lane) * 2;
+  const int c = h * HEAD_SIZE + lane * 2;
 
-  const float xv = load_h1(x + idx);
-  float sum = xv;
-  sum = warp_sum(sum);
-  if (warp_lane == 0) {
-    partial[warp] = sum;
-  }
-  __syncthreads();
-  const float mean = (partial[0] + partial[1]) * (1.0f / 64.0f);
-  __syncthreads();
-
-  const float d = xv - mean;
-  float ss = d * d;
-  ss = warp_sum(ss);
-  if (warp_lane == 0) {
-    partial[warp] = ss;
-  }
-  __syncthreads();
-  const float var = (partial[0] + partial[1]) * (1.0f / 64.0f);
+  const float2 xv = __half22float2(load_h2(x + idx));
+  const float mean = __shfl_sync(0xffffffffu, warp_sum(xv.x + xv.y), 0) * (1.0f / 64.0f);
+  const float d0 = xv.x - mean;
+  const float d1 = xv.y - mean;
+  const float var = __shfl_sync(0xffffffffu, warp_sum(d0 * d0 + d1 * d1), 0) * (1.0f / 64.0f);
   const float rstd = rsqrtf(var + TMIX_LN_X_EPS);
-  __syncthreads();
 
-  const float rv = load_h1(r + idx);
-  const float kv = load_h1(k + idx);
-  const float vv = load_h1(v + idx);
-  float dot = rv * kv * load_h1(r_k + c);
-  dot = warp_sum(dot);
-  if (warp_lane == 0) {
-    partial[warp] = dot;
-  }
-  __syncthreads();
-  const float rkv = partial[0] + partial[1];
-  __syncthreads();
+  const float2 rv = __half22float2(load_h2(r + idx));
+  const float2 kv = __half22float2(load_h2(k + idx));
+  const float2 vv = __half22float2(load_h2(v + idx));
+  const float2 rkv_w = __half22float2(load_h2(r_k + c));
+  const float rkv = __shfl_sync(0xffffffffu, warp_sum(rv.x * kv.x * rkv_w.x + rv.y * kv.y * rkv_w.y), 0);
 
-  const float y = (d * rstd * load_h1(weight + c) + load_h1(bias + c) + rkv * vv)
-                  * load_h1(g + idx);
-  store_h1(out + idx, y);
+  const float2 w = __half22float2(load_h2(weight + c));
+  const float2 b = __half22float2(load_h2(bias + c));
+  const float2 gv = __half22float2(load_h2(g + idx));
+  store_h2(
+      out + idx,
+      (d0 * rstd * w.x + b.x + rkv * vv.x) * gv.x,
+      (d1 * rstd * w.y + b.y + rkv * vv.y) * gv.y);
 }
 
 __global__ void tmix_vres_gate_kernel(
@@ -444,7 +427,8 @@ void rwkv7_tmix_lnx_rkvres_xg_launch(
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * HEAD_SIZE)
     throw std::invalid_argument("time mixing requires positive dimensions and 64 channels per head");
   const int64_t bth_size = static_cast<int64_t>(B) * T * H;
-  tmix_lnx_rkvres_xg_kernel<<<static_cast<int>(bth_size), HEAD_SIZE, 0, stream>>>(
+  const int blocks = static_cast<int>(ceil_div(bth_size, static_cast<int64_t>(WARPS_PER_BLOCK)));
+  tmix_lnx_rkvres_xg_kernel<<<blocks, WARPS_PER_BLOCK * 32, 0, stream>>>(
       C, H, x, r, k, v, r_k, weight, bias, g, out, bth_size);
 }
 
