@@ -192,6 +192,16 @@ class IModelBackend {
       const std::vector<int64_t>& token_batch,
       GenerationState& state,
       DeviceLogits& logits) const = 0;
+  // Optional non-blocking decode hooks so the scheduler can overlap CPU
+  // detokenization/stop-matching/SSE flush with GPU decode execution.
+  virtual void forward_decode_async(
+      const std::vector<int64_t>& token_batch,
+      GenerationState& state,
+      DeviceLogits& logits) const {
+    forward_decode(token_batch, state, logits);
+  }
+  virtual void sync_decode(const DeviceLogits&) const {}
+  virtual cudaStream_t decode_stream(const DeviceLogits&) const { return nullptr; }
   virtual void copy_state_slice(
       const GenerationState& src,
       int src_offset,
@@ -254,6 +264,12 @@ class ModelBackend final : public IModelBackend {
       const std::vector<int64_t>& token_batch,
       GenerationState& state,
       DeviceLogits& logits) const override;
+  void forward_decode_async(
+      const std::vector<int64_t>& token_batch,
+      GenerationState& state,
+      DeviceLogits& logits) const override;
+  void sync_decode(const DeviceLogits& logits) const override;
+  cudaStream_t decode_stream(const DeviceLogits& logits) const override;
   void copy_state_slice(
       const GenerationState& src,
       int src_offset,

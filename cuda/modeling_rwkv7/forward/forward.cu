@@ -80,9 +80,24 @@ struct DecodeGraphKey {
   }
 };
 
-struct DecodeGraphEntry {
-  DecodeGraphKey key;
-  cudaGraphExec_t exec = nullptr;
+struct DecodeGraphKeyHash {
+  std::size_t operator()(const DecodeGraphKey& k) const {
+    std::size_t h = std::hash<std::uint64_t>{}(k.generation);
+    auto mix = [&](std::size_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(reinterpret_cast<std::size_t>(k.head_data_ptr));
+    mix(static_cast<std::size_t>(k.B) | (static_cast<std::size_t>(k.S) << 16) |
+        (static_cast<std::size_t>(k.use_wkv32) << 32));
+    mix(std::hash<std::string>{}(k.cmix_sparse));
+    mix(reinterpret_cast<std::size_t>(k.x0_p));
+    mix(reinterpret_cast<std::size_t>(k.shift_p));
+    mix(reinterpret_cast<std::size_t>(k.wkv_p));
+    mix(reinterpret_cast<std::size_t>(k.elapsed_p));
+    mix(reinterpret_cast<std::size_t>(k.lt_ws_p));
+    mix(reinterpret_cast<std::size_t>(k.out_p));
+    return h;
+  }
 };
 
 bool cuda_graphs_enabled() {
@@ -104,7 +119,7 @@ struct ForwardResources {
   std::string uniform_version;
   DeviceBuffer<unsigned char> lt_workspace;
   cudaStream_t stream = nullptr;
-  std::vector<DecodeGraphEntry> decode_graphs;
+  std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> decode_graphs;
   DecodeGraphKey last_eager_key;
   std::thread::id last_eager_thread{};
   bool has_last_eager = false;
@@ -112,8 +127,8 @@ struct ForwardResources {
 
   ~ForwardResources() {
     for (auto& g : decode_graphs) {
-      if (g.exec != nullptr) {
-        cudaGraphExecDestroy(g.exec);
+      if (g.second != nullptr) {
+        cudaGraphExecDestroy(g.second);
       }
     }
     decode_graphs.clear();
@@ -157,7 +172,8 @@ void run_backend_forward(
     bool use_wkv32,
     const std::string& cmix_sparse,
     GenerationState& state,
-    DeviceLogits& out) {
+    DeviceLogits& out,
+    bool sync_stream) {
   const auto& dims = weights.dims;
   // Normal callers prepared the lease on their request thread; this fallback
   // keeps direct backend users working.
@@ -633,18 +649,19 @@ void run_backend_forward(
         lt_workspace.p,
         out.values.p};
 
-    for (const auto& entry : resources->decode_graphs) {
-      if (entry.key == key && entry.exec != nullptr) {
-        check_cuda(cudaGraphLaunch(entry.exec, stream), "launch decode graph");
+    auto git = resources->decode_graphs.find(key);
+    if (git != resources->decode_graphs.end() && git->second != nullptr) {
+      check_cuda(cudaGraphLaunch(git->second, stream), "launch decode graph");
+      if (sync_stream)
         check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
-        return;
-      }
+      return;
     }
 
     const std::thread::id cur_tid = std::this_thread::get_id();
     if (resources->has_last_eager &&
         resources->last_eager_thread == cur_tid &&
         resources->last_eager_key == key) {
+      check_cuda(cudaStreamSynchronize(stream), "pre-capture decode sync");
       const cudaError_t cap_err =
           cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
       if (cap_err == cudaSuccess) {
@@ -663,15 +680,16 @@ void run_backend_forward(
           cudaGraphDestroy(graph);
           graph = nullptr;
           if (inst_err == cudaSuccess && exec != nullptr) {
-            if (resources->decode_graphs.size() >= 64) {
-              if (resources->decode_graphs.front().exec != nullptr) {
-                cudaGraphExecDestroy(resources->decode_graphs.front().exec);
+            if (resources->decode_graphs.size() >= 256) {
+              for (auto& kv : resources->decode_graphs) {
+                if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
               }
-              resources->decode_graphs.erase(resources->decode_graphs.begin());
+              resources->decode_graphs.clear();
             }
-            resources->decode_graphs.push_back({key, exec});
+            resources->decode_graphs.emplace(key, exec);
             check_cuda(cudaGraphLaunch(exec, stream), "launch captured decode graph");
-            check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
+            if (sync_stream)
+              check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
             return;
           }
         }
@@ -688,8 +706,23 @@ void run_backend_forward(
   }
 
   enqueue_forward_body(false);
-  check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
+  if (sync_stream)
+    check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
   profiler.report();
+}
+
+void sync_backend_workspace(const DeviceLogits& out) {
+  if (!out.backend_workspace) return;
+  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
+  if (resources && resources->stream != nullptr) {
+    check_cuda(cudaStreamSynchronize(resources->stream), "sync backend stream");
+  }
+}
+
+cudaStream_t backend_workspace_stream(const DeviceLogits& out) {
+  if (!out.backend_workspace) return nullptr;
+  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
+  return resources ? resources->stream : nullptr;
 }
 
 }  // namespace rwkv7_server::modeling
