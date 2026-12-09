@@ -158,15 +158,15 @@ struct W8QTileStorage<BLOCK_N, BLOCK_K, true> {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_async_16(void* shared_ptr, const void* global_ptr) {
   const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(shared_address), "l"(global_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(shared_address), "l"(global_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 __device__ __forceinline__ void cp_async_wait() {
-  asm volatile("cp.async.wait_group 0;");
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
 }
 #else
 __device__ __forceinline__ void cp_async_16(void* shared_ptr, const void* global_ptr) {
@@ -567,12 +567,14 @@ __device__ __forceinline__ void w8_cp_async_16(
         "{ .reg .pred p; .reg .b64 policy; setp.ne.b32 p, %0, 0; "
         "createpolicy.fractional.L2::evict_first.b64 policy, 1.0; "
         "@p cp.async.cg.shared.global.L2::cache_hint [%1], [%2], 16, policy; }"
-        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr));
+        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr)
+        : "memory");
   } else {
     asm volatile(
         "{ .reg .pred p; setp.ne.b32 p, %0, 0; "
         "@p cp.async.cg.shared.global [%1], [%2], 16; }"
-        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr));
+        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr)
+        : "memory");
   }
 }
 
@@ -581,16 +583,17 @@ __device__ __forceinline__ void w8_cp_async_16_z(
   const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
   asm volatile(
       "cp.async.cg.shared.global [%0], [%1], 16, %2;"
-      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes));
+      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes)
+      : "memory");
 }
 
 __device__ __forceinline__ void w8_cp_async_commit() {
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 template <int Wait>
 __device__ __forceinline__ void w8_cp_async_wait() {
-  asm volatile("cp.async.wait_group %0;" :: "n"(Wait));
+  asm volatile("cp.async.wait_group %0;" :: "n"(Wait) : "memory");
 }
 
 __device__ __forceinline__ void w8_ldmatrix(W8FragA& frag, const void* shared_ptr) {

@@ -97,9 +97,9 @@ __device__ __forceinline__ void clone_cp_async(
   int bytes = cond ? Bytes : 0;
   unsigned int addr = __cvta_generic_to_shared(smem_addr);
   if constexpr (Bytes == 16) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes) : "memory");
   } else {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes) : "memory");
   }
   #endif
 }
@@ -110,9 +110,9 @@ __device__ __forceinline__ void clone_cp_wait(RWKV_ASYNC_PIPE_DECL) {
   cuda::pipeline_consumer_wait_prior<NWait>(pipe);
   #else
   if constexpr (NWait == 0) {
-    asm volatile("cp.async.wait_all;\n" ::);
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
   } else {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(NWait));
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(NWait) : "memory");
   }
   #endif
 }
@@ -121,7 +121,7 @@ __device__ __forceinline__ void clone_cp_commit(RWKV_ASYNC_PIPE_DECL) {
   #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ <= 750)
   pipe.producer_commit();
   #else
-  asm volatile("cp.async.commit_group;\n" ::);
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
   #endif
 }
 
@@ -226,9 +226,9 @@ __device__ __forceinline__ void cp_async(
   int bytes = pred ? Bytes : 0;
   unsigned addr = __cvta_generic_to_shared(smem);
   if constexpr (Bytes == 16) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global), "n"(Bytes), "r"(bytes));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global), "n"(Bytes), "r"(bytes) : "memory");
   } else {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global), "n"(Bytes), "r"(bytes));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global), "n"(Bytes), "r"(bytes) : "memory");
   }
   #endif
 }
@@ -237,7 +237,7 @@ __device__ __forceinline__ void cp_commit(RWKV_ASYNC_PIPE_DECL) {
   #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ <= 750)
   pipe.producer_commit();
   #else
-  asm volatile("cp.async.commit_group;\n" ::);
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
   #endif
 }
 
@@ -247,9 +247,9 @@ __device__ __forceinline__ void cp_wait(RWKV_ASYNC_PIPE_DECL) {
   cuda::pipeline_consumer_wait_prior<NWait>(pipe);
   #else
   if constexpr (NWait == 0) {
-    asm volatile("cp.async.wait_all;\n" ::);
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
   } else {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(NWait));
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(NWait) : "memory");
   }
   #endif
 }
@@ -1279,7 +1279,7 @@ __global__ __launch_bounds__(128, 2) void wkv_fp16_chunk_dplr_kernel(
       if (warp_id == 0) {
         dplr_tf32_mm16x16(M_f32, false, M_f32, false, t0, g, tl);
       }
-      asm volatile("bar.sync 1, 64;");
+      asm volatile("bar.sync 1, 64;" ::: "memory");
 
       // Step 2: Warp 0 -> t1 = (I+M)(I+M^2)  ||  Warp 1 -> t2 = M^4
       if (warp_id == 0) {
@@ -1287,7 +1287,7 @@ __global__ __launch_bounds__(128, 2) void wkv_fp16_chunk_dplr_kernel(
       } else {
         dplr_tf32_mm16x16(t0, false, t0, false, t2, g, tl);
       }
-      asm volatile("bar.sync 1, 64;");
+      asm volatile("bar.sync 1, 64;" ::: "memory");
 
       // Step 3: Warp 0 -> t0 = P1*(I+M^4)    ||  Warp 1 -> M_f32 = M^8 (M is dead!)
       if (warp_id == 0) {
@@ -1295,13 +1295,13 @@ __global__ __launch_bounds__(128, 2) void wkv_fp16_chunk_dplr_kernel(
       } else {
         dplr_tf32_mm16x16(t2, false, t2, false, M_f32, g, tl);
       }
-      asm volatile("bar.sync 1, 64;");
+      asm volatile("bar.sync 1, 64;" ::: "memory");
 
       // Step 4: Warp 0 -> t1 = Inv = P2*(I+M^8)
       if (warp_id == 0) {
         dplr_tf32_mm16x16(t0, false, M_f32, true, t1, g, tl);
       }
-      asm volatile("bar.sync 1, 64;");
+      asm volatile("bar.sync 1, 64;" ::: "memory");
 
       // Step 5: Warp 0 -> pack Inv_f16  ||  Warp 1 -> t2 = Inv * L -> pack Q_f16
       if (warp_id == 0) {

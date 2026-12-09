@@ -1555,16 +1555,17 @@ __device__ __forceinline__ void lr_cp_async_16_z(
   const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
   asm volatile(
       "cp.async.cg.shared.global [%0], [%1], 16, %2;"
-      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes));
+      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes)
+      : "memory");
 }
 
 __device__ __forceinline__ void lr_cp_async_commit() {
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 template <int Wait>
 __device__ __forceinline__ void lr_cp_async_wait() {
-  asm volatile("cp.async.wait_group %0;" :: "n"(Wait));
+  asm volatile("cp.async.wait_group %0;" :: "n"(Wait) : "memory");
 }
 
 __device__ __forceinline__ void lr_ldmatrix_x4(
