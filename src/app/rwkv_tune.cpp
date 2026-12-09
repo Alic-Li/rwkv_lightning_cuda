@@ -377,7 +377,7 @@ int main(int argc, char **argv) {
     // chosen for wide prefill-like GEMMs (no decode to keep fast) at a fixed
     // row count, so --chunk and --micro-bsz never change which kernel runs.
     rwkv_bf16_training::set_consistent_forward(
-        options.gemm_mode != "auto", options.gemm_mode == "bf16", 256);
+        options.gemm_mode != "auto", options.gemm_mode == "bf16", 2048);
     const int max_time = std::min(options.ctx, options.chunk);
     const std::size_t dataset_rows =
         rwkv7_state_tuning::count_jsonl_rows(options.data);
