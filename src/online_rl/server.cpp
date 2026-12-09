@@ -145,7 +145,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
+             "  --gemm-mode bf16|auto|strict (default: bf16 Tensor Cores)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
              "  --stop JSON (default: [\"</tool_call>\",\"</answer>\",\"\\n\\nUser:\"])\n"
@@ -251,7 +251,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.batch < 1 || o.batch > 1024 || o.micro_bsz < 1 ||
       int64_t(o.chunk) * o.micro_bsz > 65535 || o.versions < 1 ||
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
-      (o.gemm_mode != "bf16" && o.gemm_mode != "strict") ||
+      (o.gemm_mode != "bf16" && o.gemm_mode != "auto" && o.gemm_mode != "strict") ||
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/max-tokens/max-grad-norm");
@@ -1378,12 +1378,14 @@ class Worker {
   std::thread thread_;
 
 public:
-  explicit Worker(bool strict) {
+  explicit Worker(const std::string &gemm_mode) {
     int dev = 0;
     gpu_check(cudaGetDevice(&dev), "Worker query device");
-    thread_ = std::thread([this, strict, dev] {
+    const bool consistent = (gemm_mode != "auto");
+    const bool tensor_cores = (gemm_mode == "bf16");
+    thread_ = std::thread([this, consistent, tensor_cores, dev] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
-      set_consistent_forward(true, !strict);
+      set_consistent_forward(consistent, tensor_cores, 512);
       for (;;) {
         std::function<void()> job;
         {
@@ -1515,7 +1517,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
 #else
     Runtime runtime(o, miss, nora);
 #endif
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
 
     int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
@@ -1711,7 +1713,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
     return 0;
 #else
     Runtime runtime(o, miss, nora);
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
     auto route = [&](const std::string &path, drogon::HttpMethod method,
                      auto action) {
       drogon::app().registerHandler(

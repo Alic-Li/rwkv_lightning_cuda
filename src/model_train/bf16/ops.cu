@@ -317,8 +317,12 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
     throw std::invalid_argument("consistent GEMM needs 16-byte aligned rows");
   struct Handle {
     cublasLtHandle_t h = nullptr;
+    DeviceBuffer<unsigned char> ws;
     std::map<std::tuple<int, int, bool, bool, int>, LtGemm> pinned;
-    Handle() { lt_check(cublasLtCreate(&h), "create"); }
+    Handle() {
+      lt_check(cublasLtCreate(&h), "create");
+      ws.resize(32ULL << 20, "cuBLASLt pinned workspace");
+    }
     ~Handle() {
       for (auto &item : pinned)
         cublasLtMatmulDescDestroy(item.second.desc);
@@ -347,7 +351,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
                "transpose B");
       cublasLtMatmulPreference_t pref = nullptr;
       lt_check(cublasLtMatmulPreferenceCreate(&pref), "preference");
-      const size_t workspace = 0;
+      const size_t workspace = h.ws.n;
       const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_NONE,
                      alignment = 16;
       cublasLtMatmulHeuristicResult_t result{};
@@ -387,7 +391,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
   const float one = 1, beta = accumulate ? 1.0f : 0.0f;
   LtLayouts l(M, K, N, orig);
   lt_check(cublasLtMatmul(h.h, g.desc, &one, w, l.a, x, l.b, &beta, y, l.c, y,
-                          l.c, &g.algo, nullptr, 0, st),
+                          l.c, &g.algo, h.ws.p, h.ws.n, st),
            "pinned BF16 matmul");
 }
 // Online BF16 and strict policies make each row independent of the GEMM row
