@@ -466,10 +466,10 @@ Group::Group() {
   rwkv_bf16_training::gpu_check(
       cudaEventCreateWithFlags(&comm_done_event_, cudaEventDisableTiming),
       "DP create async comm event");
+  // Keep FP32 gradient AllReduce by default (including multi-node DP) to avoid
+  // BF16 7-bit mantissa swallowing small-rank gradients; opt-in via env only.
   if (const char *env = std::getenv("RWKV_DP_BF16_ALLREDUCE"); env && *env) {
     bf16_allreduce_ = std::string(env) != "0";
-  } else if (const char *nn = std::getenv("RWKV_DP_NUM_NODES"); nn && *nn) {
-    bf16_allreduce_ = std::stoi(nn) > 1;
   }
   if (const char *env = std::getenv("RWKV_DP_ASYNC_ALLREDUCE"); env && *env) {
     async_allreduce_ = std::string(env) != "0";

@@ -73,7 +73,7 @@ MiSS 使用对应 `_dp` 程序和相同 adapter 参数。State 使用 `rwkv_stat
 export RWKV_DP_NUM_NODES=2
 export RWKV_DP_NODE_RANK=0                 # 主节点 0，其余节点 1..N-1
 export RWKV_DP_MASTER_ADDR=<master_ip>:29500
-export RWKV_DP_BF16_ALLREDUCE=1            # 多机默认 1（32 MiB 分块 BF16 归约，通信减半）；单机默认 0（FP32）
+export RWKV_DP_BF16_ALLREDUCE=0            # 默认 0（单/多机均走 FP32 规约，避免 BF16 7-bit 尾数吞没小 rank 梯度）；低带宽跨机可显式设为 1 开启 32 MiB 分块 BF16 归约
 export RWKV_DP_ASYNC_ALLREDUCE=0           # 默认 0（长上下文千兆网避免 CU 争用）；IB/RoCE 或短序列通信受限场景可设为 1 开启每 4 层异步重叠
 ```
 

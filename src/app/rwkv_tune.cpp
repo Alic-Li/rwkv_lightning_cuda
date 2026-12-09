@@ -678,11 +678,16 @@ int main(int argc, char **argv) {
           for (std::size_t i = 0; i < batch.size(); ++i)
             micro_groups.push_back({i});
         } else if (!rwkv_bf16_training::consistent_forward_enabled()) {
-          // Partition local samples into balanced LPT micro-batches that each
-          // fit within the executor's stride=1 layer-input cache, avoiding
-          // stride=2 redundant ffn_value recomputation while keeping all lanes full.
+          // Partition local samples into balanced LPT micro-batches that try to
+          // stay within the executor's stride=1 layer-input cache, WITHOUT ever
+          // shrinking average group size below --micro-bsz (on VRAM-tight 24GB
+          // GPUs, splitting micro-bsz=4 down to 1 quadruples weight sweeps and
+          // costs far more than stride=2 recomputation).
           const std::size_t max_per_group = std::max<std::size_t>(
               1, static_cast<std::size_t>(micro_bsz) * 2);
+          const std::size_t max_s1_groups =
+              (batch.size() + static_cast<std::size_t>(micro_bsz) - 1) /
+              static_cast<std::size_t>(micro_bsz);
           std::vector<std::size_t> order(batch.size());
           std::size_t total_rows = 0;
           for (std::size_t i = 0; i < batch.size(); ++i) {
@@ -700,8 +705,8 @@ int main(int argc, char **argv) {
             num_groups = std::max(
                 num_groups, (total_rows + cap_s1 - 1) / cap_s1);
           }
-          num_groups = std::min(num_groups, batch.size());
-          for (; num_groups <= batch.size(); ++num_groups) {
+          num_groups = std::min(num_groups, max_s1_groups);
+          for (; num_groups <= max_s1_groups; ++num_groups) {
             std::vector<std::vector<std::size_t>> cand(num_groups);
             std::vector<std::size_t> cand_rows(num_groups, 0);
             for (const std::size_t idx : order) {
@@ -722,7 +727,7 @@ int main(int argc, char **argv) {
               cand_rows[best] += batch[idx].tokens.size() - 1;
             }
             bool overflow = false;
-            if (cap_s1 > 0 && num_groups < batch.size()) {
+            if (cap_s1 > 0 && num_groups < max_s1_groups) {
               for (std::size_t g = 0; g < num_groups; ++g) {
                 if (cand[g].size() > 1 && cand_rows[g] > cap_s1) {
                   overflow = true;
