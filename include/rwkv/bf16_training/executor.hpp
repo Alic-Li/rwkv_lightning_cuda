@@ -85,6 +85,11 @@ public:
   BatchDecoder(const BatchDecoder &) = delete;
   BatchDecoder &operator=(const BatchDecoder &) = delete;
   int rows() const;
+  int capacity() const;
+  void reset_rows(int rows);
+  // Compacts surviving rows in-place into [0..keep_rows.size()) and opens
+  // [keep_rows.size()..target_rows) for newly admitted continuous-batching rows.
+  void compact(const std::vector<int> &keep_rows, int target_rows = -1);
   // Copies one sequence's [L,H,K,V] state and [L,2,C] shifts (device memory,
   // e.g. Executor::state()/shifts()) into `row`.
   void load(int row, const float *state, const bf16 *shifts);

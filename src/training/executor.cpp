@@ -1495,18 +1495,19 @@ std::vector<float> Executor::score(const FrozenModelView &m,
 }
 
 struct BatchDecoder::Impl {
-  int L, C, H, V, B;
+  int L, C, H, V, B, cap_B;
   size_t lane;
   cudaStream_t stream;
-  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, first, workspace;
-  DeviceBuffer<float> carried, state_batch, state_final;
+  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, shifts_tmp, first,
+      workspace;
+  DeviceBuffer<float> carried, carried_tmp, state_batch, state_final;
   std::vector<OwnedTape> owned;
   std::vector<BlockTapeView> tapes;
   std::vector<uint16_t> host_input;
   bool ready = false;
   Impl(const FrozenModelView &m, int rows, cudaStream_t s)
       : L(m.layers), C(m.channels), H(m.heads), V(m.vocab), B(rows),
-        lane(size_t(H) * 4096), stream(s) {
+        cap_B(rows), lane(size_t(H) * 4096), stream(s) {
     if (rows <= 0 || L <= 0 || H <= 0 || C != H * 64 || V <= 0)
       throw std::invalid_argument("invalid BF16 batch decoder dimensions");
     const size_t activations = size_t(B) * C;
@@ -1538,6 +1539,61 @@ BatchDecoder::BatchDecoder(const FrozenModelView &m, int rows, cudaStream_t s)
     : impl_(std::make_unique<Impl>(m, rows, s)) {}
 BatchDecoder::~BatchDecoder() = default;
 int BatchDecoder::rows() const { return impl_->B; }
+int BatchDecoder::capacity() const { return impl_->cap_B; }
+void BatchDecoder::reset_rows(int rows) {
+  auto &w = *impl_;
+  if (rows <= 0 || rows > w.cap_B)
+    throw std::invalid_argument("decoder reset_rows out of range");
+  w.B = rows;
+  w.ready = false;
+}
+void BatchDecoder::compact(const std::vector<int> &keep_rows, int target_rows) {
+  auto &w = *impl_;
+  const int kept = static_cast<int>(keep_rows.size());
+  const int new_B = target_rows > 0 ? target_rows : kept;
+  if (new_B <= 0 || new_B > w.cap_B || kept > new_B)
+    throw std::invalid_argument("decoder compact keep_rows/target_rows out of range");
+  if (kept == 0) {
+    w.B = new_B;
+    w.ready = false;
+    return;
+  }
+  if (new_B == w.B && kept == w.B) {
+    bool identity = true;
+    for (int i = 0; i < kept; ++i)
+      if (keep_rows[i] != i) {
+        identity = false;
+        break;
+      }
+    if (identity)
+      return;
+  }
+  w.carried_tmp.resize(size_t(w.L) * w.cap_B * w.lane, "decoder compact states");
+  w.shifts_tmp.resize(size_t(w.L) * 2 * w.cap_B * w.C, "decoder compact shifts");
+  for (int dst = 0; dst < kept; ++dst) {
+    const int src = keep_rows[dst];
+    if (src < 0 || src >= w.B)
+      throw std::invalid_argument("decoder compact row index");
+    gpu_check(cudaMemcpy2DAsync(w.carried_tmp.p + size_t(dst) * w.lane,
+                                size_t(new_B) * w.lane * sizeof(float),
+                                w.carried.p + size_t(src) * w.lane,
+                                size_t(w.B) * w.lane * sizeof(float),
+                                w.lane * sizeof(float), w.L,
+                                cudaMemcpyDeviceToDevice, w.stream),
+              "compact decoder state");
+    gpu_check(cudaMemcpy2DAsync(w.shifts_tmp.p + size_t(dst) * w.C,
+                                size_t(new_B) * w.C * sizeof(bf16),
+                                w.shifts.p + size_t(src) * w.C,
+                                size_t(w.B) * w.C * sizeof(bf16),
+                                size_t(w.C) * sizeof(bf16), size_t(w.L) * 2,
+                                cudaMemcpyDeviceToDevice, w.stream),
+              "compact decoder shifts");
+  }
+  std::swap(w.carried, w.carried_tmp);
+  std::swap(w.shifts, w.shifts_tmp);
+  w.B = new_B;
+  w.ready = false;
+}
 void BatchDecoder::load(int row, const float *state, const bf16 *shifts) {
   auto &w = *impl_;
   if (row < 0 || row >= w.B || !state || !shifts)
