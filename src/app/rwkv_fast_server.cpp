@@ -13,6 +13,9 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 #include <drogon/drogon.h>
@@ -296,6 +299,12 @@ int run_server(int argc, char* argv[]) {
 
   drogon::app()
       .addListener(host, port)
+#ifndef _WIN32
+      .setAfterAcceptSockOptCallback([](int fd) {
+        int on = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+      })
+#endif
       .setThreadNum(4)
       .setIdleConnectionTimeout(600)
       .enableCompressedRequest(true)
