@@ -663,7 +663,7 @@ void run_backend_forward(
           cudaGraphDestroy(graph);
           graph = nullptr;
           if (inst_err == cudaSuccess && exec != nullptr) {
-            if (resources->decode_graphs.size() >= 8) {
+            if (resources->decode_graphs.size() >= 64) {
               if (resources->decode_graphs.front().exec != nullptr) {
                 cudaGraphExecDestroy(resources->decode_graphs.front().exec);
               }
