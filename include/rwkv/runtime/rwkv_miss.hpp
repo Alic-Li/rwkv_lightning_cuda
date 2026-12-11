@@ -15,6 +15,8 @@ struct Linear {
   // NoRA A^T[in,rank]. GPU leases carry only this layout (a == nullptr);
   // such entries are consumed by forward_rows, not forward.
   const half *at = nullptr;
+  const half *packed_d = nullptr;
+  const half *packed_a = nullptr;
 };
 using Block = std::array<Linear, TargetCount>;
 // Inference uses fused reduction/project/add when reduced is null.

@@ -1,3 +1,4 @@
+#include "adapter_producer.hip.hpp"
 #include "projection.hip.hpp"
 #include <assert.h>
 #include <hipblaslt/hipblaslt.h>
@@ -346,12 +347,20 @@ __global__ __launch_bounds__(Threads, 1) void linear_orig_rows_f16_kernel(
   }
 }
 
-template <int Rows>
-__global__ void linear_wave64_f16_kernel(int K, const half* x, const half* w, int N, half* y) {
+template <int Rows, bool Produce = false>
+__global__ void linear_wave64_f16_kernel(int K, const half *x, const half *w, int N, half *y,
+                                         rwkv7_server::modeling::ProjectionAdapter adapter) {
+  if constexpr (Produce) {
+    if (blockIdx.x < adapter.max_rank) {
+      rwkv7_server::modeling::write_adapter_rank<false>(adapter, blockIdx.x, K, x);
+      return;
+    }
+  }
   using Half8 = _Float16 __attribute__((ext_vector_type(8)));
   const int lane = threadIdx.x % 64;
-  const int n = (blockIdx.x * blockDim.x + threadIdx.x) / 64;
-  if (n >= N) return;
+  const int n = ((blockIdx.x-(Produce?adapter.max_rank:0)) * blockDim.x + threadIdx.x) / 64;
+  const bool valid = n < N;
+  if (!valid) return;
   float sum[Rows]{};
   for (int k = lane * 8; k < K; k += 64 * 8) {
     const Half8 weights = *reinterpret_cast<const Half8*>(w + static_cast<std::size_t>(n) * K + k);
@@ -721,6 +730,20 @@ __global__ __launch_bounds__(Threads, 2) void linear_t_act_f16_ntile_kernel(
   }
 }
 
+// Independent CTAs for the three corrections share the rank-in dispatch.
+__device__ void apply_point_tile(const PointCorrections &point, int target, int channels) {
+  const auto cell = point.cells[target];
+  const int tile = blockIdx.x * 4 + threadIdx.x / 64;
+  if (!cell.table || tile * 16 >= channels)
+    return;
+  const int slot = cell.row_slot ? cell.row_slot[0] : 0;
+  if (slot < 0)
+    return;
+  auto w = cell.table[slot];
+  if (!w.d || !w.scale)
+    return;
+  rwkv7_server::modeling::add_compact_output(w, cell.latent, tile, point.output[target]);
+}
 template <int Threads>
 __global__ __launch_bounds__(Threads, 2) void linear_wag_rank_in_f16_kernel(
     int M,
@@ -737,7 +760,8 @@ __global__ __launch_bounds__(Threads, 2) void linear_wag_rank_in_f16_kernel(
     const dtype* __restrict__ g1_t,
     dtype* __restrict__ w1,
     dtype* __restrict__ a1,
-    dtype* __restrict__ g1) {
+    dtype* __restrict__ g1, PointCorrections point) {
+  if (blockIdx.z >= 3) { apply_point_tile(point,blockIdx.z-3,K); return; }
   const int r = blockIdx.x;
   const int m = blockIdx.y;
   const int group = blockIdx.z;
@@ -801,7 +825,8 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_f16_kernel(
     dtype* __restrict__ w1,
     dtype* __restrict__ a1,
     dtype* __restrict__ g1,
-    dtype* __restrict__ v1) {
+    dtype* __restrict__ v1, PointCorrections point) {
+  if (blockIdx.z >= 4) { apply_point_tile(point,blockIdx.z-4,K); return; }
   const int r = blockIdx.x;
   const int m = blockIdx.y;
   const int group = blockIdx.z;
@@ -1271,14 +1296,21 @@ void rwkv7_v3a_linear_f16_orig_launch(
 }
 
 void rwkv7_v3a_linear_wave64_f16_launch(
-    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y) {
+    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y,
+    const rwkv7_server::modeling::ProjectionAdapter* adapter) {
   if ((M != 1 && M != 2) || K % 8 != 0)
     throw std::invalid_argument("wave64 linear requires one or two rows and K divisible by eight");
+  const rwkv7_server::modeling::ProjectionAdapter e =
+      adapter ? *adapter : rwkv7_server::modeling::ProjectionAdapter{};
   const int blocks = (N + 3) / 4;
+  if (e.latent) {
+    linear_wave64_f16_kernel<1, true><<<blocks + e.max_rank, 256, 0, stream>>>(K, x, weight, N, y, e);
+    return;
+  }
   if (M == 1)
-    linear_wave64_f16_kernel<1><<<blocks, 256, 0, stream>>>(K, x, weight, N, y);
+    linear_wave64_f16_kernel<1><<<blocks, 256, 0, stream>>>(K, x, weight, N, y, e);
   else
-    linear_wave64_f16_kernel<2><<<blocks, 256, 0, stream>>>(K, x, weight, N, y);
+    linear_wave64_f16_kernel<2><<<blocks, 256, 0, stream>>>(K, x, weight, N, y, e);
 }
 
 void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
@@ -1505,20 +1537,20 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
-    half* w1, half* a1, half* g1) {
+    half* w1, half* a1, half* g1, const PointCorrections *point) {
   const int Rmax = std::max(Rw, std::max(Ra, Rg));
-  linear_wag_rank_in_f16_kernel<256><<<dim3(Rmax, M, 3), 256, 0, stream>>>(
-      M, K, Rw, Ra, Rg, Rmax, xw, xa, xg, w1_t, a1_t, g1_t, w1, a1, g1);
+  linear_wag_rank_in_f16_kernel<256><<<dim3(point ? std::max(Rmax,int(ceil_div(K,64))) : Rmax, M, point ? 6 : 3), 256, 0, stream>>>(
+      M, K, Rw, Ra, Rg, Rmax, xw, xa, xg, w1_t, a1_t, g1_t, w1, a1, g1, point ? *point : PointCorrections{});
 }
 
 void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1) {
+    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point) {
   const int Rmax = std::max(std::max(Rw, Ra), std::max(Rg, Rv));
-  linear_wagv_rank_in_f16_kernel<256><<<dim3(Rmax, M, 4), 256, 0, stream>>>(
-      M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+  linear_wagv_rank_in_f16_kernel<256><<<dim3(point ? std::max(Rmax,int(ceil_div(K,64))) : Rmax, M, point ? 7 : 4), 256, 0, stream>>>(
+      M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1, point ? *point : PointCorrections{});
 }
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(

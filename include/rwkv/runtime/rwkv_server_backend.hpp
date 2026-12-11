@@ -82,6 +82,12 @@ struct RowAdapters {
   std::vector<std::uint8_t> present;  // [layer * TargetCount + target]
   rwkv7_fast_v4::DeviceBuffer<int> row_slot;
   rwkv7_fast_v4::DeviceBuffer<rwkv7_miss::Linear> table;
+  // Structural identity of the device mirror above, published by the backend on
+  // every rebuild; decode graphs captured against an older mirror are retired.
+  std::uint64_t graph_signature = 0;
+  bool graph_signature_valid = false;
+  std::vector<rwkv7_miss::Linear> direct_table;
+  std::uint64_t direct_signature = 0;
 };
 
 struct GenerationState {

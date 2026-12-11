@@ -16,7 +16,18 @@ void linear_orig_layout_launch(
     const half* x,
     const half* weight_orig,
     DeviceBuffer<unsigned char>& workspace,
-    half* y) {
+    half* y,
+    const ProjectionAdapter* adapter) {
+  if (adapter != nullptr) {
+    const bool shape_ok =
+        gfx90a && M == 1 && K == 4096 &&
+        (N == 4096 || N == 16384 || N == 65536) &&
+        (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(weight_orig) % 16 == 0);
+    if (!shape_ok)
+      throw std::invalid_argument(
+          "adapter latent producer requires the fp16 wave64 decode path");
+  }
   auto lt = [&](int workspace_mb, int algo) {
     const std::size_t bytes = static_cast<std::size_t>(workspace_mb) << 20;
     workspace.resize(bytes, "alloc backend hipblasLt workspace");
@@ -29,9 +40,12 @@ void linear_orig_layout_launch(
                             (M == 2 && N == 4096);
     if (wave_shape && (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
         (reinterpret_cast<std::uintptr_t>(weight_orig) % 16 == 0)) {
-      rwkv7_v3a_linear_wave64_f16_launch(stream, M, K, N, x, weight_orig, y);
+      rwkv7_v3a_linear_wave64_f16_launch(stream, M, K, N, x, weight_orig, y, adapter);
       return;
     }
+    if (adapter != nullptr)
+      throw std::invalid_argument(
+          "adapter latent producer requires the fp16 wave64 decode path");
     if (N == 4096) {
       switch (M) {
         case 24:
@@ -280,10 +294,14 @@ void linear_orig_layout_launch(
 
 void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
                           int M, int K, int N, const half* x, const GpuTensor* w,
-                          DeviceBuffer<unsigned char>& workspace, half* y) {
+                          DeviceBuffer<unsigned char>& workspace, half* y,
+                          const ProjectionAdapter* adapter) {
   if (w->is_quantized() && (w->shape.size() != 2 || w->shape[0] != N || w->shape[1] != K))
     throw std::runtime_error("quantized projection shape mismatch: " + w->name);
   if (w->is_int8()) {
+    if (adapter != nullptr)
+      throw std::invalid_argument(
+          "adapter latent producer is not implemented for W8A16 weights");
     workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
     const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
     if (gfx90a && M >= 192 && (K & 15) == 0 && fp16_bytes <= workspace.n) {
@@ -296,7 +314,7 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
           reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace.p, workspace.n);
     }
   } else {
-    linear_orig_layout_launch(stream, gfx90a, group, M, K, N, x, hp(w), workspace, y);
+    linear_orig_layout_launch(stream, gfx90a, group, M, K, N, x, hp(w), workspace, y, adapter);
   }
 }
 

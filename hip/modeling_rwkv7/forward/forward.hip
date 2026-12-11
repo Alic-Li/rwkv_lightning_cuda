@@ -1,9 +1,70 @@
+#include "rwkv/runtime/adapter_options.hpp"
+#include <cstdio>
+
+#include "adapter_merge.hpp"
 #include "adapter_table.hpp"
 #include "forward.hpp"
 #include "linear.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
+#include <algorithm>
+#include <cstdlib>
 
 namespace rwkv7_server::modeling {
+
+namespace {
+
+// Preserve eager decoding unless graph capture is explicitly enabled.
+bool hip_decode_graphs_enabled() {
+  static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_DECODE_GRAPH");
+  return enabled;
+}
+
+// Successful captures are logged only on request: production changes batch
+// sizes often and would otherwise print one line per (B, S) graph.
+bool hip_graph_log_enabled() {
+  const char* value = std::getenv("RWKV_HIP_GRAPH_LOG");
+  if (value == nullptr) return false;
+  return !(value[0] == '0' || std::strcmp(value, "off") == 0 ||
+           std::strcmp(value, "false") == 0);
+}
+
+bool adapter_fused_enabled() {
+  static const bool enabled = rwkv_adapter::enabled("RWKV_ADAPTER_FUSED");
+  return enabled;
+}
+
+bool hip_adapter_graphs_enabled() {
+  static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_ADAPTER_GRAPH");
+  return enabled;
+}
+
+// A captured graph references the adapter table buffers it was recorded with.
+// Rebuilding any device table bumps the global epoch, and a workspace drops its
+// graphs before the first step that could replay one against a replaced mirror.
+void evict_stale_adapter_graphs(ForwardWorkspace& workspace) {
+  const std::uint64_t epoch = adapter_graph_epoch();
+  if (workspace.adapter_epoch == epoch) return;
+  // The previous step may still be executing asynchronously; wait before the
+  // executables that launched it are destroyed.
+  if (!workspace.decode_graphs.empty())
+    check_hip(hipStreamSynchronize(workspace.stream), "sync before adapter graph eviction");
+  for (auto& item : workspace.decode_graphs) {
+    if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
+  }
+  workspace.decode_graphs.clear();
+  workspace.has_last_eager = false;
+  workspace.adapter_epoch = epoch;
+}
+
+}  // namespace
+
+bool backend_async_decode_enabled() {
+  static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_ASYNC_DECODE");
+  return enabled;
+}
+
+bool backend_adapter_graphs_enabled() { return hip_adapter_graphs_enabled(); }
 
 void run_backend_forward(
     DecodeWorkspaceCache& cache,
@@ -13,7 +74,7 @@ void run_backend_forward(
     const std::string& cmix_sparse,
     GenerationState& state,
     DeviceLogits& out,
-    const ForwardEmbedInput* embed_in) {
+    const ForwardEmbedInput* embed_in, bool sync_stream) {
   const auto& dims = weights.dims;
   // Normal callers prepared the lease on their request thread; this fallback
   // keeps direct backend users working.
@@ -71,13 +132,24 @@ void run_backend_forward(
   const int V = dims.vocab;
   const int F = dims.ffn;
 
+  // Decode keeps its workspace across steps so an asynchronous decode still
+  // owns the buffers when forward_decode_async returns. The caller carries the
+  // shared_ptr in DeviceLogits::backend_workspace and hands it back on the next
+  // step; only fully synchronous calls give the workspace back to the cache.
   std::shared_ptr<ForwardWorkspace> prefill_ws;
-  std::unique_ptr<ForwardWorkspace> decode_ws;
+  std::shared_ptr<ForwardWorkspace> decode_ws;
+  bool decode_ws_cached = false;
   ForwardWorkspace* workspace = nullptr;
   if (T == 1) {
-    decode_ws = cache.acquire();
-    if (!decode_ws) decode_ws = std::make_unique<ForwardWorkspace>();
+    if (out.backend_workspace) {
+      decode_ws = std::static_pointer_cast<ForwardWorkspace>(out.backend_workspace);
+    } else {
+      decode_ws = cache.acquire();
+      if (!decode_ws) decode_ws = std::make_shared<ForwardWorkspace>();
+      decode_ws_cached = true;
+    }
     workspace = decode_ws.get();
+    if (!sync_stream) out.backend_workspace = decode_ws;
   } else {
     prefill_ws = std::static_pointer_cast<ForwardWorkspace>(out.backend_workspace);
     if (!prefill_ws) {
@@ -91,8 +163,10 @@ void run_backend_forward(
                  static_cast<std::size_t>(rows) * F +
                  static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
 
-  DeviceBuffer<float> adapter_latent;
-  DeviceBuffer<rwkv7_miss::Linear> uniform_table;
+  // Adapter scratch lives in the workspace, not in this call frame: a captured
+  // graph keeps the pointer it recorded, so the buffer must survive the call.
+  auto& adapter_latent = workspace->adapter_latent;
+  auto& uniform_table = workspace->uniform_adapter_table;
   std::vector<std::uint8_t> uniform_present;
   int uniform_max_rank = 0;
   auto& lt_workspace = workspace->lt;
@@ -100,13 +174,21 @@ void run_backend_forward(
                           ? embed_in->stream
                           : workspace->stream;
 
+  const auto host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
+  std::uint16_t* host_x_ptr = nullptr;
   std::vector<std::uint16_t> host_x;
   if (embed_in == nullptr) {
     if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
       throw std::runtime_error("cpu emb+ln0 table is not ready");
     }
 
-    host_x.resize(static_cast<std::size_t>(rows) * C);
+    if (T == 1 && !sync_stream) {
+      workspace->host_x.resize(host_x_bytes);
+      host_x_ptr = reinterpret_cast<std::uint16_t*>(workspace->host_x.p);
+    } else {
+      host_x.resize(static_cast<std::size_t>(rows) * C);
+      host_x_ptr = host_x.data();
+    }
     for (int b = 0; b < B; ++b) {
       for (int t = 0; t < T; ++t) {
         const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
@@ -115,7 +197,7 @@ void run_backend_forward(
         }
         const std::size_t row = static_cast<std::size_t>(b) * T + t;
         const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
-        std::copy(src, src + C, host_x.data() + row * C);
+        std::copy(src, src + C, host_x_ptr + row * C);
       }
     }
   }
@@ -128,15 +210,54 @@ void run_backend_forward(
       row_adapters || !state.adapter ? nullptr : state.adapter_gpu.get();
   if (uniform_adapter && state.adapter->scale == 0.0f) uniform_adapter = nullptr;
   if (uniform_adapter) {
-    // Single-adapter forward (prefill): every row uses slot 0.
+    // Single-adapter forward (prefill, or a decode batch without row tables):
+    // every row uses slot 0. The table lives in the workspace so a captured
+    // launch keeps a valid pointer; it is only re-uploaded when its contents
+    // change, which is what lets one graph serve several adapters/scales.
     std::vector<rwkv7_miss::Linear> table;
     build_adapter_table({{uniform_adapter, state.adapter->scale}}, dims, table,
                         uniform_present, uniform_max_rank);
-    uniform_table.resize(table.size(), "uniform adapter table");
-    check_hip(hipMemcpyAsync(uniform_table.p, table.data(), table.size() * sizeof(rwkv7_miss::Linear),
-                             hipMemcpyHostToDevice, stream), "upload uniform adapter table");
-    check_hip(hipStreamSynchronize(stream), "sync uniform adapter table");
+    const std::uint64_t table_hash = adapter_table_content_signature(table);
+    if (!workspace->uniform_adapter_valid || workspace->uniform_adapter_hash != table_hash ||
+        uniform_table.n < table.size()) {
+      const void* previous = uniform_table.p;
+      uniform_table.resize(table.size(), "uniform adapter table");
+      check_hip(hipMemcpyAsync(uniform_table.p, table.data(), table.size() * sizeof(rwkv7_miss::Linear),
+                               hipMemcpyHostToDevice, stream), "upload uniform adapter table");
+      check_hip(hipStreamSynchronize(stream), "sync uniform adapter table");
+      // A moved buffer retires the graphs that still point at the old one.
+      if (previous != static_cast<const void*>(uniform_table.p)) {
+        (void)bump_adapter_graph_epoch();
+      }
+      workspace->uniform_adapter_hash = table_hash;
+      workspace->uniform_adapter_valid = true;
+    }
   }
+  // The fused path serves one decode step (T == 1) only: it queues each GEMV's
+  // adapter correction and flushes one dependency point at a time, replacing
+  // two launches per target with two launches per point. Prefill batches and
+  // RWKV_ADAPTER_FUSED=0 keep the per-target reference path.
+  const bool adapter_fused =
+      weights.gfx90a && adapter_fused_enabled() && T == 1 && (packed_adapters || uniform_adapter);
+  const bool adapter_present = packed_adapters || uniform_adapter != nullptr;
+  const int adapter_max_rank = packed_adapters
+      ? row_adapters->max_rank
+      : (uniform_adapter != nullptr ? uniform_max_rank : 0);
+  // A captured graph bakes in the adapter latent pointer, so the worst-case
+  // scratch has to exist before the first capture and must not move afterwards.
+  // Eager calls still grow it on demand; the bound covers both adapter launchers.
+  if (T == 1 && adapter_present && adapter_max_rank > 0 &&
+      !workspace->graph_capture_failed && hip_decode_graphs_enabled() &&
+      hip_adapter_graphs_enabled()) {
+    adapter_latent.resize(rwkv7_miss::adapter_latent_scratch_bound(
+                              rows, adapter_max_rank, std::max(C, F)),
+                          "adapter latent");
+  }
+  const int* adapter_row_slot = packed_adapters ? row_adapters->row_slot.p : nullptr;
+  rwkv7_miss::MergeJob pending_jobs[rwkv7_miss::kMergeJobMax];
+  int pending_count = 0;
+  int pending_max_rank = 0;
+  bool pending_relu2 = false;
   const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
   half* x0 = arena.take(row_elems, "x0");
   half* x1 = arena.take(row_elems, "x1");
@@ -175,6 +296,12 @@ void run_backend_forward(
   half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
   half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
 
+  // The logits buffer is persistent per decode group, so it must not be
+  // reallocated inside a capture.
+  out.rows = output_rows;
+  out.vocab_size = V;
+  out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
+
   if (embed_in != nullptr) {
     if (embed_in->apply_ln0) {
       if (!weights.layers[0].ln0_w || !weights.layers[0].ln0_b) {
@@ -189,249 +316,614 @@ void run_backend_forward(
           "copy backend input embeds");
     }
   } else {
-    check_hip(hipMemcpyAsync(x0, host_x.data(), host_x.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice, stream),
+    check_hip(hipMemcpyAsync(x0, host_x_ptr, host_x_bytes, hipMemcpyHostToDevice, stream),
               "copy backend emb rows");
   }
 
-  rwkv7_v3a_layer_norm_f16_launch(
-      stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
-  half* x_cur = x0;
-  half* xx_cur = xx0;
-  half* x_next = x1;
-  half* xx_next = xx1;
-  bool pre_mix_ready = false;
-
-  for (int layer = 0; layer < dims.layers; ++layer) {
-    const LayerWeights& w = weights.layers[layer];
-    // relu2_input: `input` is the raw FFN pre-activation (sparse kernels).
-    const auto miss_add = [&](int target, const half *input, half *output, bool relu2_input = false) {
-      const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
-      const int* row_slot = nullptr;
-      const rwkv7_miss::Linear* table = nullptr;
-      int max_rank = 0;
-      if (packed_adapters) {
-        if (!row_adapters->present[index]) return;
-        row_slot = row_adapters->row_slot.p;
-        table = row_adapters->table.p + index * row_adapters->slots;
-        max_rank = row_adapters->max_rank;
-      } else if (uniform_adapter) {
-        if (!uniform_present[index]) return;
-        table = uniform_table.p + index;
-        max_rank = uniform_max_rank;
-      } else {
+  static const bool ordered_enabled = rwkv_adapter::enabled("RWKV_HIP_ORDERED_FFN");
+  const bool ordered = ordered_enabled && adapter_present && weights.gfx90a && rows == 1 &&
+                       sparse_ffn && C == 4096 && F == 16384;
+  if (ordered)
+    workspace->sparse_partials.resize(64 * C, "allocate sparse reduction partials");
+  // One forward body, shared by the eager path and by graph capture. Capturing
+  // turns launch errors into deferred ones, so they are only checked eagerly.
+  auto enqueue_forward_body = [&](bool capturing) {
+    hipGraphNode_t before_base = nullptr;
+    auto mark_input_ready = [&] {
+      static const bool overlap = rwkv_adapter::enabled("RWKV_HIP_FORK_LATENT");
+      if (!capturing || !adapter_fused || rows < 8 || rows > 64 || !overlap)
         return;
-      }
-      const int in = target == rwkv7_miss::FfnValue ? F : C;
-      const int out_features = target == rwkv7_miss::FfnKey ? F : C;
-      adapter_latent.resize(rwkv7_miss::forward_rows_scratch(rows, in, max_rank), "adapter latent");
-      rwkv7_miss::forward_rows(stream, rows, in, out_features, max_rank, row_slot, table,
-                               input, output, adapter_latent.p, relu2_input);
+      hipStreamCaptureStatus status;
+      const hipGraphNode_t *deps = nullptr;
+      size_t count = 0;
+      const auto rc = hipStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr, &deps, &count);
+      before_base = (rc == hipSuccess && count == 1) ? deps[0] : nullptr;
     };
-
-    const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
-    const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
-    const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
-    const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
-    if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
-      throw std::runtime_error("lowrank exceeds arena max");
-    }
-
-    half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
-    half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
-    half* layer_state16 = nullptr;
-    float* layer_state32 = nullptr;
-    if (use_wkv32) {
-      layer_state32 = state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N;
-    } else {
-      layer_state16 = state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N;
-    }
-
-    if (!pre_mix_ready) {
-      rwkv7_tmix_mix6_launch(
-          stream,
-          B,
-          T,
-          C,
-          xx_cur,
-          shift0,
-          hp(w.att_x_r),
-          hp(w.att_x_w),
-          hp(w.att_x_k),
-          hp(w.att_x_v),
-          hp(w.att_x_a),
-          hp(w.att_x_g),
-          xr,
-          xw,
-          xk,
-          xv,
-          xa,
-          xg);
-    } else {
-      pre_mix_ready = false;
-    }
-
-    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
-    miss_add(0, xr, r);
-    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace, k);
-    miss_add(1, xk, k);
-    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace, v_base);
-    miss_add(2, xv, v_base);
-    half* v_use = v_base;
-    bool v_done = false;
-
-    if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT && rows <= kLowrankOutRowsT && layer != 0) {
-      rwkv7_v3a_linear_wagv_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-    } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
-      rwkv7_v3a_linear_wag_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
-    } else {
-      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
-      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
-      linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
-    }
-
-    if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 && rows <= kLowrankInRowsT) {
-      rwkv7_v3a_linear_wagv_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
-          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
-      v_use = v_out;
-      v_done = true;
-    } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
-      rwkv7_v3a_linear_wag_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
-    } else {
-      linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
-      linear_rank_out_launch(stream, weights.gfx90a, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
-      linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
-    }
-
-    if (layer == 0) {
-      check_hip(hipMemcpyAsync(v_first, v_base, row_elems * sizeof(half), hipMemcpyDeviceToDevice, stream), "copy v_first");
-    } else if (!v_done) {
-      if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
-        if (rows > kLowrankInRowsT) {
-          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+    auto check_launch = [&](const char *what) {
+      if (!capturing)
+        check_hip(hipGetLastError(), what);
+    };
+    // Eager calls grow the adapter scratch on demand; a capture only starts after
+    // the bound above pre-sized it, so the recorded pointer can never move.
+    auto adapter_latent_for = [&](std::size_t elems) -> float * {
+      if (elems > adapter_latent.n) {
+        if (capturing) {
+          throw std::runtime_error("adapter latent scratch not pre-sized for capture");
         }
-        rwkv7_v3a_linear_t_vres_f16_launch(stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
-      } else {
-        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-        linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
+        adapter_latent.resize(elems, "adapter latent");
       }
-      v_use = v_out;
-    }
+      return adapter_latent.p;
+    };
+    ProjectionAdapter cells[rwkv7_miss::TargetCount]{};
+    rwkv7_v3a_layer_norm_f16_launch(
+        stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
+    half* x_cur = x0;
+    half* xx_cur = xx0;
+    half* x_next = x1;
+    half* xx_next = xx1;
+    bool pre_mix_ready = false;
 
-    rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
-    if (use_wkv32) {
-      rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-      rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
-    } else if (T <= 16) {
-      rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
-    } else {
-      rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-      rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
-    }
+    for (int layer = 0; layer < dims.layers; ++layer) {
+      const LayerWeights &w = weights.layers[layer];
+      // relu2_input: `input` is the raw FFN pre-activation (sparse kernels).
+      const auto adapter_legacy_add = [&](int target, const half *input, half *output,
+                                          bool relu2_input) {
+        const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
+        const int *row_slot = nullptr;
+        const rwkv7_miss::Linear *table = nullptr;
+        int max_rank = 0;
+        if (packed_adapters) {
+          if (!row_adapters->present[index])
+            return;
+          row_slot = row_adapters->row_slot.p;
+          table = row_adapters->table.p + index * row_adapters->slots;
+          max_rank = row_adapters->max_rank;
+        } else if (uniform_adapter) {
+          if (!uniform_present[index])
+            return;
+          table = uniform_table.p + index;
+          max_rank = uniform_max_rank;
+        } else {
+          return;
+        }
+        const int in = target == rwkv7_miss::FfnValue ? F : C;
+        const int out_features = target == rwkv7_miss::FfnKey ? F : C;
+        rwkv7_miss::forward_rows(
+            stream, rows, in, out_features, max_rank, row_slot, table, input, output,
+            adapter_latent_for(rwkv7_miss::forward_rows_scratch(rows, in, max_rank)), relu2_input);
+      };
+      // Apply every target queued for the current dependency point in one launch
+      // pair. The queued corrections are only read by kernels after the flush.
+      int produced = 0;
+      int compact_chunks = 1;
+      const auto producer = [&](int target, const GpuTensor *weight) -> const ProjectionAdapter * {
+        static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_PRODUCER");
+        if (!enabled || !adapter_fused || !weights.gfx90a || rows != 1 || C != 4096 ||
+            F != 16384 || adapter_max_rank != 64 || weight->is_quantized())
+          return nullptr;
+        size_t index = size_t(layer) * rwkv7_miss::TargetCount + target;
+        if (packed_adapters ? !row_adapters->present[index] : !uniform_present[index])
+          return nullptr;
+        auto &cell = cells[target];
+        cell.table = packed_adapters ? row_adapters->table.p + index * row_adapters->slots
+                                     : uniform_table.p + index;
+        cell.row_slot = adapter_row_slot;
+        cell.max_rank = adapter_max_rank;
+        cell.latent = adapter_latent_for(rwkv7_miss::adapter_latent_scratch_bound(
+                            rows, adapter_max_rank, std::max(C, F))) +
+                        pending_count * 64;
+        ++produced;
+        return &cell;
+      };
+      const auto flush_adapter = [&]() {
+        if (!adapter_fused || pending_count == 0)
+          return;
+        rwkv7_miss::forward_rows_merged(stream, rows, pending_jobs, pending_count, pending_max_rank,
+                                        adapter_row_slot,
+                                        adapter_latent_for(rwkv7_miss::forward_rows_merged_scratch(
+                                            rows, pending_jobs, pending_count, pending_max_rank)),
+                                        pending_relu2, produced == pending_count ? compact_chunks : 0,
+                                        before_base, weights.gfx90a);
+        produced = 0;
+        compact_chunks = 1;
+        pending_count = 0;
+        pending_max_rank = 0;
+        pending_relu2 = false;
+      };
+      bool key_squared = false;
+      const auto adapter_queue = [&](int target, const half *input, half *output, bool relu2_input) {
+        if (pending_count && pending_relu2 != relu2_input)
+          flush_adapter();
+        const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
+        rwkv7_miss::MergeJob job;
+        job.x = input;
+        job.y = output;
+        int max_rank = 0;
+        if (packed_adapters) {
+          if (!row_adapters->present[index])
+            return;
+          job.table = row_adapters->table.p + index * row_adapters->slots;
+          if (!row_adapters->direct_table.empty())
+            job.direct = &row_adapters->direct_table[index];
+          max_rank = row_adapters->max_rank;
+        } else if (uniform_adapter) {
+          if (!uniform_present[index])
+            return;
+          job.table = uniform_table.p + index;
+          max_rank = uniform_max_rank;
+        } else {
+          return;
+        }
+        if (target == rwkv7_miss::FfnKey && rwkv_adapter::enabled("RWKV_KEY_SQUARE") &&
+            rwkv_adapter::enabled("RWKV_HIP_PACK64") && adapter_max_rank == 64 && rows == 32 &&
+            C == 4096 && F == 16384 && job.direct && job.direct->rank == 64 && job.direct->packed_a &&
+            job.direct->packed_d) {
+          job.relu_out = true;
+          key_squared = true;
+        }
+        job.in = target == rwkv7_miss::FfnValue ? F : C;
+        job.out = target == rwkv7_miss::FfnKey ? F : C;
+        pending_relu2 = relu2_input;
+        if (max_rank > pending_max_rank)
+          pending_max_rank = max_rank;
+        pending_jobs[pending_count++] = job;
+      };
+      const auto miss_add = [&](int target, const half *input, half *output,
+                                bool relu2_input = false) {
+        if (adapter_fused)
+          adapter_queue(target, input, output, relu2_input);
+        else
+          adapter_legacy_add(target, input, output, relu2_input);
+      };
 
-    rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-    linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace, att_out);
-    miss_add(3, y2, att_out);
-    if (T == 1) {
-      rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
-          stream, rows, C, x_cur, att_out, shift1, hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k), x_after_att, mixed, kLnEps);
-    } else {
-      rwkv7_v3a_add_layer_norm_f16_launch(
-          stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, ln2_out, kLnEps);
-      rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
-    }
+      const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
+      const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
+      const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
+      const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
+      if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
+        throw std::runtime_error("lowrank exceeds arena max");
+      }
 
-    linear_weight_launch(stream, weights.gfx90a, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
-    miss_add(4, mixed, hid);
-    if (w.ffn_value_w->is_quantized()) {
-      rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
-                           w.ffn_value_w, lt_workspace, cmix_out);
-    } else if (sparse_ffn) {
-      rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out, weights.gfx90a);
-    } else {
-      rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      if (weights.gfx90a && F == 16384 && C == 4096 &&
-          (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
-        // Measured with the 64-candidate production heuristic and zero workspace.
-        const int algo = rows == 32 ? 5 : 0;
-        rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w),
-                                                nullptr, 0, algo, cmix_out, false);
+      half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
+      half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
+      half* layer_state16 = nullptr;
+      float* layer_state32 = nullptr;
+      if (use_wkv32) {
+        layer_state32 = state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N;
       } else {
-        rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
+        layer_state16 = state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N;
+      }
+
+      if (!pre_mix_ready) {
+        rwkv7_tmix_mix6_launch(
+            stream,
+            B,
+            T,
+            C,
+            xx_cur,
+            shift0,
+            hp(w.att_x_r),
+            hp(w.att_x_w),
+            hp(w.att_x_k),
+            hp(w.att_x_v),
+            hp(w.att_x_a),
+            hp(w.att_x_g),
+            xr,
+            xw,
+            xk,
+            xv,
+            xa,
+            xg);
+      } else {
+        pre_mix_ready = false;
+      }
+
+      mark_input_ready();
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xr,
+                           w.att_receptance_w, lt_workspace, r, producer(0, w.att_receptance_w));
+      miss_add(0, xr, r);
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w,
+                           lt_workspace, k, producer(1, w.att_key_w));
+      miss_add(1, xk, k);
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w,
+                           lt_workspace, v_base, producer(2, w.att_value_w));
+      miss_add(2, xv, v_base);
+      // Point 1: all six targets' inputs are not live at once; the att key/value/
+      // receptance corrections share one launch pair before their consumers run.
+      auto capture_tail = [&]() -> hipGraphNode_t {
+        hipStreamCaptureStatus status;
+        const hipGraphNode_t *deps = nullptr;
+        size_t count = 0;
+        if (hipStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr, &deps, &count) ==
+                hipSuccess &&
+            count == 1)
+          return deps[0];
+        return nullptr;
+      };
+      const bool fork_wag = capturing && pending_count && rows > kLowrankOutRowsT &&
+                            rwkv_adapter::enabled("RWKV_WAG_FORK");
+      hipGraphNode_t wag_start = fork_wag ? capture_tail() : nullptr, correction_end = nullptr;
+      PointCorrections corrections{};
+      const bool fuse_first = produced && produced == pending_count && C >= kLowrankFusedMinC;
+      if (fuse_first) {
+        for (int t = 0; t < 3; ++t) {
+          const size_t idx = size_t(layer) * rwkv7_miss::TargetCount + t;
+          if (packed_adapters ? !row_adapters->present[idx] : !uniform_present[idx])
+            continue;
+          corrections.cells[t] = cells[t];
+        }
+        corrections.output[0] = r;
+        corrections.output[1] = k;
+        corrections.output[2] = v_base;
+        pending_count = 0;
+        pending_max_rank = 0;
+        pending_relu2 = false;
+        produced = 0;
+      } else
+        flush_adapter();
+      if (wag_start) {
+        correction_end = capture_tail();
+        if (correction_end &&
+            hipStreamUpdateCaptureDependencies(stream, &wag_start, 1,
+                                               hipStreamSetCaptureDependencies) != hipSuccess)
+          throw std::runtime_error("failed to start WAG branch");
+      }
+      half *v_use = v_base;
+      bool v_done = false;
+
+      if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT && rows <= kLowrankOutRowsT &&
+          layer != 0) {
+        rwkv7_v3a_linear_wagv_rank_in_f16_launch(
+            stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv, hp(w.att_w1_t), hp(w.att_a1_t),
+            hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, fuse_first ? &corrections : nullptr);
+      } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
+        rwkv7_v3a_linear_wag_rank_in_f16_launch(stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
+                                                hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1,
+                                                g1, fuse_first ? &corrections : nullptr);
+      } else {
+        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t),
+                              w1);
+        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t),
+                              a1);
+        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t),
+                              g1);
+      }
+
+      if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 &&
+          rows <= kLowrankInRowsT) {
+        rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+            stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1, hp(w.att_w2_t), hp(w.att_a2_t),
+            hp(w.att_g2_t), hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+        v_use = v_out;
+        v_done = true;
+      } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
+        rwkv7_v3a_linear_wag_rank_out_f16_launch(stream, rows, C, Rw, Ra, Rg, w1, a1, g1,
+                                                 hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12,
+                                                 a12, g);
+      } else {
+        linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2),
+                                   hp(w.att_w2_t), 1, w_raw, w12);
+        linear_rank_out_launch(stream, weights.gfx90a, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t),
+                               a12);
+        linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rg, C, g1, hp(w.att_g2),
+                                   hp(w.att_g2_t), 2, w_raw, g);
+      }
+
+      if (correction_end &&
+          hipStreamUpdateCaptureDependencies(stream, &correction_end, 1,
+                                             hipStreamAddCaptureDependencies) != hipSuccess)
+        throw std::runtime_error("failed to join WAG branch");
+      if (layer == 0) {
+        // D2D copies are capturable, but a failed capture must fall back instead
+        // of exiting from check_hip inside the capture window.
+        if (capturing) {
+          (void)hipMemcpyAsync(v_first, v_base, row_elems * sizeof(half), hipMemcpyDeviceToDevice,
+                               stream);
+        } else {
+          check_hip(hipMemcpyAsync(v_first, v_base, row_elems * sizeof(half), hipMemcpyDeviceToDevice,
+                                   stream),
+                    "copy v_first");
+        }
+      } else if (!v_done) {
+        if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
+          if (rows > kLowrankInRowsT) {
+            linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1),
+                                  hp(w.att_v1_t), v1);
+          }
+          rwkv7_v3a_linear_t_vres_f16_launch(stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first,
+                                             hp(w.att_v0), v_out);
+        } else {
+          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
+          rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
+        }
+        v_use = v_out;
+      }
+
+      rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
+                                  hp(w.att_k_a), k2, neg_kk, kka);
+      if (use_wkv32) {
+        rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
+        rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk,
+                                  kka, y);
+      } else if (T <= 16) {
+        rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2,
+                                     v_use, neg_kk, kka, y, state.elapsed.p);
+      } else {
+        rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
+        rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
+      }
+
+      rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k),
+                                      hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
+      mark_input_ready();
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w,
+                           lt_workspace, att_out, producer(3, w.att_output_w));
+      miss_add(3, y2, att_out);
+      // Point 2: att output correction, consumed by the following LN2/cmix.
+      flush_adapter();
+      if (T == 1) {
+        rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(stream, rows, C, x_cur, att_out, shift1,
+                                                     hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k),
+                                                     x_after_att, mixed, kLnEps);
+      } else {
+        rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b),
+                                            x_after_att, ln2_out, kLnEps);
+        rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
+      }
+
+      mark_input_ready();
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w,
+                           lt_workspace, hid, producer(4, w.ffn_key_w));
+      miss_add(4, mixed, hid);
+      // Point 3: ffn key correction, consumed by relu^2 + ffn value GEMV.
+      flush_adapter();
+      bool value_applied = false;
+      if (w.ffn_value_w->is_quantized()) {
+        if (!key_squared)
+          rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
+        mark_input_ready();
+        linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
+                             w.ffn_value_w, lt_workspace, cmix_out);
+      } else if (sparse_ffn) {
+        mark_input_ready();
+        compact_chunks = F / 256;
+        const auto *value_cell = producer(5, w.ffn_value_w);
+        value_applied = ordered && value_cell && value_cell->latent;
+        rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
+                                               weights.gfx90a, value_cell,
+                                               ordered ? workspace->sparse_partials.p : nullptr);
+      } else {
+        if (!key_squared)
+          rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
+        mark_input_ready();
+        if (weights.gfx90a && F == 16384 && C == 4096 &&
+            (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
+          // Measured with the 64-candidate production heuristic and zero workspace.
+          const int algo = rows == 32 ? 5 : 0;
+          rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), nullptr,
+                                                  0, algo, cmix_out, false);
+        } else {
+          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
+        }
+      }
+
+      // Quantized/dense branches squared `hid` in place; sparse ones did not.
+      if (!value_applied)
+        miss_add(5, hid, cmix_out, !w.ffn_value_w->is_quantized() && sparse_ffn);
+      // Point 4: ffn value correction, consumed by the next layer's LN/mix.
+      flush_adapter();
+
+      if (layer + 1 < dims.layers) {
+        const LayerWeights &next = weights.layers[layer + 1];
+        if (B == 1 && T == 1) {
+          half *next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
+          rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
+              stream, rows, C, x_after_att, cmix_out, next_shift0, hp(next.ln1_w), hp(next.ln1_b),
+              hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k), hp(next.att_x_v), hp(next.att_x_a),
+              hp(next.att_x_g), x_next, xr, xw, xk, xv, xa, xg, kLnEps);
+          xx_next = x_next;
+          pre_mix_ready = true;
+        } else {
+          rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w),
+                                              hp(next.ln1_b), x_next, xx_next, kLnEps);
+        }
+        std::swap(x_cur, x_next);
+        std::swap(xx_cur, xx_next);
+      } else {
+        rwkv7_v3a_add_last_layer_norm_f16_launch(stream, B, T, C, x_after_att, cmix_out,
+                                                 hp(weights.ln_out_w), hp(weights.ln_out_b), final_x,
+                                                 kLnEps);
+      }
+      check_launch("launch backend layer");
+    }
+
+    rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
+    if (embed_in != nullptr && embed_in->d_hidden_out != nullptr) {
+      check_hip(
+          hipMemcpyAsync(
+              embed_in->d_hidden_out,
+              final_x,
+              static_cast<std::size_t>(output_rows) * C * sizeof(half),
+              hipMemcpyDeviceToDevice,
+              stream),
+          "copy backend hidden out");
+    }
+    linear_weight_launch(
+        stream,
+        weights.gfx90a,
+        LinearGroup::Head,
+        output_rows,
+        C,
+        V,
+        final_x,
+        weights.head_w,
+        lt_workspace,
+        logits_f16);
+    check_launch("launch backend head");
+    rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out.values.p,
+                               static_cast<std::size_t>(output_rows) * V);
+    check_launch("launch backend logits f16->f32");
+  };
+
+  // Adapter corrections stay eager unless RWKV_HIP_ADAPTER_GRAPH=1: their table
+  // contents change between requests, and only the workspace-owned/pre-sized
+  // buffers above make them capture-safe. A failed capture latches the workspace
+  // back to eager so later steps never retry it.
+  const bool graph_eligible =
+      embed_in == nullptr && T == 1 && (!adapter_present || hip_adapter_graphs_enabled()) &&
+      !workspace->graph_capture_failed && hip_decode_graphs_enabled();
+  bool graph_launched = false;
+  if (graph_eligible) {
+    evict_stale_adapter_graphs(*workspace);
+    const void* head_data = weights.head_w->is_int8()
+        ? static_cast<const void*>(weights.head_w->i8.p)
+        : (weights.head_w->is_asym()
+               ? static_cast<const void*>(weights.head_w->planes.p)
+               : static_cast<const void*>(weights.head_w->f16.p));
+    // Adapter launches bake in the table pointer, the row-slot map pointer and
+    // the host-side branches taken from the presence bitmap and ranks, so those
+    // are part of the key. Table contents are not: they are re-uploaded before
+    // every call, which lets one graph serve adapters of the same shape.
+    int adapter_mode = 0;
+    const void* adapter_table_p = nullptr;
+    const void* adapter_row_slot_p = nullptr;
+    std::uint64_t adapter_signature = 0;
+    if (adapter_present) {
+      adapter_mode = packed_adapters ? (adapter_fused ? 1 : 2)
+                                     : (adapter_fused ? 3 : 4);
+      if (packed_adapters) {
+        adapter_table_p = row_adapters->table.p;
+        adapter_row_slot_p = row_adapters->row_slot.p;
+        adapter_signature = adapter_mix(packed_adapter_signature(*row_adapters),row_adapters->direct_signature);
+      } else {
+        adapter_table_p = uniform_table.p;
+        adapter_signature = uniform_adapter_signature(uniform_present, uniform_max_rank);
       }
     }
+    const DecodeGraphKey key{
+        head_data,
+        B,
+        S,
+        use_wkv32,
+        cmix_sparse,
+        x0,
+        state.shift.p,
+        use_wkv32 ? static_cast<const void*>(state.wkv_state32.p)
+                  : static_cast<const void*>(state.wkv_state.p),
+        state.elapsed.p,
+        lt_workspace.p,
+        out.values.p,
+        adapter_mode,
+        adapter_table_p,
+        adapter_row_slot_p,
+        adapter_latent.p,
+        adapter_signature};
 
-    // Quantized/dense branches squared `hid` in place; sparse ones did not.
-    miss_add(5, hid, cmix_out,
-             !w.ffn_value_w->is_quantized() &&
-                 sparse_ffn);
-
-    if (layer + 1 < dims.layers) {
-      const LayerWeights& next = weights.layers[layer + 1];
-      if (B == 1 && T == 1) {
-        half* next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
-        rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
-            stream, rows, C, x_after_att, cmix_out, next_shift0, hp(next.ln1_w), hp(next.ln1_b),
-            hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k), hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
-            x_next, xr, xw, xk, xv, xa, xg, kLnEps);
-        xx_next = x_next;
-        pre_mix_ready = true;
-      } else {
-        rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
+    auto fall_back_to_eager = [&](const char* reason) {
+      (void)hipGetLastError();
+      if (!workspace->graph_capture_failed) {
+        std::fprintf(stderr, "[hip] decode graph disabled on this workspace: %s\n", reason);
       }
-      std::swap(x_cur, x_next);
-      std::swap(xx_cur, xx_next);
+      workspace->graph_capture_failed = true;
+    };
+    auto git = workspace->decode_graphs.find(key);
+    if (git != workspace->decode_graphs.end() && git->second != nullptr) {
+      check_hip(hipGraphLaunch(git->second, stream), "launch decode graph");
+      graph_launched = true;
     } else {
-      rwkv7_v3a_add_last_layer_norm_f16_launch(
-          stream, B, T, C, x_after_att, cmix_out, hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
+      const std::thread::id cur_tid = std::this_thread::get_id();
+      if (workspace->has_last_eager &&
+          workspace->last_eager_thread == cur_tid &&
+          workspace->last_eager_key == key) {
+        // Legacy-stream state creation must not run between the sync and the
+        // end of capture. Hold the process-wide guard for the whole window.
+        [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+        check_hip(hipStreamSynchronize(stream), "pre-capture decode sync");
+        const hipError_t cap_err =
+            hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+        if (cap_err == hipSuccess) {
+          hipGraph_t graph = nullptr;
+          try {
+            enqueue_forward_body(true);
+          } catch (...) {
+            (void)hipStreamEndCapture(stream, &graph);
+            if (graph != nullptr) (void)hipGraphDestroy(graph);
+            throw;
+          }
+          const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+          if (end_err == hipSuccess && graph != nullptr) {
+            std::size_t graph_nodes = 0;
+            (void)hipGraphGetNodes(graph, nullptr, &graph_nodes);
+            hipGraphExec_t exec = nullptr;
+            const hipError_t inst_err =
+                hipGraphInstantiateWithFlags(&exec, graph, 0);
+            (void)hipGraphDestroy(graph);
+            graph = nullptr;
+            if (inst_err == hipSuccess && exec != nullptr) {
+              if (workspace->decode_graphs.size() >= 256) {
+                for (auto& item : workspace->decode_graphs) {
+                  if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
+                }
+                workspace->decode_graphs.clear();
+              }
+              workspace->decode_graphs.emplace(key, exec);
+              if (hip_graph_log_enabled()) {
+                std::fprintf(stderr, "[hip] captured decode graph B=%d S=%d adapter=%d nodes=%zu\n",
+                             B, S, adapter_mode, graph_nodes);
+              }
+              check_hip(hipGraphLaunch(exec, stream), "launch captured decode graph");
+              graph_launched = true;
+            }
+          }
+          if (graph != nullptr) (void)hipGraphDestroy(graph);
+        } else {
+          // Capture cannot even start (e.g. a profiler already owns the stream).
+          fall_back_to_eager("stream capture rejected");
+        }
+        if (!graph_launched) {
+          // Capture failed (unsupported node, OOM, ...): keep the eager path for
+          // this and every following call on this workspace.
+          fall_back_to_eager("capture or instantiate failed");
+        }
+      } else {
+        workspace->last_eager_key = key;
+        workspace->last_eager_thread = cur_tid;
+        workspace->has_last_eager = true;
+      }
     }
-    check_hip(hipGetLastError(), "launch backend layer");
   }
 
-  rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
-  if (embed_in != nullptr && embed_in->d_hidden_out != nullptr) {
-    check_hip(
-        hipMemcpyAsync(
-            embed_in->d_hidden_out,
-            final_x,
-            static_cast<std::size_t>(output_rows) * C * sizeof(half),
-            hipMemcpyDeviceToDevice,
-            stream),
-        "copy backend hidden out");
+  if (!graph_launched) {
+    enqueue_forward_body(false);
   }
-  linear_weight_launch(
-      stream,
-      weights.gfx90a,
-      LinearGroup::Head,
-      output_rows,
-      C,
-      V,
-      final_x,
-      weights.head_w,
-      lt_workspace,
-      logits_f16);
-  check_hip(hipGetLastError(), "launch backend head");
-  out.rows = output_rows;
-  out.vocab_size = V;
-  out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
-  rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out.values.p,
-                             static_cast<std::size_t>(output_rows) * V);
-  check_hip(hipGetLastError(), "launch backend logits f16->f32");
-  check_hip(hipStreamSynchronize(stream), "sync backend stream");
-  if (T == 1) cache.release(std::move(decode_ws));
+  if (sync_stream) {
+    check_hip(hipStreamSynchronize(stream), "sync backend stream");
+    if (T == 1 && decode_ws_cached) cache.release(std::move(decode_ws));
+  }
+}
+
+void sync_backend_workspace(const DeviceLogits& out) {
+  if (!out.backend_workspace) return;
+  auto workspace = std::static_pointer_cast<ForwardWorkspace>(out.backend_workspace);
+  if (workspace && workspace->stream != nullptr) {
+    check_hip(hipStreamSynchronize(workspace->stream), "sync backend stream");
+  }
+}
+
+cudaStream_t backend_workspace_stream(const DeviceLogits& out) {
+  if (!out.backend_workspace) return nullptr;
+  auto workspace = std::static_pointer_cast<ForwardWorkspace>(out.backend_workspace);
+  return workspace ? workspace->stream : nullptr;
 }
 
 WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace) {
   if (!workspace) return {};
   auto resources = std::static_pointer_cast<ForwardWorkspace>(workspace);
-  return {resources->arena.storage.n * sizeof(half), resources->lt.n};
+  const auto scratch = resources->adapter_latent.n * sizeof(float) +
+                       resources->sparse_partials.n * sizeof(half) +
+                       resources->uniform_adapter_table.n * sizeof(rwkv7_miss::Linear);
+  return {resources->arena.storage.n * sizeof(half) + scratch, resources->lt.n};
 }
 
 }  // namespace rwkv7_server::modeling

@@ -1,3 +1,4 @@
+#include "adapter_projection.hpp"
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -18,7 +19,7 @@ void rwkv7_cmix_sparse_rows_launch(
     half* act_scratch, half* out);
 
 void rwkv7_cmix_sparse_down_relu_one_launch(
-    hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out, bool gfx90a);
+    hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out, bool gfx90a, const rwkv7_server::modeling::ProjectionAdapter *producer=nullptr, half *partials=nullptr);
 
 void rwkv7_cmix_sparse_down_relu_rows_launch(
     hipStream_t stream, int B, int T, int C, int F,
