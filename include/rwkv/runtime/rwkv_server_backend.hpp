@@ -12,6 +12,7 @@
 #include "rwkv/runtime/rwkv_adapter.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
 
 namespace rwkv7_server {
@@ -140,6 +141,7 @@ inline void run_device_copies_serially(const std::vector<std::vector<DeviceCopy>
   for (const auto& phase : phases) {
     for (const auto& copy : phase) {
       if (copy.bytes == 0) continue;
+      [[maybe_unused]] HipCaptureGuard capture_guard;
       rwkv7_fast_v4::check_cuda(
           copy.src ? cudaMemcpy(copy.dst, copy.src, copy.bytes, cudaMemcpyDeviceToDevice)
                    : cudaMemset(copy.dst, 0, copy.bytes),

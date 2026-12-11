@@ -356,6 +356,38 @@ void check_packed_direct(int in, int out, bool square) {
   TEST_CHECK(std::memcmp(ref.data(), result.data(), result.size() * sizeof(half)) == 0);
 }
 
+void check_mixed_rank_rowshare() {
+  // Mixed-rank batch with max_rank % 4 != 0 exercises expand_rows_kernel's
+  // 16-byte aligned LDS padding when a rank % 8 == 0 slot uses uint4 writes.
+  constexpr int rows = 32, in = 128, out = 256, r0 = 8, r1 = 10, max_rank = 10;
+  std::vector<half> d0(out * r0), at0(in * r0), d1(out * r1), at1(in * r1);
+  for (std::size_t i = 0; i < d0.size(); ++i) d0[i] = __float2half(0.05f * std::sin(0.013f * float(i + 1)));
+  for (std::size_t i = 0; i < at0.size(); ++i) at0[i] = __float2half(0.04f * std::cos(0.017f * float(i + 1)));
+  for (std::size_t i = 0; i < d1.size(); ++i) d1[i] = __float2half(0.05f * std::cos(0.019f * float(i + 1)));
+  for (std::size_t i = 0; i < at1.size(); ++i) at1[i] = __float2half(0.04f * std::sin(0.023f * float(i + 1)));
+  std::vector<half> hx(rows * in), hy0(rows * out);
+  for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half(0.25f * std::sin(0.011f * float(i + 3)));
+  for (std::size_t i = 0; i < hy0.size(); ++i) hy0[i] = __float2half(0.02f * std::cos(0.007f * float(i + 5)));
+  DeviceBuffer<half> gd0, gat0, gd1, gat1, gx, gy_ref, gy_got;
+  upload(gd0, d0); upload(gat0, at0); upload(gd1, d1); upload(gat1, at1);
+  upload(gx, hx); upload(gy_ref, hy0); upload(gy_got, hy0);
+  std::vector<Linear> tab = {
+      Linear{in, out, r0, 1.0f, gd0.p, nullptr, gat0.p},
+      Linear{in, out, r1, 1.0f, gd1.p, nullptr, gat1.p}};
+  std::vector<int> row_slot(rows);
+  for (int r = 0; r < rows; ++r) row_slot[r] = r & 1;
+  DeviceBuffer<Linear> gtab; DeviceBuffer<int> grs;
+  upload(gtab, tab); upload(grs, row_slot);
+  DeviceBuffer<float> lat_ref, lat_got;
+  lat_ref.resize(forward_rows_scratch(rows, in, max_rank), "lat_ref");
+  forward_rows(nullptr, rows, in, out, max_rank, grs.p, gtab.p, gx.p, gy_ref.p, lat_ref.p, false);
+  MergeJob job{gx.p, gy_got.p, gtab.p, in, out};
+  lat_got.resize(forward_rows_merged_scratch(rows, &job, 1, max_rank), "lat_got");
+  forward_rows_merged(nullptr, rows, &job, 1, max_rank, grs.p, lat_got.p, false);
+  check(cudaDeviceSynchronize());
+  compare(read(gy_got), read(gy_ref), "mixed-rank rowshare");
+}
+
 void fused_argument_checks() {
   MergeJob jobs[kMergeJobMax + 1]{};
   for (int j = 0; j <= kMergeJobMax; ++j) {
@@ -390,6 +422,7 @@ int main() {
       check_packed_direct(16384, 4096, false);
     }
     fused_argument_checks();
+    check_mixed_rank_rowshare();
     for (const Case &c : {Case{1, 300, 600, 24}, Case{32, 1024, 2048, 64}, Case{9, 300, 600, 24}, Case{17, 128, 256, 16},
                           Case{5, 512, 512, 64}, Case{33, 96, 128, 8}}) {
       run_case(c, true, false);

@@ -29,6 +29,7 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
 }
 
 ModelBackend::Impl::~Impl() {
+  if (state_stream != nullptr) rwkv_gpu::check_cleanup(hipStreamDestroy(state_stream), "hipStreamDestroy");
   if (copy_stream != nullptr) rwkv_gpu::check_cleanup(hipStreamDestroy(copy_stream), "hipStreamDestroy");
   if (copy_ready != nullptr) rwkv_gpu::check_cleanup(hipEventDestroy(copy_ready), "hipEventDestroy");
 }

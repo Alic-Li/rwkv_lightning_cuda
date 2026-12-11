@@ -32,6 +32,8 @@ struct ModelBackend::Impl {
   hipStream_t copy_stream = nullptr;
   hipEvent_t copy_ready = nullptr;
   rwkv7_fast_v4::DeviceBuffer<unsigned char> copy_descriptors;
+  std::mutex state_stream_mutex;
+  hipStream_t state_stream = nullptr;
   // Last member: destroyed first, joining the hash before its inputs go.
   std::future<void> fingerprint_job;
 

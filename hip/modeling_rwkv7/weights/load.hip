@@ -3,11 +3,23 @@
 #include "rwkv_quantized.hpp"
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 
 namespace rwkv7_server::modeling {
 
 constexpr std::size_t kWeightLoadChunkBytes = 32u << 20;
 constexpr int kChunkLoadLayerBatch = 4;
+
+static void copy_guarded(void* dst, const void* src, std::size_t bytes,
+                         hipMemcpyKind kind, const char* label) {
+  [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+  check_hip(hipMemcpy(dst, src, bytes, kind), label);
+}
+
+static void sync_device_guarded(const char* label) {
+  [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+  check_hip(hipDeviceSynchronize(), label);
+}
 
 struct TensorStorageSource {
   const llm_infer::PthEntry* entry = nullptr;
@@ -473,7 +485,7 @@ void build_cpu_emb_ln0_f16(
       const auto status = archive.read_stored_entry_range(
           *source.entry, source.byte_offset, host.p, bytes);
       require_result(status.ok_status(), status.message());
-      check_hip(hipMemcpy(destination, host.p, bytes, hipMemcpyHostToDevice), copy_label);
+      copy_guarded(destination, host.p, bytes, hipMemcpyHostToDevice, copy_label);
     };
     load_small(ln0_w, gpu_ln0_w.p, "copy raw bf16 ln0 weight");
     load_small(ln0_b, gpu_ln0_b.p, "copy raw bf16 ln0 bias");
@@ -497,17 +509,17 @@ void build_cpu_emb_ln0_f16(
           host.p,
           chunk_bytes);
       require_result(status.ok_status(), status.message());
-      check_hip(hipMemcpy(gpu_emb.p, host.p, chunk_bytes, hipMemcpyHostToDevice),
-                 "copy chunked raw bf16 emb");
+      copy_guarded(gpu_emb.p, host.p, chunk_bytes, hipMemcpyHostToDevice,
+                   "copy chunked raw bf16 emb");
       rwkv7_v4_emb_ln0_bf16_to_f16_launch(
           nullptr, chunk_rows, dims.channels,
           gpu_emb.p, gpu_ln0_w.p, gpu_ln0_b.p, gpu_out.p, kLnEps);
       check_hip(hipGetLastError(), "launch chunked emb+ln0 preprocess");
-      check_hip(hipMemcpy(
+      copy_guarded(
           weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(row_offset) * dims.channels,
           gpu_out.p,
           chunk_bytes,
-          hipMemcpyDeviceToHost),
+          hipMemcpyDeviceToHost,
           "copy chunked emb+ln0 to CPU");
     }
     weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
@@ -533,19 +545,19 @@ void build_cpu_emb_ln0_f16(
   gpu_ln0_w.resize(ln0_w.elems, "alloc raw bf16 ln0 weight");
   gpu_ln0_b.resize(ln0_b.elems, "alloc raw bf16 ln0 bias");
   gpu_out.resize(elems, "alloc emb+ln0 gpu output");
-  check_hip(hipMemcpy(gpu_emb.p, emb.data, emb.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice),
-             "copy raw bf16 emb");
-  check_hip(hipMemcpy(gpu_ln0_w.p, ln0_w.data, ln0_w.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice),
-             "copy raw bf16 ln0 weight");
-  check_hip(hipMemcpy(gpu_ln0_b.p, ln0_b.data, ln0_b.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice),
-             "copy raw bf16 ln0 bias");
+  copy_guarded(gpu_emb.p, emb.data, emb.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice,
+               "copy raw bf16 emb");
+  copy_guarded(gpu_ln0_w.p, ln0_w.data, ln0_w.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice,
+               "copy raw bf16 ln0 weight");
+  copy_guarded(gpu_ln0_b.p, ln0_b.data, ln0_b.elems * sizeof(std::uint16_t), hipMemcpyHostToDevice,
+               "copy raw bf16 ln0 bias");
   rwkv7_v4_emb_ln0_bf16_to_f16_launch(
       nullptr, dims.vocab, dims.channels, gpu_emb.p, gpu_ln0_w.p, gpu_ln0_b.p, gpu_out.p, kLnEps);
   check_hip(hipGetLastError(), "launch emb+ln0 preprocess");
   weights.cpu_emb_ln0_f16.resize(elems);
-  check_hip(hipMemcpy(weights.cpu_emb_ln0_f16.data(), gpu_out.p, elems * sizeof(std::uint16_t),
-                        hipMemcpyDeviceToHost), "copy emb+ln0 to CPU");
-  check_hip(hipDeviceSynchronize(), "sync emb+ln0 preprocess");
+  copy_guarded(weights.cpu_emb_ln0_f16.data(), gpu_out.p, elems * sizeof(std::uint16_t),
+               hipMemcpyDeviceToHost, "copy emb+ln0 to CPU");
+  sync_device_guarded("sync emb+ln0 preprocess");
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
@@ -655,7 +667,7 @@ HipWeights load_model_weights(
         weights.launch_t_copy(key);
       });
     }
-    check_hip(hipDeviceSynchronize(), "sync layer load batch");
+    sync_device_guarded("sync layer load batch");
     for (int layer = first_layer; layer < last_layer; ++layer) {
       weights.layers.push_back(weights.layer_view(layer));
     }
@@ -670,7 +682,7 @@ HipWeights load_model_weights(
   }
   pipeline.sync();
   pipeline.release_buffers();
-  check_hip(hipDeviceSynchronize(), "sync model weight load");
+  sync_device_guarded("sync model weight load");
   weights.build_global_view();
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
   std::cout << "load_model emb+ln0 done cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
@@ -723,22 +735,22 @@ void build_cpu_emb_ln0_f16_quantized(
   gpu_w.resize(dims.channels, "alloc quantized ln0 weight");
   gpu_b.resize(dims.channels, "alloc quantized ln0 bias");
   gpu_out.resize(chunk_elems, "alloc quantized emb output chunk");
-  check_hip(hipMemcpy(gpu_w.p, w_data.data(), w_data.size(), hipMemcpyHostToDevice), "copy quantized ln0 weight");
-  check_hip(hipMemcpy(gpu_b.p, b_data.data(), b_data.size(), hipMemcpyHostToDevice), "copy quantized ln0 bias");
+  copy_guarded(gpu_w.p, w_data.data(), w_data.size(), hipMemcpyHostToDevice, "copy quantized ln0 weight");
+  copy_guarded(gpu_b.p, b_data.data(), b_data.size(), hipMemcpyHostToDevice, "copy quantized ln0 bias");
   weights.cpu_emb_ln0_f16.resize(elems);
   for (int row_offset = 0; row_offset < dims.vocab; row_offset += rows_per_chunk) {
     const int rows_this_chunk = std::min(rows_per_chunk, dims.vocab - row_offset);
     const std::size_t bytes_this_chunk = static_cast<std::size_t>(rows_this_chunk) * row_bytes;
-    check_hip(hipMemcpy(gpu_emb.p, emb_data.data() + static_cast<std::size_t>(row_offset) * row_bytes,
-                          bytes_this_chunk, hipMemcpyHostToDevice), "copy quantized emb chunk");
+    copy_guarded(gpu_emb.p, emb_data.data() + static_cast<std::size_t>(row_offset) * row_bytes,
+                 bytes_this_chunk, hipMemcpyHostToDevice, "copy quantized emb chunk");
     rwkv7_v4_emb_ln0_bf16_to_f16_launch(nullptr, rows_this_chunk, dims.channels,
                                          gpu_emb.p, gpu_w.p, gpu_b.p, gpu_out.p, kLnEps);
     check_hip(hipGetLastError(), "launch quantized emb+ln0 preprocess");
-    check_hip(hipMemcpy(weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(row_offset) * dims.channels,
-                          gpu_out.p, bytes_this_chunk, hipMemcpyDeviceToHost),
-               "copy quantized emb+ln0 chunk");
+    copy_guarded(weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(row_offset) * dims.channels,
+                 gpu_out.p, bytes_this_chunk, hipMemcpyDeviceToHost,
+                 "copy quantized emb+ln0 chunk");
   }
-  check_hip(hipDeviceSynchronize(), "sync quantized emb+ln0 preprocess");
+  sync_device_guarded("sync quantized emb+ln0 preprocess");
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
@@ -786,23 +798,23 @@ void load_quantized_tensor(
     std::vector<std::uint16_t> scales;
     require_result(archive.read_scales(rec, &scales).ok_status(), "read quantized scales");
     require_result(rec.shape.size() == 2, "INT8 weight must be rank-2: " + rec.name);
-    check_hip(hipMemcpy(tensor->i8.p, data.data(), data.size(), hipMemcpyHostToDevice), "copy raw NK int8");
-    check_hip(hipMemcpy(tensor->scale.p, scales.data(), scales.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice),
-               "copy int8 scales");
+    copy_guarded(tensor->i8.p, data.data(), data.size(), hipMemcpyHostToDevice, "copy raw NK int8");
+    copy_guarded(tensor->scale.p, scales.data(), scales.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice,
+                 "copy int8 scales");
     return;
   }
   tensor->dtype = GpuTensor::DType::F16;
   tensor->f16.resize(static_cast<std::size_t>(rec.numel), "alloc floating weight");
   DeviceBuffer<std::uint16_t> staging;
   staging.resize(static_cast<std::size_t>(rec.numel), "alloc quantized staging");
-  check_hip(hipMemcpy(staging.p, data.data(), data.size(), hipMemcpyHostToDevice), "copy floating weight");
+  copy_guarded(staging.p, data.data(), data.size(), hipMemcpyHostToDevice, "copy floating weight");
   const bool transpose = should_transpose_like_v3a(rec.name);
   if (rec.dtype == llm_infer::QuantizedDType::kFloat16 && transpose) {
     rwkv7_v4_f16_transpose_launch(nullptr, staging.p, tensor->f16.p,
                                    static_cast<int>(rec.shape[0]), static_cast<int>(rec.shape[1]));
   } else if (rec.dtype == llm_infer::QuantizedDType::kFloat16) {
-    check_hip(hipMemcpy(tensor->f16.p, staging.p, data.size(), hipMemcpyDeviceToDevice),
-               "copy quantized f16 weight");
+    copy_guarded(tensor->f16.p, staging.p, data.size(), hipMemcpyDeviceToDevice,
+                 "copy quantized f16 weight");
   } else if (transpose) {
     rwkv7_v4_bf16_to_f16_transpose_launch(nullptr, staging.p, tensor->f16.p,
                                            static_cast<int>(rec.shape[0]), static_cast<int>(rec.shape[1]));
@@ -810,7 +822,7 @@ void load_quantized_tensor(
     rwkv7_v4_bf16_to_f16_launch(nullptr, staging.p, tensor->f16.p, static_cast<long long>(rec.numel));
   }
   check_hip(hipGetLastError(), "preprocess quantized floating weight");
-  check_hip(hipDeviceSynchronize(), "sync quantized floating weight");
+  sync_device_guarded("sync quantized floating weight");
 }
 
 HipWeights load_quantized_model_weights(
@@ -871,7 +883,7 @@ HipWeights load_quantized_model_weights(
     for_each_layer_source_tensor(layer, upload);
     for_each_layer_t_copy(layer, [&](const std::string& key) { weights.allocate_t_copy(key); });
     for_each_layer_t_copy(layer, [&](const std::string& key) { weights.launch_t_copy(key); });
-    check_hip(hipDeviceSynchronize(), "sync quantized layer load");
+    sync_device_guarded("sync quantized layer load");
     weights.layers.push_back(weights.layer_view(layer));
   }
   weights.build_global_view();
@@ -933,9 +945,8 @@ void load_raw_emb_f16_gpu(
       throw std::runtime_error("quantized emb.weight byte size mismatch");
     }
     if (emb->dtype == llm_infer::QuantizedDType::kFloat16) {
-      check_hip(
-          hipMemcpy(d_emb_raw.p, emb_data.data(), emb_data.size(), hipMemcpyHostToDevice),
-          "copy f16 raw emb");
+      copy_guarded(d_emb_raw.p, emb_data.data(), emb_data.size(), hipMemcpyHostToDevice,
+                   "copy f16 raw emb");
       return;
     }
     if (emb->dtype != llm_infer::QuantizedDType::kBFloat16) {
@@ -946,12 +957,11 @@ void load_raw_emb_f16_gpu(
     gpu_bf16.resize(std::min<std::size_t>(elems, max_chunk_elems), "alloc raw emb bf16 chunk");
     for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
       const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
-      check_hip(
-          hipMemcpy(
-              gpu_bf16.p,
-              emb_data.data() + off * sizeof(std::uint16_t),
-              chunk_elems * sizeof(std::uint16_t),
-              hipMemcpyHostToDevice),
+      copy_guarded(
+          gpu_bf16.p,
+          emb_data.data() + off * sizeof(std::uint16_t),
+          chunk_elems * sizeof(std::uint16_t),
+          hipMemcpyHostToDevice,
           "copy quantized raw emb chunk");
       rwkv7_v4_bf16_to_f16_launch(
           nullptr,
@@ -960,7 +970,7 @@ void load_raw_emb_f16_gpu(
           static_cast<long long>(chunk_elems));
       check_hip(hipGetLastError(), "convert quantized raw emb bf16->f16");
     }
-    check_hip(hipDeviceSynchronize(), "sync quantized raw emb load");
+    sync_device_guarded("sync quantized raw emb load");
     return;
   }
 
@@ -1017,17 +1027,15 @@ void load_raw_emb_f16_gpu(
       throw std::runtime_error("read emb.weight chunk: " + st.message());
     }
     if (emb_rec->dtype == llm_infer::TensorDType::kFloat16) {
-      check_hip(
-          hipMemcpy(
-              reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
-              host_chunk.data(),
-              chunk_bytes,
-              hipMemcpyHostToDevice),
+      copy_guarded(
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          host_chunk.data(),
+          chunk_bytes,
+          hipMemcpyHostToDevice,
           "copy pth f16 raw emb chunk");
     } else {
-      check_hip(
-          hipMemcpy(gpu_bf16.p, host_chunk.data(), chunk_bytes, hipMemcpyHostToDevice),
-          "copy pth bf16 raw emb chunk");
+      copy_guarded(gpu_bf16.p, host_chunk.data(), chunk_bytes, hipMemcpyHostToDevice,
+                   "copy pth bf16 raw emb chunk");
       rwkv7_v4_bf16_to_f16_launch(
           nullptr,
           gpu_bf16.p,
@@ -1036,7 +1044,7 @@ void load_raw_emb_f16_gpu(
       check_hip(hipGetLastError(), "convert pth raw emb bf16->f16");
     }
   }
-  check_hip(hipDeviceSynchronize(), "sync pth raw emb load");
+  sync_device_guarded("sync pth raw emb load");
 }
 
 }  // namespace rwkv7_server::modeling

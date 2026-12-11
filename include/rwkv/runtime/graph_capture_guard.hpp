@@ -7,7 +7,9 @@ namespace rwkv7_server {
 class HipCaptureGuard {
 #ifdef RWKV_USE_HIP
   static std::recursive_mutex& mutex() {
-    static std::recursive_mutex instance;
+    // Immortal: static caches (e.g., AdapterCache) release GPU buffers during
+    // teardown and lock this guard after other function-local statics run dtors.
+    static auto& instance = *new std::recursive_mutex();
     return instance;
   }
   std::lock_guard<std::recursive_mutex> lock_{mutex()};

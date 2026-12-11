@@ -464,8 +464,6 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
   if (cold)
     *cold = true;
   ++stats_.gpu_misses;
-  // Cold admission may evict and free another allocation before uploading.
-  [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
   // NoRA A is staged transposed, A^T[in,rank], in place of A: inference reads
   // one contiguous span per input chunk instead of `rank` rows strided by
   // `in`, at no extra GPU or staging memory.
@@ -501,16 +499,22 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
     pack = source_bytes <= free_bytes / 2;
   }
   const size_t bytes = source_bytes * (pack ? 2 : 1);
-  admit_gpu(bytes);
   auto lease = std::make_shared<GpuLease>();
   lease->version = h.package->version;
-  check(cudaMemGetInfo(&free_bytes, &total_bytes));
-  if (bytes > free_bytes)
-    throw std::runtime_error("adapter GPU OOM admission denied");
-  half *allocation = nullptr;
-  check(cudaMalloc(&allocation, bytes));
-  lease->data.p = allocation;
-  lease->data.n = bytes / sizeof(half);
+  // Guard only GPU eviction + device allocation so the multi-hundred-ms CPU
+  // BF16->FP16 / pack64 / transpose staging and non-blocking H2D upload never
+  // stall concurrent workers' HIP graph capture or buffer operations.
+  {
+    [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+    admit_gpu(bytes);
+    check(cudaMemGetInfo(&free_bytes, &total_bytes));
+    if (bytes > free_bytes)
+      throw std::runtime_error("adapter GPU OOM admission denied");
+    half *allocation = nullptr;
+    check(cudaMalloc(&allocation, bytes));
+    lease->data.p = allocation;
+    lease->data.n = bytes / sizeof(half);
+  }
   void *pinned = nullptr;
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;

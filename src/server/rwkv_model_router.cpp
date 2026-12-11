@@ -7,6 +7,7 @@
 
 #include "rwkv/inference/rwkv_inference_engine.hpp"
 #include "rwkv/inference/rwkv_tokenizer.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/runtime/rwkv_adapter.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
@@ -202,7 +203,10 @@ std::string ModelRouter::load(const std::string& requested_model) {
   StateCacheManager::instance().clear_l1();
   old_runtime.reset();
   rwkv7_miss::adapter_cache().trim();
-  rwkv_gpu::check_cleanup(cudaDeviceSynchronize(), "synchronize GPU before dynamic model load");
+  {
+    [[maybe_unused]] HipCaptureGuard capture_guard;
+    rwkv_gpu::check_cleanup(cudaDeviceSynchronize(), "synchronize GPU before dynamic model load");
+  }
 
   std::shared_ptr<LoadedRuntime> loaded;
   try {
