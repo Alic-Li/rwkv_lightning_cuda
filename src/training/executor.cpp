@@ -203,8 +203,10 @@ struct Executor::Impl {
   DeviceBuffer<float> state_gradient, per_batch_gradient, doc_state_grad,
       doc_init_dev, state_batch, state_final, loss, chunk_losses, shared_tape,
       aux_wkv_tape, shared_final, carried, weights, reduced_gradient,
-      teacher_lp_dev, rkl_student_lp_scratch;
+      teacher_lp_dev, rkl_student_lp_scratch, behavior_lp_dev, ref_lp_dev,
+      rl_metrics_dev;
   bool rkl_buffers_ready = false;
+  bool rl_buffers_ready = false;
   OwnedTape shared_owned, aux_owned;
   FrozenBlockWeights proto_weights{};
   bool aux_allocated = false;
@@ -237,6 +239,8 @@ struct Executor::Impl {
     int *active_rows = nullptr;
     float *weights = nullptr;
     float *teacher_lp = nullptr;
+    float *behavior_lp = nullptr;
+    float *ref_lp = nullptr;
     int *span_start = nullptr;
     int *span_len = nullptr;
     cudaEvent_t copied = nullptr;
@@ -379,6 +383,10 @@ struct Executor::Impl {
         rwkv_gpu::check_cleanup(cudaFreeHost(slot.weights), "cudaFreeHost");
       if (slot.teacher_lp)
         rwkv_gpu::check_cleanup(cudaFreeHost(slot.teacher_lp), "cudaFreeHost");
+      if (slot.behavior_lp)
+        rwkv_gpu::check_cleanup(cudaFreeHost(slot.behavior_lp), "cudaFreeHost");
+      if (slot.ref_lp)
+        rwkv_gpu::check_cleanup(cudaFreeHost(slot.ref_lp), "cudaFreeHost");
       if (slot.span_start)
         rwkv_gpu::check_cleanup(cudaFreeHost(slot.span_start), "cudaFreeHost");
       if (slot.span_len)
@@ -405,6 +413,22 @@ struct Executor::Impl {
                 "alloc pinned RKL span lengths");
     }
     rkl_buffers_ready = true;
+  }
+  void ensure_rl_buffers() {
+    if (rl_buffers_ready)
+      return;
+    behavior_lp_dev.resize(capacity, "RL behavior log-probs");
+    ref_lp_dev.resize(capacity, "RL reference log-probs");
+    rl_metrics_dev.resize(6, "RL backward metrics");
+    for (auto &slot : staging) {
+      gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&slot.behavior_lp),
+                              capacity * sizeof(float), cudaHostAllocDefault),
+                "alloc pinned RL behavior log-probs");
+      gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&slot.ref_lp),
+                              capacity * sizeof(float), cudaHostAllocDefault),
+                "alloc pinned RL reference log-probs");
+    }
+    rl_buffers_ready = true;
   }
   PinnedSlot &acquire_slot() {
     PinnedSlot &s = staging[next_slot++ & 1];
@@ -737,21 +761,38 @@ struct Executor::Impl {
                                 const bf16 *final_act, const int *chunk_targets,
                                 const float *row_weights,
                                 const TokenRklMeta *chunk_rkl_meta,
+                                const TokenRlMeta *chunk_rl_meta,
                                 float inv_normalizer, float temperature,
                                 const BackwardOptions &options,
-                                float *chunk_loss_out, bf16 *d_out_dst) {
+                                float *chunk_loss_out, bf16 *d_out_dst,
+                                float *rl_metrics_ptr) {
     PinnedSlot &slot = acquire_slot();
     int active = 0;
+    bool has_beh = false;
+    bool has_ref = false;
     std::vector<TokenRklMeta> active_rkl;
     if (chunk_rkl_meta)
       active_rkl.reserve(rows);
+    if (chunk_rl_meta)
+      ensure_rl_buffers();
     for (int r = 0; r < rows; ++r) {
-      if (row_weights[r] != 0.0f) {
+      const bool row_has_kl =
+          chunk_rl_meta && options.kl_beta > 0.0f &&
+          std::isfinite(chunk_rl_meta[r].ref_logp);
+      if (row_weights[r] != 0.0f || row_has_kl) {
         slot.active_rows[active] = r;
         slot.targets[active] = chunk_targets[r];
         slot.weights[active] = row_weights[r];
         if (chunk_rkl_meta)
           active_rkl.push_back(chunk_rkl_meta[r]);
+        if (chunk_rl_meta) {
+          const float b = chunk_rl_meta[r].behavior_logp;
+          const float rf = chunk_rl_meta[r].ref_logp;
+          slot.behavior_lp[active] = b;
+          slot.ref_lp[active] = rf;
+          has_beh |= std::isfinite(b);
+          has_ref |= (options.kl_beta > 0.0f && std::isfinite(rf));
+        }
         ++active;
       }
     }
@@ -759,6 +800,18 @@ struct Executor::Impl {
       zero(d_out_dst, size_t(rows) * C * sizeof(bf16));
       zero(chunk_loss_out, sizeof(float));
       return;
+    }
+    if (has_beh) {
+      gpu_check(cudaMemcpyAsync(behavior_lp_dev.p, slot.behavior_lp,
+                                active * sizeof(float), cudaMemcpyHostToDevice,
+                                stream),
+                "upload RL behavior log-probs");
+    }
+    if (has_ref) {
+      gpu_check(cudaMemcpyAsync(ref_lp_dev.p, slot.ref_lp,
+                                active * sizeof(float), cudaMemcpyHostToDevice,
+                                stream),
+                "upload RL reference log-probs");
     }
     std::vector<RklTileSummary> tile_summaries;
     bool any_tile_rkl = false;
@@ -806,6 +859,16 @@ struct Executor::Impl {
           ce_opts.has_multi_token_rkl_spans = true;
         }
       }
+      if (has_beh)
+        ce_opts.behavior_logprobs = behavior_lp_dev.p + off;
+      if (has_ref)
+        ce_opts.ref_logprobs = ref_lp_dev.p + off;
+      ce_opts.ppo_clip_low = options.ppo_clip_low;
+      ce_opts.ppo_clip_high = options.ppo_clip_high;
+      ce_opts.tis_cap = options.tis_cap;
+      ce_opts.kl_beta = options.kl_beta;
+      ce_opts.kl_exp_cap = options.kl_exp_cap;
+      ce_opts.rl_metrics_out = rl_metrics_ptr;
       return ce_opts;
     };
     if (active == rows) {
@@ -898,12 +961,14 @@ struct Executor::Impl {
     std::vector<int> targets;
     std::vector<float> weights;
     std::vector<TokenRklMeta> rkl;
+    std::vector<TokenRlMeta> rl;
   };
   float execute_windowed_backward(const FrozenModelView &m,
                                   const std::vector<ChunkSpec> &chunks_vec,
                                   const float *initial, float temperature,
                                   const BackwardOptions &options,
-                                  Executor &outer, bool any_doc_start) {
+                                  Executor &outer, bool any_doc_start,
+                                  RlBackwardStats *rl_stats = nullptr) {
     const int steps = int(chunks_vec.size());
     size_t total_rows = 0;
     for (const auto &c : chunks_vec)
@@ -975,6 +1040,12 @@ struct Executor::Impl {
 
     zero(per_batch_gradient.p, states * sizeof(float));
     zero(shift_grad.p, shift_count * sizeof(bf16));
+    float *rl_metrics_ptr = nullptr;
+    if (rl_stats) {
+      ensure_rl_buffers();
+      zero(rl_metrics_dev.p, 6 * sizeof(float));
+      rl_metrics_ptr = rl_metrics_dev.p;
+    }
 
     // Coarse Pass 1: ONLY runs when total_rows exceeds window pool (num_win > 1).
     for (int g = 0; g < num_win; ++g) {
@@ -1068,8 +1139,10 @@ struct Executor::Impl {
         compute_output_head_grad(m, ch.rows, cur_act, ch.targets.data(),
                                  ch.weights.data(),
                                  ch.rkl.empty() ? nullptr : ch.rkl.data(),
+                                 ch.rl.empty() ? nullptr : ch.rl.data(),
                                  ch.inv_normalizer, temperature, options,
-                                 chunk_losses.p + j, win_dout_ptr(cur_off));
+                                 chunk_losses.p + j, win_dout_ptr(cur_off),
+                                 rl_metrics_ptr);
         cur_off += size_t(ch.rows);
       }
 
@@ -1208,7 +1281,26 @@ struct Executor::Impl {
     } else if (any_doc_start) {
       copy(state_gradient.p, doc_state_grad.p, states * sizeof(float));
     }
+    float host_rl_metrics[6] = {0, 0, 0, 0, 0, 0};
+    if (rl_metrics_ptr) {
+      gpu_check(cudaMemcpyAsync(host_rl_metrics, rl_metrics_dev.p,
+                                6 * sizeof(float), cudaMemcpyDeviceToHost,
+                                stream),
+                "read RL backward metrics");
+    }
     sync();
+    if (rl_stats && rl_metrics_ptr) {
+      rl_stats->kl_k3_sum += double(host_rl_metrics[0]);
+      rl_stats->is_ratio_sum += double(host_rl_metrics[1]);
+      rl_stats->is_tokens +=
+          static_cast<std::uint64_t>(std::llround(double(host_rl_metrics[2])));
+      rl_stats->kl_tokens +=
+          static_cast<std::uint64_t>(std::llround(double(host_rl_metrics[3])));
+      rl_stats->clipped_tokens +=
+          static_cast<std::uint64_t>(std::llround(double(host_rl_metrics[4])));
+      rl_stats->tis_capped_tokens +=
+          static_cast<std::uint64_t>(std::llround(double(host_rl_metrics[5])));
+    }
     float total = 0;
     for (int j = steps - 1; j >= 0; --j) {
       const float lval = host_losses[j];
@@ -1289,7 +1381,9 @@ float Executor::backward(const FrozenModelView &m,
                          const float *initial, size_t normalizer,
                          float temperature, const std::vector<int> *label_ids,
                          const std::vector<TokenRklMeta> *rkl_meta,
-                         const BackwardOptions &options) {
+                         const BackwardOptions &options,
+                         const std::vector<TokenRlMeta> *rl_meta,
+                         RlBackwardStats *rl_stats) {
   auto &w = *impl_;
   w.single_lane();
   if (tokens.size() < 2 || weights.size() != tokens.size() || !normalizer ||
@@ -1308,9 +1402,13 @@ float Executor::backward(const FrozenModelView &m,
   }
   if (rkl_meta && rkl_meta->size() != tokens.size())
     throw std::invalid_argument("rkl_meta size mismatch");
+  if (rl_meta && rl_meta->size() != tokens.size())
+    throw std::invalid_argument("rl_meta size mismatch");
   const auto &labels = label_ids ? *label_ids : tokens;
   int length = int(tokens.size()) - 1;
-  while (length > 0 && weights[length] == 0)
+  while (length > 0 && weights[length] == 0.0f &&
+         !(rl_meta && options.kl_beta > 0.0f &&
+           std::isfinite((*rl_meta)[length].ref_logp)))
     --length;
   w.zero(w.state_gradient.p, w.states * 4);
   w.zero(w.terminal_shift.p, w.shift_count * 2);
@@ -1335,9 +1433,12 @@ float Executor::backward(const FrozenModelView &m,
     if (rkl_meta)
       sp.rkl.assign(rkl_meta->begin() + off + 1,
                     rkl_meta->begin() + off + 1 + T);
+    if (rl_meta)
+      sp.rl.assign(rl_meta->begin() + off + 1,
+                   rl_meta->begin() + off + 1 + T);
   }
   return w.execute_windowed_backward(m, specs, initial, temperature, options,
-                                     *this, false);
+                                     *this, false, rl_stats);
 }
 float Executor::backward_packed(
     const FrozenModelView &m, const std::vector<std::vector<int>> &tokens,
@@ -1345,7 +1446,9 @@ float Executor::backward_packed(
     size_t normalizer, float temperature,
     const std::vector<std::vector<int>> *label_ids,
     const std::vector<std::vector<TokenRklMeta>> *rkl_meta,
-    const BackwardOptions &options) {
+    const BackwardOptions &options,
+    const std::vector<std::vector<TokenRlMeta>> *rl_meta,
+    RlBackwardStats *rl_stats) {
   auto &w = *impl_;
   const int n = int(tokens.size());
   if (n < 1 || weights.size() != tokens.size() || !normalizer ||
@@ -1371,6 +1474,14 @@ float Executor::backward_packed(
         throw std::invalid_argument("packed rkl_meta length mismatch");
     }
   }
+  if (rl_meta) {
+    if (rl_meta->size() != tokens.size())
+      throw std::invalid_argument("packed rl_meta size mismatch");
+    for (size_t b = 0; b < tokens.size(); ++b) {
+      if ((*rl_meta)[b].size() != tokens[b].size())
+        throw std::invalid_argument("packed rl_meta length mismatch");
+    }
+  }
 
   std::vector<int> sample_len(n, 0);
   int active_samples = 0;
@@ -1383,7 +1494,9 @@ float Executor::backward_packed(
       if (tok[i] < 0 || tok[i] >= w.V || !std::isfinite(wt[i]))
         throw std::invalid_argument("invalid backward token/weight");
     int len = int(tok.size()) - 1;
-    while (len > 0 && wt[len] == 0)
+    while (len > 0 && wt[len] == 0.0f &&
+           !(rl_meta && options.kl_beta > 0.0f &&
+             std::isfinite((*rl_meta)[b][len].ref_logp)))
       --len;
     sample_len[b] = len;
     if (len > 0)
@@ -1424,13 +1537,15 @@ float Executor::backward_packed(
           sp.weights.push_back(weights[b][t + 1]);
           if (rkl_meta)
             sp.rkl.push_back((*rkl_meta)[b][t + 1]);
+          if (rl_meta)
+            sp.rl.push_back((*rl_meta)[b][t + 1]);
         }
         sp.offsets.push_back(sp.offsets.back() + T);
       }
       sp.rows = sp.offsets.back();
     }
     return w.execute_windowed_backward(m, specs, initial, temperature, options,
-                                       *this, false);
+                                       *this, false, rl_stats);
   }
 
   // 1D Virtual-Stream LPT Bin-Packing with doc_start state/shift resets:
@@ -1526,6 +1641,7 @@ float Executor::backward_packed(
     std::vector<int> targets;
     std::vector<float> weights;
     std::vector<TokenRklMeta> rkl;
+    std::vector<TokenRlMeta> rl;
     std::vector<uint8_t> doc_start;
   };
   std::vector<FlatStream> streams(best_S);
@@ -1537,6 +1653,8 @@ float Executor::backward_packed(
     fs.weights.reserve(stream_lens[s]);
     if (rkl_meta)
       fs.rkl.reserve(stream_lens[s]);
+    if (rl_meta)
+      fs.rl.reserve(stream_lens[s]);
     if (need_doc_start)
       fs.doc_start.reserve(stream_lens[s]);
     for (int idx : stream_samples[s]) {
@@ -1548,6 +1666,8 @@ float Executor::backward_packed(
         fs.weights.push_back(weights[idx][t + 1]);
         if (rkl_meta)
           fs.rkl.push_back((*rkl_meta)[idx][t + 1]);
+        if (rl_meta)
+          fs.rl.push_back((*rl_meta)[idx][t + 1]);
         if (need_doc_start)
           fs.doc_start.push_back(t == 0 ? 1 : 0);
       }
@@ -1579,6 +1699,10 @@ float Executor::backward_packed(
         sp.rkl.insert(sp.rkl.end(), streams[s].rkl.begin() + off,
                       streams[s].rkl.begin() + off + T);
       }
+      if (rl_meta) {
+        sp.rl.insert(sp.rl.end(), streams[s].rl.begin() + off,
+                     streams[s].rl.begin() + off + T);
+      }
       if (need_doc_start) {
         sp.doc_start.insert(sp.doc_start.end(),
                             streams[s].doc_start.begin() + off,
@@ -1589,7 +1713,7 @@ float Executor::backward_packed(
     sp.rows = sp.offsets.back();
   }
   return w.execute_windowed_backward(m, specs, initial, temperature, options,
-                                     *this, need_doc_start);
+                                     *this, need_doc_start, rl_stats);
 }
 std::vector<float> Executor::score(const FrozenModelView &m,
                                    const std::vector<int> &tokens,
