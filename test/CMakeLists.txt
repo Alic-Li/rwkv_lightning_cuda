@@ -150,3 +150,7 @@ endif()
 
 rwkv_add_unit_test(rwkv_quantized_model_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/quantized_model_test.cpp)
 set_tests_properties(rwkv_quantized_model_test PROPERTIES SKIP_RETURN_CODE 77)
+
+if(TARGET rwkv_quantize AND TARGET rwkv_peft_weight_merge)
+  rwkv_add_quantize_peft_merge_test()
+endif()

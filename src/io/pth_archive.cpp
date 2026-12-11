@@ -208,7 +208,7 @@ struct PthArchive::StreamReader {
   explicit StreamReader(const std::string& path) {
     file.rdbuf()->pubsetbuf(nullptr, 0);
     file.open(path, std::ios::binary);
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(POSIX_FADV_SEQUENTIAL)
     advise_fd = ::open(path.c_str(), O_RDONLY);
     if (advise_fd >= 0) {
       posix_fadvise(advise_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -217,7 +217,7 @@ struct PthArchive::StreamReader {
   }
 
   ~StreamReader() {
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(POSIX_FADV_SEQUENTIAL)
     if (advise_fd >= 0) ::close(advise_fd);
 #endif
   }
@@ -239,7 +239,7 @@ struct PthArchive::StreamReader {
         return Status::error("failed to read model file range");
       }
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(POSIX_FADV_SEQUENTIAL) && defined(POSIX_FADV_DONTNEED)
     if (advise_fd >= 0 && size != 0) {
       posix_fadvise(
           advise_fd,
@@ -253,7 +253,7 @@ struct PthArchive::StreamReader {
 
   std::ifstream file;
   std::mutex mutex;
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(POSIX_FADV_SEQUENTIAL)
   int advise_fd = -1;
 #endif
 };

@@ -40,6 +40,29 @@ build/rwkv_lighting_cuda --model-path model.sb6_w4.rwkvq \
 Launcher 同样只提供这三种格式，SB6 需要填写离线生成的 `manifest.json` 路径。
 详细流程见[校准工具说明](../tools/calibration/README.md)，编码见 [SB6 格式](SB6.md)。
 
+### 一步合模量化
+
+`rwkv_quantize` 支持在内存中按张量直接合并已训练的 MiSS 或 NoRA 适配器并量化为 W8A16 `.rwkvq`，无需写出中间合并 `.pth` 文件，数值与先执行 [`rwkv_peft_weight_merge`](../docs/peft-weight-merge.zh-CN.md) 再执行 `rwkv_quantize` 逐比特一致：
+
+```bash
+# NoRA 适配器一步合模并量化为 W8A16（--method 默认 auto 自动识别）：
+build/rwkv_quantize \
+  --adapter /path/to/nora/adapter-final.pth --method nora --threads 16 \
+  model.pth model.nora.w8a16.rwkvq
+
+# MiSS 适配器并显式覆盖 scale：
+build/rwkv_quantize \
+  --adapter /path/to/miss/adapter-final.pth --method miss --scale 1.0 --threads 16 \
+  model.pth model.miss.w8a16.rwkvq
+```
+
+- `--adapter ADAPTER.pth|DIR`：接受导出的 `adapter-final.pth`、旧双文件目录（`adapter.pth` + `adapter.json`）或内嵌元数据的 `training.pth` 检查点；合并前会严格校验未量化基模的 SHA-256 指纹。
+- `--method auto|miss|nora`：适配器类型（默认 `auto`，不区分大小写；需配合 `--adapter`）。
+- `--scale FLOAT`：覆盖适配器内置 scale 的有限浮点数（默认取适配器内置值；需配合 `--adapter`）。
+- `--threads N`：OpenMP 线程数，范围 `[1, 1024]`（未启用 OpenMP 构建时仅允许 `1`）。
+- `--adapter` 不能与 `--calibrated` 同时使用（导出 SB6 W4/W6 需先用 `rwkv_peft_weight_merge` 合模，再执行离线校准）。
+- 一步合模生成的 `.rwkvq` 会**省略** `.rwkvq.source.json`（并清理同名残留 sidecar），防止未修改基模上训练的适配器误挂载到合模权重上。
+
 ## 兼容性与目录
 
 本项目容器魔数保持 `RWKVQ\0\1\0`，dtype 0/1 为 BF16/FP16，2 为 W8，4/6 为 SB6 W4/W6。

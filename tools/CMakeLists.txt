@@ -12,8 +12,10 @@ function(rwkv_add_tool target_name source_file)
   rwkv_optimize_target(${target_name})
 endfunction()
 
+find_package(OpenMP QUIET COMPONENTS CXX)
 add_executable(rwkv_quantize
   ${PROJECT_SOURCE_DIR}/quant/modeling/rwkv_quantize.cpp
+  ${PROJECT_SOURCE_DIR}/src/io/peft_merge.cpp
   ${PROJECT_SOURCE_DIR}/src/io/pth_archive.cpp
   ${PROJECT_SOURCE_DIR}/src/io/pth_tensor.cpp
   ${PROJECT_SOURCE_DIR}/src/io/fingerprint.cpp
@@ -24,6 +26,9 @@ target_include_directories(rwkv_quantize PRIVATE
   ${PROJECT_SOURCE_DIR}/quant/modeling
 )
 target_link_libraries(rwkv_quantize PRIVATE ${RWKV_JSON_TARGET} OpenSSL::Crypto rwkv::version)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(rwkv_quantize PRIVATE OpenMP::OpenMP_CXX)
+endif()
 rwkv_optimize_target(rwkv_quantize)
 rwkv_configure_runtime_bundle(rwkv_quantize)
 
