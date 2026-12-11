@@ -46,11 +46,11 @@ __device__ __forceinline__ long long checkpoint_slot(int t, int batch) {
   return t / kCheckpointInterval + batch;
 }
 
-// 4-Wave64 (256-thread) cooperative WKV7 forward kernel for MI250 (gfx90a).
-// Eliminates the 164-byte register spill and 1-wave/CU bottleneck of the
-// original 64-thread kernel: each wave owns 16 rows of state[64][64].
+// 4-Wave64 (256-thread) 4-token-preloaded WKV7 forward kernel for MI250 (gfx90a).
+// Wave wy preloads token first+wy in parallel (4x MLP + 4x parallel IEEE expf),
+// cutting barriers per token from 3 -> 2 while keeping exact bitwise parity.
 template <typename IO>
-__global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
+__global__ __launch_bounds__(256, 3) void exact_forward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start,
     const float *__restrict__ doc_initial_state,
@@ -60,6 +60,8 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
     const IO *__restrict__ a_ptr, const IO *__restrict__ b_ptr,
     IO *__restrict__ y_ptr, float *__restrict__ final_state,
     float *__restrict__ checkpoints) {
+  static_assert(kCheckpointInterval == 4,
+                "exact_forward_kernel_w4 requires kCheckpointInterval == 4");
   constexpr int kWaves = 4;
   constexpr int kSlice = kN / kWaves; // 16
   const int batch = blockIdx.y;
@@ -82,68 +84,82 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
     state[j] = init_ptr[j * kN];
   }
 
-  __shared__ float r[kN], w[kN], k[kN], a[kN], b[kN];
+  __shared__ float r_h[kCheckpointInterval][kN], w_h[kCheckpointInterval][kN];
+  __shared__ float k_h[kCheckpointInterval][kN], v_h[kCheckpointInterval][kN];
+  __shared__ float a_h[kCheckpointInterval][kN], b_h[kCheckpointInterval][kN];
   __shared__ float red[2][kWaves][kN];
 
   const int begin = offsets ? offsets[batch] : batch * T;
   const int end = offsets ? offsets[batch + 1] : begin + T;
 
-  for (int t = begin; t < end; ++t) {
-    const long long token = (static_cast<long long>(t) * H + head) * kN;
-    if (doc_start && doc_start[t]) {
+  for (int first = begin; first < end; first += kCheckpointInterval) {
+    const int len = min(kCheckpointInterval, end - first);
+    // Prior step's final __syncthreads() already completed all reads of *_h.
+    if (wy < len) {
+      const long long tok =
+          (static_cast<long long>(first + wy) * H + head) * kN;
+      r_h[wy][value] = as_float(r_ptr[tok + value]);
+      w_h[wy][value] = effective_w(as_float(w_ptr[tok + value]));
+      k_h[wy][value] = as_float(k_ptr[tok + value]);
+      v_h[wy][value] = as_float(v_ptr[tok + value]);
+      a_h[wy][value] = as_float(a_ptr[tok + value]);
+      b_h[wy][value] = as_float(b_ptr[tok + value]);
+    }
+    __syncthreads();
+
+    for (int step = 0; step < len; ++step) {
+      const int t = first + step;
+      if (doc_start && doc_start[t]) {
 #pragma unroll
-      for (int j = 0; j < kSlice; ++j) {
-        state[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+        for (int j = 0; j < kSlice; ++j) {
+          state[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+        }
       }
-    }
-    if (checkpoints && (t - begin) % kCheckpointInterval == 0) {
-      float *chk_ptr =
-          checkpoints + (checkpoint_slot(t, batch) * H + head) * kN * kN + lane_off;
+      if (checkpoints && step == 0) {
+        float *chk_ptr =
+            checkpoints +
+            (checkpoint_slot(t, batch) * H + head) * kN * kN + lane_off;
 #pragma unroll
-      for (int j = 0; j < kSlice; ++j)
-        chk_ptr[j * kN] = state[j];
-    }
-    // No barrier needed here: prior token's final __syncthreads() already
-    // completed all reads of r/w/k/a/b, and red[1] is disjoint.
-    if (wy == 0) {
-      r[value] = as_float(r_ptr[token + value]);
-      w[value] = effective_w(as_float(w_ptr[token + value]));
-    } else if (wy == 1) {
-      k[value] = as_float(k_ptr[token + value]);
-      a[value] = as_float(a_ptr[token + value]);
-    } else if (wy == 2) {
-      b[value] = as_float(b_ptr[token + value]);
-    }
-    const float vv = as_float(v_ptr[token + value]);
-    __syncthreads();
+        for (int j = 0; j < kSlice; ++j)
+          chk_ptr[j * kN] = state[j];
+      }
+      const float *r = r_h[step];
+      const float *w = w_h[step];
+      const float *k = k_h[step];
+      const float *a = a_h[step];
+      const float *b = b_h[step];
+      const float vv = v_h[step][value];
 
-    float sa0 = 0.0f, sa1 = 0.0f;
+      float sa0 = 0.0f, sa1 = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kSlice; j += 2) {
-      sa0 += state[j] * a[k0 + j];
-      sa1 += state[j + 1] * a[k0 + j + 1];
-    }
-    red[0][wy][value] = sa0 + sa1;
-    __syncthreads();
+      for (int j = 0; j < kSlice; j += 2) {
+        sa0 += state[j] * a[k0 + j];
+        sa1 += state[j + 1] * a[k0 + j + 1];
+      }
+      red[0][wy][value] = sa0 + sa1;
+      __syncthreads();
 
-    const float sa = red[0][0][value] + red[0][1][value] +
-                     red[0][2][value] + red[0][3][value];
-    float yy0 = 0.0f, yy1 = 0.0f;
+      const float sa = red[0][0][value] + red[0][1][value] +
+                       red[0][2][value] + red[0][3][value];
+      float yy0 = 0.0f, yy1 = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kSlice; j += 2) {
-      const int key0 = k0 + j;
-      const int key1 = k0 + j + 1;
-      state[j] = next_state(state[j], w[key0], sa, b[key0], k[key0], vv);
-      state[j + 1] = next_state(state[j + 1], w[key1], sa, b[key1], k[key1], vv);
-      yy0 += state[j] * r[key0];
-      yy1 += state[j + 1] * r[key1];
-    }
-    red[1][wy][value] = yy0 + yy1;
-    __syncthreads();
-    if (wy == 0) {
-      const float yy = red[1][0][value] + red[1][1][value] +
-                       red[1][2][value] + red[1][3][value];
-      y_ptr[token + value] = from_float<IO>(yy);
+      for (int j = 0; j < kSlice; j += 2) {
+        const int key0 = k0 + j;
+        const int key1 = k0 + j + 1;
+        state[j] = next_state(state[j], w[key0], sa, b[key0], k[key0], vv);
+        state[j + 1] =
+            next_state(state[j + 1], w[key1], sa, b[key1], k[key1], vv);
+        yy0 += state[j] * r[key0];
+        yy1 += state[j + 1] * r[key1];
+      }
+      red[1][wy][value] = yy0 + yy1;
+      __syncthreads();
+      if (wy == 0) {
+        const long long token = (static_cast<long long>(t) * H + head) * kN;
+        const float yy = red[1][0][value] + red[1][1][value] +
+                         red[1][2][value] + red[1][3][value];
+        y_ptr[token + value] = from_float<IO>(yy);
+      }
     }
   }
   float *final_ptr = final_state + state_base + lane_off;
@@ -153,12 +169,13 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
   }
 }
 
-// 4-Wave64 (256-thread) software-pipelined WKV7 backward kernel for MI250 (gfx90a).
-// Uses single-pass 64x65 bank-conflict-free LDS transpose with early pref[t-1]
-// HBM prefetch, dual-accumulator FMA ILP, double-buffered recompute (33% fewer
-// barriers), in-place dstate update, and 4-wave parallel gradient reductions.
+// 4-Wave64 (256-thread, 2 WGs/CU = 8 waves/CU) all-LDS preloaded half-tile
+// WKV7 backward kernel for MI250 (gfx90a). Keeps all K=4 token vectors in LDS
+// (31,488 B < 32 KB -> 2 independent WGs/CU), keeps intermediate replay states
+// h1/h2 in VGPRs (0 HBM history traffic, 0 scratch spill), eliminates redundant
+// backward expf() and HBM loads, and preserves bitwise-identical IEEE FP32 math.
 template <typename IO, bool HasDocAccum>
-__global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
+__global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start,
     const float *__restrict__ doc_initial_state,
@@ -166,10 +183,12 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
     const IO *__restrict__ k_ptr, const IO *__restrict__ v_ptr,
     const IO *__restrict__ a_ptr, const IO *__restrict__ b_ptr,
     const IO *__restrict__ dy_ptr, const float *__restrict__ ds_final,
-    const float *__restrict__ checkpoints, float *__restrict__ scratch,
+    const float *__restrict__ checkpoints,
     float *__restrict__ ds_initial, float *__restrict__ ds_doc_accum,
     IO *__restrict__ dr_ptr, IO *__restrict__ dw_ptr, IO *__restrict__ dk_ptr,
     IO *__restrict__ dv_ptr, IO *__restrict__ da_ptr, IO *__restrict__ db_ptr) {
+  static_assert(kCheckpointInterval == 4,
+                "exact_backward_kernel_w4 requires kCheckpointInterval == 4");
   constexpr int kWaves = 4;
   constexpr int kSlice = kN / kWaves; // 16
   const int batch = blockIdx.y;
@@ -196,13 +215,17 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
     dstate[j] = ds_final_ptr ? ds_final_ptr[j * kN] : 0.0f;
   }
 
-  __shared__ float r[kN], w[kN], w_sig[kN], k[kN], v[kN], a[kN], b[kN], dy[kN];
+  float h1[kSlice], h2[kSlice];
+  // Total LDS = 8*1024 + 1024 + 256 + 2*8448 + 5120 = 31,488 B (< 32 KB -> 2 WGs/CU).
+  __shared__ float r_h[kCheckpointInterval][kN], w_h[kCheckpointInterval][kN];
+  __shared__ float wsig_h[kCheckpointInterval][kN], k_h[kCheckpointInterval][kN];
+  __shared__ float v_h[kCheckpointInterval][kN], a_h[kCheckpointInterval][kN];
+  __shared__ float b_h[kCheckpointInterval][kN], dy_h[kCheckpointInterval][kN];
+  __shared__ float sa_hist[kCheckpointInterval][kN];
   __shared__ float dsa[kN];
-  __shared__ float sa_history[kCheckpointInterval * kN];
-  __shared__ float dnew[kN * kPad];
-  __shared__ float previous[kN * kPad];
+  __shared__ float dnew_h[kN * kHalfPad];
+  __shared__ float prev_h[kN * kHalfPad];
   __shared__ float red[5][kWaves][kN];
-  float *history = scratch + bh * kCheckpointInterval * kN * kN + lane_off;
 
   const int begin = offsets ? offsets[batch] : batch * T;
   const int end = offsets ? offsets[batch + 1] : begin + T;
@@ -213,93 +236,103 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
 
   for (int first = last; first >= begin; first -= kCheckpointInterval) {
     const int stop = min(first + kCheckpointInterval, end);
+    const int len = stop - first;
     const float *chk_ptr =
         checkpoints + (checkpoint_slot(first, batch) * H + head) * kN * kN +
         lane_off;
     float pref[kSlice];
-    if (stop > first) {
+    if (first != last)
+      __syncthreads();
+    // 4-way parallel block preload: wave wy loads all inputs and computes
+    // exact IEEE w_sig/w for token first + wy once for both recompute & bwd.
+    if (wy < len) {
+      const long long tok =
+          (static_cast<long long>(first + wy) * H + head) * kN;
+      r_h[wy][value] = as_float(r_ptr[tok + value]);
+      const float raw_w = as_float(w_ptr[tok + value]);
+      const float sig = 1.0f / (1.0f + expf(-raw_w));
+      wsig_h[wy][value] = sig;
+      w_h[wy][value] = expf(kWScale * sig);
+      k_h[wy][value] = as_float(k_ptr[tok + value]);
+      v_h[wy][value] = as_float(v_ptr[tok + value]);
+      a_h[wy][value] = as_float(a_ptr[tok + value]);
+      b_h[wy][value] = as_float(b_ptr[tok + value]);
+      dy_h[wy][value] = as_float(dy_ptr[tok + value]);
+    }
 #pragma unroll
-      for (int j = 0; j < kSlice; ++j)
-        pref[j] = chk_ptr[j * kN];
-      for (int t = first; t < stop; ++t) {
-        if (t > first && doc_start && doc_start[t]) {
+    for (int j = 0; j < kSlice; ++j)
+      pref[j] = chk_ptr[j * kN];
+    __syncthreads();
+
+    for (int step = 0; step < len; ++step) {
+      const int t = first + step;
+      if (step > 0 && doc_start && doc_start[t]) {
 #pragma unroll
-          for (int j = 0; j < kSlice; ++j) {
-            pref[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
-          }
+        for (int j = 0; j < kSlice; ++j) {
+          pref[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
         }
-        // Skip writing t==first (already stored in checkpoints[slot]) and
-        // t==stop-1 (handed directly to backward via pref[] in registers).
-        if (t > first && t + 1 < stop) {
-          float *before = history + (t - first) * kN * kN;
-#pragma unroll
-          for (int j = 0; j < kSlice; ++j)
-            before[j * kN] = pref[j];
-        }
-        const long long token = (static_cast<long long>(t) * H + head) * kN;
-        // Double-buffer w/k/a/b across existing unused LDS slots (w_sig/r/v/dy)
-        // so consecutive recompute steps avoid a leading __syncthreads().
-        // The first token of a checkpoint block (t == first, alt == false) must
-        // still synchronize so all waves finish reading w[]/a[] at the end of
-        // the prior block's backward pass before wy=0/1 overwrite them.
-        if (t == first)
-          __syncthreads();
-        const bool alt = ((t - first) & 1) != 0;
-        float *wt = alt ? w_sig : w;
-        float *kt = alt ? r : k;
-        float *at = alt ? v : a;
-        float *bt = alt ? dy : b;
-        if (wy == 0) {
-          wt[value] = effective_w(as_float(w_ptr[token + value]));
-          kt[value] = as_float(k_ptr[token + value]);
-        } else if (wy == 1) {
-          at[value] = as_float(a_ptr[token + value]);
-          bt[value] = as_float(b_ptr[token + value]);
-        }
-        const float vv = as_float(v_ptr[token + value]);
-        __syncthreads();
-        float sa0 = 0.0f, sa1 = 0.0f;
-#pragma unroll
-        for (int j = 0; j < kSlice; j += 2) {
-          sa0 += pref[j] * at[k0 + j];
-          sa1 += pref[j + 1] * at[k0 + j + 1];
-        }
-        red[0][wy][value] = sa0 + sa1;
-        __syncthreads();
-        const float state_sa = red[0][0][value] + red[0][1][value] +
-                               red[0][2][value] + red[0][3][value];
-        if (wy == 0)
-          sa_history[(t - first) * kN + value] = state_sa;
-        if (t + 1 == stop) {
-          break;
-        }
+      }
+      if (step == 1 && step + 1 < len) {
 #pragma unroll
         for (int j = 0; j < kSlice; ++j)
-          pref[j] = next_state(pref[j], wt[k0 + j], state_sa, bt[k0 + j],
-                               kt[k0 + j], vv);
+          h1[j] = pref[j];
+      } else if (step == 2 && step + 1 < len) {
+#pragma unroll
+        for (int j = 0; j < kSlice; ++j)
+          h2[j] = pref[j];
       }
-    }
-
-    for (int t = stop - 1; t >= first; --t) {
-      const long long token = (static_cast<long long>(t) * H + head) * kN;
-      const float *sa = sa_history + (t - first) * kN;
+      const float *at = a_h[step];
+      float sa0 = 0.0f, sa1 = 0.0f;
+#pragma unroll
+      for (int j = 0; j < kSlice; j += 2) {
+        sa0 += pref[j] * at[k0 + j];
+        sa1 += pref[j + 1] * at[k0 + j + 1];
+      }
+      const int rb = step & 1;
+      red[rb][wy][value] = sa0 + sa1;
       __syncthreads();
+      const float state_sa = red[rb][0][value] + red[rb][1][value] +
+                             red[rb][2][value] + red[rb][3][value];
+      if (wy == 0)
+        sa_hist[step][value] = state_sa;
+      if (step + 1 == len)
+        break;
+      const float *wt = w_h[step];
+      const float *bt = b_h[step];
+      const float *kt = k_h[step];
+      const float vv = v_h[step][value];
 #pragma unroll
       for (int j = 0; j < kSlice; ++j)
-        previous[(k0 + j) * kPad + value] = pref[j];
-      if (wy == 0) {
-        r[value] = as_float(r_ptr[token + value]);
-        const float raw_w = as_float(w_ptr[token + value]);
-        w_sig[value] = 1.0f / (1.0f + expf(-raw_w));
-        w[value] = expf(kWScale * w_sig[value]);
-      } else if (wy == 1) {
-        k[value] = as_float(k_ptr[token + value]);
-        v[value] = as_float(v_ptr[token + value]);
-      } else if (wy == 2) {
-        a[value] = as_float(a_ptr[token + value]);
-        b[value] = as_float(b_ptr[token + value]);
-      } else {
-        dy[value] = as_float(dy_ptr[token + value]);
+        pref[j] = next_state(pref[j], wt[k0 + j], state_sa, bt[k0 + j],
+                             kt[k0 + j], vv);
+    }
+
+    for (int step = len - 1; step >= 0; --step) {
+      const int t = first + step;
+      const long long token = (static_cast<long long>(t) * H + head) * kN;
+      const float *r = r_h[step];
+      const float *w = w_h[step];
+      const float *wsig = wsig_h[step];
+      const float *k = k_h[step];
+      const float *v = v_h[step];
+      const float *a = a_h[step];
+      const float *b = b_h[step];
+      const float *dy = dy_h[step];
+      const float *sa = sa_hist[step];
+      if (step + 1 < len) {
+        if (step == 2) {
+#pragma unroll
+          for (int j = 0; j < kSlice; ++j)
+            pref[j] = h2[j];
+        } else if (step == 1) {
+#pragma unroll
+          for (int j = 0; j < kSlice; ++j)
+            pref[j] = h1[j];
+        } else {
+#pragma unroll
+          for (int j = 0; j < kSlice; ++j)
+            pref[j] = chk_ptr[j * kN];
+        }
       }
       __syncthreads();
 
@@ -314,8 +347,12 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
         const float d1 = dstate[j + 1] + r[key1] * dy_val;
         dstate[j] = d0;
         dstate[j + 1] = d1;
-        dnew[key0 * kPad + value] = d0;
-        dnew[key1 * kPad + value] = d1;
+        if (value < kHalf) {
+          prev_h[key0 * kHalfPad + value] = pref[j];
+          prev_h[key1 * kHalfPad + value] = pref[j + 1];
+          dnew_h[key0 * kHalfPad + value] = d0;
+          dnew_h[key1 * kHalfPad + value] = d1;
+        }
         local_dsa0 += d0 * b[key0];
         local_dsa1 += d1 * b[key1];
         local_dv0 += d0 * k[key0];
@@ -323,14 +360,6 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       }
       red[0][wy][value] = local_dsa0 + local_dsa1;
       red[1][wy][value] = local_dv0 + local_dv1;
-      // Early prefetch t-1 so L2/HBM latency overlaps with reductions + full transpose FMA.
-      if (t > first) {
-        const float *before_prev =
-            (t - 1 == first) ? chk_ptr : (history + (t - 1 - first) * kN * kN);
-#pragma unroll
-        for (int j = 0; j < kSlice; ++j)
-          pref[j] = before_prev[j * kN];
-      }
       __syncthreads();
       if (wy == 0) {
         dsa[value] = red[0][0][value] + red[0][1][value] +
@@ -346,18 +375,54 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       float dr0 = 0.0f, dr1 = 0.0f, dw0 = 0.0f, dw1 = 0.0f;
       float dk0 = 0.0f, dk1 = 0.0f, db0 = 0.0f, db1 = 0.0f;
       float da0 = 0.0f, da1 = 0.0f;
-      const float *prev_row = previous + value * kPad;
-      const float *dnew_row = dnew + value * kPad;
+      const float *prev_row = prev_h + value * kHalfPad;
+      const float *dnew_row = dnew_h + value * kHalfPad;
+      const int h0_base = wy * 8;
+      // Half 0: q in [0, 32)
 #pragma unroll
-      for (int j = 0; j < kSlice; j += 2) {
-        const int q0 = k0 + j;
-        const int q1 = k0 + j + 1;
+      for (int j = 0; j < 8; j += 2) {
+        const int q0 = h0_base + j;
+        const int q1 = h0_base + j + 1;
         const float pr0 = prev_row[q0];
         const float pr1 = prev_row[q1];
         const float ur0 = next_state(pr0, wv, sa[q0], bv, kv, v[q0]);
         const float ur1 = next_state(pr1, wv, sa[q1], bv, kv, v[q1]);
         const float rg0 = dnew_row[q0];
         const float rg1 = dnew_row[q1];
+        dr0 += ur0 * dy[q0];
+        dr1 += ur1 * dy[q1];
+        dw0 += rg0 * pr0;
+        dw1 += rg1 * pr1;
+        dk0 += rg0 * v[q0];
+        dk1 += rg1 * v[q1];
+        db0 += rg0 * sa[q0];
+        db1 += rg1 * sa[q1];
+        da0 += pr0 * dsa[q0];
+        da1 += pr1 * dsa[q1];
+      }
+      __syncthreads();
+      if (value >= kHalf) {
+        const int vh = value - kHalf;
+#pragma unroll
+        for (int j = 0; j < kSlice; ++j) {
+          prev_h[(k0 + j) * kHalfPad + vh] = pref[j];
+          dnew_h[(k0 + j) * kHalfPad + vh] = dstate[j];
+        }
+      }
+      __syncthreads();
+      // Half 1: q in [32, 64)
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        const int l0 = h0_base + j;
+        const int l1 = h0_base + j + 1;
+        const int q0 = kHalf + l0;
+        const int q1 = kHalf + l1;
+        const float pr0 = prev_row[l0];
+        const float pr1 = prev_row[l1];
+        const float ur0 = next_state(pr0, wv, sa[q0], bv, kv, v[q0]);
+        const float ur1 = next_state(pr1, wv, sa[q1], bv, kv, v[q1]);
+        const float rg0 = dnew_row[l0];
+        const float rg1 = dnew_row[l1];
         dr0 += ur0 * dy[q0];
         dr1 += ur1 * dy[q1];
         dw0 += rg0 * pr0;
@@ -377,20 +442,25 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       __syncthreads();
 
       if (wy == 0) {
-        const float dr_tot = red[0][0][value] + red[0][1][value] + red[0][2][value] + red[0][3][value];
-        const float dw_eff = red[1][0][value] + red[1][1][value] + red[1][2][value] + red[1][3][value];
-        const float sig = w_sig[value];
+        const float dr_tot = red[0][0][value] + red[0][1][value] +
+                             red[0][2][value] + red[0][3][value];
+        const float dw_eff = red[1][0][value] + red[1][1][value] +
+                             red[1][2][value] + red[1][3][value];
+        const float sig = wsig[value];
         dr_ptr[token + value] = from_float<IO>(dr_tot);
         dw_ptr[token + value] =
             from_float<IO>(kWScale * dw_eff * wv * sig * (1.0f - sig));
       } else if (wy == 1) {
-        const float dk_tot = red[2][0][value] + red[2][1][value] + red[2][2][value] + red[2][3][value];
+        const float dk_tot = red[2][0][value] + red[2][1][value] +
+                             red[2][2][value] + red[2][3][value];
         dk_ptr[token + value] = from_float<IO>(dk_tot);
       } else if (wy == 2) {
-        const float db_tot = red[3][0][value] + red[3][1][value] + red[3][2][value] + red[3][3][value];
+        const float db_tot = red[3][0][value] + red[3][1][value] +
+                             red[3][2][value] + red[3][3][value];
         db_ptr[token + value] = from_float<IO>(db_tot);
       } else {
-        const float da_tot = red[4][0][value] + red[4][1][value] + red[4][2][value] + red[4][3][value];
+        const float da_tot = red[4][0][value] + red[4][1][value] +
+                             red[4][2][value] + red[4][3][value];
         da_ptr[token + value] = from_float<IO>(da_tot);
       }
 
@@ -446,8 +516,7 @@ void launch_backward(hipStream_t stream, const WkvShape &s, const void *r,
         static_cast<const IO *>(r), static_cast<const IO *>(w),
         static_cast<const IO *>(k), static_cast<const IO *>(v),
         static_cast<const IO *>(a), static_cast<const IO *>(b),
-        static_cast<const IO *>(dy), dsT, tape.data,
-        tape.data + wkv_checkpoint_elements(s), ds0, ds_doc_accum,
+        static_cast<const IO *>(dy), dsT, tape.data, ds0, ds_doc_accum,
         static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
         static_cast<IO *>(dv), static_cast<IO *>(da), static_cast<IO *>(db));
   } else {
@@ -456,8 +525,7 @@ void launch_backward(hipStream_t stream, const WkvShape &s, const void *r,
         static_cast<const IO *>(r), static_cast<const IO *>(w),
         static_cast<const IO *>(k), static_cast<const IO *>(v),
         static_cast<const IO *>(a), static_cast<const IO *>(b),
-        static_cast<const IO *>(dy), dsT, tape.data,
-        tape.data + wkv_checkpoint_elements(s), ds0, ds_doc_accum,
+        static_cast<const IO *>(dy), dsT, tape.data, ds0, ds_doc_accum,
         static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
         static_cast<IO *>(dv), static_cast<IO *>(da), static_cast<IO *>(db));
   }
