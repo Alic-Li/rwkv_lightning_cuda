@@ -139,7 +139,7 @@ DeviceHwInfo query_device_hw(int heads) {
         l2 <= 0)
       l2 = 40 * 1024 * 1024;
 #ifdef RWKV_USE_HIP
-    // HIP exact_backward_kernel_w8 keeps all K=8 replay states in VGPRs (0 HBM history).
+    // HIP exact_backward_kernel_w4 keeps all K=4 replay states in VGPRs (0 HBM history).
     const int max_lanes = 16;
 #else
     const size_t per_lane =

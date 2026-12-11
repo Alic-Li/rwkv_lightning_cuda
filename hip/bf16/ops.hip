@@ -639,9 +639,12 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
                                   &b, y, plan.lc, y, plan.lc, &res[cand].algo,
                                   h.ws.p, h.ws.n, st) != HIPBLAS_STATUS_SUCCESS)
                 continue;
+              (void)hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb,
+                                    &b, y, plan.lc, y, plan.lc, &res[cand].algo,
+                                    h.ws.p, h.ws.n, st);
               (void)hipStreamSynchronize(st);
               (void)hipEventRecord(e0, st);
-              for (int it_t = 0; it_t < 2; ++it_t)
+              for (int it_t = 0; it_t < 5; ++it_t)
                 (void)hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x,
                                       plan.lb, &b, y, plan.lc, y, plan.lc,
                                       &res[cand].algo, h.ws.p, h.ws.n, st);
