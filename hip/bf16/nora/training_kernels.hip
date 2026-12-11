@@ -164,6 +164,7 @@ struct NoraHipLtPlan {
   hipblasLtMatmulAlgo_t algo{};
   bool valid = false;
   bool tuned = false;
+  bool use_rocblas = false;
 };
 struct Blas {
   hipblasHandle_t h = nullptr;
@@ -251,8 +252,9 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
     auto [it, fresh] = bl.lt_cache.try_emplace(key);
     NoraHipLtPlan &plan = it->second;
     const size_t out_elems = size_t(M) * size_t(N);
+    const size_t out_bytes = out_elems * (out_f32 ? sizeof(float) : sizeof(bf16));
     const bool can_scratch_tune =
-        out_f32 && (beta != 0.0f) && out_elems <= 2ULL * 16384ULL * 1024ULL;
+        (beta != 0.0f) && out_bytes <= (128ULL << 20);
     // Only auto-tune when the variable batch-row dimension (K for ta=true
     // dA/dB GEMMs, M for ta=false forward/ds/dx GEMMs) is a multiple of 256,
     // avoiding inline tuning stalls on arbitrary packed tail chunk row counts.
@@ -303,53 +305,95 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
           found > 0) {
         int best = 0;
         bool tuned_ok = true;
-        if (do_tune && found > 1) {
-          // When beta != 0 (e.g. FP32 gradient accumulation), benchmark into
-          // bl.grad_pair scratch so `c` is never modified during tuning.
-          void *c_tune =
-              (beta == 0.0f)
-                  ? static_cast<void *>(c)
-                  : static_cast<void *>(bl.grow(bl.grad_pair, out_elems));
-          float tune_beta = 0.0f;
-          float best_ms = 1e30f;
-          int best_cand = -1;
-          hipEvent_t e0 = nullptr, e1 = nullptr;
-          if (hipEventCreate(&e0) == hipSuccess &&
-              hipEventCreate(&e1) == hipSuccess) {
-            for (int cand = 0; cand < found; ++cand) {
-              if (hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
-                                  plan.lb, &tune_beta, c_tune, plan.lc, c_tune,
-                                  plan.lc, &res[cand].algo, bl.ws.p, bl.ws.n,
-                                  stream) != HIPBLAS_STATUS_SUCCESS)
-                continue;
-              (void)hipStreamSynchronize(stream);
-              (void)hipEventRecord(e0, stream);
-              for (int it_t = 0; it_t < 2; ++it_t)
-                (void)hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
-                                      plan.lb, &tune_beta, c_tune, plan.lc,
-                                      c_tune, plan.lc, &res[cand].algo, bl.ws.p,
-                                      bl.ws.n, stream);
-              (void)hipEventRecord(e1, stream);
-              (void)hipEventSynchronize(e1);
-              float ms = 1e30f;
-              (void)hipEventElapsedTime(&ms, e0, e1);
-              if (ms < best_ms) {
-                best_ms = ms;
-                best_cand = cand;
-              }
+        bool pick_rocblas = false;
+        if (do_tune && found >= 1) {
+          // When beta != 0 (e.g. y += s*B^T, dx += ds*A, or FP32 grad accum),
+          // benchmark into a temporary scratch buffer so `c` is untouched.
+          rwkv_bf16_training::DeviceBuffer<uint8_t> temp_c;
+          void *c_tune = nullptr;
+          if (beta == 0.0f) {
+            c_tune = static_cast<void *>(c);
+          } else {
+            size_t free_b = 0, total_b = 0;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+                free_b > out_bytes + (256ULL << 20)) {
+              temp_c.resize(out_bytes, "NoRA auto-tune scratch");
+              c_tune = static_cast<void *>(temp_c.p);
             }
           }
-          if (e0)
-            (void)hipEventDestroy(e0);
-          if (e1)
-            (void)hipEventDestroy(e1);
-          if (best_cand >= 0)
-            best = best_cand;
-          else
-            tuned_ok = false;
+          if (c_tune) {
+            float tune_beta = 0.0f;
+            float best_ms = 1e30f;
+            int best_cand = -1;
+            const auto rb_type = out_f32 ? HIPBLAS_R_32F : HIPBLAS_R_16B;
+            hipEvent_t e0 = nullptr, e1 = nullptr;
+            if (hipEventCreate(&e0) == hipSuccess &&
+                hipEventCreate(&e1) == hipSuccess) {
+              // Benchmark rocBLAS (hipblasGemmEx) alongside hipBLASLt:
+              // on gfx90a, rocBLAS is 1.5x-2.1x faster on FP32-output dA/dB.
+              if (hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b,
+                                HIPBLAS_R_16B, ldb, a, HIPBLAS_R_16B, lda,
+                                &tune_beta, c_tune, rb_type, N,
+                                HIPBLAS_COMPUTE_32F,
+                                HIPBLAS_GEMM_DEFAULT) ==
+                  HIPBLAS_STATUS_SUCCESS) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipEventRecord(e0, stream);
+                for (int it_t = 0; it_t < 3; ++it_t)
+                  (void)hipblasGemmEx(bl.h, op_b, op_a, N, M, K, &alpha, b,
+                                      HIPBLAS_R_16B, ldb, a, HIPBLAS_R_16B, lda,
+                                      &tune_beta, c_tune, rb_type, N,
+                                      HIPBLAS_COMPUTE_32F,
+                                      HIPBLAS_GEMM_DEFAULT);
+                (void)hipEventRecord(e1, stream);
+                (void)hipEventSynchronize(e1);
+                float rb_ms = 1e30f;
+                (void)hipEventElapsedTime(&rb_ms, e0, e1);
+                if (rb_ms < best_ms) {
+                  best_ms = rb_ms;
+                  pick_rocblas = true;
+                }
+              }
+              for (int cand = 0; cand < found; ++cand) {
+                if (hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
+                                    plan.lb, &tune_beta, c_tune, plan.lc,
+                                    c_tune, plan.lc, &res[cand].algo, bl.ws.p,
+                                    bl.ws.n, stream) != HIPBLAS_STATUS_SUCCESS)
+                  continue;
+                (void)hipStreamSynchronize(stream);
+                (void)hipEventRecord(e0, stream);
+                for (int it_t = 0; it_t < 3; ++it_t)
+                  (void)hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a,
+                                        plan.lb, &tune_beta, c_tune, plan.lc,
+                                        c_tune, plan.lc, &res[cand].algo,
+                                        bl.ws.p, bl.ws.n, stream);
+                (void)hipEventRecord(e1, stream);
+                (void)hipEventSynchronize(e1);
+                float ms = 1e30f;
+                (void)hipEventElapsedTime(&ms, e0, e1);
+                if (ms < best_ms) {
+                  best_ms = ms;
+                  best_cand = cand;
+                  pick_rocblas = false;
+                }
+              }
+            }
+            if (e0)
+              (void)hipEventDestroy(e0);
+            if (e1)
+              (void)hipEventDestroy(e1);
+            if (best_cand >= 0)
+              best = best_cand;
+            else if (!pick_rocblas)
+              tuned_ok = false;
+          } else {
+            // Insufficient free VRAM for temporary scratch: fall back cleanly.
+            tuned_ok = true;
+          }
         }
         if (tuned_ok) {
           plan.algo = res[best].algo;
+          plan.use_rocblas = pick_rocblas;
           plan.valid = true;
           if (do_tune)
             plan.tuned = true;
@@ -358,7 +402,7 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
       if (pref)
         hipblasLtMatmulPreferenceDestroy(pref);
     }
-    if (plan.valid &&
+    if (plan.valid && !plan.use_rocblas &&
         hipblasLtMatmul(bl.lt, plan.desc, &alpha, b, plan.la, a, plan.lb, &beta,
                         c, plan.lc, c, plan.lc, &plan.algo, bl.ws.p, bl.ws.n,
                         stream) == HIPBLAS_STATUS_SUCCESS) {
