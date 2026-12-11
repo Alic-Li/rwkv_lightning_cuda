@@ -140,6 +140,10 @@ void ModelBackend::forward_varlen_async(
       impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
 }
 
+WorkspaceFootprint ModelBackend::workspace_footprint(const std::shared_ptr<void>& workspace) const {
+  return backend_workspace_footprint(workspace);
+}
+
 int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
 }

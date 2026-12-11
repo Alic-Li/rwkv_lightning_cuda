@@ -102,6 +102,7 @@ void block_forward_state_tuning_bf16(
   tape.time = T;
   tape.offsets = offsets;
   tape.doc_start = doc_start;
+  tape.ffn_act = nullptr;
   for (void *pointer :
        {static_cast<void *>(tape.x), static_cast<void *>(tape.ln1),
         static_cast<void *>(tape.r), static_cast<void *>(tape.raw_w),
@@ -279,15 +280,40 @@ void block_forward_state_tuning_bf16(
       rwkv7_v3a_add_bf16_launch(stream, tape.x_after_att, ffn_out, output, R);
     } else if ((w.miss[5].gradient || w.miss[5].gradient_a) &&
                tape.miss_reduced[5]) {
-      rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
-      rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, nullptr,
+      bf16 *act_dst =
+          (tape.nora_input && w.miss[5].a && w.miss[5].gradient_a)
+              ? tape.nora_input
+              : ffn_act;
+      rwkv7_relu_square_launch(stream, tape.ffn_hid, act_dst, F);
+      rwkv_bf16_miss::forward(stream, rows, w.miss[5], act_dst, nullptr,
                               tape.miss_reduced[5]);
+      if (act_dst == tape.nora_input)
+        tape.ffn_act = act_dst;
     }
   } else {
-    rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
-    rwkv7_v3a_linear_bf16_launch(stream, rows, w.ffn, C, ffn_act, w.ffn_value,
-                                 ffn_out);
-    rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out, nullptr);
+    const int sparse_max = rl_cmix_sparse_max_rows();
+    const bool use_sparse_ffn =
+        !consistent_forward_enabled() && !offsets && T == 1 && sparse_max > 0 &&
+        rows <= sparse_max && (C % 4 == 0);
+    if (use_sparse_ffn) {
+      // xr..xg at workspace[0..6*R) are dead here; reuse the leading R floats
+      // (2*R bf16s) as an FP32 accumulator for zero-precision-loss sparse SpMV.
+      float *fp32_scratch = reinterpret_cast<float *>(workspace);
+      rwkv7_cmix_sparse_down_relu_bf16_launch(
+          stream, rows, C, w.ffn, tape.ffn_hid, w.ffn_value, ffn_out,
+          fp32_scratch);
+      if (w.miss[5].d) {
+        rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
+        rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out,
+                                nullptr);
+      }
+    } else {
+      rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
+      rwkv7_v3a_linear_bf16_launch(stream, rows, w.ffn, C, ffn_act, w.ffn_value,
+                                   ffn_out);
+      rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out,
+                              nullptr);
+    }
     rwkv7_v3a_add_bf16_launch(stream, sum_after_att, ffn_out, output, R);
   }
 }

@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include "rwkv/inference/prefix_cache_pool.hpp"
@@ -107,7 +108,7 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "bf16";
+  std::string gemm_mode = "auto";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, versions = 2,
       rank = 16, max_tokens = 1024, micro_bsz = 1;
@@ -145,7 +146,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
+             "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
              "  --stop JSON (default: [\"</tool_call>\",\"</answer>\",\"\\n\\nUser:\"])\n"
@@ -251,7 +252,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.batch < 1 || o.batch > 1024 || o.micro_bsz < 1 ||
       int64_t(o.chunk) * o.micro_bsz > 65535 || o.versions < 1 ||
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
-      (o.gemm_mode != "bf16" && o.gemm_mode != "strict") ||
+      (o.gemm_mode != "bf16" && o.gemm_mode != "auto" && o.gemm_mode != "strict") ||
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/max-tokens/max-grad-norm");
@@ -325,21 +326,45 @@ struct Rollout {
 };
 std::pair<int, float> sample(const float *logits, int vocab, float temperature,
                              std::mt19937_64 &rng) {
-  // Ordinary softmax on the CPU: no sampler kernel, filters or penalties.
-  const float maximum = *std::max_element(logits, logits + vocab);
-  std::vector<float> weights(vocab);
-  double sum = 0;
+  float maximum = -std::numeric_limits<float>::infinity();
   for (int i = 0; i < vocab; ++i) {
-    if (!std::isfinite(logits[i]))
+    const float v = logits[i];
+    if (!std::isfinite(v))
       throw std::runtime_error("nonfinite rollout logits");
-    weights[i] = std::exp((logits[i] - maximum) / temperature);
-    sum += weights[i];
+    if (v > maximum)
+      maximum = v;
   }
-  std::discrete_distribution<int> distribution(weights.begin(), weights.end());
-  int id = distribution(rng);
+  thread_local std::vector<double> cdf;
+  if (static_cast<int>(cdf.size()) != vocab)
+    cdf.resize(vocab);
+  const float inv_t = 1.0f / temperature;
+  double sum = 0.0;
+  for (int i = 0; i < vocab; ++i) {
+    sum += std::exp(double(logits[i] - maximum) * inv_t);
+    cdf[i] = sum;
+  }
+  const double target = std::generate_canonical<double, 53>(rng) * sum;
+  auto it = std::lower_bound(cdf.begin(), cdf.end(), target);
+  int id = it == cdf.end() ? (vocab - 1) : int(it - cdf.begin());
   float logprob =
-      float((double(logits[id]) - maximum) / temperature - std::log(sum));
+      float(double(logits[id] - maximum) * inv_t - std::log(sum));
   return {id, logprob};
+}
+[[maybe_unused]] std::pair<int, float> sample_bf16(const bf16 *logits, int vocab,
+                                  float temperature, std::mt19937_64 &rng) {
+  float maximum = -std::numeric_limits<float>::infinity();
+  thread_local std::vector<float> f32;
+  if (static_cast<int>(f32.size()) != vocab)
+    f32.resize(vocab);
+  for (int i = 0; i < vocab; ++i) {
+    const float v = to_float(logits[i]);
+    if (!std::isfinite(v))
+      throw std::runtime_error("nonfinite rollout logits");
+    f32[i] = v;
+    if (v > maximum)
+      maximum = v;
+  }
+  return sample(f32.data(), vocab, temperature, rng);
 }
 // Runs f(0..n-1) on up to hardware_concurrency threads; rethrows the first
 // exception after all threads finish. f must only touch its own index.
@@ -880,9 +905,13 @@ public:
     const int V = learner_.vocab, B = int(rows.size());
     // Prefill each prompt with the batch=1 executor (and its prefix cache),
     // then move its state into decoder row i.
-    if (max_new > 0 && (!decoder_ || decoder_->rows() != B)) {
-      decoder_.reset();
-      decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+    if (max_new > 0) {
+      if (!decoder_ || decoder_->capacity() < B) {
+        decoder_.reset();
+        decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+      } else {
+        decoder_->reset_rows(B);
+      }
     }
     std::vector<float> logits(size_t(B) * V);
     for (int i = 0; i < B; ++i) {
@@ -927,40 +956,92 @@ public:
         decoder_->load(i, actor_exec_->state().p, actor_exec_->shifts().p);
     }
     sync();
+    std::vector<int> slot_to_row(B);
+    std::iota(slot_to_row.begin(), slot_to_row.end(), 0);
     std::vector<int> feed(B, 0);
+    std::vector<float> u01(B, 0.0f);
+    std::vector<int> next_tok(B, 0);
+    std::vector<float> next_lp(B, 0.0f);
+    std::vector<float> cache_logits_f32;
+    std::uniform_real_distribution<float> unif(0.0f, 1.0f);
+    parallel_for(slot_to_row.size(), [&](size_t s) {
+      const int i = slot_to_row[s];
+      auto &row = rows[i];
+      if (!row.active)
+        return;
+      std::tie(row.next, row.next_logprob) =
+          sample(logits.data() + size_t(i) * V, V, temperature, row.rng);
+    });
     for (int j = 0; j < max_new && active; ++j) {
-      parallel_for(rows.size(), [&](size_t i) {
-        auto &row = rows[i];
-        if (row.active)
-          std::tie(row.next, row.next_logprob) =
-              sample(logits.data() + i * V, V, temperature, row.rng);
-      });
-      for (int i = 0; i < B; ++i) {
-        auto &row = rows[i];
-        if (!row.active)
-          continue; // finished rows keep stepping on their last token
+      const int cur_slots = int(slot_to_row.size());
+      feed.resize(cur_slots);
+      u01.resize(cur_slots);
+      next_tok.resize(cur_slots);
+      next_lp.resize(cur_slots);
+      std::vector<int> finished_slots;
+      int next_active = active;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (!row.active) {
+          feed[s] = row.next;
+          u01[s] = 0.0f;
+          continue;
+        }
         row.generated.push_back(row.next);
         row.logprobs.push_back(row.next_logprob);
         row.prefix.push_back(row.next);
-        feed[i] = row.next;
-      }
-      // Advance through the FINAL generated token too: the cached state and
-      // next-token logits must describe the entire returned token history.
-      decoder_->forward(p->view, feed.data());
-      logits = decoder_->logits();
-      for (int i = 0; i < B; ++i) {
-        auto &row = rows[i];
-        if (!row.active)
-          continue;
+        feed[s] = row.next;
         const bool stop = stopped(rules, matcher, row);
         if (stop)
           row.finish = "stop";
         if (stop || int(row.generated.size()) == row.limit) {
           row.active = false;
-          --active;
+          --next_active;
           if (use_cache)
-            cache_put(*p, row.prefix, logits.data() + size_t(i) * V, i);
+            finished_slots.push_back(s);
+        } else if (j + 1 < max_new) {
+          u01[s] = unif(row.rng);
         }
+      }
+      active = next_active;
+      const bool need_sample = (j + 1 < max_new && active > 0);
+      // Advance through the FINAL generated token too when caching or still
+      // decoding so cached state & logits describe the entire returned history.
+      if (need_sample || !finished_slots.empty() || use_cache) {
+        decoder_->forward_and_sample(p->view, feed.data(), temperature,
+                                     u01.data(), next_tok.data(),
+                                     next_lp.data(), need_sample);
+        for (int s : finished_slots) {
+          auto &row = rows[slot_to_row[s]];
+          decoder_->row_logits_f32(s, cache_logits_f32);
+          cache_put(*p, row.prefix, cache_logits_f32.data(), s);
+        }
+      }
+      if (!need_sample)
+        break;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (row.active) {
+          row.next = next_tok[s];
+          row.next_logprob = next_lp[s];
+        }
+      }
+      // Compact finished rows out of BatchDecoder so short sequences stop
+      // wasting dense GEMM/WKV compute.
+      if (active > 0 && active < cur_slots &&
+          (cur_slots - active >= 2 || active <= 4)) {
+        std::vector<int> keep_slots;
+        std::vector<int> next_slot_to_row;
+        keep_slots.reserve(active);
+        next_slot_to_row.reserve(active);
+        for (int s = 0; s < cur_slots; ++s) {
+          if (rows[slot_to_row[s]].active) {
+            keep_slots.push_back(s);
+            next_slot_to_row.push_back(slot_to_row[s]);
+          }
+        }
+        decoder_->compact(keep_slots);
+        slot_to_row = std::move(next_slot_to_row);
       }
     }
     Json::Value out;
@@ -1289,6 +1370,8 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
+      if (decoder_)
+        decoder_->invalidate_graphs();
     } else
       next = policies_.back();
     Json::Value out;
@@ -1378,12 +1461,14 @@ class Worker {
   std::thread thread_;
 
 public:
-  explicit Worker(bool strict) {
+  explicit Worker(const std::string &gemm_mode) {
     int dev = 0;
     gpu_check(cudaGetDevice(&dev), "Worker query device");
-    thread_ = std::thread([this, strict, dev] {
+    const bool consistent = (gemm_mode != "auto");
+    const bool tensor_cores = (gemm_mode == "bf16");
+    thread_ = std::thread([this, consistent, tensor_cores, dev] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
-      set_consistent_forward(true, !strict);
+      set_consistent_forward(consistent, tensor_cores, 512);
       for (;;) {
         std::function<void()> job;
         {
@@ -1515,7 +1600,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
 #else
     Runtime runtime(o, miss, nora);
 #endif
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
 
     int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
@@ -1711,7 +1796,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
     return 0;
 #else
     Runtime runtime(o, miss, nora);
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
     auto route = [&](const std::string &path, drogon::HttpMethod method,
                      auto action) {
       drogon::app().registerHandler(

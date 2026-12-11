@@ -1,9 +1,14 @@
 #include "rwkv/bf16_training/executor.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string>
+#include <unordered_map>
 namespace rwkv_bf16_training {
 namespace {
 struct OwnedTape {
@@ -133,8 +138,16 @@ DeviceHwInfo query_device_hw(int heads) {
             cudaSuccess ||
         l2 <= 0)
       l2 = 40 * 1024 * 1024;
+#ifdef RWKV_USE_HIP
+    // HIP exact_backward_kernel_w4 skips history traffic on block endpoints.
+    const size_t active_hist_steps =
+        size_t(std::max(1, rwkv7_state_tuning::kWkvCheckpointInterval - 2));
+    const size_t per_lane =
+        size_t(heads) * active_hist_steps * 64 * 64 * 4;
+#else
     const size_t per_lane =
         size_t(heads) * rwkv7_state_tuning::kWkvCheckpointInterval * 64 * 64 * 4;
+#endif
     const size_t budget = (size_t(l2) * 7) / 8;
     const int max_lanes =
         std::clamp(int(budget / (per_lane ? per_lane : 1)), 2, 16);
@@ -150,6 +163,10 @@ int wkv_sm_waves(int lanes, int heads, const DeviceHwInfo &hw) {
   auto waves_of = [&](int b) {
     return (b * heads + hw.sm_count - 1) / hw.sm_count;
   };
+#ifdef RWKV_USE_HIP
+  // HIP WKV backward launches all active lanes in a single dim3(heads, lanes) grid.
+  return waves_of(lanes);
+#else
   if (lanes <= hw.max_l2_lanes)
     return waves_of(lanes);
   constexpr int kMaxB = 64;
@@ -167,11 +184,12 @@ int wkv_sm_waves(int lanes, int heads, const DeviceHwInfo &hw) {
   const int full = lanes / hw.max_l2_lanes;
   const int rem = lanes % hw.max_l2_lanes;
   return full * waves_of(hw.max_l2_lanes) + (rem ? waves_of(rem) : 0);
+#endif
 }
 
 } // namespace
 struct Executor::Impl {
-  static constexpr int kOutputTileRows = 1024;
+  static constexpr int kOutputTileRows = 2048;
   int L, C, H, V, chunk, B, capacity, last_time = 0;
   size_t lane, states, shift_count;
   cudaStream_t stream;
@@ -191,6 +209,11 @@ struct Executor::Impl {
   FrozenBlockWeights proto_weights{};
   bool aux_allocated = false;
   std::vector<OwnedTape> full_owned;
+  std::vector<OwnedTape> selective_tapes;
+  int selective_layers = 0;
+  int selective_row_cap = 0;
+  bool selective_initialized = false;
+  std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;
   std::vector<BlockBackwardState> gradients;
@@ -236,7 +259,7 @@ struct Executor::Impl {
     for (auto *b : {&shifts, &shift_grad, &terminal_shift})
       b->resize(shift_count, "executor shifts");
     replay_shifts.resize(size_t(4) * B * C, "executor layer replay shifts");
-    const int logit_rows = std::max(chunk, std::min(capacity, kOutputTileRows));
+    const int logit_rows = std::min(capacity, kOutputTileRows);
     logits.resize(size_t(logit_rows) * V, "executor tiled logits");
     targets.resize(capacity, "executor targets");
     weights.resize(capacity, "CE row weights");
@@ -571,10 +594,12 @@ struct Executor::Impl {
     const auto saved_miss = dst.miss_reduced;
     bf16 *const saved_nora_in = dst.nora_input;
     float *const saved_nora_ds = dst.nora_ds;
+    const float *const saved_doc_init = dst.doc_initial_state;
     dst = src;
     dst.miss_reduced = saved_miss;
     dst.nora_input = saved_nora_in;
     dst.nora_ds = saved_nora_ds;
+    dst.doc_initial_state = saved_doc_init;
   }
   void ensure_aux_tape() {
     if (aux_allocated || L <= 1)
@@ -594,6 +619,69 @@ struct Executor::Impl {
           replay_shifts.p + (use_aux ? size_t(2) * B * C : 0);
       tapes[l].nora_ffn_shift =
           replay_shifts.p + (use_aux ? size_t(3) * B * C : size_t(B) * C);
+    }
+  }
+  void ensure_selective_cache(int rows) {
+    if (selective_initialized || L <= 0)
+      return;
+    selective_initialized = true;
+    int req = -1; // -1 = auto
+    if (const char *env = std::getenv("RWKV_SELECTIVE_CACHE_LAYERS");
+        env && *env) {
+      const std::string val(env);
+      if (val == "0" || val == "off" || val == "false")
+        return;
+      if (val != "auto")
+        req = std::max(0, std::atoi(env));
+      if (req == 0)
+        return;
+    }
+    const int row_cap = std::min(capacity, std::max(chunk, rows));
+    if (row_cap <= 0)
+      return;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+      return;
+    // Keep generous VRAM headroom (>= 6 GiB or 10% total VRAM) for hipBLASLt
+    // workspaces, RCCL buffers, and dynamic peak allocations.
+    size_t min_free = std::max<size_t>(6ULL << 30, total_b / 10);
+    if (const char *res_env = std::getenv("RWKV_VRAM_RESERVE_MIB");
+        res_env && *res_env) {
+      min_free = std::max<size_t>(
+          min_free, static_cast<size_t>(std::stoull(res_env)) << 20);
+    }
+    const size_t bf16_elems =
+        size_t(row_cap) *
+            (size_t(24) * C + size_t(proto_weights.ffn) +
+             size_t(proto_weights.rank_w) + size_t(proto_weights.rank_g)) +
+        size_t(2) * B * C;
+    const size_t per_layer_b =
+        bf16_elems * sizeof(bf16) + size_t(B) * lane * sizeof(float);
+    if (per_layer_b == 0 || free_b <= min_free + per_layer_b)
+      return;
+    const int afford = int((free_b - min_free) / per_layer_b);
+    const int target = (req > 0) ? std::min({req, afford, L}) : std::min(afford, L);
+    if (target <= 0)
+      return;
+    try {
+      std::vector<OwnedTape> pending(target);
+      for (int k = 0; k < target; ++k) {
+        pending[k].allocate(row_cap, proto_weights, first.p, shared_tape.p,
+                            shared_tape.n, true, shared_final.p, B);
+      }
+      selective_tapes.swap(pending);
+      selective_layers = target;
+      selective_row_cap = row_cap;
+      std::fprintf(
+          stderr,
+          "BF16 executor selective_cache_layers=%d/%d row_cap=%d (~%.2f GiB)\n",
+          selective_layers, L, selective_row_cap,
+          double(size_t(selective_layers) * per_layer_b) /
+              double(1024ULL * 1024ULL * 1024ULL));
+    } catch (...) {
+      selective_tapes.clear();
+      selective_layers = 0;
+      selective_row_cap = 0;
     }
   }
   void ensure_full_tapes(const FrozenModelView &m) {
@@ -627,6 +715,8 @@ struct Executor::Impl {
         t.doc_initial_state = nullptr;
       }
     }
+    if (mode == LogitsMode::All && logits.n < size_t(T) * V)
+      logits.resize(size_t(T) * V, "executor forward logits");
     final_block = model_forward_state_tuning_bf16(
         stream, L, 1, T, m.blocks.data(), tapes.data(), input.p, carried.p,
         shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
@@ -861,6 +951,12 @@ struct Executor::Impl {
     const int num_win = int(windows.size());
     reserve_coarse_checkpoints(num_win);
     bind_window_tapes(x_stride);
+    if (x_stride == 1 && num_win == 1 && steps == 1)
+      ensure_selective_cache(chunks_vec[0].rows);
+    const bool use_selective =
+        (x_stride == 1 && num_win == 1 && steps == 1 && selective_layers > 0 &&
+         chunks_vec[0].rows <= selective_row_cap);
+    const int first_cached = use_selective ? (L - selective_layers) : L;
     outer.reset(initial);
 
     if (any_doc_start) {
@@ -900,8 +996,7 @@ struct Executor::Impl {
             t.x = shared_owned.x.p;
           // Advance each block explicitly with B_arg active lanes while keeping
           // full [L, B, ...] strides on carried and shifts.
-          copy(ping.p, input.p, size_t(ch.rows) * C * sizeof(bf16));
-          const bf16 *cur_act = ping.p;
+          const bf16 *cur_act = input.p;
           bf16 *nxt_act = pong.p;
           for (int l = 0; l < L; ++l) {
             float *wkv_state = carried.p + size_t(l) * B * lane;
@@ -940,28 +1035,33 @@ struct Executor::Impl {
             ch.packed ? ch.offsets.data() : nullptr,
             ch.packed ? (B_arg + 1) : 0, dev_offs,
             ch.has_doc_start ? ch.doc_start.data() : nullptr, dev_doc);
-        copy(ping.p, input.p, size_t(ch.rows) * C * sizeof(bf16));
-        const bf16 *cur_act = ping.p;
+        const bf16 *cur_act = input.p;
         bf16 *nxt_act = pong.p;
         for (int l = 0; l < L; ++l) {
           float *wkv_state = carried.p + size_t(l) * B * lane;
           bf16 *att_s = shifts.p + size_t(l) * 2 * B * C;
           bf16 *ffn_s = att_s + size_t(B) * C;
-          if (l > 0 && (x_stride == 1 || (l & 1) == 0)) {
+          const bool cached_layer = (l >= first_cached);
+          if (!cached_layer && l > 0 && (x_stride == 1 || (l & 1) == 0)) {
             copy(win_x_ptr(x_stride, eff_row_cap, l, cur_off), cur_act,
                  size_t(ch.rows) * C * sizeof(bf16));
           }
-          copy(win_wkv_ptr(slot, l), wkv_state,
-               size_t(B_arg) * lane * sizeof(float));
-          copy(win_shift_ptr(slot, l), att_s,
-               size_t(B_arg) * C * sizeof(bf16));
-          copy(win_shift_ptr(slot, l) + size_t(B) * C, ffn_s,
-               size_t(B_arg) * C * sizeof(bf16));
-          tapes[l].x = shared_owned.x.p;
+          if (!cached_layer) {
+            copy(win_wkv_ptr(slot, l), wkv_state,
+                 size_t(B_arg) * lane * sizeof(float));
+            copy(win_shift_ptr(slot, l), att_s,
+                 size_t(B_arg) * C * sizeof(bf16));
+            copy(win_shift_ptr(slot, l) + size_t(B) * C, ffn_s,
+                 size_t(B_arg) * C * sizeof(bf16));
+            tapes[l].x = shared_owned.x.p;
+          } else {
+            assign_tape_activations(tapes[l],
+                                    selective_tapes[l - first_cached].view);
+          }
           block_forward_state_tuning_bf16(
               stream, B_arg, ch.rows, cur_act, att_s, ffn_s, wkv_state,
               wkv_state, first.p, nxt_act, m.blocks[l], tapes[l], workspace.p,
-              workspace.n, l == 0, dev_offs, false, dev_doc);
+              workspace.n, l == 0, dev_offs, cached_layer, dev_doc);
           cur_act = nxt_act;
           nxt_act = (nxt_act == ping.p) ? pong.p : ping.p;
         }
@@ -983,13 +1083,21 @@ struct Executor::Impl {
         const uint8_t *dev_doc =
             ch.has_doc_start ? win_doc_ptr(r_off) : nullptr;
 
-        upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr, 0,
-                                      nullptr);
-        copy(gping.p, win_dout_ptr(r_off), size_t(ch.rows) * C * sizeof(bf16));
+        // The last forward chunk (j == c_end - 1) is already resident in input.p,
+        // avoiding a redundant CPU gather + PCIe H2D upload on single-chunk batches.
+        if (j != c_end - 1) {
+          upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr,
+                                        0, nullptr);
+        }
         if (L > 1) {
           zero(first_grad.p, size_t(ch.rows) * C * sizeof(bf16));
-          compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows, input.p,
-                                 win_shift_ptr(slot, 0), dev_offs, dev_doc);
+          // For j == c_end - 1, first.p already holds layer 0's v_first from
+          // the forward pass just completed (also required if layer 0 is cached).
+          if (j != c_end - 1) {
+            compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows,
+                                   input.p, win_shift_ptr(slot, 0), dev_offs,
+                                   dev_doc);
+          }
         }
         auto recompute_layer = [&](int l, bf16 *x_in, bf16 *y_out) {
           const size_t sh_off =
@@ -1009,19 +1117,23 @@ struct Executor::Impl {
               tapes[l], workspace.p, workspace.n, l == 0, dev_offs, true,
               dev_doc);
         };
-        const bf16 *cur_grad = gping.p;
+        const bf16 *cur_grad = win_dout_ptr(r_off);
         bf16 *nxt_grad = gpong.p;
         if (x_stride == 1) {
           for (int l = L - 1; l >= 0; --l) {
-            bf16 *x_l =
-                (l == 0) ? input.p : win_x_ptr(1, eff_row_cap, l, r_off);
-            recompute_layer(l, x_l, nullptr);
+            if (l < first_cached) {
+              bf16 *x_l =
+                  (l == 0) ? input.p : win_x_ptr(1, eff_row_cap, l, r_off);
+              recompute_layer(l, x_l, nullptr);
+            }
             bf16 *grad_in = (l == 0) ? nullptr : nxt_grad;
             if (L > 1)
               gradients[l].v_first_grad = first_grad.p;
             block_backward_state_only(stream, cur_grad, grad_in, gradients[l],
                                       tapes[l], m.blocks[l], workspace.p,
                                       workspace.n, l == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l);
             cur_grad = grad_in;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
           }
@@ -1038,6 +1150,8 @@ struct Executor::Impl {
             block_backward_state_only(
                 stream, cur_grad, grad_in, gradients[l_top], tapes[l_top],
                 m.blocks[l_top], workspace.p, workspace.n, l_top == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l_top);
             cur_grad = grad_in;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
             --l_top;
@@ -1055,12 +1169,16 @@ struct Executor::Impl {
             block_backward_state_only(stream, cur_grad, nxt_grad, gradients[l1],
                                       tapes[l1], m.blocks[l1], workspace.p,
                                       workspace.n, false);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l1);
             cur_grad = nxt_grad;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
             bf16 *grad_in0 = (l0 == 0) ? nullptr : nxt_grad;
             block_backward_state_only(stream, cur_grad, grad_in0, gradients[l0],
                                       tapes[l0], m.blocks[l0], workspace.p,
                                       workspace.n, l0 == 0);
+            if (g == 0 && j == 0 && layer_bwd_hook)
+              layer_bwd_hook(l0);
             cur_grad = grad_in0;
             nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
           }
@@ -1156,6 +1274,14 @@ void Executor::reserve_sequence(int tokens) {
   const size_t est_rows =
       std::min<size_t>(size_t(tokens) * size_t(impl_->B), 262144);
   impl_->ensure_window_pool(typ_chunks, est_rows);
+}
+size_t Executor::stride1_row_capacity() const {
+  const auto &w = *impl_;
+  const size_t slots_s1 = size_t(std::max(1, w.L - 1));
+  return std::min(w.win_dout_cap, w.win_slot_rows / slots_s1);
+}
+void Executor::set_layer_backward_hook(std::function<void(int)> hook) {
+  impl_->layer_bwd_hook = std::move(hook);
 }
 float Executor::backward(const FrozenModelView &m,
                          const std::vector<int> &tokens,
@@ -1495,40 +1621,220 @@ std::vector<float> Executor::score(const FrozenModelView &m,
 }
 
 struct BatchDecoder::Impl {
-  int L, C, H, V, B;
+  struct GraphKey {
+    int B;
+    bool with_sample;
+    bool consistent;
+    const void *carried_p;
+    const void *shifts_p;
+    const void *head_p;
+    const void *b0_r;
+    const void *b0_a0;
+    const void *b0_d0;
+    const void *blast_d5;
+    bool operator==(const GraphKey &o) const {
+      return B == o.B && with_sample == o.with_sample &&
+             consistent == o.consistent &&
+             carried_p == o.carried_p && shifts_p == o.shifts_p &&
+             head_p == o.head_p && b0_r == o.b0_r && b0_a0 == o.b0_a0 &&
+             b0_d0 == o.b0_d0 && blast_d5 == o.blast_d5;
+    }
+  };
+  struct GraphKeyHash {
+    size_t operator()(const GraphKey &k) const {
+      size_t h = std::hash<int>{}(k.B);
+      auto mix = [&](size_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      };
+      mix(size_t(k.with_sample) | (size_t(k.consistent) << 1));
+      mix(reinterpret_cast<size_t>(k.carried_p));
+      mix(reinterpret_cast<size_t>(k.shifts_p));
+      mix(reinterpret_cast<size_t>(k.head_p));
+      mix(reinterpret_cast<size_t>(k.b0_r));
+      mix(reinterpret_cast<size_t>(k.b0_a0));
+      mix(reinterpret_cast<size_t>(k.b0_d0));
+      mix(reinterpret_cast<size_t>(k.blast_d5));
+      return h;
+    }
+  };
+  struct GraphEntry {
+    bool warmed = false;
+    bool failed = false;
+    cudaGraphExec_t exec = nullptr;
+  };
+
+  int L, C, H, V, B, cap_B;
   size_t lane;
   cudaStream_t stream;
-  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, first, workspace;
-  DeviceBuffer<float> carried, state_batch, state_final;
+  DeviceBuffer<bf16> input, ping, pong, norm, logits, shifts, shifts_tmp, first, workspace;
+  DeviceBuffer<float> carried, carried_tmp, state_batch, state_final;
+  DeviceBuffer<float> d_inv_temp, d_u01, d_out_lp;
+  DeviceBuffer<int> d_out_tok, d_bad_flag;
   std::vector<OwnedTape> owned;
   std::vector<BlockTapeView> tapes;
-  std::vector<uint16_t> host_input;
+  uint16_t *pinned_input = nullptr;
+  bf16 *pinned_logits = nullptr;
+  float *pinned_sample_f32 = nullptr; // [0]=inv_temp, [1..cap_B]=u01, [1+cap_B..2*cap_B]=out_lp
+  int *pinned_sample_i32 = nullptr;   // [0..cap_B-1]=out_tok, [cap_B]=bad_flag
+  bool use_graphs = true;
+  std::unordered_map<GraphKey, GraphEntry, GraphKeyHash> graphs;
   bool ready = false;
   Impl(const FrozenModelView &m, int rows, cudaStream_t s)
-      : L(m.layers), C(m.channels), H(m.heads), V(m.vocab), B(rows),
+      : L(m.layers), C(m.channels), H(m.heads), V(m.vocab), B(rows), cap_B(rows),
         lane(size_t(H) * 4096), stream(s) {
     if (rows <= 0 || L <= 0 || H <= 0 || C != H * 64 || V <= 0)
       throw std::invalid_argument("invalid BF16 batch decoder dimensions");
-    const size_t activations = size_t(B) * C;
+#ifdef RWKV_USE_HIP
+    use_graphs = false;
+#else
+    if (const char *env = std::getenv("RWKV_RL_CUDA_GRAPH"); env && *env) {
+      const std::string v(env);
+      if (v == "0" || v == "off" || v == "false")
+        use_graphs = false;
+    }
+    if (!stream)
+      use_graphs = false;
+#endif
+    const size_t activations = size_t(cap_B) * C;
     for (auto *b : {&input, &ping, &pong, &norm, &first})
       b->resize(activations, "decoder activations");
-    logits.resize(size_t(B) * V, "decoder logits");
-    shifts.resize(size_t(L) * 2 * B * C, "decoder shifts");
-    carried.resize(size_t(L) * B * lane, "decoder states");
+    logits.resize(size_t(cap_B) * V, "decoder logits");
+    shifts.resize(size_t(L) * 2 * cap_B * C, "decoder shifts");
+    carried.resize(size_t(L) * cap_B * lane, "decoder states");
     for (auto *b : {&state_batch, &state_final})
-      b->resize(size_t(B) * lane, "decoder state scratch");
+      b->resize(size_t(cap_B) * lane, "decoder state scratch");
+    d_inv_temp.resize(1, "decoder sample inv_temp");
+    d_u01.resize(cap_B, "decoder sample u01");
+    d_out_lp.resize(cap_B, "decoder sample lp");
+    d_out_tok.resize(cap_B, "decoder sample tok");
+    d_bad_flag.resize(1, "decoder sample bad");
     carried.zero("zero decoder states");
     shifts.zero("zero decoder shifts");
     owned.resize(L);
     tapes.resize(L);
     size_t scratch = 0;
     for (int l = 0; l < L; ++l) {
-      owned[l].allocate(B, m.blocks[l], first.p, nullptr, 0, false);
+      owned[l].allocate(cap_B, m.blocks[l], first.p, nullptr, 0, false);
       tapes[l] = owned[l].view;
       scratch = std::max(
-          scratch, block_forward_workspace_bf16_elements(B, 1, m.blocks[l]));
+          scratch, block_forward_workspace_bf16_elements(cap_B, 1, m.blocks[l]));
     }
     workspace.resize(scratch, "decoder block workspace");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_input),
+                            size_t(cap_B) * C * sizeof(uint16_t),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder input");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_logits),
+                            size_t(cap_B) * V * sizeof(bf16),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder logits");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_sample_f32),
+                            (size_t(2) * cap_B + 1) * sizeof(float),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder sample f32");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&pinned_sample_i32),
+                            (size_t(cap_B) + 1) * sizeof(int),
+                            cudaHostAllocDefault),
+              "alloc pinned decoder sample i32");
+  }
+  void clear_graphs() {
+#ifndef RWKV_USE_HIP
+    for (auto &kv : graphs) {
+      if (kv.second.exec)
+        rwkv_gpu::check_cleanup(cudaGraphExecDestroy(kv.second.exec),
+                                "cudaGraphExecDestroy");
+    }
+#endif
+    graphs.clear();
+  }
+  ~Impl() {
+    clear_graphs();
+    if (pinned_input)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_input), "cudaFreeHost");
+    if (pinned_logits)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_logits), "cudaFreeHost");
+    if (pinned_sample_f32)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_sample_f32), "cudaFreeHost");
+    if (pinned_sample_i32)
+      rwkv_gpu::check_cleanup(cudaFreeHost(pinned_sample_i32), "cudaFreeHost");
+  }
+  GraphKey make_key(const FrozenModelView &m, bool with_sample) const {
+    const auto &b0 = m.blocks[0];
+    const auto &bl = m.blocks[L - 1];
+    return GraphKey{B,
+                    with_sample,
+                    consistent_forward_enabled(),
+                    carried.p,
+                    shifts.p,
+                    m.head_weight_orig,
+                    b0.receptance,
+                    b0.miss[0].a,
+                    b0.miss[0].d,
+                    bl.miss[rwkv_bf16_miss::TargetCount - 1].d};
+  }
+  void run_body(const FrozenModelView &m, bool with_sample) {
+    model_forward_state_tuning_bf16(
+        stream, L, B, 1, m.blocks.data(), tapes.data(), input.p, carried.p,
+        shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
+        pong.p, state_batch.p, state_final.p, workspace.p, workspace.n, norm.p,
+        logits.p, carried.p, true, nullptr, false);
+    if (with_sample) {
+      sample_logits_bf16(stream, B, V, logits.p, d_inv_temp.p, d_u01.p,
+                         d_out_tok.p, d_out_lp.p, d_bad_flag.p);
+    }
+  }
+  void launch_body(const FrozenModelView &m, bool with_sample) {
+#ifndef RWKV_USE_HIP
+    if (use_graphs) {
+      if (graphs.size() >= 32)
+        clear_graphs();
+      const GraphKey key = make_key(m, with_sample);
+      auto &entry = graphs[key];
+      if (entry.exec) {
+        gpu_check(cudaGraphLaunch(entry.exec, stream),
+                  "launch decoder CUDA graph");
+        return;
+      }
+      if (!entry.warmed) {
+        run_body(m, with_sample);
+        entry.warmed = true;
+        return;
+      }
+      if (!entry.failed) {
+        // Ensure prior work on this stream completed cleanly before capture.
+        gpu_check(cudaStreamSynchronize(stream), "pre-capture decoder sync");
+        cudaGraph_t graph = nullptr;
+        const cudaError_t beg =
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (beg == cudaSuccess) {
+          bool ok = true;
+          try {
+            run_body(m, with_sample);
+          } catch (...) {
+            ok = false;
+          }
+          const cudaError_t end = cudaStreamEndCapture(stream, &graph);
+          if (ok && end == cudaSuccess && graph != nullptr) {
+            cudaGraphExec_t exec = nullptr;
+            const cudaError_t inst =
+                cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            if (inst == cudaSuccess && exec != nullptr) {
+              entry.exec = exec;
+              gpu_check(cudaGraphLaunch(entry.exec, stream),
+                        "launch captured decoder CUDA graph");
+              return;
+            }
+          } else if (graph) {
+            cudaGraphDestroy(graph);
+          }
+        }
+        (void)cudaGetLastError();
+        entry.failed = true;
+      }
+    }
+#endif
+    run_body(m, with_sample);
   }
   void sync() const {
     gpu_check(cudaStreamSynchronize(stream), "BF16 batch decode");
@@ -1538,6 +1844,55 @@ BatchDecoder::BatchDecoder(const FrozenModelView &m, int rows, cudaStream_t s)
     : impl_(std::make_unique<Impl>(m, rows, s)) {}
 BatchDecoder::~BatchDecoder() = default;
 int BatchDecoder::rows() const { return impl_->B; }
+int BatchDecoder::capacity() const { return impl_->cap_B; }
+void BatchDecoder::reset_rows(int rows) {
+  auto &w = *impl_;
+  if (rows <= 0 || rows > w.cap_B)
+    throw std::invalid_argument("decoder reset_rows out of range");
+  w.B = rows;
+  w.ready = false;
+}
+void BatchDecoder::compact(const std::vector<int> &keep_rows) {
+  auto &w = *impl_;
+  const int new_B = static_cast<int>(keep_rows.size());
+  if (new_B <= 0 || new_B > w.B)
+    throw std::invalid_argument("decoder compact keep_rows out of range");
+  if (new_B == w.B) {
+    bool identity = true;
+    for (int i = 0; i < new_B; ++i)
+      if (keep_rows[i] != i) {
+        identity = false;
+        break;
+      }
+    if (identity)
+      return;
+  }
+  w.carried_tmp.resize(size_t(w.L) * w.cap_B * w.lane, "decoder compact states");
+  w.shifts_tmp.resize(size_t(w.L) * 2 * w.cap_B * w.C, "decoder compact shifts");
+  for (int dst = 0; dst < new_B; ++dst) {
+    const int src = keep_rows[dst];
+    if (src < 0 || src >= w.B)
+      throw std::invalid_argument("decoder compact row index");
+    gpu_check(cudaMemcpy2DAsync(w.carried_tmp.p + size_t(dst) * w.lane,
+                                size_t(new_B) * w.lane * 4,
+                                w.carried.p + size_t(src) * w.lane,
+                                size_t(w.B) * w.lane * 4,
+                                w.lane * 4, w.L, cudaMemcpyDeviceToDevice,
+                                w.stream),
+              "compact decoder states");
+    gpu_check(cudaMemcpy2DAsync(w.shifts_tmp.p + size_t(dst) * w.C,
+                                size_t(new_B) * w.C * 2,
+                                w.shifts.p + size_t(src) * w.C,
+                                size_t(w.B) * w.C * 2,
+                                size_t(w.C) * 2, size_t(w.L) * 2,
+                                cudaMemcpyDeviceToDevice, w.stream),
+              "compact decoder shifts");
+  }
+  std::swap(w.carried, w.carried_tmp);
+  std::swap(w.shifts, w.shifts_tmp);
+  w.B = new_B;
+  w.ready = false;
+}
 void BatchDecoder::load(int row, const float *state, const bf16 *shifts) {
   auto &w = *impl_;
   if (row < 0 || row >= w.B || !state || !shifts)
@@ -1580,37 +1935,101 @@ void BatchDecoder::copy_snapshot_row(int row, void* state, void* shifts, bool de
 }
 void BatchDecoder::forward(const FrozenModelView &m, const int *tokens) {
   auto &w = *impl_;
-  w.host_input.resize(size_t(w.B) * w.C);
   for (int b = 0; b < w.B; ++b) {
     if (tokens[b] < 0 || tokens[b] >= w.V)
       throw std::invalid_argument("token out of range");
     std::copy_n(m.cpu_emb_ln0_bf16 + size_t(tokens[b]) * w.C, w.C,
-                w.host_input.data() + size_t(b) * w.C);
+                w.pinned_input + size_t(b) * w.C);
   }
-  gpu_check(cudaMemcpyAsync(w.input.p, w.host_input.data(),
-                            w.host_input.size() * 2, cudaMemcpyHostToDevice,
+  gpu_check(cudaMemcpyAsync(w.input.p, w.pinned_input,
+                            size_t(w.B) * w.C * 2, cudaMemcpyHostToDevice,
                             w.stream),
             "upload decoder embeddings");
-  model_forward_state_tuning_bf16(
-      w.stream, w.L, w.B, 1, m.blocks.data(), w.tapes.data(), w.input.p,
-      w.carried.p, w.shifts.p, m.ln_out_weight, m.ln_out_bias,
-      m.head_weight_orig, w.V, w.ping.p, w.pong.p, w.state_batch.p,
-      w.state_final.p, w.workspace.p, w.workspace.n, w.norm.p, w.logits.p,
-      w.carried.p, true, nullptr, false);
+  w.launch_body(m, false);
   w.ready = true;
   w.sync();
 }
-std::vector<float> BatchDecoder::logits() const {
+void BatchDecoder::forward_and_sample(const FrozenModelView &m,
+                                      const int *tokens, float temperature,
+                                      const float *u01, int *out_tokens,
+                                      float *out_logprobs, bool sample_now) {
+  auto &w = *impl_;
+  for (int b = 0; b < w.B; ++b) {
+    if (tokens[b] < 0 || tokens[b] >= w.V)
+      throw std::invalid_argument("token out of range");
+    std::copy_n(m.cpu_emb_ln0_bf16 + size_t(tokens[b]) * w.C, w.C,
+                w.pinned_input + size_t(b) * w.C);
+  }
+  gpu_check(cudaMemcpyAsync(w.input.p, w.pinned_input,
+                            size_t(w.B) * w.C * 2, cudaMemcpyHostToDevice,
+                            w.stream),
+            "upload decoder embeddings");
+  if (sample_now) {
+    w.pinned_sample_f32[0] = 1.0f / temperature;
+    std::copy_n(u01, w.B, w.pinned_sample_f32 + 1);
+    gpu_check(cudaMemcpyAsync(w.d_inv_temp.p, w.pinned_sample_f32,
+                              sizeof(float), cudaMemcpyHostToDevice, w.stream),
+              "upload decoder inv_temp");
+    gpu_check(cudaMemcpyAsync(w.d_u01.p, w.pinned_sample_f32 + 1,
+                              size_t(w.B) * sizeof(float),
+                              cudaMemcpyHostToDevice, w.stream),
+              "upload decoder u01");
+  }
+  w.launch_body(m, sample_now);
+  if (sample_now) {
+    gpu_check(cudaMemcpyAsync(w.pinned_sample_i32, w.d_out_tok.p,
+                              size_t(w.B) * sizeof(int),
+                              cudaMemcpyDeviceToHost, w.stream),
+              "download sampled tokens");
+    gpu_check(cudaMemcpyAsync(w.pinned_sample_i32 + w.cap_B, w.d_bad_flag.p,
+                              sizeof(int), cudaMemcpyDeviceToHost, w.stream),
+              "download sample bad_flag");
+    gpu_check(cudaMemcpyAsync(w.pinned_sample_f32 + 1 + w.cap_B, w.d_out_lp.p,
+                              size_t(w.B) * sizeof(float),
+                              cudaMemcpyDeviceToHost, w.stream),
+              "download sampled logprobs");
+  }
+  w.ready = true;
+  w.sync();
+  if (sample_now) {
+    if (w.pinned_sample_i32[w.cap_B] != 0)
+      throw std::runtime_error("nonfinite rollout logits");
+    std::copy_n(w.pinned_sample_i32, w.B, out_tokens);
+    std::copy_n(w.pinned_sample_f32 + 1 + w.cap_B, w.B, out_logprobs);
+  }
+}
+void BatchDecoder::row_logits_f32(int row, std::vector<float> &out) const {
+  auto &w = *impl_;
+  if (!w.ready || row < 0 || row >= w.B)
+    throw std::invalid_argument("invalid decoder row_logits_f32");
+  gpu_check(cudaMemcpyAsync(w.pinned_logits,
+                            w.logits.p + size_t(row) * w.V,
+                            size_t(w.V) * sizeof(bf16),
+                            cudaMemcpyDeviceToHost, w.stream),
+            "download single row logits");
+  w.sync();
+  out.resize(w.V);
+  for (int v = 0; v < w.V; ++v)
+    out[v] = to_float(w.pinned_logits[v]);
+}
+void BatchDecoder::invalidate_graphs() { impl_->clear_graphs(); }
+const bf16 *BatchDecoder::logits_bf16() const {
   auto &w = *impl_;
   if (!w.ready)
     throw std::logic_error("no decoder logits");
-  std::vector<bf16> bits(size_t(w.B) * w.V);
-  gpu_check(cudaMemcpyAsync(bits.data(), w.logits.p, bits.size() * 2,
+  gpu_check(cudaMemcpyAsync(w.pinned_logits, w.logits.p,
+                            size_t(w.B) * w.V * sizeof(bf16),
                             cudaMemcpyDeviceToHost, w.stream),
             "download decoder logits");
   w.sync();
-  std::vector<float> result(bits.size());
-  for (size_t i = 0; i < bits.size(); ++i)
+  return w.pinned_logits;
+}
+std::vector<float> BatchDecoder::logits() const {
+  auto &w = *impl_;
+  const bf16 *bits = logits_bf16();
+  const size_t total = size_t(w.B) * w.V;
+  std::vector<float> result(total);
+  for (size_t i = 0; i < total; ++i)
     result[i] = to_float(bits[i]);
   return result;
 }

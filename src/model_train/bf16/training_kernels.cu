@@ -302,6 +302,217 @@ __global__ void target_logprob_kernel_v8(int vocab,
   }
 }
 
+__global__ void sample_logits_bf16_kernel_v8(
+    int vocab, const bf16 *__restrict__ logits,
+    const float *__restrict__ inv_temperature_ptr,
+    const float *__restrict__ u01_ptr, int *__restrict__ out_tokens,
+    float *__restrict__ out_logprobs, int *__restrict__ bad_flag) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int vocab8 = vocab >> 3;
+  const uint4 *__restrict__ l4 =
+      reinterpret_cast<const uint4 *>(logits) +
+      static_cast<long long>(row) * vocab8;
+  const float inv_temp = inv_temperature_ptr[0];
+
+  __shared__ float sm[8], ss[8];
+  __shared__ int s_bad;
+  if (tid == 0)
+    s_bad = 0;
+  __syncthreads();
+
+  // Pass 1: 128-bit coalesced online softmax + non-finite check
+  float local_m = -FLT_MAX;
+  float local_s = 0.0f;
+  int local_bad = 0;
+  for (int v = tid; v < vocab8; v += kThreads) {
+    const uint4 pack = l4[v];
+    __nv_bfloat162 h[4];
+    h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+    h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+    h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+    h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+    float vals[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(h[k]);
+      const float x0 = f.x * inv_temp;
+      const float x1 = f.y * inv_temp;
+      if (!isfinite(x0) || !isfinite(x1))
+        local_bad = 1;
+      vals[2 * k] = x0;
+      vals[2 * k + 1] = x1;
+    }
+    const float bm =
+        fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
+              fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7])));
+    const float nm = fmaxf(local_m, bm);
+    local_s = (local_m > -FLT_MAX) ? (local_s * expf(local_m - nm)) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      local_s += expf(vals[k] - nm);
+    local_m = nm;
+  }
+  if (local_bad)
+    atomicExch(&s_bad, 1);
+  block_reduce_online_softmax(local_m, local_s, sm, ss);
+  const float max_logit = local_m;
+  const float sum_exp = local_s;
+  if (s_bad || !isfinite(max_logit) || !isfinite(sum_exp) || sum_exp <= 0.0f) {
+    if (tid == 0) {
+      atomicExch(bad_flag, 1);
+      out_tokens[row] = 0;
+      out_logprobs[row] = 0.0f;
+    }
+    return;
+  }
+
+  // Pass 2: block-wide prefix scan in 2,048-token chunks with early exit
+  const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
+  const float threshold = u * sum_exp;
+  float running_sum = 0.0f;
+  __shared__ float warp_sums[8];
+  __shared__ int found_tok;
+  if (tid == 0)
+    found_tok = vocab;
+  __syncthreads();
+
+  for (int chunk_base = 0; chunk_base < vocab8; chunk_base += kThreads) {
+    const int v = chunk_base + tid;
+    float p[8];
+    float t_sum = 0.0f;
+    if (v < vocab8) {
+      const uint4 pack = l4[v];
+      __nv_bfloat162 h[4];
+      h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+      h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+      h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+      h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(h[k]);
+        p[2 * k] = expf(f.x * inv_temp - max_logit);
+        p[2 * k + 1] = expf(f.y * inv_temp - max_logit);
+        t_sum += p[2 * k] + p[2 * k + 1];
+      }
+    }
+    float w_inc = t_sum;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const float prev = __shfl_up_sync(0xffffffffu, w_inc, offset);
+      if (lane >= offset)
+        w_inc += prev;
+    }
+    const float lane_excl = w_inc - t_sum;
+    if (lane == 31)
+      warp_sums[warp] = w_inc;
+    __syncthreads();
+    if (warp == 0) {
+      float ws = (lane < 8) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+      for (int offset = 1; offset < 8; offset <<= 1) {
+        const float prev = __shfl_up_sync(0xffffffffu, ws, offset);
+        if (lane >= offset)
+          ws += prev;
+      }
+      if (lane < 8)
+        warp_sums[lane] = ws;
+    }
+    __syncthreads();
+    const float warp_excl = (warp > 0) ? warp_sums[warp - 1] : 0.0f;
+    const float chunk_total = warp_sums[7];
+    if (running_sum + chunk_total >= threshold) {
+      const float t_start = running_sum + warp_excl + lane_excl;
+      const float t_end = t_start + t_sum;
+      if (v < vocab8 && t_start <= threshold && t_end >= threshold &&
+          t_sum > 0.0f) {
+        float acc = t_start;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          acc += p[k];
+          if (acc >= threshold) {
+            atomicMin(&found_tok, (v << 3) + k);
+            break;
+          }
+        }
+      }
+      __syncthreads();
+      if (tid == 0 && found_tok >= vocab) {
+        const int last_in_chunk = ((chunk_base + kThreads) << 3) - 1;
+        found_tok = (last_in_chunk < vocab) ? last_in_chunk : (vocab - 1);
+      }
+      __syncthreads();
+      break;
+    }
+    running_sum += chunk_total;
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const long long base = static_cast<long long>(row) * vocab;
+    out_tokens[row] = tok;
+    out_logprobs[row] =
+        to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
+  }
+}
+
+__global__ void sample_logits_bf16_kernel_scalar(
+    int vocab, const bf16 *__restrict__ logits,
+    const float *__restrict__ inv_temperature_ptr,
+    const float *__restrict__ u01_ptr, int *__restrict__ out_tokens,
+    float *__restrict__ out_logprobs, int *__restrict__ bad_flag) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const long long base = static_cast<long long>(row) * vocab;
+  const float inv_temp = inv_temperature_ptr[0];
+  __shared__ float sm[8], ss[8];
+  __shared__ int s_bad;
+  if (tid == 0)
+    s_bad = 0;
+  __syncthreads();
+  float local_m = -FLT_MAX, local_s = 0.0f;
+  int local_bad = 0;
+  for (int t = tid; t < vocab; t += kThreads) {
+    const float x = to_float(logits[base + t]) * inv_temp;
+    if (!isfinite(x))
+      local_bad = 1;
+    const float nm = fmaxf(local_m, x);
+    local_s = (local_m > -FLT_MAX) ? (local_s * expf(local_m - nm)) : 0.0f;
+    local_s += expf(x - nm);
+    local_m = nm;
+  }
+  if (local_bad)
+    atomicExch(&s_bad, 1);
+  block_reduce_online_softmax(local_m, local_s, sm, ss);
+  if (s_bad || !isfinite(local_m) || !isfinite(local_s) || local_s <= 0.0f) {
+    if (tid == 0) {
+      atomicExch(bad_flag, 1);
+      out_tokens[row] = 0;
+      out_logprobs[row] = 0.0f;
+    }
+    return;
+  }
+  if (tid == 0) {
+    const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
+    const float threshold = u * local_s;
+    float acc = 0.0f;
+    int tok = vocab - 1;
+    for (int t = 0; t < vocab; ++t) {
+      acc += expf(to_float(logits[base + t]) * inv_temp - local_m);
+      if (acc >= threshold) {
+        tok = t;
+        break;
+      }
+    }
+    out_tokens[row] = tok;
+    out_logprobs[row] =
+        to_float(logits[base + tok]) * inv_temp - local_m - logf(local_s);
+  }
+}
+
 __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                             const int *__restrict__ targets, int ignore_index,
                             float base_scale, float *__restrict__ loss,
@@ -642,6 +853,30 @@ void target_logprobs_bf16(cudaStream_t stream, int rows, int vocab,
   } else {
     target_logprob_kernel<<<rows, kThreads, 0, stream>>>(vocab, logits, targets,
                                                          out, temperature);
+  }
+}
+
+void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
+                        const bf16 *logits, const float *inv_temperature,
+                        const float *u01, int *out_tokens, float *out_logprobs,
+                        int *bad_flag) {
+  if (rows <= 0 || vocab <= 0 || !logits || !inv_temperature || !u01 ||
+      !out_tokens || !out_logprobs || !bad_flag) {
+    throw std::invalid_argument("invalid GPU sampling arguments");
+  }
+  gpu_check(cudaMemsetAsync(bad_flag, 0, sizeof(int), stream),
+            "zero sample bad_flag");
+  const bool aligned8 =
+      ((vocab & 7) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u);
+  if (aligned8) {
+    sample_logits_bf16_kernel_v8<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, inv_temperature, u01, out_tokens, out_logprobs,
+        bad_flag);
+  } else {
+    sample_logits_bf16_kernel_scalar<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, inv_temperature, u01, out_tokens, out_logprobs,
+        bad_flag);
   }
 }
 

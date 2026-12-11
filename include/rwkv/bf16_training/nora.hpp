@@ -1,6 +1,11 @@
 #pragma once
 #include "rwkv/bf16_training/training.hpp"
 namespace rwkv_bf16_nora {
+// Opt-in single-BF16 latent mode (--nora-fast-bf16 / RWKV_NORA_FAST_BF16=1):
+// skips [hi|lo] 2x-rank doubling and accumulates dA/dB directly in FP32,
+// halving NoRA GEMM FLOPs on 4/6 products and saving forward_twice VRAM.
+void set_fast_bf16(bool enabled);
+bool fast_bf16_enabled();
 void forward(cudaStream_t, int, const rwkv_bf16_miss::Linear &, const bf16 *,
              bf16 *, float *);
 // dx may be null when only adapter parameter gradients are needed.

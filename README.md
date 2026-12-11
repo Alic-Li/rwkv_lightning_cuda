@@ -82,14 +82,14 @@ On Windows, run `.\rwkv_lighting_cuda.exe` with the same options and Windows pat
 On Ubuntu 24.04, install the host development dependencies for a source build:
 
 ```bash
-sudo apt install -y build-essential cmake pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
+sudo apt install -y build-essential cmake ninja-build pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
 ```
 
 If your system does not provide a suitable Drogon package, build it from source:
 
 ```bash
 git clone --branch v1.9.14 --recurse-submodules https://github.com/drogonframework/drogon.git
-cmake -S drogon -B drogon/build -DCMAKE_BUILD_TYPE=Release
+cmake -S drogon -B drogon/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build drogon/build -j
 sudo cmake --install drogon/build
 ```
@@ -97,7 +97,7 @@ sudo cmake --install drogon/build
 From the RWKV Lightning CUDA repository, configure and bundle the CUDA targets:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
 cmake --build build -j --config Release --target bundle_all
 ```
 

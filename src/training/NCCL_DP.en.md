@@ -7,11 +7,11 @@ Linux builds can provide `rwkv_state_tune_dp` (Adam or Muon), `rwkv_miss_tune_dp
 ## Build
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=89 -DRWKV_NCCL_DP=ON
 cmake --build build -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
 
-cmake -S . -B build-hip -DRWKV_GPU_BACKEND=HIP \
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP \
   -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON
 cmake --build build-hip -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
 ```
@@ -30,6 +30,10 @@ Set the CUDA architecture for the deployment GPU. Install the matching NCCL or R
 ```
 
 `--devices` lists distinct visible logical devices and defaults to `0`. `--batch-size` is the global sample count per update. `--micro-bsz` controls packed work per device. The default is one epoch. Use the MiSS executable with the corresponding adapter settings. The State executable accepts State optimization settings in place of adapter rank, alpha and target options.
+
+## Multi-node DP (TCP rendezvous)
+
+The same `_dp` executables scale across nodes (CUDA/NCCL and HIP/RCCL) by setting `RWKV_DP_NUM_NODES`, `RWKV_DP_NODE_RANK` (`0` on master, `1..N-1` on workers), and `RWKV_DP_MASTER_ADDR=<master_ip>:<port>`. Optional tuning flags: `RWKV_DP_BF16_ALLREDUCE=1` (default `0`, FP32 reduction; opt-in 32 MiB chunked BF16 AllReduce for bandwidth-limited Ethernet) and `RWKV_DP_ASYNC_ALLREDUCE=1` (default `0`; opt-in 4-layer async AllReduce overlap). See [HIP backend docs](../../hip/doc/backend/README.md) for MI250/CDNA2 examples.
 
 ## Updates, recovery and profiling
 

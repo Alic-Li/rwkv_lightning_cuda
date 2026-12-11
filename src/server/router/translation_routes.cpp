@@ -64,11 +64,20 @@ void register_translation_routes(
           return;
         }
 
+        std::vector<int> prompt_lengths;
+        prompt_lengths.reserve(prompts.size());
+        for (const auto& prompt : prompts) {
+          prompt_lengths.push_back(std::max(1, engine.count_tokens(prompt)));
+        }
+
         std::optional<PrefillAdmissionController::Permit> permit;
         try {
           permit = admission->acquire(
-              static_cast<int>(prompts.size()),
-              "batch.translate");
+              PrefillRequest{
+                  static_cast<int>(prompts.size()),
+                  prompt_lengths,
+                  true,
+                  "batch.translate"});
         } catch (const PrefillBatchLimitExceeded& error) {
           cb(json_response(prefill_limit_error(error), k400BadRequest));
           return;
@@ -78,7 +87,11 @@ void register_translation_routes(
         try {
           auto state = create_request_state(
               engine, state_id, static_cast<int>(prompts.size()));
-          results = engine.batch_generate_with_state(prompts, state, options, &stats);
+          results = engine.batch_generate_with_state(
+              prompts, state, options, &stats,
+              [&permit](const InferenceEngine::GenerationStats&) {
+                permit->release();
+              });
         } catch (const std::exception& error) {
           cb(json_response(make_error(error.what()), k400BadRequest));
           return;

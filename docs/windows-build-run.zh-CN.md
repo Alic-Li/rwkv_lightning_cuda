@@ -41,6 +41,8 @@ c-ares、Brotli 和 JsonCpp。
 
 ## 构建 CUDA 后端
 
+> **提示：** CI 与主构建文档现已统一使用 `-G Ninja`（在 VS 的 x64 Native Tools Command Prompt 下执行）。下方分步示例保留 `-G "Visual Studio 17 2022"`，供需要使用多配置 `Release\` 输出目录的用户参考。
+
 在仓库根目录执行：
 
 ```powershell

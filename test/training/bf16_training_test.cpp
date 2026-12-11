@@ -1,3 +1,4 @@
+#include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/training.hpp"
 #include <algorithm>
 #include <array>
@@ -761,9 +762,48 @@ int main() {
       }
     }
 
+    // Regression test for BF16 sparse CMix FFN value down-projection parity
+    // against dense relu(x)^2 + BF16 GEMM (including non-multiple-of-512 F).
+    {
+      constexpr int rows = 5, C = 512, F = 1408;
+      std::mt19937 rng(20261209);
+      std::uniform_real_distribution<float> dist(-2.0f, 0.35f); // ~85% zeros
+      std::uniform_real_distribution<float> wdist(-0.25f, 0.25f);
+      std::vector<bf16> h_pre(rows * F), h_w(F * C);
+      for (auto &x : h_pre)
+        x = to_bf16(dist(rng));
+      for (auto &w : h_w)
+        w = to_bf16(wdist(rng));
+      DeviceBuffer<bf16> d_pre, d_act, d_w, d_dense, d_sparse;
+      DeviceBuffer<float> d_scratch;
+      upload(d_pre, h_pre);
+      upload(d_w, h_w);
+      d_act.resize(rows * F, "sparse test act");
+      d_dense.resize(rows * C, "sparse test dense out");
+      d_sparse.resize(rows * C, "sparse test sparse out");
+      d_scratch.resize(rows * C, "sparse test f32 scratch");
+      rwkv7_relu_square_launch(nullptr, d_pre.p, d_act.p, rows * F);
+      rwkv7_v3a_linear_bf16_launch(nullptr, rows, F, C, d_act.p, d_w.p,
+                                   d_dense.p);
+      rwkv7_cmix_sparse_down_relu_bf16_launch(nullptr, rows, C, F, d_pre.p,
+                                              d_w.p, d_sparse.p, d_scratch.p);
+      const auto got_dense = download(d_dense);
+      const auto got_sparse = download(d_sparse);
+      double max_diff = 0.0;
+      for (int i = 0; i < rows * C; ++i) {
+        max_diff =
+            std::max(max_diff, std::abs(double(to_float(got_dense[i])) -
+                                        double(to_float(got_sparse[i]))));
+      }
+      if (max_diff > 2e-2)
+        throw std::runtime_error("sparse BF16 CMix mismatch vs dense: max_diff=" +
+                                 std::to_string(max_diff));
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
-                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip and empty-lane shift passed\n";
+                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip, empty-lane shift, "
+                 "and sparse BF16 CMix passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -74,8 +74,50 @@ void ModelBackend::forward_decode(
   run_backend_forward(impl_->decode_workspace, impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
 }
 
+void ModelBackend::forward_decode_async(
+    const std::vector<int64_t>& token_batch,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  forward_decode(token_batch, state, logits);
+}
+
+void ModelBackend::sync_decode(const DeviceLogits&) const {}
+
+cudaStream_t ModelBackend::decode_stream(const DeviceLogits&) const {
+  return nullptr;
+}
+
+bool ModelBackend::supports_varlen_forward() const {
+  return false;
+}
+
+void ModelBackend::forward_decode_indexed_async(
+    const std::vector<int64_t>& token_batch,
+    const std::vector<int32_t>& slot_indices,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  IModelBackend::forward_decode_indexed_async(token_batch, slot_indices, state, logits);
+}
+
+void ModelBackend::forward_varlen_async(
+    const VarlenForwardBatch& batch,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  IModelBackend::forward_varlen_async(batch, state, logits);
+}
+
+void ModelBackend::append_state_row_zero(
+    GenerationState& dst, int dst_row,
+    std::vector<DeviceCopy>& out) const {
+  IModelBackend::append_state_row_zero(dst, dst_row, out);
+}
+
 int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
+}
+
+WorkspaceFootprint ModelBackend::workspace_footprint(const std::shared_ptr<void>& workspace) const {
+  return backend_workspace_footprint(workspace);
 }
 
 const std::string& ModelBackend::model_path() const {
