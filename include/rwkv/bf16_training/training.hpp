@@ -172,6 +172,7 @@ struct BlockTapeView {
   bf16 *xv = nullptr;
   bf16 *att_post = nullptr;
   bf16 *ffn_mixed = nullptr;
+  const bf16 *ffn_act = nullptr; // optional cached relu_square(ffn_hid) for NoRA target 5
   WkvTapeView wkv;
   // Optional replay mode: owned initial state and shared final-state scratch.
   // wkv storage may be shared by blocks executed sequentially on one stream.
@@ -293,6 +294,18 @@ void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
 void target_logprobs_bf16(cudaStream_t stream, int rows, int vocab,
                           const bf16 *logits, const int *targets, float *out,
                           float temperature = 1.0f);
+
+// Fused GPU online-softmax inverse-CDF sampler for BF16 rollout logits.
+// Reads fixed device pointers so it is 100% CUDA Graph capture-safe:
+// - inv_temperature: device scalar (1.0f / temperature)
+// - u01: device array [rows] of uniform draws in [0, 1)
+// - out_tokens: device array [rows] of sampled token IDs
+// - out_logprobs: device array [rows] of exact log-softmax(logits/T)[tok]
+// - bad_flag: device scalar set to 1 if any logit is non-finite
+void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
+                        const bf16 *logits, const float *inv_temperature,
+                        const float *u01, int *out_tokens, float *out_logprobs,
+                        int *bad_flag);
 
 // Short-context model forward. input is the existing emb+ln0 BF16 table
 // result [B,T,C]. time_state is FP32 [L,H,K,V] and is broadcast across B.

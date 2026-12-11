@@ -11,6 +11,11 @@ void run_backend_forward(
     bool use_wkv32,
     const std::string& cmix_sparse,
     GenerationState& state,
-    DeviceLogits& out);
+    DeviceLogits& out,
+    bool sync_stream = true);
+
+void sync_backend_workspace(const DeviceLogits& out);
+cudaStream_t backend_workspace_stream(const DeviceLogits& out);
+WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace);
 
 }  // namespace rwkv7_server::modeling

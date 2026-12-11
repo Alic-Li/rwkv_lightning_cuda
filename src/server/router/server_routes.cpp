@@ -58,6 +58,7 @@ Json::Value build_status_response(
   resp["capabilities"]["concurrent_generation"] = true;
   resp["capabilities"]["chunk_prefill"] = true;
   resp["prefill_chunk_size"] = engine.prefill_chunk_size();
+  resp["max_decode_batch_size"] = engine.max_decode_batch_size();
 
   const auto queue = admission.snapshot();
   resp["prefill_queue"]["hard_max_bsz"] = queue.hard_max_batch_size;
@@ -70,6 +71,11 @@ Json::Value build_status_response(
   resp["prefill_queue"]["total_vram_bytes"] = static_cast<Json::UInt64>(queue.capacity.total_vram_bytes);
   resp["prefill_queue"]["reserve_vram_bytes"] = static_cast<Json::UInt64>(queue.capacity.reserve_vram_bytes);
   resp["prefill_queue"]["bytes_per_bsz"] = static_cast<Json::UInt64>(queue.capacity.bytes_per_batch);
+  resp["prefill_queue"]["reserved_vram_bytes"] = static_cast<Json::UInt64>(queue.reserved_vram_bytes);
+  resp["prefill_queue"]["resident_prefill_arena_bytes"] =
+      static_cast<Json::UInt64>(queue.resident_workspace.arena_bytes);
+  resp["prefill_queue"]["resident_prefill_lt_bytes"] =
+      static_cast<Json::UInt64>(queue.resident_workspace.lt_workspace_bytes);
 
   const auto pc = engine.prefix_cache_stats();
   resp["prefix_cache"]["hits"] = static_cast<Json::UInt64>(pc.hits);
@@ -257,12 +263,15 @@ void register_server_routes(
               [lease, admission, active, state_ptr, logits_ptr, options, chunk_size, saved_generated_tokens](
                   const InferenceEngine::StreamCallback& emit) {
                 auto& engine = lease->engine();
-                auto permit = admission->acquire(1, "server.resume", [active]() {
-                  return active->stop_requested.load() || active->pause_requested.load();
-                });
+                auto permit = admission->acquire(
+                    PrefillRequest{1, {}, false, "server.resume"},
+                    [active]() {
+                      return active->stop_requested.load() || active->pause_requested.load();
+                    });
                 if (!permit.has_value()) {
                   return cancelled_generation(1);
                 }
+                permit->release();
                 const auto stats = engine.generate_from_logits_stream(
                     *state_ptr,
                     *logits_ptr,

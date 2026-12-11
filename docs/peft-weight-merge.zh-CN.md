@@ -19,7 +19,7 @@ cmake --build build --target rwkv_peft_weight_merge -j
 zlib；OpenMP 可选，有则启用多线程，没有则使用单线程。
 
 ```bash
-cmake -S . -B build-peft-cpu -DRWKV_PEFT_MERGE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-peft-cpu -G Ninja -DRWKV_PEFT_MERGE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-peft-cpu -j
 ```
 

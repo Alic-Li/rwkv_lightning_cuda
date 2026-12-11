@@ -55,6 +55,14 @@ void ModelBackend::forward_decode(
     const std::vector<int64_t>& token_batch,
     GenerationState& state,
     DeviceLogits& logits) const {
+  forward_decode_async(token_batch, state, logits);
+  sync_backend_workspace(logits);
+}
+
+void ModelBackend::forward_decode_async(
+    const std::vector<int64_t>& token_batch,
+    GenerationState& state,
+    DeviceLogits& logits) const {
   std::vector<std::vector<int64_t>> batch;
   batch.reserve(token_batch.size());
   for (int64_t token : token_batch) {
@@ -73,7 +81,19 @@ void ModelBackend::forward_decode(
   state.advanced = true;
   state.adapter_identity =
       state.adapter ? state.adapter->identity : std::string{};
-  run_backend_forward(impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
+  run_backend_forward(impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
+}
+
+void ModelBackend::sync_decode(const DeviceLogits& logits) const {
+  sync_backend_workspace(logits);
+}
+
+cudaStream_t ModelBackend::decode_stream(const DeviceLogits& logits) const {
+  return backend_workspace_stream(logits);
+}
+
+WorkspaceFootprint ModelBackend::workspace_footprint(const std::shared_ptr<void>& workspace) const {
+  return backend_workspace_footprint(workspace);
 }
 
 int ModelBackend::vocab_size() const {

@@ -78,6 +78,10 @@ int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
 }
 
+WorkspaceFootprint ModelBackend::workspace_footprint(const std::shared_ptr<void>& workspace) const {
+  return backend_workspace_footprint(workspace);
+}
+
 const std::string& ModelBackend::model_path() const {
   return impl_->model_path;
 }

@@ -80,7 +80,7 @@ void register_session_routes(
             session_id);
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
         if ((*json).get("stream", false).asBool()) {
-          cb(make_sse_response([lease, admission, session_id, state_id, prompts, options,
+          cb(make_sse_response([lease, admission, session_id, state_id, prompts, prompt_tokens, options,
                                 active, finish_guard, model, chunk_size = parse_chunk_size(*json, 8)](
                                    ResponseStreamPtr stream) {
             start_streaming_task(
@@ -88,12 +88,14 @@ void register_session_routes(
                 active->id,
                 model,
                 1,
-                [lease, admission, active, session_id, state_id, prompts, options, chunk_size](
+                [lease, admission, active, session_id, state_id, prompts, prompt_tokens, options, chunk_size](
                     const InferenceEngine::StreamCallback& emit) {
                   auto& engine = lease->engine();
-                  auto permit = admission->acquire(1, "state.chat.completions", [active]() {
-                    return active->stop_requested.load() || active->pause_requested.load();
-                  });
+                  auto permit = admission->acquire(
+                      PrefillRequest{1, {std::max(1, prompt_tokens)}, true, "state.chat.completions"},
+                      [active]() {
+                        return active->stop_requested.load() || active->pause_requested.load();
+                      });
                   if (!permit.has_value()) {
                     return cancelled_generation(1);
                   }
@@ -116,6 +118,9 @@ void register_session_routes(
                       },
                       [active]() {
                         return active->stop_requested.load() || active->pause_requested.load();
+                      },
+                      [&permit](const InferenceEngine::GenerationStats&) {
+                        permit->release();
                       });
                   StateCacheManager::instance().put_state(session_id, *state_ptr);
                   return stats;
@@ -130,9 +135,11 @@ void register_session_routes(
 
         std::optional<PrefillAdmissionController::Permit> permit;
         try {
-          permit = admission->acquire(1, "state.chat.completions", [active]() {
-            return active->stop_requested.load() || active->pause_requested.load();
-          });
+          permit = admission->acquire(
+              PrefillRequest{1, {std::max(1, prompt_tokens)}, true, "state.chat.completions"},
+              [active]() {
+                return active->stop_requested.load() || active->pause_requested.load();
+              });
         } catch (const PrefillBatchLimitExceeded& error) {
           RequestRegistry::instance().finish(active);
           cb(json_response(prefill_limit_error(error), k400BadRequest));
@@ -167,6 +174,9 @@ void register_session_routes(
             },
             [active]() {
               return active->stop_requested.load() || active->pause_requested.load();
+            },
+            [&permit](const InferenceEngine::GenerationStats&) {
+              permit->release();
             });
         manager.put_state(session_id, state);
         Json::Value resp;

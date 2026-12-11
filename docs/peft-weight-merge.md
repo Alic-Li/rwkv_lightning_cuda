@@ -10,7 +10,7 @@
 cmake --build build --target rwkv_peft_weight_merge -j
 
 # Standalone CPU build
-cmake -S . -B build-peft-cpu -DRWKV_PEFT_MERGE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-peft-cpu -G Ninja -DRWKV_PEFT_MERGE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-peft-cpu -j
 ```
 

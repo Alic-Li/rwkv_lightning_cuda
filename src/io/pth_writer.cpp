@@ -16,6 +16,11 @@ void u32(std::vector<std::uint8_t> &out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
 }
 
+void u64(std::vector<std::uint8_t> &out, std::uint64_t value) {
+  for (int i = 0; i < 8; ++i)
+    out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+
 void bytes(std::vector<std::uint8_t> &out, const void *data, std::size_t size) {
   const auto *p = static_cast<const std::uint8_t *>(data);
   out.insert(out.end(), p, p + size);
@@ -75,72 +80,155 @@ struct Entry {
   std::string name;
   std::vector<std::uint8_t> data;
   std::uint32_t crc = 0;
-  std::uint32_t offset = 0;
+  std::uint64_t offset = 0;
 };
 
+void write_all(std::ofstream &file, const void *data, std::size_t size,
+               const std::filesystem::path &path) {
+  if (size == 0)
+    return;
+  file.write(reinterpret_cast<const char *>(data),
+             static_cast<std::streamsize>(size));
+  if (!file)
+    throw std::runtime_error("failed to write " + path.string());
+}
+
 void write_zip(const std::filesystem::path &path, std::vector<Entry> entries) {
-  if (entries.size() > std::numeric_limits<std::uint16_t>::max())
-    throw std::runtime_error("too many checkpoint entries");
-  std::vector<std::uint8_t> out;
-  for (auto &entry : entries) {
-    if (entry.data.size() > std::numeric_limits<std::uint32_t>::max() ||
-        out.size() > std::numeric_limits<std::uint32_t>::max() ||
-        entry.name.size() > std::numeric_limits<std::uint16_t>::max())
-      throw std::runtime_error("checkpoint exceeds non-ZIP64 limits");
-    entry.crc = crc32(entry.data);
-    entry.offset = static_cast<std::uint32_t>(out.size());
-    u32(out, 0x04034b50u);
-    u16(out, 20);
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u32(out, entry.crc);
-    u32(out, static_cast<std::uint32_t>(entry.data.size()));
-    u32(out, static_cast<std::uint32_t>(entry.data.size()));
-    u16(out, static_cast<std::uint16_t>(entry.name.size()));
-    u16(out, 0);
-    string_bytes(out, entry.name);
-    bytes(out, entry.data.data(), entry.data.size());
-  }
-  const auto central_offset = static_cast<std::uint32_t>(out.size());
-  for (const auto &entry : entries) {
-    u32(out, 0x02014b50u);
-    u16(out, 20);
-    u16(out, 20);
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u32(out, entry.crc);
-    u32(out, static_cast<std::uint32_t>(entry.data.size()));
-    u32(out, static_cast<std::uint32_t>(entry.data.size()));
-    u16(out, static_cast<std::uint16_t>(entry.name.size()));
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u16(out, 0);
-    u32(out, 0);
-    u32(out, entry.offset);
-    string_bytes(out, entry.name);
-  }
-  const auto central_size =
-      static_cast<std::uint32_t>(out.size()) - central_offset;
-  u32(out, 0x06054b50u);
-  u16(out, 0);
-  u16(out, 0);
-  u16(out, static_cast<std::uint16_t>(entries.size()));
-  u16(out, static_cast<std::uint16_t>(entries.size()));
-  u32(out, central_size);
-  u32(out, central_offset);
-  u16(out, 0);
+  constexpr std::uint64_t kMaxU32 = 0xffffffffull;
+  constexpr std::uint64_t kMaxU16 = 0xffffull;
+
   std::ofstream file(path, std::ios::binary | std::ios::trunc);
   if (!file)
     throw std::runtime_error("failed to create " + path.string());
-  file.write(reinterpret_cast<const char *>(out.data()),
-             static_cast<std::streamsize>(out.size()));
+
+  std::uint64_t written = 0;
+  std::vector<std::uint8_t> hdr;
+  for (auto &entry : entries) {
+    if (entry.name.size() > kMaxU16)
+      throw std::runtime_error("checkpoint entry name exceeds ZIP limit");
+    const std::uint64_t sz = entry.data.size();
+    const bool need_sz64 = sz >= kMaxU32;
+    entry.crc = crc32(entry.data);
+    entry.offset = written;
+
+    hdr.clear();
+    u32(hdr, 0x04034b50u);
+    u16(hdr, need_sz64 ? 45 : 20);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u32(hdr, entry.crc);
+    u32(hdr, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u32(hdr, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u16(hdr, static_cast<std::uint16_t>(entry.name.size()));
+    u16(hdr, need_sz64 ? 20 : 0);
+    string_bytes(hdr, entry.name);
+    if (need_sz64) {
+      u16(hdr, 0x0001u);
+      u16(hdr, 16);
+      u64(hdr, sz);
+      u64(hdr, sz);
+    }
+    write_all(file, hdr.data(), hdr.size(), path);
+    write_all(file, entry.data.data(), entry.data.size(), path);
+    written += hdr.size() + sz;
+  }
+
+  const std::uint64_t central_offset = written;
+  bool need_zip64_archive =
+      entries.size() >= kMaxU16 || central_offset >= kMaxU32;
+
+  std::vector<std::uint8_t> cd;
+  std::vector<std::uint8_t> extra;
+  for (const auto &entry : entries) {
+    const std::uint64_t sz = entry.data.size();
+    const bool need_sz64 = sz >= kMaxU32;
+    const bool need_off64 = entry.offset >= kMaxU32;
+    extra.clear();
+    if (need_sz64 || need_off64) {
+      need_zip64_archive = true;
+      std::vector<std::uint8_t> z64;
+      if (need_sz64) {
+        u64(z64, sz);
+        u64(z64, sz);
+      }
+      if (need_off64) {
+        u64(z64, entry.offset);
+      }
+      u16(extra, 0x0001u);
+      u16(extra, static_cast<std::uint16_t>(z64.size()));
+      bytes(extra, z64.data(), z64.size());
+    }
+    const std::uint16_t ver = (need_sz64 || need_off64) ? 45 : 20;
+    u32(cd, 0x02014b50u);
+    u16(cd, ver);
+    u16(cd, ver);
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u32(cd, entry.crc);
+    u32(cd, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u32(cd, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u16(cd, static_cast<std::uint16_t>(entry.name.size()));
+    u16(cd, static_cast<std::uint16_t>(extra.size()));
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u32(cd, 0);
+    u32(cd, need_off64 ? 0xffffffffu : static_cast<std::uint32_t>(entry.offset));
+    string_bytes(cd, entry.name);
+    if (!extra.empty())
+      bytes(cd, extra.data(), extra.size());
+  }
+
+  const std::uint64_t central_size = cd.size();
+  if (central_size >= kMaxU32)
+    need_zip64_archive = true;
+  write_all(file, cd.data(), cd.size(), path);
+  written += central_size;
+
+  std::vector<std::uint8_t> tail;
+  if (need_zip64_archive) {
+    const std::uint64_t zip64_eocd_offset = written;
+    // ZIP64 End of Central Directory record (56 bytes)
+    u32(tail, 0x06064b50u);
+    u64(tail, 44);
+    u16(tail, 45);
+    u16(tail, 45);
+    u32(tail, 0);
+    u32(tail, 0);
+    u64(tail, entries.size());
+    u64(tail, entries.size());
+    u64(tail, central_size);
+    u64(tail, central_offset);
+    // ZIP64 End of Central Directory locator (20 bytes)
+    u32(tail, 0x07064b50u);
+    u32(tail, 0);
+    u64(tail, zip64_eocd_offset);
+    u32(tail, 1);
+  }
+  // Standard End of Central Directory record (22 bytes)
+  u32(tail, 0x06054b50u);
+  u16(tail, 0);
+  u16(tail, 0);
+  u16(tail, entries.size() >= kMaxU16
+                ? 0xffffu
+                : static_cast<std::uint16_t>(entries.size()));
+  u16(tail, entries.size() >= kMaxU16
+                ? 0xffffu
+                : static_cast<std::uint16_t>(entries.size()));
+  u32(tail, central_size >= kMaxU32 ? 0xffffffffu
+                                    : static_cast<std::uint32_t>(central_size));
+  u32(tail, central_offset >= kMaxU32
+                ? 0xffffffffu
+                : static_cast<std::uint32_t>(central_offset));
+  u16(tail, 0);
+  write_all(file, tail.data(), tail.size(), path);
+  file.flush();
   if (!file)
-    throw std::runtime_error("failed to write " + path.string());
+    throw std::runtime_error("failed to flush " + path.string());
 }
 
 std::vector<std::uint8_t> data_of(const std::string &value) {
