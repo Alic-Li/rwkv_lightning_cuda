@@ -36,3 +36,13 @@ void rwkv7_v3a_add_f16_launch(
     cudaStream_t stream, const half* x, const half* y, half* out, long long elems);
 
 void rwkv7_v3a_advance_i32_launch(cudaStream_t stream, int* x, int amount, long long elems);
+
+void rwkv7_v3a_advance_i32_indexed_launch(
+    cudaStream_t stream, int* x, const int32_t* slot_indices, int amount, int count);
+
+void rwkv7_v3a_advance_i32_varlen_launch(
+    cudaStream_t stream, int* x, const int32_t* slot_indices, const int32_t* cu_seqlens, int num_seqs);
+
+void rwkv7_v4_gather_emb_f16_launch(
+    cudaStream_t stream, int rows, int C, const int32_t* token_ids,
+    const half* gpu_emb_ln0, half* out_x);

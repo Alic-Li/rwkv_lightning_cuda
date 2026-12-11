@@ -37,6 +37,12 @@ std::vector<int> sample_rows(
     const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
     cudaStream_t stream = nullptr);
 
+std::vector<int> sample_rows_indexed(
+    const DeviceLogits& logits, SamplerPenaltyState& penalties,
+    const std::vector<int>& slot_indices,
+    const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
+    cudaStream_t stream = nullptr);
+
 void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
                       SamplerPenaltyState& dst, int dst_row);
 

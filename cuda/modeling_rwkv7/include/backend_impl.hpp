@@ -15,7 +15,11 @@ struct ModelBackend::Impl {
   // Base digest is only needed to bind adapters; hashing a multi-GiB model at
   // startup would delay every server, so compute it on first adapter use.
   const std::string& fingerprint() const;
+  // Lazy GPU raw embedding table: zero VRAM/startup cost for text-only callers.
+  const half* ensure_raw_emb_gpu() const;
   mutable std::once_flag fingerprint_once;
+  mutable std::once_flag raw_emb_once;
+  mutable rwkv7_fast_v4::DeviceBuffer<half> raw_emb_f16;
   int device = 0;
   mutable std::string fingerprint_value;
   const std::string runtime_identity = rwkv7_miss::new_runtime_identity();

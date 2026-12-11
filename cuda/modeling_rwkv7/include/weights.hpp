@@ -44,6 +44,10 @@ struct CudaWeights {
   int t_copy_count = 0;
   std::size_t cpu_emb_bytes = 0;
   std::vector<std::uint16_t> cpu_emb_ln0_f16;
+  // Optional GPU-resident copy of emb+ln0 (auto-enabled when free VRAM permits
+  // or via RWKV_GPU_EMBEDDING=1) so decode gathers tokens inside the CUDA Graph
+  // with zero per-step host embedding gather / PCIe H2D.
+  DeviceBuffer<std::uint16_t> gpu_emb_ln0_f16;
   CmixStatsBuffers cmix_stats;
   int cmix_sparse_max_rows = kDefaultQuantizedCmixSparseMaxRows;
   std::vector<int> cmix_sparse_max_rows_by_layer;
@@ -84,5 +88,10 @@ struct CudaWeights {
 };
 
 CudaWeights load_backend_weights(const std::string& model_path, bool chunk_load);
+
+void load_raw_emb_f16_gpu(
+    const std::string& model_path,
+    const ModelDims& dims,
+    DeviceBuffer<half>& d_emb_raw);
 
 }  // namespace rwkv7_server::modeling

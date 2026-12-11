@@ -220,6 +220,8 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
     const rwkv_sampling::RowSamplingOptions* row_options = nullptr
 ) {
     const int b = blockIdx.x;
+    const int slot = (row_options && row_options[b].slot_index >= 0) ? row_options[b].slot_index : b;
+    const bool skip_penalties = (row_options && row_options[b].skip_penalties != 0);
     const float presence_penalty = row_options ? row_options[b].presence : uniform_presence_penalty;
     const float repetition_penalty = row_options ? row_options[b].frequency : uniform_repetition_penalty;
     const float penalty_decay = row_options ? row_options[b].decay : uniform_penalty_decay;
@@ -232,6 +234,8 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
     const int l = t % 32;
     // constexpr int W = (BLOCKDIM_X_SAMPLE + 31) / 32;
     __shared__ __align__(256) char reduce_buf[256];
+    __shared__ unsigned hist_cnt[256];
+    __shared__ float hist_sum[256];
     __builtin_assume(BLOCKDIM_X_SAMPLE == d);
     __builtin_assume(V % 4 == 0);
     __builtin_assume(V <= 1048576);
@@ -239,33 +243,38 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
     const int V4 = V / 4;
     float4 l4, p4;
 
-    logits    += (static_cast<int64_t>(b)*T+(T-1)) * V;  // B T V
-    penalties +=           b * V;  // B V
-    outputs   +=           b    ;  // B
-    states    +=           b    ;  // B
+    logits    += (static_cast<int64_t>(slot)*T+(T-1)) * V;  // S T V
+    penalties += static_cast<int64_t>(slot) * V;  // S V
+    outputs   +=           b    ;  // B (compact output)
+    states    +=        slot    ;  // S
     probs     += static_cast<int64_t>(b) * V;  // Scratch is [B,V].
 
     float maxu = -INFINITY;
+    const bool mask_reasoning = row_options && row_options[b].force_reasoning_mask;
     for (int i=t; i<V4; i+=d) {
         l4 = ((float4*)logits)[i];
-        if (row_options && row_options[b].force_reasoning_mask) {
+        if (mask_reasoning) {
             #pragma unroll
             for (int j = 0; j < 4; ++j)
                 if (i * 4 + j == 111 || i * 4 + j == 754)
                     ((float*)&l4)[j] = -1.0e30f;
         }
-        p4 = ((float4*)penalties)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fl = ((float*)&l4)[j];
-            // if (i*4+j < 3){
-            //     P0i(i*4+j);
-            //     P0f(fl);
-            // }
-            float &fp = ((float*)&p4)[j];
-            fl = sf((sf(fl)-fp) * log2_inv_temp);
-            maxu = max(maxu, fl);
-            // ((float*)&l4)[j] = fr;
+        if (skip_penalties) {
+            #pragma unroll
+            for (int j=0; j<4; j++){
+                float &fl = ((float*)&l4)[j];
+                fl = sf(sf(fl) * log2_inv_temp);
+                maxu = max(maxu, fl);
+            }
+        } else {
+            p4 = ((float4*)penalties)[i];
+            #pragma unroll
+            for (int j=0; j<4; j++){
+                float &fl = ((float*)&l4)[j];
+                float &fp = ((float*)&p4)[j];
+                fl = sf((sf(fl)-fp) * log2_inv_temp);
+                maxu = max(maxu, fl);
+            }
         }
         ((float4*)probs)[i] = l4;
     }
@@ -280,10 +289,12 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
         blockReduceAll(winner, MinOp<int>{}, V, reduce_buf);
         __syncthreads();
         if (t == 0) outputs[0] = winner;
-        for (int i = t; i < V; i += d) {
-            const float p = penalties[i];
-            penalties[i] = fmaf(p, penalty_decay,
-                i == winner ? (p == 0 ? presence_penalty : repetition_penalty) : 0);
+        if (!skip_penalties) {
+            for (int i = t; i < V; i += d) {
+                const float p = penalties[i];
+                penalties[i] = fmaf(p, penalty_decay,
+                    i == winner ? (p == 0 ? presence_penalty : repetition_penalty) : 0);
+            }
         }
         return;
     }
@@ -324,6 +335,90 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
 
     uint4 cnt = {(unsigned)V, 0, 0, 0};
     l4 = {1, 0, 0, 0};
+
+    // Fast 256-bin histogram narrowing cuts ~15 global passes over probs[V]
+    // down to 2-3 passes while preserving a conservative bracket around the
+    // exact monotone-sum threshold refined by the 4-way loop below.
+    if ((cnt.x > top_k || l4.x > top_p) && right > left) {
+        __shared__ unsigned coarse_bounds[2];
+        for (int hpass = 0; hpass < 3; ++hpass) {
+            const unsigned span = right - left;
+            if (span < 512u) break;
+            const unsigned step = (span + 255u) >> 8;
+            if (t < 256) {
+                hist_cnt[t] = 0u;
+                hist_sum[t] = 0.0f;
+            }
+            __syncthreads();
+            unsigned above_cnt = 0u, bin0_cnt = 0u;
+            float above_sum = 0.0f, bin0_sum = 0.0f;
+            for (int i = t; i < V4; i += d) {
+                p4 = ((float4*)probs)[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float p = ((float*)&p4)[j];
+                    const unsigned u = __float_as_uint(p);
+                    if (u >= right) {
+                        ++above_cnt;
+                        above_sum += p;
+                    } else if (u >= left) {
+                        const unsigned bin = min(255u, (u - left) / step);
+                        if (bin == 0u) {
+                            ++bin0_cnt;
+                            bin0_sum += p;
+                        } else {
+                            atomicAdd(&hist_cnt[bin], 1u);
+                            atomicAdd(&hist_sum[bin], p);
+                        }
+                    }
+                }
+            }
+            blockReduceAll(above_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
+            __syncthreads();
+            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(above_sum, SumOp<float>{}, 0.0f, reduce_buf);
+            __syncthreads();
+            blockReduceAll(bin0_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
+            __syncthreads();
+            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(bin0_sum, SumOp<float>{}, 0.0f, reduce_buf);
+            __syncthreads();
+            if (t == 0) {
+                hist_cnt[0] = bin0_cnt;
+                hist_sum[0] = bin0_sum;
+                constexpr float kHistEps = 2.0e-3f;
+                unsigned suf_cnt = above_cnt;
+                float suf_sum = above_sum;
+                int k_hi = -1;
+                int k_lo = 0;
+                for (int k = 255; k >= 0; --k) {
+                    suf_cnt += hist_cnt[k];
+                    suf_sum += hist_sum[k];
+                    if (k_hi < 0 && (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p - kHistEps)) {
+                        k_hi = k;
+                    }
+                    if (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p + kHistEps) {
+                        k_lo = k;
+                        break;
+                    }
+                }
+                if (k_hi < 0) k_hi = 0;
+                const uint64_t nl = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_lo) * step;
+                uint64_t nr = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_hi + 1) * step;
+                if (nr > static_cast<uint64_t>(right)) nr = static_cast<uint64_t>(right);
+                if (nr > nl && (nr - nl) <= static_cast<uint64_t>(span) / 2u) {
+                    coarse_bounds[0] = static_cast<unsigned>(nl);
+                    coarse_bounds[1] = static_cast<unsigned>(nr);
+                } else {
+                    coarse_bounds[0] = left;
+                    coarse_bounds[1] = right;
+                }
+            }
+            __syncthreads();
+            if (coarse_bounds[0] == left && coarse_bounds[1] == right) break;
+            left = coarse_bounds[0];
+            right = coarse_bounds[1];
+        }
+    }
+
     uint4 pivot;
     while ((cnt.x > top_k || l4.x > top_p) && left < right-1) {
         // if(t==0){
@@ -487,15 +582,17 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
     idn = out_id;
     if (t==0) *outputs = idn;
     // 7. Update penalties 
-    for (int i=t; i<V4; i+=d) {
-        p4 = ((float4*)penalties)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &p = ((float*)&p4)[j];
-            int idp = i*4+j;
-            p = fmaf(p, penalty_decay, ((idn != idp) ? 0 : (p == 0 ? presence_penalty : repetition_penalty)));
+    if (!skip_penalties) {
+        for (int i=t; i<V4; i+=d) {
+            p4 = ((float4*)penalties)[i];
+            #pragma unroll
+            for (int j=0; j<4; j++){
+                float &p = ((float*)&p4)[j];
+                int idp = i*4+j;
+                p = fmaf(p, penalty_decay, ((idn != idp) ? 0 : (p == 0 ? presence_penalty : repetition_penalty)));
+            }
+            ((float4*)penalties)[i] = p4;
         }
-        ((float4*)penalties)[i] = p4;
     }
 }
 
@@ -670,6 +767,8 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_temperatu
     const int w = t / 32;
     const int l = t % 32;
     __shared__ __align__(256) char reduce_buf[256];
+    __shared__ unsigned hist_cnt[256];
+    __shared__ float hist_sum[256];
     __builtin_assume(BLOCKDIM_X_SAMPLE == d);
     __builtin_assume(V % 4 == 0);
     __builtin_assume(V <= 1048576);
@@ -732,6 +831,90 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_temperatu
 
     uint4 cnt = {(unsigned)V, 0, 0, 0};
     l4 = {1, 0, 0, 0};
+
+    // Fast 256-bin histogram narrowing cuts ~15 global passes over probs[V]
+    // down to 2-3 passes while preserving a conservative bracket around the
+    // exact monotone-sum threshold refined by the 4-way loop below.
+    if ((cnt.x > top_k || l4.x > top_p) && right > left) {
+        __shared__ unsigned coarse_bounds[2];
+        for (int hpass = 0; hpass < 3; ++hpass) {
+            const unsigned span = right - left;
+            if (span < 512u) break;
+            const unsigned step = (span + 255u) >> 8;
+            if (t < 256) {
+                hist_cnt[t] = 0u;
+                hist_sum[t] = 0.0f;
+            }
+            __syncthreads();
+            unsigned above_cnt = 0u, bin0_cnt = 0u;
+            float above_sum = 0.0f, bin0_sum = 0.0f;
+            for (int i = t; i < V4; i += d) {
+                p4 = ((float4*)probs)[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float p = ((float*)&p4)[j];
+                    const unsigned u = __float_as_uint(p);
+                    if (u >= right) {
+                        ++above_cnt;
+                        above_sum += p;
+                    } else if (u >= left) {
+                        const unsigned bin = min(255u, (u - left) / step);
+                        if (bin == 0u) {
+                            ++bin0_cnt;
+                            bin0_sum += p;
+                        } else {
+                            atomicAdd(&hist_cnt[bin], 1u);
+                            atomicAdd(&hist_sum[bin], p);
+                        }
+                    }
+                }
+            }
+            blockReduceAll(above_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
+            __syncthreads();
+            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(above_sum, SumOp<float>{}, 0.0f, reduce_buf);
+            __syncthreads();
+            blockReduceAll(bin0_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
+            __syncthreads();
+            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(bin0_sum, SumOp<float>{}, 0.0f, reduce_buf);
+            __syncthreads();
+            if (t == 0) {
+                hist_cnt[0] = bin0_cnt;
+                hist_sum[0] = bin0_sum;
+                constexpr float kHistEps = 2.0e-3f;
+                unsigned suf_cnt = above_cnt;
+                float suf_sum = above_sum;
+                int k_hi = -1;
+                int k_lo = 0;
+                for (int k = 255; k >= 0; --k) {
+                    suf_cnt += hist_cnt[k];
+                    suf_sum += hist_sum[k];
+                    if (k_hi < 0 && (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p - kHistEps)) {
+                        k_hi = k;
+                    }
+                    if (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p + kHistEps) {
+                        k_lo = k;
+                        break;
+                    }
+                }
+                if (k_hi < 0) k_hi = 0;
+                const uint64_t nl = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_lo) * step;
+                uint64_t nr = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_hi + 1) * step;
+                if (nr > static_cast<uint64_t>(right)) nr = static_cast<uint64_t>(right);
+                if (nr > nl && (nr - nl) <= static_cast<uint64_t>(span) / 2u) {
+                    coarse_bounds[0] = static_cast<unsigned>(nl);
+                    coarse_bounds[1] = static_cast<unsigned>(nr);
+                } else {
+                    coarse_bounds[0] = left;
+                    coarse_bounds[1] = right;
+                }
+            }
+            __syncthreads();
+            if (coarse_bounds[0] == left && coarse_bounds[1] == right) break;
+            left = coarse_bounds[0];
+            right = coarse_bounds[1];
+        }
+    }
+
     uint4 pivot;
     while ((cnt.x > top_k || l4.x > top_p) && left < right-1) {
         pivot.x = left;

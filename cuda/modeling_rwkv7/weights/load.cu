@@ -588,6 +588,36 @@ void build_cpu_emb_ln0_f16_quantized(
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
+void maybe_upload_gpu_emb_ln0(CudaWeights& weights) {
+  if (weights.cpu_emb_ln0_f16.empty()) return;
+  int mode = -1;  // -1 = auto, 0 = off, 1 = force on
+  if (const char* env = std::getenv("RWKV_GPU_EMBEDDING"); env && *env) {
+    if (env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+      mode = 0;
+    } else if (env[0] == '1' || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) {
+      mode = 1;
+    }
+  }
+  if (mode == 0) return;
+  const std::size_t emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
+  if (mode < 0) {
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    // Keep >= 3 GiB free VRAM for concurrent decode states + varlen arena.
+    constexpr std::size_t kMinHeadroomBytes = static_cast<std::size_t>(3) << 30;
+    if (free_bytes < emb_bytes + kMinHeadroomBytes) return;
+  }
+  weights.gpu_emb_ln0_f16.resize(weights.cpu_emb_ln0_f16.size(), "alloc gpu emb+ln0");
+  check_cuda(
+      cudaMemcpy(weights.gpu_emb_ln0_f16.p, weights.cpu_emb_ln0_f16.data(),
+                 emb_bytes, cudaMemcpyHostToDevice),
+      "upload gpu emb+ln0");
+  std::cout << "load_model gpu_emb+ln0 enabled gpu_emb_mib=" << mib(emb_bytes) << std::endl;
+}
+
 template <typename Fn>
 void for_each_layer_source_tensor(int layer, Fn&& fn) {
   const char* required[] = {
@@ -714,6 +744,7 @@ CudaWeights load_model_weights(
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
   std::cout << "load_model emb+ln0 done cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
             << " entries=" << weights.cpu_emb_ln0_f16.size() << std::endl;
+  maybe_upload_gpu_emb_ln0(weights);
   if (std::getenv("RWKV_CMIX_STATS") != nullptr) weights.cmix_stats.initialize(dims.layers);
   return weights;
 }
@@ -891,6 +922,7 @@ CudaWeights load_quantized_model_weights(
   }
   weights.build_global_view();
   build_cpu_emb_ln0_f16_quantized(weights, dims, archive);
+  maybe_upload_gpu_emb_ln0(weights);
   std::cout << "load_model quantized done tensors=" << weights.tensors.size()
             << " gpu_mib=" << mib(weights.bytes()) << " cpu_emb_mib=" << mib(weights.cpu_emb_bytes) << "\n";
   if (std::getenv("RWKV_CMIX_STATS") != nullptr) weights.cmix_stats.initialize(dims.layers);
@@ -923,6 +955,137 @@ CudaWeights load_backend_weights(const std::string& model_path, bool chunk_load)
   }
   const ModelDims dims = infer_model_dims(records.value());
   return load_model_weights(dims, archive.value(), by_name);
+}
+
+void load_raw_emb_f16_gpu(
+    const std::string& model_path,
+    const ModelDims& dims,
+    DeviceBuffer<half>& d_emb_raw) {
+  const std::size_t elems = static_cast<std::size_t>(dims.vocab) * dims.channels;
+  d_emb_raw.resize(elems, "alloc raw gpu emb.weight");
+
+  if (llm_infer::is_quantized_archive(model_path)) {
+    auto archive = llm_infer::QuantizedArchive::open(model_path);
+    if (!archive.ok()) {
+      throw std::runtime_error("open quantized archive for raw emb: " + archive.status().message());
+    }
+    const auto* emb = archive.value().find("emb.weight");
+    if (!emb) {
+      throw std::runtime_error("quantized archive missing emb.weight");
+    }
+    std::vector<std::uint8_t> emb_data;
+    const auto st = archive.value().read_data(*emb, &emb_data);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read quantized emb.weight: " + st.message());
+    }
+    if (emb_data.size() != elems * sizeof(std::uint16_t)) {
+      throw std::runtime_error("quantized emb.weight byte size mismatch");
+    }
+    if (emb->dtype == llm_infer::QuantizedDType::kFloat16) {
+      check_cuda(
+          cudaMemcpy(d_emb_raw.p, emb_data.data(), emb_data.size(), cudaMemcpyHostToDevice),
+          "copy f16 raw emb");
+      return;
+    }
+    if (emb->dtype != llm_infer::QuantizedDType::kBFloat16) {
+      throw std::runtime_error("emb.weight must be BF16 or FP16");
+    }
+    const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+    DeviceBuffer<std::uint16_t> gpu_bf16;
+    gpu_bf16.resize(std::min<std::size_t>(elems, max_chunk_elems), "alloc raw emb bf16 chunk");
+    for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+      const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+      check_cuda(
+          cudaMemcpy(
+              gpu_bf16.p,
+              emb_data.data() + off * sizeof(std::uint16_t),
+              chunk_elems * sizeof(std::uint16_t),
+              cudaMemcpyHostToDevice),
+          "copy quantized raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_cuda(cudaGetLastError(), "convert quantized raw emb bf16->f16");
+    }
+    check_cuda(cudaDeviceSynchronize(), "sync quantized raw emb load");
+    return;
+  }
+
+  auto archive = llm_infer::PthArchive::open(model_path, true);
+  if (!archive.ok()) {
+    throw std::runtime_error("open pth archive for raw emb: " + archive.status().message());
+  }
+  auto records = llm_infer::parse_pth_tensor_records(archive.value());
+  if (!records.ok()) {
+    throw std::runtime_error("parse pth records for raw emb: " + records.status().message());
+  }
+  const llm_infer::TensorRecord* emb_rec = nullptr;
+  for (const auto& rec : records.value()) {
+    if (rec.name == "emb.weight") {
+      emb_rec = &rec;
+      break;
+    }
+  }
+  if (!emb_rec) {
+    throw std::runtime_error("pth archive missing emb.weight");
+  }
+  if (emb_rec->shape != std::vector<std::int64_t>{dims.vocab, dims.channels}) {
+    throw std::runtime_error("emb.weight shape mismatch");
+  }
+  if (emb_rec->dtype != llm_infer::TensorDType::kBFloat16 &&
+      emb_rec->dtype != llm_infer::TensorDType::kFloat16) {
+    throw std::runtime_error("emb.weight must be BF16 or FP16");
+  }
+  if (!is_contiguous_shape(emb_rec->shape, emb_rec->stride)) {
+    throw std::runtime_error("emb.weight must be contiguous");
+  }
+  const std::string prefix = archive_prefix(archive.value());
+  const auto* entry = prefix.empty() ? nullptr
+      : archive.value().find_entry(prefix + "/data/" + emb_rec->storage_key);
+  if (!entry || !entry->is_stored()) {
+    throw std::runtime_error("stored emb.weight entry not found");
+  }
+  const std::uint64_t base_offset = emb_rec->storage_offset * sizeof(std::uint16_t);
+  const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+  std::vector<std::uint16_t> host_chunk(std::min<std::size_t>(elems, max_chunk_elems));
+  DeviceBuffer<std::uint16_t> gpu_bf16;
+  if (emb_rec->dtype == llm_infer::TensorDType::kBFloat16) {
+    gpu_bf16.resize(host_chunk.size(), "alloc pth raw emb bf16 chunk");
+  }
+  for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+    const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+    const std::size_t chunk_bytes = chunk_elems * sizeof(std::uint16_t);
+    const auto st = archive.value().read_stored_entry_range(
+        *entry,
+        base_offset + static_cast<std::uint64_t>(off) * sizeof(std::uint16_t),
+        host_chunk.data(),
+        chunk_bytes);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read emb.weight chunk: " + st.message());
+    }
+    if (emb_rec->dtype == llm_infer::TensorDType::kFloat16) {
+      check_cuda(
+          cudaMemcpy(
+              reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+              host_chunk.data(),
+              chunk_bytes,
+              cudaMemcpyHostToDevice),
+          "copy pth f16 raw emb chunk");
+    } else {
+      check_cuda(
+          cudaMemcpy(gpu_bf16.p, host_chunk.data(), chunk_bytes, cudaMemcpyHostToDevice),
+          "copy pth bf16 raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_cuda(cudaGetLastError(), "convert pth raw emb bf16->f16");
+    }
+  }
+  check_cuda(cudaDeviceSynchronize(), "sync pth raw emb load");
 }
 
 }  // namespace rwkv7_server::modeling

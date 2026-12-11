@@ -35,6 +35,15 @@ struct DecodeWorkspaceCache {
   }
 };
 
+struct ForwardEmbedInput {
+  const half* d_embeds = nullptr;
+  int B = 0;
+  int T = 0;
+  bool apply_ln0 = false;
+  half* d_hidden_out = nullptr;
+  hipStream_t stream = nullptr;
+};
+
 void run_backend_forward(
     DecodeWorkspaceCache& cache,
     const HipWeights& weights,
@@ -42,7 +51,8 @@ void run_backend_forward(
     bool use_wkv32,
     const std::string& cmix_sparse,
     GenerationState& state,
-    DeviceLogits& out);
+    DeviceLogits& out,
+    const ForwardEmbedInput* embed_in = nullptr);
 
 WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace);
 

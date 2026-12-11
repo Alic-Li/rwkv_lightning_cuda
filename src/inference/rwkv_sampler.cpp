@@ -112,16 +112,28 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
   return tokens;
 }
 
-std::vector<int> sample_rows(
+std::vector<int> sample_rows_indexed(
     const DeviceLogits& logits, SamplerPenaltyState& penalties,
+    const std::vector<int>& slot_indices,
     const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
     cudaStream_t stream) {
-  if (logits.rows != penalties.batch_size || logits.vocab_size != penalties.vocab_size ||
-      options.size() != static_cast<size_t>(logits.rows) || steps.size() != options.size())
+  const int batch = static_cast<int>(options.size());
+  const bool indexed = !slot_indices.empty();
+  if (batch <= 0 || logits.vocab_size != penalties.vocab_size ||
+      steps.size() != options.size() ||
+      (indexed && static_cast<int>(slot_indices.size()) != batch))
+    throw std::invalid_argument("row sampler shape mismatch");
+  const int slot_cap = sampler_row_capacity(penalties);
+  const std::size_t logits_rows_cap =
+      logits.vocab_size > 0 ? logits.values.n / static_cast<std::size_t>(logits.vocab_size) : 0;
+  if (!indexed && (logits.rows != penalties.batch_size || batch != logits.rows))
     throw std::invalid_argument("row sampler shape mismatch");
   std::vector<rwkv_sampling::RowSamplingOptions> rows;
   rows.reserve(options.size());
   for (size_t i = 0; i < options.size(); ++i) {
+    const int slot = indexed ? slot_indices[i] : static_cast<int>(i);
+    if (slot < 0 || slot >= slot_cap || static_cast<std::size_t>(slot) >= logits_rows_cap)
+      throw std::invalid_argument("row sampler slot out of range");
     const auto& o = options[i];
     if (!(o.temperature >= 0.001 && o.temperature <= 1000))
       throw std::invalid_argument("temperature must be in [0.001, 1000]");
@@ -129,9 +141,11 @@ std::vector<int> sample_rows(
     double p = o.top_p < 0 || o.top_p > 1 ? 1 : o.top_p;
     if (p == 0) { k = 1; p = 1; }
     const int step = o.force_reasoning_token_offset + steps[i];
+    const int skip_penalties = (o.alpha_presence == 0.0 && o.alpha_frequency == 0.0) ? 1 : 0;
     rows.push_back({float(o.alpha_presence), float(o.alpha_frequency), float(o.alpha_decay),
                     float(1.44269504088896340736 / o.temperature), k, float(p),
-                    o.force_reasoning && step >= 1 && step <= 2});
+                    o.force_reasoning && step >= 1 && step <= 2,
+                    slot, skip_penalties});
   }
   const std::size_t opt_bytes = rows.size() * sizeof(rows[0]);
   const bool options_changed =
@@ -151,12 +165,14 @@ std::vector<int> sample_rows(
       std::memcpy(penalties.cached_row_options_bytes.data(), rows.data(),
                   opt_bytes);
   }
+  penalties.probs.resize(static_cast<std::size_t>(batch) * logits.vocab_size, "alloc sampler probs");
+  penalties.outputs.resize(static_cast<std::size_t>(batch), "alloc sampler outputs");
   rwkv7_fast_v4::check_cuda(rwkv_sampling::sample_rows_raw(logits.values.p,
       penalties.penalties.p, penalties.outputs.p, penalties.rand_states.p, penalties.probs.p,
-      logits.rows, logits.vocab_size,
+      batch, logits.vocab_size,
       reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p), stream),
       "sample independent rows");
-  std::vector<int> tokens(static_cast<std::size_t>(logits.rows));
+  std::vector<int> tokens(static_cast<std::size_t>(batch));
   if (penalties.pinned_outputs_cap < tokens.size()) {
     int* raw = nullptr;
     if (cudaHostAlloc(reinterpret_cast<void**>(&raw), tokens.size() * sizeof(int),
@@ -186,6 +202,13 @@ std::vector<int> sample_rows(
     rwkv7_fast_v4::check_cuda(cudaStreamSynchronize(stream), "sync row samples");
   }
   return tokens;
+}
+
+std::vector<int> sample_rows(
+    const DeviceLogits& logits, SamplerPenaltyState& penalties,
+    const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
+    cudaStream_t stream) {
+  return sample_rows_indexed(logits, penalties, {}, options, steps, stream);
 }
 
 void copy_sampler_row(const SamplerPenaltyState& src, int src_row,

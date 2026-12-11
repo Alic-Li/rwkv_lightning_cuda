@@ -273,6 +273,39 @@ void ModelBackend::append_state_row_copies(
   out.push_back({src.elapsed.p + src_row, dst.elapsed.p + dst_row, sizeof(int)});
 }
 
+void ModelBackend::append_state_row_zero(
+    GenerationState& dst, int dst_row,
+    std::vector<DeviceCopy>& out) const {
+  if (dst_row < 0 || dst_row >= state_row_stride(dst)) {
+    throw std::runtime_error("state row zero exceeds row capacity");
+  }
+  if (dst.wkv32 != impl_->use_wkv32) {
+    throw std::runtime_error("state row zero wkv precision mismatch");
+  }
+  const auto& dims = impl_->weights.dims;
+  const std::size_t C = static_cast<std::size_t>(dims.channels);
+  const std::size_t lane = static_cast<std::size_t>(dims.heads) * dims.head_size * dims.head_size;
+  const std::size_t dst_stride = static_cast<std::size_t>(state_row_stride(dst));
+  for (int layer = 0; layer < dims.layers; ++layer) {
+    const std::size_t L = static_cast<std::size_t>(layer);
+    for (std::size_t half_index = 0; half_index < 2; ++half_index) {
+      out.push_back({nullptr,
+                     dst.shift.p + ((L * 2 + half_index) * dst_stride + dst_row) * C,
+                     C * sizeof(half)});
+    }
+    if (impl_->use_wkv32) {
+      out.push_back({nullptr,
+                     dst.wkv_state32.p + (L * dst_stride + dst_row) * lane,
+                     lane * sizeof(float)});
+    } else {
+      out.push_back({nullptr,
+                     dst.wkv_state.p + (L * dst_stride + dst_row) * lane,
+                     lane * sizeof(half)});
+    }
+  }
+  out.push_back({nullptr, dst.elapsed.p + dst_row, sizeof(int)});
+}
+
 void ModelBackend::run_device_copies(const std::vector<std::vector<DeviceCopy>>& phases) const {
   std::size_t total = 0;
   for (const auto& phase : phases) total += phase.size();

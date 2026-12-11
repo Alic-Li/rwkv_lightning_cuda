@@ -135,9 +135,11 @@ struct DeviceBuffer {
     }
     if (p) {
       check_cuda(cudaFree(p), what);
+      p = nullptr;
+      n = 0;
     }
+    check_cuda(cudaMalloc(&p, count * sizeof(T)), what);
     n = count;
-    check_cuda(cudaMalloc(&p, n * sizeof(T)), what);
   }
 
   void zero(const char* what) {

@@ -226,6 +226,281 @@ __global__ void cmix_mix_kernel(
   store_h2(out + idx, cur.x + (prev.x - cur.x) * mix.x, cur.y + (prev.y - cur.y) * mix.y);
 }
 
+__global__ void tmix_mix6_indexed_kernel(
+    int C,
+    const dtype* __restrict__ x,
+    dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ slot_indices,
+    const dtype* __restrict__ x_r,
+    const dtype* __restrict__ x_w,
+    const dtype* __restrict__ x_k,
+    const dtype* __restrict__ x_v,
+    const dtype* __restrict__ x_a,
+    const dtype* __restrict__ x_g,
+    dtype* __restrict__ out_r,
+    dtype* __restrict__ out_w,
+    dtype* __restrict__ out_k,
+    dtype* __restrict__ out_v,
+    dtype* __restrict__ out_a,
+    dtype* __restrict__ out_g,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) return;
+  const int c_pairs = C >> 1;
+  const int b = static_cast<int>(pair_idx / c_pairs);
+  const int c = static_cast<int>(pair_idx - static_cast<int64_t>(b) * c_pairs) << 1;
+  const int64_t idx = static_cast<int64_t>(b) * C + c;
+  const int slot = slot_indices[b];
+  const __half2 cur2 = load_h2(x + idx);
+  const __half2 prev2 = (slot >= 0) ? load_h2(shift_state + static_cast<int64_t>(slot) * C + c) : cur2;
+  if (slot >= 0) {
+    *reinterpret_cast<__half2*>(shift_state + static_cast<int64_t>(slot) * C + c) = cur2;
+  }
+  const float2 cur = __half22float2(cur2);
+  const float2 prev = __half22float2(prev2);
+  const float dx0 = prev.x - cur.x;
+  const float dx1 = prev.y - cur.y;
+  const float2 xr = __half22float2(load_h2(x_r + c));
+  const float2 xw = __half22float2(load_h2(x_w + c));
+  const float2 xk = __half22float2(load_h2(x_k + c));
+  const float2 xv = __half22float2(load_h2(x_v + c));
+  const float2 xa = __half22float2(load_h2(x_a + c));
+  const float2 xg = __half22float2(load_h2(x_g + c));
+  store_h2(out_r + idx, cur.x + dx0 * xr.x, cur.y + dx1 * xr.y);
+  store_h2(out_w + idx, cur.x + dx0 * xw.x, cur.y + dx1 * xw.y);
+  store_h2(out_k + idx, cur.x + dx0 * xk.x, cur.y + dx1 * xk.y);
+  store_h2(out_v + idx, cur.x + dx0 * xv.x, cur.y + dx1 * xv.y);
+  store_h2(out_a + idx, cur.x + dx0 * xa.x, cur.y + dx1 * xa.y);
+  store_h2(out_g + idx, cur.x + dx0 * xg.x, cur.y + dx1 * xg.y);
+}
+
+__global__ void tmix_mix6_varlen_kernel(
+    int C,
+    const dtype* __restrict__ x,
+    const dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ token_prev_slot,
+    const dtype* __restrict__ x_r,
+    const dtype* __restrict__ x_w,
+    const dtype* __restrict__ x_k,
+    const dtype* __restrict__ x_v,
+    const dtype* __restrict__ x_a,
+    const dtype* __restrict__ x_g,
+    dtype* __restrict__ out_r,
+    dtype* __restrict__ out_w,
+    dtype* __restrict__ out_k,
+    dtype* __restrict__ out_v,
+    dtype* __restrict__ out_a,
+    dtype* __restrict__ out_g,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) return;
+  const int c_pairs = C >> 1;
+  const int64_t tok = pair_idx / c_pairs;
+  const int c = static_cast<int>(pair_idx - tok * c_pairs) << 1;
+  const int64_t idx = tok * C + c;
+  const __half2 cur2 = load_h2(x + idx);
+  const int pslot = token_prev_slot[tok];
+  const __half2 prev2 = (pslot >= 0)
+      ? load_h2(shift_state + static_cast<int64_t>(pslot) * C + c)
+      : load_h2(x + idx - C);
+  const float2 cur = __half22float2(cur2);
+  const float2 prev = __half22float2(prev2);
+  const float dx0 = prev.x - cur.x;
+  const float dx1 = prev.y - cur.y;
+  const float2 xr = __half22float2(load_h2(x_r + c));
+  const float2 xw = __half22float2(load_h2(x_w + c));
+  const float2 xk = __half22float2(load_h2(x_k + c));
+  const float2 xv = __half22float2(load_h2(x_v + c));
+  const float2 xa = __half22float2(load_h2(x_a + c));
+  const float2 xg = __half22float2(load_h2(x_g + c));
+  store_h2(out_r + idx, cur.x + dx0 * xr.x, cur.y + dx1 * xr.y);
+  store_h2(out_w + idx, cur.x + dx0 * xw.x, cur.y + dx1 * xw.y);
+  store_h2(out_k + idx, cur.x + dx0 * xk.x, cur.y + dx1 * xk.y);
+  store_h2(out_v + idx, cur.x + dx0 * xv.x, cur.y + dx1 * xv.y);
+  store_h2(out_a + idx, cur.x + dx0 * xa.x, cur.y + dx1 * xa.y);
+  store_h2(out_g + idx, cur.x + dx0 * xg.x, cur.y + dx1 * xg.y);
+}
+
+__global__ void cmix_mix_varlen_kernel(
+    int C,
+    const dtype* __restrict__ x,
+    const dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ token_prev_slot,
+    const dtype* __restrict__ x_k,
+    dtype* __restrict__ out,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) return;
+  const int c_pairs = C >> 1;
+  const int64_t tok = pair_idx / c_pairs;
+  const int c = static_cast<int>(pair_idx - tok * c_pairs) << 1;
+  const int64_t idx = tok * C + c;
+  const __half2 cur2 = load_h2(x + idx);
+  const int pslot = token_prev_slot[tok];
+  const __half2 prev2 = (pslot >= 0)
+      ? load_h2(shift_state + static_cast<int64_t>(pslot) * C + c)
+      : load_h2(x + idx - C);
+  const float2 cur = __half22float2(cur2);
+  const float2 prev = __half22float2(prev2);
+  const float2 mix = __half22float2(load_h2(x_k + c));
+  store_h2(out + idx, cur.x + (prev.x - cur.x) * mix.x, cur.y + (prev.y - cur.y) * mix.y);
+}
+
+__global__ void tmix_mix6_varlen_u4_kernel(
+    int C8,
+    const dtype* __restrict__ x,
+    const dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ token_prev_slot,
+    const dtype* __restrict__ x_r,
+    const dtype* __restrict__ x_w,
+    const dtype* __restrict__ x_k,
+    const dtype* __restrict__ x_v,
+    const dtype* __restrict__ x_a,
+    const dtype* __restrict__ x_g,
+    dtype* __restrict__ out_r,
+    dtype* __restrict__ out_w,
+    dtype* __restrict__ out_k,
+    dtype* __restrict__ out_v,
+    dtype* __restrict__ out_a,
+    dtype* __restrict__ out_g) {
+  const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int tok = blockIdx.y;
+  const int C = C8 << 3;
+  const int c = c8 << 3;
+  const int64_t idx = static_cast<int64_t>(tok) * C + c;
+  const int pslot = __ldg(token_prev_slot + tok);
+
+  const uint4 cur_u = *reinterpret_cast<const uint4*>(x + idx);
+  const uint4 prev_u = (pslot >= 0)
+      ? *reinterpret_cast<const uint4*>(shift_state + static_cast<int64_t>(pslot) * C + c)
+      : *reinterpret_cast<const uint4*>(x + idx - C);
+  const uint4 xr_u = *reinterpret_cast<const uint4*>(x_r + c);
+  const uint4 xw_u = *reinterpret_cast<const uint4*>(x_w + c);
+  const uint4 xk_u = *reinterpret_cast<const uint4*>(x_k + c);
+  const uint4 xv_u = *reinterpret_cast<const uint4*>(x_v + c);
+  const uint4 xa_u = *reinterpret_cast<const uint4*>(x_a + c);
+  const uint4 xg_u = *reinterpret_cast<const uint4*>(x_g + c);
+
+  const __half2* cur_h2 = reinterpret_cast<const __half2*>(&cur_u);
+  const __half2* prev_h2 = reinterpret_cast<const __half2*>(&prev_u);
+  const __half2* xr_h2 = reinterpret_cast<const __half2*>(&xr_u);
+  const __half2* xw_h2 = reinterpret_cast<const __half2*>(&xw_u);
+  const __half2* xk_h2 = reinterpret_cast<const __half2*>(&xk_u);
+  const __half2* xv_h2 = reinterpret_cast<const __half2*>(&xv_u);
+  const __half2* xa_h2 = reinterpret_cast<const __half2*>(&xa_u);
+  const __half2* xg_h2 = reinterpret_cast<const __half2*>(&xg_u);
+
+  uint4 or_u, ow_u, ok_u, ov_u, oa_u, og_u;
+  __half2* or_h2 = reinterpret_cast<__half2*>(&or_u);
+  __half2* ow_h2 = reinterpret_cast<__half2*>(&ow_u);
+  __half2* ok_h2 = reinterpret_cast<__half2*>(&ok_u);
+  __half2* ov_h2 = reinterpret_cast<__half2*>(&ov_u);
+  __half2* oa_h2 = reinterpret_cast<__half2*>(&oa_u);
+  __half2* og_h2 = reinterpret_cast<__half2*>(&og_u);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 cur = __half22float2(cur_h2[i]);
+    const float2 prev = __half22float2(prev_h2[i]);
+    const float dx0 = prev.x - cur.x;
+    const float dx1 = prev.y - cur.y;
+    const float2 xr = __half22float2(xr_h2[i]);
+    const float2 xw = __half22float2(xw_h2[i]);
+    const float2 xk = __half22float2(xk_h2[i]);
+    const float2 xv = __half22float2(xv_h2[i]);
+    const float2 xa = __half22float2(xa_h2[i]);
+    const float2 xg = __half22float2(xg_h2[i]);
+    or_h2[i] = __floats2half2_rn(cur.x + dx0 * xr.x, cur.y + dx1 * xr.y);
+    ow_h2[i] = __floats2half2_rn(cur.x + dx0 * xw.x, cur.y + dx1 * xw.y);
+    ok_h2[i] = __floats2half2_rn(cur.x + dx0 * xk.x, cur.y + dx1 * xk.y);
+    ov_h2[i] = __floats2half2_rn(cur.x + dx0 * xv.x, cur.y + dx1 * xv.y);
+    oa_h2[i] = __floats2half2_rn(cur.x + dx0 * xa.x, cur.y + dx1 * xa.y);
+    og_h2[i] = __floats2half2_rn(cur.x + dx0 * xg.x, cur.y + dx1 * xg.y);
+  }
+  *reinterpret_cast<uint4*>(out_r + idx) = or_u;
+  *reinterpret_cast<uint4*>(out_w + idx) = ow_u;
+  *reinterpret_cast<uint4*>(out_k + idx) = ok_u;
+  *reinterpret_cast<uint4*>(out_v + idx) = ov_u;
+  *reinterpret_cast<uint4*>(out_a + idx) = oa_u;
+  *reinterpret_cast<uint4*>(out_g + idx) = og_u;
+}
+
+__global__ void cmix_mix_varlen_u4_kernel(
+    int C8,
+    const dtype* __restrict__ x,
+    const dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ token_prev_slot,
+    const dtype* __restrict__ x_k,
+    dtype* __restrict__ out) {
+  const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int tok = blockIdx.y;
+  const int C = C8 << 3;
+  const int c = c8 << 3;
+  const int64_t idx = static_cast<int64_t>(tok) * C + c;
+  const int pslot = __ldg(token_prev_slot + tok);
+
+  const uint4 cur_u = *reinterpret_cast<const uint4*>(x + idx);
+  const uint4 prev_u = (pslot >= 0)
+      ? *reinterpret_cast<const uint4*>(shift_state + static_cast<int64_t>(pslot) * C + c)
+      : *reinterpret_cast<const uint4*>(x + idx - C);
+  const uint4 mix_u = *reinterpret_cast<const uint4*>(x_k + c);
+
+  const __half2* cur_h2 = reinterpret_cast<const __half2*>(&cur_u);
+  const __half2* prev_h2 = reinterpret_cast<const __half2*>(&prev_u);
+  const __half2* mix_h2 = reinterpret_cast<const __half2*>(&mix_u);
+  uint4 out_u;
+  __half2* out_h2 = reinterpret_cast<__half2*>(&out_u);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 cur = __half22float2(cur_h2[i]);
+    const float2 prev = __half22float2(prev_h2[i]);
+    const float2 mix = __half22float2(mix_h2[i]);
+    out_h2[i] = __floats2half2_rn(cur.x + (prev.x - cur.x) * mix.x,
+                                  cur.y + (prev.y - cur.y) * mix.y);
+  }
+  *reinterpret_cast<uint4*>(out + idx) = out_u;
+}
+
+__global__ void update_shift_state_varlen_u4_kernel(
+    int C8,
+    const dtype* __restrict__ x,
+    dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ seq_last_tok,
+    const int32_t* __restrict__ seq_slots) {
+  const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c8 >= C8) return;
+  const int s = blockIdx.y;
+  const int slot = __ldg(seq_slots + s);
+  if (slot < 0) return;
+  const int C = C8 << 3;
+  const int c = c8 << 3;
+  const int last_tok = __ldg(seq_last_tok + s);
+  *reinterpret_cast<uint4*>(shift_state + static_cast<int64_t>(slot) * C + c) =
+      *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(last_tok) * C + c);
+}
+
+__global__ void update_shift_state_varlen_kernel(
+    int C,
+    const dtype* __restrict__ x,
+    dtype* __restrict__ shift_state,
+    const int32_t* __restrict__ seq_last_tok,
+    const int32_t* __restrict__ seq_slots,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) return;
+  const int c_pairs = C >> 1;
+  const int s = static_cast<int>(pair_idx / c_pairs);
+  const int slot = seq_slots[s];
+  if (slot < 0) return;
+  const int c = static_cast<int>(pair_idx - static_cast<int64_t>(s) * c_pairs) << 1;
+  const int last_tok = seq_last_tok[s];
+  *reinterpret_cast<__half2*>(shift_state + static_cast<int64_t>(slot) * C + c) =
+      load_h2(x + static_cast<int64_t>(last_tok) * C + c);
+}
+
 __device__ __forceinline__ uint4 mix_u4_lerp(
     const float cur[8], const float dx[8], const uint4& m_u4) {
   const __half2* mh = reinterpret_cast<const __half2*>(&m_u4);
@@ -479,4 +754,110 @@ void rwkv7_cmix_mix_launch(
   const int64_t state_pairs = static_cast<int64_t>(B) * (C / 2);
   update_shift_state_last_kernel<<<static_cast<int>(ceil_div(state_pairs, threads)), threads, 0, stream>>>(
       T, C, x, shift_state, state_pairs);
+}
+
+void rwkv7_tmix_mix6_indexed_launch(
+    cudaStream_t stream,
+    int B,
+    int C,
+    const half* x,
+    half* shift_state,
+    const int32_t* slot_indices,
+    const half* x_r,
+    const half* x_w,
+    const half* x_k,
+    const half* x_v,
+    const half* x_a,
+    const half* x_g,
+    half* out_r,
+    half* out_w,
+    half* out_k,
+    half* out_v,
+    half* out_a,
+    half* out_g) {
+  if (B <= 0 || C <= 0 || (C & 1))
+    throw std::invalid_argument("indexed time mixing requires positive dimensions and even channels");
+  constexpr int threads = 256;
+  const int64_t total_pairs = static_cast<int64_t>(B) * (C / 2);
+  tmix_mix6_indexed_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      C, x, shift_state, slot_indices, x_r, x_w, x_k, x_v, x_a, x_g,
+      out_r, out_w, out_k, out_v, out_a, out_g, total_pairs);
+}
+
+void rwkv7_tmix_mix6_varlen_launch(
+    cudaStream_t stream,
+    int total_tokens,
+    int num_seqs,
+    int C,
+    const half* x,
+    half* shift_state,
+    const int32_t* token_prev_slot,
+    const int32_t* seq_last_tok,
+    const int32_t* seq_slots,
+    const half* x_r,
+    const half* x_w,
+    const half* x_k,
+    const half* x_v,
+    const half* x_a,
+    const half* x_g,
+    half* out_r,
+    half* out_w,
+    half* out_k,
+    half* out_v,
+    half* out_a,
+    half* out_g) {
+  if (total_tokens <= 0 || num_seqs <= 0 || C <= 0 || (C & 1))
+    throw std::invalid_argument("varlen time mixing requires positive dimensions and even channels");
+  constexpr int threads = 256;
+  if ((C & 7) == 0 && total_tokens <= 65535 && num_seqs <= 65535) {
+    const int C8 = C >> 3;
+    const dim3 grid(static_cast<unsigned>(ceil_div(C8, threads)), static_cast<unsigned>(total_tokens), 1);
+    tmix_mix6_varlen_u4_kernel<<<grid, threads, 0, stream>>>(
+        C8, x, shift_state, token_prev_slot, x_r, x_w, x_k, x_v, x_a, x_g,
+        out_r, out_w, out_k, out_v, out_a, out_g);
+    const dim3 sgrid(static_cast<unsigned>(ceil_div(C8, threads)), static_cast<unsigned>(num_seqs), 1);
+    update_shift_state_varlen_u4_kernel<<<sgrid, threads, 0, stream>>>(
+        C8, x, shift_state, seq_last_tok, seq_slots);
+    return;
+  }
+  const int64_t total_pairs = static_cast<int64_t>(total_tokens) * (C / 2);
+  tmix_mix6_varlen_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      C, x, shift_state, token_prev_slot, x_r, x_w, x_k, x_v, x_a, x_g,
+      out_r, out_w, out_k, out_v, out_a, out_g, total_pairs);
+  const int64_t state_pairs = static_cast<int64_t>(num_seqs) * (C / 2);
+  update_shift_state_varlen_kernel<<<static_cast<int>(ceil_div(state_pairs, threads)), threads, 0, stream>>>(
+      C, x, shift_state, seq_last_tok, seq_slots, state_pairs);
+}
+
+void rwkv7_cmix_mix_varlen_launch(
+    cudaStream_t stream,
+    int total_tokens,
+    int num_seqs,
+    int C,
+    const half* x,
+    half* shift_state,
+    const int32_t* token_prev_slot,
+    const int32_t* seq_last_tok,
+    const int32_t* seq_slots,
+    const half* x_k,
+    half* out) {
+  if (total_tokens <= 0 || num_seqs <= 0 || C <= 0 || (C & 1))
+    throw std::invalid_argument("varlen channel mixing requires positive dimensions and even channels");
+  constexpr int threads = 256;
+  if ((C & 7) == 0 && total_tokens <= 65535 && num_seqs <= 65535) {
+    const int C8 = C >> 3;
+    const dim3 grid(static_cast<unsigned>(ceil_div(C8, threads)), static_cast<unsigned>(total_tokens), 1);
+    cmix_mix_varlen_u4_kernel<<<grid, threads, 0, stream>>>(
+        C8, x, shift_state, token_prev_slot, x_k, out);
+    const dim3 sgrid(static_cast<unsigned>(ceil_div(C8, threads)), static_cast<unsigned>(num_seqs), 1);
+    update_shift_state_varlen_u4_kernel<<<sgrid, threads, 0, stream>>>(
+        C8, x, shift_state, seq_last_tok, seq_slots);
+    return;
+  }
+  const int64_t total_pairs = static_cast<int64_t>(total_tokens) * (C / 2);
+  cmix_mix_varlen_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      C, x, shift_state, token_prev_slot, x_k, out, total_pairs);
+  const int64_t state_pairs = static_cast<int64_t>(num_seqs) * (C / 2);
+  update_shift_state_varlen_kernel<<<static_cast<int>(ceil_div(state_pairs, threads)), threads, 0, stream>>>(
+      C, x, shift_state, seq_last_tok, seq_slots, state_pairs);
 }

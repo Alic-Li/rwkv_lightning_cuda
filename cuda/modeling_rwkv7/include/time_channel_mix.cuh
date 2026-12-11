@@ -34,3 +34,26 @@ void rwkv7_tmix_vres_gate_launch(
 void rwkv7_cmix_mix_launch(
     cudaStream_t stream, int B, int T, int C,
     const half* x, half* shift_state, const half* x_k, half* out);
+
+void rwkv7_tmix_mix6_indexed_launch(
+    cudaStream_t stream, int B, int C,
+    const half* x, half* shift_state, const int32_t* slot_indices,
+    const half* x_r, const half* x_w, const half* x_k,
+    const half* x_v, const half* x_a, const half* x_g,
+    half* out_r, half* out_w, half* out_k,
+    half* out_v, half* out_a, half* out_g);
+
+void rwkv7_tmix_mix6_varlen_launch(
+    cudaStream_t stream, int total_tokens, int num_seqs, int C,
+    const half* x, half* shift_state,
+    const int32_t* token_prev_slot, const int32_t* seq_last_tok, const int32_t* seq_slots,
+    const half* x_r, const half* x_w, const half* x_k,
+    const half* x_v, const half* x_a, const half* x_g,
+    half* out_r, half* out_w, half* out_k,
+    half* out_v, half* out_a, half* out_g);
+
+void rwkv7_cmix_mix_varlen_launch(
+    cudaStream_t stream, int total_tokens, int num_seqs, int C,
+    const half* x, half* shift_state,
+    const int32_t* token_prev_slot, const int32_t* seq_last_tok, const int32_t* seq_slots,
+    const half* x_k, half* out);

@@ -155,6 +155,10 @@ void linear_orig_layout_launch(
       return lt(0, 2);
     }
   }
+  if (path.rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
+    rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, M, K, N, x, weight_orig, workspace, workspace_bytes, y);
+    return;
+  }
   if (group == LinearGroup::Head) {
     if (K == 768) {
       if (path.rows >= 192 && path.rows < 256) return lt(128, 3);

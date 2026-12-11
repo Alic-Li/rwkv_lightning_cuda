@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace rwkv_bf16_training {
@@ -19,6 +20,24 @@ struct TokenRklMeta {
   int span_offset = 0;
 };
 
+// Per-token off-policy RL / KL metadata aligned 1:1 with sample tokens (index 0
+// unused; index i applies to target tokens[i] predicted from tokens[i - 1]).
+// NaN disables that term for the token.
+struct TokenRlMeta {
+  float behavior_logp = std::numeric_limits<float>::quiet_NaN();
+  float ref_logp = std::numeric_limits<float>::quiet_NaN();
+};
+
+// Aggregated diagnostic metrics accumulated on-device during RL backward.
+struct RlBackwardStats {
+  double kl_k3_sum = 0.0;
+  double is_ratio_sum = 0.0;
+  std::uint64_t is_tokens = 0;
+  std::uint64_t kl_tokens = 0;
+  std::uint64_t clipped_tokens = 0;
+  std::uint64_t tis_capped_tokens = 0;
+};
+
 // Optional training-objective settings for Executor::backward / backward_packed.
 struct BackwardOptions {
   // When true, negative row weights use target_prob-damped soft Unlikelihood
@@ -26,6 +45,16 @@ struct BackwardOptions {
   bool soft_unlikelihood = false;
   // Symmetric clip bound for online Reverse-KL advantage (nats per token, > 0).
   float rkl_clip = 2.0f;
+  // Asymmetric PPO/GRPO ratio clipping bounds (ratio in [1 - low, 1 + high]).
+  // 0 disables PPO clipping.
+  float ppo_clip_low = 0.0f;
+  float ppo_clip_high = 0.0f;
+  // Truncated Importance Sampling upper cap on ratio (0 disables).
+  float tis_cap = 0.0f;
+  // Schulman non-negative k3 KL penalty weight beta >= 0 (0 disables).
+  float kl_beta = 0.0f;
+  // Upper cap on exp(ref_logp - student_logp) inside k3 KL (>= 1.0).
+  float kl_exp_cap = 10.0f;
 };
 
 // Summary of resolved RKL spans for one output-head tile.

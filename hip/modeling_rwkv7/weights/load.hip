@@ -908,4 +908,135 @@ HipWeights load_backend_weights(const std::string& model_path, bool chunk_load) 
   return load_model_weights(dims, archive.value(), by_name);
 }
 
+void load_raw_emb_f16_gpu(
+    const std::string& model_path,
+    const ModelDims& dims,
+    DeviceBuffer<half>& d_emb_raw) {
+  const std::size_t elems = static_cast<std::size_t>(dims.vocab) * dims.channels;
+  d_emb_raw.resize(elems, "alloc raw gpu emb.weight");
+
+  if (llm_infer::is_quantized_archive(model_path)) {
+    auto archive = llm_infer::QuantizedArchive::open(model_path);
+    if (!archive.ok()) {
+      throw std::runtime_error("open quantized archive for raw emb: " + archive.status().message());
+    }
+    const auto* emb = archive.value().find("emb.weight");
+    if (!emb) {
+      throw std::runtime_error("quantized archive missing emb.weight");
+    }
+    std::vector<std::uint8_t> emb_data;
+    const auto st = archive.value().read_data(*emb, &emb_data);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read quantized emb.weight: " + st.message());
+    }
+    if (emb_data.size() != elems * sizeof(std::uint16_t)) {
+      throw std::runtime_error("quantized emb.weight byte size mismatch");
+    }
+    if (emb->dtype == llm_infer::QuantizedDType::kFloat16) {
+      check_hip(
+          hipMemcpy(d_emb_raw.p, emb_data.data(), emb_data.size(), hipMemcpyHostToDevice),
+          "copy f16 raw emb");
+      return;
+    }
+    if (emb->dtype != llm_infer::QuantizedDType::kBFloat16) {
+      throw std::runtime_error("emb.weight must be BF16 or FP16");
+    }
+    const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+    DeviceBuffer<std::uint16_t> gpu_bf16;
+    gpu_bf16.resize(std::min<std::size_t>(elems, max_chunk_elems), "alloc raw emb bf16 chunk");
+    for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+      const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+      check_hip(
+          hipMemcpy(
+              gpu_bf16.p,
+              emb_data.data() + off * sizeof(std::uint16_t),
+              chunk_elems * sizeof(std::uint16_t),
+              hipMemcpyHostToDevice),
+          "copy quantized raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_hip(hipGetLastError(), "convert quantized raw emb bf16->f16");
+    }
+    check_hip(hipDeviceSynchronize(), "sync quantized raw emb load");
+    return;
+  }
+
+  auto archive = llm_infer::PthArchive::open(model_path, true);
+  if (!archive.ok()) {
+    throw std::runtime_error("open pth archive for raw emb: " + archive.status().message());
+  }
+  auto records = llm_infer::parse_pth_tensor_records(archive.value());
+  if (!records.ok()) {
+    throw std::runtime_error("parse pth records for raw emb: " + records.status().message());
+  }
+  const llm_infer::TensorRecord* emb_rec = nullptr;
+  for (const auto& rec : records.value()) {
+    if (rec.name == "emb.weight") {
+      emb_rec = &rec;
+      break;
+    }
+  }
+  if (!emb_rec) {
+    throw std::runtime_error("pth archive missing emb.weight");
+  }
+  if (emb_rec->shape != std::vector<std::int64_t>{dims.vocab, dims.channels}) {
+    throw std::runtime_error("emb.weight shape mismatch");
+  }
+  if (emb_rec->dtype != llm_infer::TensorDType::kBFloat16 &&
+      emb_rec->dtype != llm_infer::TensorDType::kFloat16) {
+    throw std::runtime_error("emb.weight must be BF16 or FP16");
+  }
+  if (!is_contiguous_shape(emb_rec->shape, emb_rec->stride)) {
+    throw std::runtime_error("emb.weight must be contiguous");
+  }
+  const std::string prefix = archive_prefix(archive.value());
+  const auto* entry = prefix.empty() ? nullptr
+      : archive.value().find_entry(prefix + "/data/" + emb_rec->storage_key);
+  if (!entry || !entry->is_stored()) {
+    throw std::runtime_error("stored emb.weight entry not found");
+  }
+  const std::uint64_t base_offset = emb_rec->storage_offset * sizeof(std::uint16_t);
+  const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
+  std::vector<std::uint16_t> host_chunk(std::min<std::size_t>(elems, max_chunk_elems));
+  DeviceBuffer<std::uint16_t> gpu_bf16;
+  if (emb_rec->dtype == llm_infer::TensorDType::kBFloat16) {
+    gpu_bf16.resize(host_chunk.size(), "alloc pth raw emb bf16 chunk");
+  }
+  for (std::size_t off = 0; off < elems; off += max_chunk_elems) {
+    const std::size_t chunk_elems = std::min(max_chunk_elems, elems - off);
+    const std::size_t chunk_bytes = chunk_elems * sizeof(std::uint16_t);
+    const auto st = archive.value().read_stored_entry_range(
+        *entry,
+        base_offset + static_cast<std::uint64_t>(off) * sizeof(std::uint16_t),
+        host_chunk.data(),
+        chunk_bytes);
+    if (!st.ok_status()) {
+      throw std::runtime_error("read emb.weight chunk: " + st.message());
+    }
+    if (emb_rec->dtype == llm_infer::TensorDType::kFloat16) {
+      check_hip(
+          hipMemcpy(
+              reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+              host_chunk.data(),
+              chunk_bytes,
+              hipMemcpyHostToDevice),
+          "copy pth f16 raw emb chunk");
+    } else {
+      check_hip(
+          hipMemcpy(gpu_bf16.p, host_chunk.data(), chunk_bytes, hipMemcpyHostToDevice),
+          "copy pth bf16 raw emb chunk");
+      rwkv7_v4_bf16_to_f16_launch(
+          nullptr,
+          gpu_bf16.p,
+          reinterpret_cast<std::uint16_t*>(d_emb_raw.p) + off,
+          static_cast<long long>(chunk_elems));
+      check_hip(hipGetLastError(), "convert pth raw emb bf16->f16");
+    }
+  }
+  check_hip(hipDeviceSynchronize(), "sync pth raw emb load");
+}
+
 }  // namespace rwkv7_server::modeling

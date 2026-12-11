@@ -255,6 +255,18 @@ struct CrossEntropyOptions {
   float *student_logprobs_scratch = nullptr;
   // Host hint: true only when at least one row in this tile has span_len > 1.
   bool has_multi_token_rkl_spans = false;
+  // Optional off-policy RL / Schulman k3 KL controls (all null/0 = disabled).
+  const float *behavior_logprobs = nullptr;
+  const float *ref_logprobs = nullptr;
+  float ppo_clip_low = 0.0f;
+  float ppo_clip_high = 0.0f;
+  float tis_cap = 0.0f;
+  float kl_beta = 0.0f;
+  float kl_exp_cap = 10.0f;
+  // Optional 6-float device accumulator:
+  // [0]=kl_k3_sum, [1]=is_ratio_sum, [2]=is_tokens, [3]=kl_tokens,
+  // [4]=clipped_tokens, [5]=tis_capped_tokens.
+  float *rl_metrics_out = nullptr;
 };
 
 // Cross entropy over rows. loss must point to one FP32 device scalar and is

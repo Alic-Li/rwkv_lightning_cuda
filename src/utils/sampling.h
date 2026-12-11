@@ -13,6 +13,10 @@ struct RowSamplingOptions {
   int top_k;
   float top_p;
   int force_reasoning_mask;
+  // Physical slot in penalties/states/logits (>= 0). Negative uses dense row index b.
+  int slot_index;
+  // Non-zero when presence == 0 && frequency == 0 and penalties are clean (skips HBM read/write).
+  int skip_penalties;
 };
 
 cudaError_t sample_rows_raw(

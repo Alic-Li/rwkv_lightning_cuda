@@ -17,3 +17,7 @@ void rwkv7_add_vec_launch(
 
 void rwkv7_v4_f16_to_f32_launch(
     cudaStream_t stream, const half* src_f16, float* dst_f32, long long elems);
+
+void rwkv7_v4_f16_to_f32_indexed_launch(
+    cudaStream_t stream, int num_outputs, int V,
+    const half* src_f16, float* dst_f32_pool, const int32_t* output_slots);
