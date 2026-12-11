@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "model": {
+    "filename": "rwkv7-g1m-7.2b-20261130-ctx65536.pth",
+    "bytes": 14400007869,
+    "sha256": "a826471d95073fdc3c57a158fa39c6b0e2edd39922ecf76b63e1f576442e0f3c",
+    "vocab_sha256": "e6dee3d4e31b4d5c40ac99508ac6c701ceef4bed681bf2167ce9a908552bca89"
+  },
+  "source_revision": "137a36ac1f41b37016f995f0a891a9f77d9d0fdb",
+  "server": {
+    "engine_version": "albatross-1.3.0",
+    "api_version": "1.3",
+    "prefill_chunk_size": 128,
+    "max_decode_batch_size": 16
+  },
+  "server_binary_sha256": "10fd06086f49e4ad7f8ee4b306ff2ef744885df51a9ac696cddf995e2bf34736",
+  "generation": {
+    "max_tokens": 24,
+    "temperature": 1,
+    "top_k": 1,
+    "top_p": 0,
+    "alpha_presence": 0,
+    "alpha_frequency": 0,
+    "alpha_decay": 1,
+    "stop": []
+  },
+  "server_options": [
+    "--decode-batch-size",
+    "16",
+    "--chunk-size",
+    "128",
+    "--prefix-cache-capacity",
+    "vram:0G,ram:0G",
+    "--wkv32",
+    "--chunk-load",
+    "--cmix-sparse",
+    "off"
+  ],
+  "case_definitions_sha256": "23e3e3faddce1bb89fdc6393e5451cd079a77fff11e477b618bb5c7b720a9422",
+  "training_fixture_sha256": "24b14c17f9532a8790369882e6ec09218ea0d5100f4181e30bfdeb7ece68010e",
+  "cases": [
+    {
+      "id": "zh-continuous-batching",
+      "prompt_tokens": 44,
+      "text": " 分别限制 prefill 准入和 decode 槽位可以避免在 prefill 阶",
+      "finish_reason": "length"
+    },
+    {
+      "id": "python-fibonacci",
+      "prompt_tokens": 45,
+      "text": "        a, b = b, a + b\n    return a\n```\n\n**Student B:** That’s a solid",
+      "finish_reason": "length"
+    },
+    {
+      "id": "en-to-zh",
+      "prompt_tokens": 14,
+      "text": " 早上好，谢谢你的帮助。<EOD>English: The first step in the process is to determine",
+      "finish_reason": "length"
+    },
+    {
+      "id": "tool-call",
+      "prompt_tokens": 37,
+      "text": "</tool_call>\n\nUser: <tool_result>\n2\n</tool_result>\n\nAssistant",
+      "finish_reason": "length"
+    },
+    {
+      "id": "training-prompt",
+      "prompt_tokens": 1484,
+      "text": ">The user wants to change the port in .env from 8080 to 8081. Let me first check what's",
+      "finish_reason": "length"
+    },
+    {
+      "id": "long-training-prompt",
+      "prompt_tokens": 13696,
+      "text": "></think><tool_call>{\"name\": \"read\", \"arguments\": {\"file_path\": \"/home/",
+      "finish_reason": "length"
+    }
+  ]
+}

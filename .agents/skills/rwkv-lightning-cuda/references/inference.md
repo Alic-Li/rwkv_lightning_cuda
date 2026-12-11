@@ -1,0 +1,46 @@
+# 推理服务与后端
+
+## 启动和接入
+
+先查 [运行指南](../../../../docs/run.zh-CN.md)、[HTTP 示例](../../../../docs/http-api.zh-CN.md) 和 [接口参考](../../../../rwkv_lightning_api_doc.md)。英文见 [Run](../../../../docs/run.md)、[HTTP examples](../../../../docs/http-api.md)、[API reference](../../../../rwkv_lightning_api_doc.en.md)。
+
+本地单模型联调示例。将 `MODEL` 指向已存在的权重，使用空闲端口和独立工作目录。
+
+```bash
+BUILD_DIR=build
+MODEL=/path/to/model.pth
+RUN_DIR=$(mktemp -d)
+SERVER_BIN=$(realpath "$BUILD_DIR/rwkv_lighting_cuda")
+VOCAB=$(realpath assets/rwkv_vocab_v20230424.txt)
+MODEL=$(realpath "$MODEL")
+(
+  cd "$RUN_DIR" || exit
+  "$SERVER_BIN" --model-path "$MODEL" --vocab-path "$VOCAB" \
+    --host 127.0.0.1 --port 18000 --state-db-path "$RUN_DIR/rwkv_sessions.db"
+)
+```
+
+在另一个终端先查 `GET /v1/server/status` 中的已加载模型，再发最小生成请求：
+
+```bash
+curl -fsS http://127.0.0.1:18000/v1/server/status
+curl -fsS http://127.0.0.1:18000/v1/batch/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"contents":["English: Hello\n\nChinese:"],"max_tokens":24,"top_k":1,"stream":false}'
+```
+
+| 需求 | 契约和源码 |
+| --- | --- |
+| OpenAI 风格对话 / 原始续写 | 对话走 `/v1/chat/completions` 和 `messages`，原始字符串续写走 `/v1/batch/completions` 和 `contents`。核对 thinking 模式、角色模板、token 统计和停止参数。查 [chat 路由](../../../../src/server/router/chat_routes.cpp) 与 [batch 路由](../../../../src/server/router/batch_routes.cpp)。 |
+| SSE、停止、暂停与恢复 | 流式按 choice `index` 累积增量，处理结束事件和 `[DONE]`。字符串 `stop` 与 `stop_tokens` 互斥。字符串命中保留停止串并报告 `matched_stop`。按路由确认控制、usage 和错误响应。查 [生成帮助实现](../../../../src/server/router/generation_helpers.cpp) 与 [服务控制](../../../../src/server/router/server_routes.cpp)。 |
+| 动态模型 | `--enable-dynamic-loading` 使 `--model-path` 指向模型目录。用 `GET /v1/models` 取 ID，`POST /v1/model/load` 切换，验证服务实际加载的模型。生成请求的 `model` 字段用于接口兼容。查 [ModelRouter](../../../../src/server/rwkv_model_router.cpp) 和 [模型路由](../../../../src/server/router/model_routes.cpp)。 |
+| 上传 state、会话和缓存 | 上传的初始 state 用 `state_id`，有状态续写用 `session_id`，prefix cache 用于复用已见前缀。查 [兼容性与 state 形状](../../../../docs/state-upload-compatibility.zh-CN.md)、[上传路由](../../../../src/server/router/uploaded_state_routes.cpp)、[会话路由](../../../../src/server/router/session_routes.cpp) 和 [StateCacheManager](../../../../src/server/rwkv_state_cache.cpp)。 |
+| 运行时 adapter | 查 [HTTP 注册与调用样例](../../../../docs/http-api.zh-CN.md)、[MiSS](../../../../src/miss/README.zh-CN.md)、[NoRA](../../../../src/nora/README.md) 和 [adapter 路由](../../../../src/server/router/adapter_routes.cpp)。检查基模身份、adapter 版本、scale，以及同一请求的 adapter 绑定。 |
+
+## 调度、显存和数值定位
+
+- `--decode-batch-size` 是服务活动解码槽位，`--chunk-size` 是服务 prefill 分块，HTTP `chunk_size` 是 SSE 刷新粒度。查 [连续批处理](../../../../docs/continuous-batching.zh-CN.md) 和 [InferenceEngine](../../../../src/inference/rwkv_inference_engine.cpp)。
+- 排队或显存错误先读 status 的 `prefill_queue`、`active_requests` 和服务日志。启动 `hard_max_bsz` 是默认分块下的参考值。当前 [准入实现](../../../../src/server/rwkv_prefill_admission.cpp) 按请求长度、实时空闲显存、保留字节和可复用 workspace 估算。用同一请求形状复现，记录活跃时与回到空闲后的指标。
+- 字符串差异先确认 prompt 模板或原始字符串、精确 token 化、停止设置、采样与状态来源。再分别检查单条、混合 batch、长 prefill、SSE、缓存冷/热和跨会话隔离。查 [tokenizer](../../../../src/inference/rwkv_tokenizer.cpp)、[sampler](../../../../src/inference/rwkv_sampler.cpp) 和 [验证手册](validation.md)。
+- 定位 CUDA/HIP 数值或性能问题时，从 [源码分层](../../../../src/README.md) 进入 [CUDA 模型模块](../../../../cuda/modeling_rwkv7/) 或 [HIP 模型模块](../../../../hip/modeling_rwkv7/)。按权重加载、forward、linear、state 或 kernels 缩小范围。检查 [共享后端接口](../../../../include/rwkv/runtime/rwkv_server_backend.hpp) 和解析到的实际 precision、矩阵形状、adapter、稀疏模式与设备架构。
+- 改图捕获或 runtime adapter 时，检查 shape、adapter 身份、workspace 生命周期和回退路径，按 [HIP 后端说明](../../../../hip/doc/backend/README.zh-CN.md) 核对设备专属开关。改 embedding 输入前向时，从共享后端的 `forward_embeds` 和 [embedding 前向测试](../../../../test/inference/embed_forward_test.cpp) 进入，并确认调用方所在后端的实现。

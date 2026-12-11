@@ -1,0 +1,28 @@
+[
+  {
+    "id": "zh-continuous-batching",
+    "prompt": "User: RWKV 的连续批处理服务为什么要分别限制 prefill 准入和 decode 槽位？请用两句话回答。\n\nAssistant:"
+  },
+  {
+    "id": "python-fibonacci",
+    "prompt": "def fibonacci(n: int) -> int:\n    \"\"\"Return the nth Fibonacci number, with F(0) = 0.\"\"\"\n    a, b = 0, 1\n    for _ in range(n):\n"
+  },
+  {
+    "id": "en-to-zh",
+    "prompt": "English: Good morning, thank you for your help.\n\nChinese:"
+  },
+  {
+    "id": "tool-call",
+    "prompt": "User: Use the calculator tool to calculate 1+1.\n\nAssistant: <tool_call>\n{\"name\":\"calculator\",\"arguments\":{\"expression\":\"1+1\"}}\n"
+  },
+  {
+    "id": "training-prompt",
+    "fixture_row": 1,
+    "min_prompt_tokens": 1024
+  },
+  {
+    "id": "long-training-prompt",
+    "fixture_row": 11,
+    "min_prompt_tokens": 8192
+  }
+]
