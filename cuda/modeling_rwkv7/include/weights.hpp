@@ -89,4 +89,9 @@ struct CudaWeights {
 
 CudaWeights load_backend_weights(const std::string& model_path, bool chunk_load);
 
+void load_raw_emb_f16_gpu(
+    const std::string& model_path,
+    const ModelDims& dims,
+    DeviceBuffer<half>& d_emb_raw);
+
 }  // namespace rwkv7_server::modeling

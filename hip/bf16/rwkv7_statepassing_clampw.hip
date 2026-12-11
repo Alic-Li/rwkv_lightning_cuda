@@ -239,6 +239,11 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
         const long long token = (static_cast<long long>(t) * H + head) * kN;
         // Double-buffer w/k/a/b across existing unused LDS slots (w_sig/r/v/dy)
         // so consecutive recompute steps avoid a leading __syncthreads().
+        // The first token of a checkpoint block (t == first, alt == false) must
+        // still synchronize so all waves finish reading w[]/a[] at the end of
+        // the prior block's backward pass before wy=0/1 overwrite them.
+        if (t == first)
+          __syncthreads();
         const bool alt = ((t - first) & 1) != 0;
         float *wt = alt ? w_sig : w;
         float *kt = alt ? r : k;

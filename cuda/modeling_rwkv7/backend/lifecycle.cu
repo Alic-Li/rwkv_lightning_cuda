@@ -91,4 +91,12 @@ const std::string& ModelBackend::Impl::fingerprint() const {
   return fingerprint_value;
 }
 
+const half* ModelBackend::Impl::ensure_raw_emb_gpu() const {
+  std::call_once(raw_emb_once, [this] {
+    check_cuda(cudaSetDevice(device), "select raw emb device");
+    load_raw_emb_f16_gpu(model_path, weights.dims, raw_emb_f16);
+  });
+  return raw_emb_f16.p;
+}
+
 }  // namespace rwkv7_server
