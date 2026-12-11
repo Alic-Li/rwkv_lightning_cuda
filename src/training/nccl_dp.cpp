@@ -1,3 +1,4 @@
+#include "rwkv/bf16_training/opt_in.hpp"
 #include "nccl_dp.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
@@ -468,12 +469,8 @@ Group::Group() {
       "DP create async comm event");
   // Keep FP32 gradient AllReduce by default (including multi-node DP) to avoid
   // BF16 7-bit mantissa swallowing small-rank gradients; opt-in via env only.
-  if (const char *env = std::getenv("RWKV_DP_BF16_ALLREDUCE"); env && *env) {
-    bf16_allreduce_ = std::string(env) != "0";
-  }
-  if (const char *env = std::getenv("RWKV_DP_ASYNC_ALLREDUCE"); env && *env) {
-    async_allreduce_ = std::string(env) != "0";
-  }
+  bf16_allreduce_ = rwkv_training_opt_in("RWKV_DP_BF16_ALLREDUCE");
+  async_allreduce_ = rwkv_training_opt_in("RWKV_DP_ASYNC_ALLREDUCE");
   std::fprintf(
       stderr,
       "DP rank=%d/%d device=%d bf16_allreduce=%d async_allreduce=%d\n",

@@ -72,6 +72,29 @@ int main() {
     Json::Value dp_wrong_batch = dp2;
     dp_wrong_batch["batch_size"] = 32;
     require(!checkpoint_config_matches(dp4, dp_wrong_batch), "DP batch mismatch ignored");
+    Json::Value clipped = dp2;
+    clipped["max_grad_norm"] = 1.0;
+    Json::Value unclipped = clipped;
+    unclipped["max_grad_norm"] = 0.0;
+    require(checkpoint_config_matches(dp4, clipped), "legacy default clip rejected");
+    require(!checkpoint_config_matches(dp4, unclipped), "unknown legacy clip accepted as zero");
+    require(!checkpoint_config_matches(clipped, unclipped), "clipping silently disabled");
+    require(!checkpoint_config_matches(unclipped, clipped), "clipping silently enabled");
+    require(checkpoint_config_matches(unclipped, unclipped), "same disabled clip rejected");
+    Json::Value custom = clipped;
+    custom["max_grad_norm"] = 0.25;
+    require(checkpoint_config_matches(custom, custom), "same custom clip rejected");
+    require(!checkpoint_config_matches(custom, clipped), "custom clip silently changed");
+    for (const char *key : {"nora_fast_bf16", "dp_bf16_allreduce"}) {
+      auto reduced_precision = clipped;
+      reduced_precision[key] = true;
+      require(checkpoint_config_matches(reduced_precision, reduced_precision),
+              "unchanged precision setting rejected");
+      require(!checkpoint_config_matches(clipped, reduced_precision),
+              "precision setting silently enabled");
+      require(!checkpoint_config_matches(reduced_precision, clipped),
+              "precision setting silently disabled");
+    }
     std::cout << "Checkpoint config regression passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

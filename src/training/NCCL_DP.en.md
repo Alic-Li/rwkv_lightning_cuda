@@ -41,6 +41,8 @@ Each worker holds the frozen model and an optimizer replica. Samples are assigne
 
 MiSS and NoRA resume with `--resume checkpoint-N`. Resume checks world size, packing and GEMM configuration. State exports contain the state tensors for inference. If any worker fails or the launcher receives SIGINT/SIGTERM, the launcher stops and reaps the workers.
 
+Offline MiSS and NoRA checkpoints record the gradient clipping threshold and whether fast NoRA or BF16 gradient reduction was enabled. Resume with the same settings. Older checkpoints omit these fields and are interpreted as clipping at 1.0 with both reduced-precision modes off. For older runs, check the original command and environment before resuming.
+
 The trainer reserves chunk-boundary checkpoints using the configured context and reuses them. Memory also depends on the frozen model and per-lane activations. Use `--dp-profile` for per-rank samples, tokens, compute time, reduction wait and memory. Reduction wait includes time spent waiting for other ranks.
 
 ```bash
