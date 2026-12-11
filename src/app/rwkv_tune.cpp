@@ -1,3 +1,4 @@
+#include "rwkv/bf16_training/opt_in.hpp"
 #include "dataset.hpp"
 #ifdef RWKV_NCCL_DP
 #include "nccl_dp.hpp"
@@ -458,6 +459,7 @@ int main(int argc, char **argv) {
     config["planned_steps"] = Json::UInt64(planned);
     config["seed"] = Json::UInt64(options.seed);
     config["training_dtype"] = "bfloat16";
+    config["max_grad_norm"] = options.max_grad_norm;
     if (options.rkl_clip != 2.0f)
       config["rkl_clip"] = options.rkl_clip;
 #ifdef RWKV_NCCL_DP
@@ -465,16 +467,18 @@ int main(int argc, char **argv) {
     config["dp_micro_bsz"] = micro_bsz;
     config["dp_partition"] = options.dp_partition;
     config["gemm_mode"] = options.gemm_mode;
+    if (dp.bf16_allreduce())
+      config["dp_bf16_allreduce"] = true;
 #endif
 #ifdef RWKV_NORA_TUNE
     config["method"] = "nora";
     config["initialization"] = "nora_init";
     bool fast_nora = options.nora_fast_bf16;
-    if (!fast_nora) {
-      if (const char *env = std::getenv("RWKV_NORA_FAST_BF16"); env && *env)
-        fast_nora = std::string(env) != "0";
-    }
+    if (!fast_nora)
+      fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
     rwkv_bf16_nora::set_fast_bf16(fast_nora);
+    if (fast_nora)
+      config["nora_fast_bf16"] = true;
 #endif
     // Adapter latent tapes hold one packed micro-batch chunk.
     rwkv_bf16_miss::Trainer miss(frozen, options.rank, options.alpha,

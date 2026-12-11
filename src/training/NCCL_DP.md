@@ -99,6 +99,8 @@ export RWKV_DP_ASYNC_ALLREDUCE=0           # 默认 0（长上下文千兆网避
 
 只有 rank 0 写检查点和最终导出。写完后 collective barrier，防止其他 rank 提前开始下一步。MiSS/NoRA 的 `--resume checkpoint-N` 会在所有 rank 上恢复同一参数、Adam moments、global step 和数据行游标。DP 检查点额外记录 world size、实际 micro-bsz、分配策略和 GEMM 模式；改变这些设置会被拒绝，防止配置变化改变续训语义；默认 bf16 模式已经过逐 bit 续训验证。State 沿用现有 state-only 导出，不包含 optimizer resume。
 
+离线 MiSS 和 NoRA 检查点记录梯度裁剪阈值，以及是否开启快速 NoRA 和 BF16 梯度归约。续训时保持这些设置一致。旧检查点缺少这些字段时，按裁剪阈值 1.0、两项低精度模式关闭处理。恢复旧训练前请核对原始启动命令与环境变量。
+
 任一 worker 非零退出时，父进程终止并回收其余 worker，返回失败状态；SIGINT/SIGTERM 同样清理整个作业。父进程被强制终止时，Linux parent-death signal 会终止 worker。失败时不会无限留着其他 rank 等待 NCCL。
 
 NCCL communicator / collective 接口遵循 NVIDIA 官方文档：[communicators](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html)、[collectives](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/colls.html)。

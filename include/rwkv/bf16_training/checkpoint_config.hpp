@@ -15,6 +15,13 @@ inline bool checkpoint_config_matches(Json::Value saved,
       if (!expected.isMember(key) && saved.isMember(key) && saved[key].isNull())
         saved.removeMember(key);
   }
+  // Offline adapter checkpoints written before the threshold was recorded
+  // are compatible with the CLI default of 1. A custom legacy threshold
+  // cannot be recovered from the manifest.
+  if (saved.isObject() && !saved.isMember("max_grad_norm") &&
+      expected.isObject() && !expected.isMember("kind") &&
+      expected.isMember("max_grad_norm"))
+    saved["max_grad_norm"] = 1.0;
   const char *reshape_env = std::getenv("RWKV_ALLOW_BATCH_RESHAPE");
   const bool allow_batch_reshape =
       reshape_env && std::strcmp(reshape_env, "1") == 0;
