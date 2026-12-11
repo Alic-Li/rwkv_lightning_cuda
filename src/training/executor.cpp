@@ -1976,14 +1976,20 @@ void BatchDecoder::reset_rows(int rows) {
   w.B = rows;
   w.ready = false;
 }
-void BatchDecoder::compact(const std::vector<int> &keep_rows) {
+void BatchDecoder::compact(const std::vector<int> &keep_rows, int target_rows) {
   auto &w = *impl_;
-  const int new_B = static_cast<int>(keep_rows.size());
-  if (new_B <= 0 || new_B > w.B)
-    throw std::invalid_argument("decoder compact keep_rows out of range");
-  if (new_B == w.B) {
+  const int kept = static_cast<int>(keep_rows.size());
+  const int new_B = target_rows > 0 ? target_rows : kept;
+  if (new_B <= 0 || new_B > w.cap_B || kept > new_B)
+    throw std::invalid_argument("decoder compact keep_rows/target_rows out of range");
+  if (kept == 0) {
+    w.B = new_B;
+    w.ready = false;
+    return;
+  }
+  if (new_B == w.B && kept == w.B) {
     bool identity = true;
-    for (int i = 0; i < new_B; ++i)
+    for (int i = 0; i < kept; ++i)
       if (keep_rows[i] != i) {
         identity = false;
         break;
@@ -1993,22 +1999,22 @@ void BatchDecoder::compact(const std::vector<int> &keep_rows) {
   }
   w.carried_tmp.resize(size_t(w.L) * w.cap_B * w.lane, "decoder compact states");
   w.shifts_tmp.resize(size_t(w.L) * 2 * w.cap_B * w.C, "decoder compact shifts");
-  for (int dst = 0; dst < new_B; ++dst) {
+  for (int dst = 0; dst < kept; ++dst) {
     const int src = keep_rows[dst];
     if (src < 0 || src >= w.B)
       throw std::invalid_argument("decoder compact row index");
     gpu_check(cudaMemcpy2DAsync(w.carried_tmp.p + size_t(dst) * w.lane,
-                                size_t(new_B) * w.lane * 4,
+                                size_t(new_B) * w.lane * sizeof(float),
                                 w.carried.p + size_t(src) * w.lane,
-                                size_t(w.B) * w.lane * 4,
-                                w.lane * 4, w.L, cudaMemcpyDeviceToDevice,
-                                w.stream),
-              "compact decoder states");
+                                size_t(w.B) * w.lane * sizeof(float),
+                                w.lane * sizeof(float), w.L,
+                                cudaMemcpyDeviceToDevice, w.stream),
+              "compact decoder state");
     gpu_check(cudaMemcpy2DAsync(w.shifts_tmp.p + size_t(dst) * w.C,
-                                size_t(new_B) * w.C * 2,
+                                size_t(new_B) * w.C * sizeof(bf16),
                                 w.shifts.p + size_t(src) * w.C,
-                                size_t(w.B) * w.C * 2,
-                                size_t(w.C) * 2, size_t(w.L) * 2,
+                                size_t(w.B) * w.C * sizeof(bf16),
+                                size_t(w.C) * sizeof(bf16), size_t(w.L) * 2,
                                 cudaMemcpyDeviceToDevice, w.stream),
               "compact decoder shifts");
   }

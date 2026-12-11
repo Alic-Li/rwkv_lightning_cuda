@@ -14,6 +14,20 @@ public:
   // Contiguous FP32 trainable gradients, reduced before optimizer execution.
   float *gradient_data() { return gradient_.p; }
   std::size_t gradient_size() const { return gradient_.n; }
+  // Contiguous BF16 forward adapter weights (for millisecond /dev/shm delta sync).
+  const bf16 *forward_data() const { return forward_.p; }
+  std::size_t forward_size() const { return forward_.n; }
+  const std::vector<HostTensor> &targets() const { return targets_; }
+  bool is_nora() const { return nora_; }
+  float scale() const { return alpha_ / float(rank_); }
+  void bind_buffer_to_view(rwkv_bf16_training::FrozenModelView &model,
+                           bf16 *buf) const;
+  static std::size_t build_layout(const rwkv_bf16_training::FrozenModelView &model,
+                                  int rank, const std::string &targets,
+                                  bool nora, std::vector<HostTensor> &out_targets);
+  static void bind_layout_to_view(rwkv_bf16_training::FrozenModelView &model,
+                                  const std::vector<HostTensor> &targets,
+                                  int rank, float alpha, bool nora, bf16 *buf);
   int num_layers() const {
     return layer_offsets_.empty() ? 0 : static_cast<int>(layer_offsets_.size()) - 1;
   }

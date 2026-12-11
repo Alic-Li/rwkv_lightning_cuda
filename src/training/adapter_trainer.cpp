@@ -200,6 +200,71 @@ void Trainer::load_adapter(const rwkv7_miss::Package &package) {
   sync_forward_weights();
   check(cudaStreamSynchronize(stream_));
 }
+void Trainer::bind_buffer_to_view(rwkv_bf16_training::FrozenModelView &model,
+                                  bf16 *buf) const {
+  bind_layout_to_view(model, targets_, rank_, alpha_, nora_, buf);
+}
+std::size_t Trainer::build_layout(const rwkv_bf16_training::FrozenModelView &model,
+                                  int rank, const std::string &targets,
+                                  bool nora,
+                                  std::vector<HostTensor> &out_targets) {
+  std::set<int> selected;
+  if (targets == "all")
+    for (int i = 0; i < TargetCount; ++i)
+      selected.insert(i);
+  else {
+    std::istringstream list(targets);
+    std::string t;
+    while (std::getline(list, t, ',')) {
+      int i = 0;
+      for (; i < TargetCount; ++i)
+        if (t == target_names[i])
+          break;
+      if (i == TargetCount || !selected.insert(i).second)
+        throw std::invalid_argument("unknown/duplicate adapter target: " + t);
+    }
+  }
+  if (selected.empty())
+    throw std::invalid_argument("empty adapter targets");
+  out_targets.clear();
+  std::size_t count = 0;
+  for (int l = 0; l < model.layers; ++l) {
+    for (int i : selected) {
+      const auto &w = model.blocks[l];
+      HostTensor ht{l,
+                    i,
+                    i == FfnValue ? w.ffn : w.channels,
+                    i == FfnKey ? w.ffn : w.channels,
+                    rank,
+                    count};
+      count += std::size_t(ht.out) * rank;
+      if (nora) {
+        ht.a_offset = count;
+        count += std::size_t(rank) * ht.in;
+      }
+      out_targets.push_back(ht);
+    }
+  }
+  return count;
+}
+void Trainer::bind_layout_to_view(rwkv_bf16_training::FrozenModelView &model,
+                                  const std::vector<HostTensor> &targets,
+                                  int rank, float alpha, bool nora, bf16 *buf) {
+  const float s = alpha / float(rank);
+  for (const auto &t : targets) {
+    auto &linear = model.blocks[t.layer].miss[t.target];
+    linear.in = t.in;
+    linear.out = t.out;
+    linear.rank = rank;
+    linear.scale = s;
+    linear.d = buf + t.offset;
+    linear.gradient = nullptr;
+    linear.a = nora ? buf + t.a_offset : nullptr;
+    linear.gradient_a = nullptr;
+    linear.d_twice = nullptr;
+    linear.a_twice = nullptr;
+  }
+}
 rwkv_bf16_training::DeviceBuffer<bf16>
 Trainer::snapshot(rwkv_bf16_training::FrozenModelView &model) const {
   rwkv_bf16_training::DeviceBuffer<bf16> result;
