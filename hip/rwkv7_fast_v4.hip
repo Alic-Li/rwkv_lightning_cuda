@@ -53,6 +53,14 @@ void ModelBackend::forward_decode(
     const std::vector<int64_t>& token_batch,
     GenerationState& state,
     DeviceLogits& logits) const {
+  forward_decode_async(token_batch, state, logits);
+  if (backend_async_decode_enabled()) sync_backend_workspace(logits);
+}
+
+void ModelBackend::forward_decode_async(
+    const std::vector<int64_t>& token_batch,
+    GenerationState& state,
+    DeviceLogits& logits) const {
   std::vector<std::vector<int64_t>> batch;
   batch.reserve(token_batch.size());
   for (int64_t token : token_batch) {
@@ -71,20 +79,20 @@ void ModelBackend::forward_decode(
   state.advanced = true;
   state.adapter_identity =
       state.adapter ? state.adapter->identity : std::string{};
-  run_backend_forward(impl_->decode_workspace, impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
+  // Same contract as CUDA: kernels are queued, not waited for. The caller runs
+  // CPU work and then calls sync_decode() before consuming the logits.
+  // RWKV_HIP_ASYNC_DECODE=0 keeps the identical kernels but waits per step, so
+  // an A/B run can compare token streams and timings on the same binary.
+  const bool async = backend_async_decode_enabled();
+  run_backend_forward(impl_->decode_workspace, impl_->weights, batch, impl_->use_wkv32, impl_->cmix_sparse, state, logits, nullptr, !async);
 }
 
-void ModelBackend::forward_decode_async(
-    const std::vector<int64_t>& token_batch,
-    GenerationState& state,
-    DeviceLogits& logits) const {
-  forward_decode(token_batch, state, logits);
+void ModelBackend::sync_decode(const DeviceLogits& logits) const {
+  if (backend_async_decode_enabled()) sync_backend_workspace(logits);
 }
 
-void ModelBackend::sync_decode(const DeviceLogits&) const {}
-
-cudaStream_t ModelBackend::decode_stream(const DeviceLogits&) const {
-  return nullptr;
+cudaStream_t ModelBackend::decode_stream(const DeviceLogits& logits) const {
+  return backend_async_decode_enabled() ? backend_workspace_stream(logits) : nullptr;
 }
 
 bool ModelBackend::supports_varlen_forward() const {

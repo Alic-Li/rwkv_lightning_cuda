@@ -46,6 +46,10 @@ else()
   set_tests_properties(rwkv_hip_wave64_sparse_ffn_test PROPERTIES SKIP_RETURN_CODE 77)
   rwkv_add_unit_test(rwkv_w8a16_hip_test ${PROJECT_SOURCE_DIR}/hip/quant/w8a16_hip_test.cpp)
   set_tests_properties(rwkv_w8a16_hip_test PROPERTIES SKIP_RETURN_CODE 77)
+  rwkv_add_unit_test(rwkv_miss_fused_test training/miss_fused_test.cpp)
+  set_tests_properties(rwkv_miss_fused_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Host-only: adapter-aware decode graph key/scratch/epoch invariants.
+  rwkv_add_unit_test(rwkv_adapter_graph_key_test training/adapter_graph_key_test.cpp)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     rwkv_add_unit_test(rwkv_hip_lt_fallback_test kernels/hip_lt_fallback_test.cpp)
     target_link_options(rwkv_hip_lt_fallback_test PRIVATE

@@ -37,6 +37,10 @@ HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model
 MiSS 和 NoRA 的推理入口在本目录独立编译。共享部分包括模型读写、服务逻辑、
 NoRA GEMM 模板及 `include/rwkv/runtime/rwkv_gpu_runtime.hpp` 中的运行时类型映射。
 
+在 MI250 使用运行时 adapter 时，启动服务前设置 `RWKV_HIP_ADAPTER_OPT=1`，即可启用异步解码、支持 adapter 的 HIP 图和融合投影。
+对于支持的 rank-64 NoRA 权重，额外预排布局会使该 adapter 的显存和上传暂存空间需求翻倍。设置 `RWKV_HIP_PACK64=0` 可保留单份布局。
+`RWKV_ADAPTER_GPU_MIB` 和 `RWKV_ADAPTER_STAGING_MIB` 分别控制显存与上传暂存空间预算。
+
 ## MI250 / CDNA2 & CDNA3 BF16 NoRA SFT 训练配置
 
 在 AMD CDNA2（`gfx90a`，MI250/MI250X）及 CDNA3（`gfx942`，MI300X）上，HIP BF16 训练后端会自动启用以下优化：

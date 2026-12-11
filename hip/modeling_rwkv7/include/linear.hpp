@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "adapter_projection.hpp"
 
 namespace rwkv7_server::modeling {
 
@@ -14,7 +15,8 @@ enum class LinearGroup {
 
 void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
                           int M, int K, int N, const half* x, const GpuTensor* w,
-                          DeviceBuffer<unsigned char>& workspace, half* y);
+                          DeviceBuffer<unsigned char>& workspace, half* y,
+                          const ProjectionAdapter* adapter = nullptr);
 
 void linear_rank_in_launch(
     hipStream_t stream,

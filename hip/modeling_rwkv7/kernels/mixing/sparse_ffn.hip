@@ -1,3 +1,4 @@
+#include "adapter_producer.hip.hpp"
 #include "sparse_ffn.hip.hpp"
 #include "mixing_kernel_utils.hpp"
 #include <stdexcept>
@@ -144,6 +145,18 @@ __global__ void zero_vec4_kernel(dtype* __restrict__ out, int64_t n_vec4) {
     reinterpret_cast<int4*>(out)[i] = make_int4(0, 0, 0, 0);
   }
 }
+__global__ void zero_with_adapter(dtype *out, int64_t n_vec4, int blocks, int size, const half *x,
+                                  rwkv7_server::modeling::ProjectionAdapter cell) {
+  if (blockIdx.x >= blocks) {
+    rwkv7_server::modeling::write_adapter_rank<true>(cell, blockIdx.x - blocks, size, x);
+    return;
+  }
+
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n_vec4) {
+    reinterpret_cast<int4 *>(out)[i] = make_int4(0, 0, 0, 0);
+  }
+}
 
 __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_one_kernel(
     int C,
@@ -280,6 +293,7 @@ __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_rows_ker
 // same positive activations, reading contiguous pairs from each weight row.
 constexpr int kWaveFfnTile = 256;
 constexpr int kWaveFfnThreads = 256;
+// Assign one side block to the adapter reduction for each sparse FFN tile.
 __global__ void cmix_sparse_wave64_kernel(
     int channels, const half* __restrict__ preact, const half* __restrict__ weight,
     half* __restrict__ out) {
@@ -302,6 +316,66 @@ __global__ void cmix_sparse_wave64_kernel(
     }
   }
   unsafeAtomicAdd(reinterpret_cast<__half2*>(out + channel), sum);
+}
+
+template <bool WithAdapter = false, bool Ordered = false>
+__global__ void cmix_sparse_adapter_kernel(int channels, const half *__restrict__ preact,
+                                           const half *__restrict__ weight, half *__restrict__ out,
+                                           rwkv7_server::modeling::ProjectionAdapter cell = {}) {
+  if constexpr (WithAdapter) {
+    if (blockIdx.y == channels / (2 * kWaveFfnThreads)) {
+      const int slot = cell.row_slot ? cell.row_slot[0] : 0;
+      if (slot < 0)
+        return;
+      auto w = cell.table[slot];
+      if (!w.d || !w.scale)
+        return;
+      int lane = threadIdx.x % 64, wave = threadIdx.x / 64, base = blockIdx.x * 256 + wave * 64;
+      float x = fmaxf(0.f, __half2float(preact[base + lane]));
+      unsigned long long active = __ballot(x > 0);
+      float sum = 0;
+      while (active) {
+        int src = __builtin_ctzll(active), k = base + src;
+        float v = __shfl(x, src, 64);
+        if (lane < w.rank) {
+          float a = w.at  ? __half2float(w.at[size_t(k) * w.rank + lane])
+                    : w.a ? __half2float(w.a[size_t(lane) * 16384 + k])
+                          : float(k % w.rank == lane);
+          sum = fmaf(v * v, a, sum);
+        }
+        active &= active - 1;
+      }
+      __shared__ float partial[4][64];
+      partial[wave][lane] = sum;
+      __syncthreads();
+      if (!wave)
+        cell.latent[blockIdx.x * 64 + lane] =
+            (partial[0][lane] + partial[1][lane]) + (partial[2][lane] + partial[3][lane]);
+      return;
+    }
+  }
+  const int lane = threadIdx.x % 64;
+  const int channel = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+  const int first = blockIdx.x * kWaveFfnTile;
+  __half2 sum = __float2half2_rn(0.0f);
+#pragma unroll
+  for (int offset = 0; offset < kWaveFfnTile; offset += 64) {
+    const float value = fmaxf(0.0f, __half2float(preact[first + offset + lane]));
+    const int bits = __half_as_ushort(__float2half_rn(value * value));
+    unsigned long long active = __ballot(bits != 0);
+    while (active) {
+      const int source = __builtin_ctzll(active);
+      const half activation = __ushort_as_half(__shfl(bits, source, 64));
+      const int row = first + offset + source;
+      sum = __hfma2(__half2half2(activation),
+                    load_h2(weight + static_cast<std::size_t>(row) * channels + channel), sum);
+      active &= active - 1;
+    }
+  }
+  if constexpr (Ordered)
+    *reinterpret_cast<__half2 *>(out + size_t(blockIdx.x) * channels + channel) = sum;
+  else
+    unsafeAtomicAdd(reinterpret_cast<__half2 *>(out + channel), sum);
 }
 
 __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_one_kernel(
@@ -565,16 +639,70 @@ void rwkv7_cmix_sparse_rows_launch(
       C, F, act_scratch, value_fc, out);
 }
 
+// Fold tile partials in ascending order, retaining the FP16 addition used by the sparse kernel.
+__global__ void ordered_sparse_sum(const half *partial, half *out) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  __half2 sum = __float2half2_rn(0);
+  for (int k = 0; k < 64; ++k)
+    sum = __hadd2(sum, reinterpret_cast<const __half2 *>(partial)[size_t(k) * 2048 + c]);
+  reinterpret_cast<__half2 *>(out)[c] = sum;
+}
+__global__ void ordered_sparse_correct(const half *partial, half *out,
+                                       rwkv7_server::modeling::ProjectionAdapter cell) {
+  int tile = blockIdx.x * 4 + threadIdx.x / 64, c = tile * 16 + threadIdx.x % 16;
+  int slot = cell.row_slot ? cell.row_slot[0] : 0;
+  float dot = 0.f, scale = 0.f;
+  if (slot >= 0) {
+    const auto w = cell.table[slot];
+    if (w.d && w.scale) {
+      __shared__ float latent[64];
+      if (threadIdx.x < 64) {
+        float x = 0;
+        for (int k = 0; k < 64; ++k)
+          x += cell.latent[k * 64 + threadIdx.x];
+        latent[threadIdx.x] = x;
+      }
+      __syncthreads();
+      dot = rwkv7_server::modeling::compact_delta(w, latent, tile);
+      scale = w.scale;
+    }
+  }
+  if (threadIdx.x % 64 >= 16)
+    return;
+  half sum = __float2half(0);
+  for (int k = 0; k < 64; ++k)
+    sum = __hadd(sum, partial[size_t(k) * 4096 + c]);
+  out[c] = __float2half_rn(fmaf(scale, dot, __half2float(sum)));
+}
 void rwkv7_cmix_sparse_down_relu_one_launch(
     hipStream_t stream,
     int C,
     int F,
     const half* preact,
     const half* value_fc,
-    half* out, bool gfx90a) {
+    half* out, bool gfx90a, const rwkv7_server::modeling::ProjectionAdapter *producer, half *partials) {
   if (C <= 0 || F <= 0 || C % 256 || F % 128)
     throw std::invalid_argument("sparse CMix requires C multiple of 256 and F multiple of 128");
+  if (partials) {
+    if (producer)
+      cmix_sparse_adapter_kernel<true, true>
+          <<<dim3(64, 9), 256, 0, stream>>>(C, preact, value_fc, partials, *producer);
+    else
+      cmix_sparse_adapter_kernel<false, true>
+          <<<dim3(64, 8), 256, 0, stream>>>(C, preact, value_fc, partials);
+    if (producer)
+      ordered_sparse_correct<<<64, 256, 0, stream>>>(partials, out, *producer);
+    else
+      ordered_sparse_sum<<<32, 64, 0, stream>>>(partials, out);
+    return;
+  }
   zero_vec4_kernel<<<(C / 8 + 127) / 128, 128, 0, stream>>>(out, C / 8);
+  if (producer && gfx90a && C == 4096 && F == 16384) {
+    cmix_sparse_adapter_kernel<true>
+        <<<dim3(F / 256, C / (2 * kWaveFfnThreads) + 1), kWaveFfnThreads, 0, stream>>>(
+            C, preact, value_fc, out, *producer);
+    return;
+  }
   if (gfx90a && C == 4096 && F == 16384) {
     cmix_sparse_wave64_kernel<<<dim3(F / kWaveFfnTile, C / (2 * kWaveFfnThreads)),
                                 kWaveFfnThreads, 0, stream>>>(C, preact, value_fc, out);

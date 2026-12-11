@@ -1,3 +1,5 @@
+#include "rwkv/runtime/adapter_options.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/io/adapter_layout.hpp"
 #include "rwkv/io/pth_tensor.hpp"
 #include "rwkv/io/pth_writer.hpp"
@@ -462,25 +464,53 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
   if (cold)
     *cold = true;
   ++stats_.gpu_misses;
+  // Cold admission may evict and free another allocation before uploading.
+  [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
   // NoRA A is staged transposed, A^T[in,rank], in place of A: inference reads
   // one contiguous span per input chunk instead of `rank` rows strided by
   // `in`, at no extra GPU or staging memory.
   const bool nora = h.package->manifest["method"] == "nora";
   const size_t elements = h.package->data.size();
-  const size_t bytes = elements * 2;
-  if (bytes > staging_budget_)
+  const size_t source_bytes = elements * sizeof(half);
+  bool pack = false;
+#ifdef RWKV_USE_HIP
+  if (rwkv_adapter::enabled("RWKV_HIP_PACK64") && nora) {
+    size_t active_bytes = 0;
+    for (const auto &entry : gpu_)
+      if (entry.second.lease.use_count() > 1)
+        active_bytes += entry.second.lease->data.n * sizeof(half);
+    int device = 0;
+    hipDeviceProp_t properties{};
+    check(hipGetDevice(&device));
+    check(hipGetDeviceProperties(&properties, device));
+    pack = std::strncmp(properties.gcnArchName, "gfx90a", 6) == 0 &&
+           active_bytes <= gpu_budget_ && source_bytes <= staging_budget_ / 2 &&
+           source_bytes <= (gpu_budget_ - active_bytes) / 2 &&
+           !h.package->tensors.empty() &&
+           std::all_of(h.package->tensors.begin(), h.package->tensors.end(),
+                       [](const auto &t) { return t.rank == 64 && t.in % 512 == 0 && t.out % 64 == 0; });
+  }
+#endif
+  if (source_bytes > staging_budget_)
     throw std::runtime_error("adapter exceeds pinned staging budget");
+  // Packing is optional: prefer the plain lease when other device users leave
+  // insufficient free VRAM for the expanded layout.
+  size_t free_bytes = 0, total_bytes = 0;
+  if (pack) {
+    check(cudaMemGetInfo(&free_bytes, &total_bytes));
+    pack = source_bytes <= free_bytes / 2;
+  }
+  const size_t bytes = source_bytes * (pack ? 2 : 1);
   admit_gpu(bytes);
   auto lease = std::make_shared<GpuLease>();
   lease->version = h.package->version;
-  size_t free_bytes = 0, total_bytes = 0;
   check(cudaMemGetInfo(&free_bytes, &total_bytes));
   if (bytes > free_bytes)
     throw std::runtime_error("adapter GPU OOM admission denied");
   half *allocation = nullptr;
   check(cudaMalloc(&allocation, bytes));
   lease->data.p = allocation;
-  lease->data.n = elements;
+  lease->data.n = bytes / sizeof(half);
   void *pinned = nullptr;
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;
@@ -491,12 +521,24 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
       for (size_t i = 0; i < h.package->data.size(); ++i)
         target[i] = llm_infer::float_to_f16_bits(llm_infer::bf16_bits_to_float(h.package->data[i]));
     } else
-      std::memcpy(pinned, h.package->data.data(), bytes);
+      std::memcpy(pinned, h.package->data.data(), source_bytes);
     auto *staged = static_cast<uint16_t *>(pinned);
     std::vector<uint16_t> a;
     for (size_t i = 0; nora && i < h.package->tensors.size(); ++i) {
       const auto &t = h.package->tensors[i];
       uint16_t *region = staged + t.a_offset;
+      if (pack) {
+        std::memcpy(staged + elements + t.a_offset, region, size_t(t.rank) * t.in * sizeof(half));
+        auto *packed = staged + elements + t.offset;
+        const auto *original = staged + t.offset;
+        for (int out = 0; out < t.out; ++out) {
+          for (int q = 0; q < 64; ++q) {
+            const size_t tile = size_t(out / 16) * 4 + q / 16;
+            const size_t lane = (q % 4) * 16 + out % 16;
+            packed[(tile * 64 + lane) * 4 + (q % 16) / 4] = original[size_t(out) * 64 + q];
+          }
+        }
+      }
       a.assign(region, region + size_t(t.rank) * t.in);
       for (int j = 0; j < t.rank; ++j)
         for (int k = 0; k < t.in; ++k)
@@ -525,7 +567,9 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
           1,
           lease->data.p + t.offset,
           nullptr,  // only the transposed A is resident
-          nora ? lease->data.p + t.a_offset : nullptr};
+          nora ? lease->data.p + t.a_offset : nullptr,
+          pack ? lease->data.p + elements + t.offset : nullptr,
+          pack ? lease->data.p + elements + t.a_offset : nullptr};
     }
   } catch (...) {
     if (stream)

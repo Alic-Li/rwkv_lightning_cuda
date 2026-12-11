@@ -1,4 +1,5 @@
 #pragma once
+#include "adapter_projection.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -18,7 +19,8 @@ void rwkv7_v3a_linear_f16_orig_launch(
     const half* x, const half* weight_orig, half* y);
 
 void rwkv7_v3a_linear_wave64_f16_launch(
-    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y);
+    hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y,
+    const rwkv7_server::modeling::ProjectionAdapter* adapter = nullptr);
 
 void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     hipStream_t stream, int M, int K, int N,
@@ -44,17 +46,21 @@ void rwkv7_v3a_linear_t_act_f16_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, int act, half* y);
 
+struct PointCorrections {
+  rwkv7_server::modeling::ProjectionAdapter cells[3]{};
+  half *output[3]{};
+};
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
-    half* w1, half* a1, half* g1);
+    half* w1, half* a1, half* g1, const PointCorrections *point = nullptr);
 
 void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1);
+    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point = nullptr);
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     hipStream_t stream, int M, int C, int Kw, int Ka, int Kg,

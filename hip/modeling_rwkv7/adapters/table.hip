@@ -1,8 +1,25 @@
+#include "rwkv/runtime/adapter_options.hpp"
 #include "adapter_table.hpp"
+
+#include <atomic>
 
 namespace rwkv7_server::modeling {
 
 using namespace rwkv7_fast_v4;
+
+namespace {
+
+std::atomic<std::uint64_t> g_adapter_graph_epoch{0};
+
+}  // namespace
+
+std::uint64_t adapter_graph_epoch() {
+  return g_adapter_graph_epoch.load(std::memory_order_relaxed);
+}
+
+std::uint64_t bump_adapter_graph_epoch() {
+  return g_adapter_graph_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 void validate_adapter_dims(const rwkv7_miss::AdapterHandle& adapter, const ModelDims& dims) {
   for (const auto& t : adapter.package->tensors)
@@ -66,6 +83,22 @@ void refresh_row_adapters(RowAdapters& rows, int batch, const ModelDims& dims, h
     check_hip(hipMemcpyAsync(rows.table.p, table.data(), table.size() * sizeof(rwkv7_miss::Linear),
                              hipMemcpyHostToDevice, stream), "upload packed adapter table");
     check_hip(hipStreamSynchronize(stream), "sync packed adapter table");
+  }
+  // Publish the table identity. Capture-time launches bake in the table/slot
+  // pointers, the presence bitmap and the ranks, so a structural change retires
+  // every graph that was captured against the previous mirror.
+  rows.direct_signature = 0;
+  rows.direct_table.clear();
+  if (rwkv_adapter::enabled("RWKV_DIRECT") && slots == 1 &&
+      std::all_of(row_slot.begin(), row_slot.end(), [](int slot) { return slot == 0; })) {
+    rows.direct_table = table;
+    rows.direct_signature = adapter_table_content_signature(table);
+  }
+  const auto signature = adapter_mix(packed_adapter_signature(rows), rows.direct_signature);
+  if (!rows.graph_signature_valid || rows.graph_signature != signature) {
+    rows.graph_signature = signature;
+    rows.graph_signature_valid = true;
+    (void)bump_adapter_graph_epoch();
   }
   rows.dirty = false;
 }

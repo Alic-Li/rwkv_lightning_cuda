@@ -18,6 +18,7 @@
 #include <stdexcept>
 
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/inference/text_stop_matcher.hpp"
 #include "rwkv/inference/prefix_cache_pool.hpp"
 #include "rwkv/inference/utf8.hpp"
@@ -116,6 +117,10 @@ struct InferenceEngine::PromptCache {
 
   void transfer(unsigned char* slot, bool gpu, GenerationState& state, size_t row,
                 float* logits, size_t vocab, bool save) {
+    // Legacy-stream 2D copies + cudaStreamSynchronize(nullptr) must not run
+    // while another workspace captures. Callers hold cache.mutex; capture is
+    // always taken under cache.mutex on this path.
+    [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
     char key[key_bytes]{};
     if (save) {
       if (state.effective_key.size() >= key_bytes) throw std::runtime_error("invalid effective key");
@@ -187,7 +192,10 @@ void InferenceEngine::prefill_cached(
   // Full hits occupy the inactive tail and supply their cached terminal logits.
   logits.rows = static_cast<int>(count);
   logits.vocab_size = model_->vocab_size();
-  logits.values.resize(count * logits.vocab_size, "prompt cache batch logits");
+  {
+    [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+    logits.values.resize(count * logits.vocab_size, "prompt cache batch logits");
+  }
   std::vector<std::vector<int64_t>> remaining, reordered;
   std::vector<size_t> original;
   for (size_t row = 0; row < count; ++row) {
@@ -1293,8 +1301,11 @@ struct InferenceEngine::Scheduler {
       grown_state = model->create_state(capacity);
       grown_state.row_capacity = capacity;
       grown_logits.vocab_size = vocab;
-      grown_logits.values.resize(static_cast<std::size_t>(capacity) * vocab, "allocate decode slot logits");
-      grown_sampler = make_sampler_penalties(vocab, capacity);
+      {
+        [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+        grown_logits.values.resize(static_cast<std::size_t>(capacity) * vocab, "allocate decode slot logits");
+        grown_sampler = make_sampler_penalties(vocab, capacity);
+      }
       int slot = 0;
       for (std::size_t i = 0; i < keep.size(); ++i) {
         if (!keep[i]) continue;

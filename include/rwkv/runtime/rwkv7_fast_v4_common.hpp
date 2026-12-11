@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
@@ -116,6 +117,7 @@ struct DeviceBuffer {
       return *this;
     }
     if (p) {
+      [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
       rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
     }
     p = other.p;
@@ -126,13 +128,17 @@ struct DeviceBuffer {
   }
 
   ~DeviceBuffer() {
-    if (p) rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
+    if (p) {
+      [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+      rwkv_gpu::check_cleanup(cudaFree(p), "cudaFree");
+    }
   }
 
   void resize(std::size_t count, const char* what) {
     if (count <= n) {
       return;
     }
+    [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
     if (p) {
       check_cuda(cudaFree(p), what);
       p = nullptr;
@@ -144,6 +150,8 @@ struct DeviceBuffer {
 
   void zero(const char* what) {
     if (p && n) {
+      // Legacy-stream memset: never let it overlap an active stream capture.
+      [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
       check_cuda(cudaMemset(p, 0, n * sizeof(T)), what);
     }
   }

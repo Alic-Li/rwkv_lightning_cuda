@@ -36,6 +36,12 @@ cmake --build build-hip --target rwkv_lighting_cuda -j6
 HIP_VISIBLE_DEVICES=0 ./hip/scripts/run_inference.sh --model-path /path/to/model.pth --port 8100
 ```
 
+For runtime adapters on MI250, set `RWKV_HIP_ADAPTER_OPT=1` when starting the server.
+This enables asynchronous decode, adapter-aware HIP graphs and fused projections.
+Supported rank-64 NoRA weights can use a second packed layout, doubling their GPU and
+staging footprint. Set `RWKV_HIP_PACK64=0` to keep one layout. The GPU and staging
+limits are controlled by `RWKV_ADAPTER_GPU_MIB` and `RWKV_ADAPTER_STAGING_MIB`.
+
 ## MI250 / CDNA2 & CDNA3 BF16 NoRA SFT Training
 
 On CDNA2 (`gfx90a`, MI250/MI250X) and CDNA3 (`gfx942`, MI300X), the HIP BF16 training backend automatically enables:
