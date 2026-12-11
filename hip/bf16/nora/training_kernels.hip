@@ -221,16 +221,16 @@ bool tensor_cores(const rwkv_bf16_miss::Linear &w) {
 // Row-major C[M,N] = alpha op(A)[M,K] op(B)[K,N] + beta C (leading dimensions
 // lda, ldb in elements), on column-major BLAS as C^T = op(B)^T op(A)^T.
 template <class C>
-void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
-             int K, float alpha, const bf16 *a, int lda, const bf16 *b, int ldb,
-             float beta, C *c) {
+void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
+                    int N, int K, float alpha, const bf16 *a, int lda,
+                    const bf16 *b, int ldb, float beta, C *c) {
   constexpr bool out_f32 = std::is_same_v<C, float>;
   if (M >= 16 && N >= 16 && K >= 16 && (M & 7) == 0 && (N & 7) == 0 &&
       (K & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
         reinterpret_cast<uintptr_t>(c)) &
        15u) == 0) {
-    if (bl.lt_cache.size() >= 2048) {
+    if (bl.lt_cache.size() >= 8192) {
       for (auto it_c = bl.lt_cache.begin(); it_c != bl.lt_cache.end();) {
         if (!it_c->second.tuned) {
           if (it_c->second.lc)
@@ -372,6 +372,42 @@ void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
                     N, HIPBLAS_COMPUTE_32F,
                     HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS)
     throw std::runtime_error("NoRA hipblasGemmEx");
+}
+template <class C>
+void product(hipStream_t stream, Blas &bl, bool ta, bool tb, int M, int N,
+             int K, float alpha, const bf16 *a, int lda, const bf16 *b, int ldb,
+             float beta, C *c) {
+  constexpr bool out_f32 = std::is_same_v<C, float>;
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+        reinterpret_cast<uintptr_t>(c)) &
+       15u) == 0;
+  // Zero-copy 8-aligned split for unaligned packed varlen row counts (> 64)
+  // so the bulk of forward/dx/ds (M = rows) and FP32 dA/dB (K = rows) stays
+  // on hipBLASLt instead of falling back to rocBLAS.
+  if (!ta && M > 64 && (M & 7) != 0 && N >= 16 && K >= 16 && (N & 7) == 0 &&
+      (K & 7) == 0 && aligned16) {
+    const int m_main = M & ~7;
+    const int m_tail = M - m_main;
+    product_single(stream, bl, false, tb, m_main, N, K, alpha, a, lda, b, ldb,
+                   beta, c);
+    product_single(stream, bl, false, tb, m_tail, N, K, alpha,
+                   a + size_t(m_main) * lda, lda, b, ldb, beta,
+                   c + size_t(m_main) * N);
+    return;
+  }
+  if (ta && !tb && out_f32 && K > 64 && (K & 7) != 0 && M >= 16 && N >= 16 &&
+      (M & 7) == 0 && (N & 7) == 0 && aligned16) {
+    const int k_main = K & ~7;
+    const int k_tail = K - k_main;
+    product_single(stream, bl, true, false, M, N, k_main, alpha, a, lda, b, ldb,
+                   beta, c);
+    product_single(stream, bl, true, false, M, N, k_tail, alpha,
+                   a + size_t(k_main) * lda, lda, b + size_t(k_main) * ldb, ldb,
+                   1.0f, c);
+    return;
+  }
+  product_single(stream, bl, ta, tb, M, N, K, alpha, a, lda, b, ldb, beta, c);
 }
 // [hi|lo] rows x 2*rank.
 const bf16 *pair(hipStream_t stream, Blas &b, const float *x, int rows,

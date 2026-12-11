@@ -218,9 +218,104 @@ void tensor_core_backward_check(int rows, int rank, int in, int out) {
     if (!std::isfinite(rel) || rel > tol)
       throw std::runtime_error(std::string(what) + " rel=" + std::to_string(rel));
   };
+  auto check_rel_bf16 = [](const std::vector<bf16> &ref,
+                           const std::vector<bf16> &got, double tol,
+                           const char *what) {
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double a = to_float(ref[i]), b = to_float(got[i]);
+      double diff = a - b;
+      err += diff * diff;
+      norm += a * a;
+    }
+    double rel = std::sqrt(err / std::max(norm, 1e-30));
+    if (!std::isfinite(rel) || rel > tol)
+      throw std::runtime_error(std::string(what) + " rel=" + std::to_string(rel));
+  };
+  check_rel_bf16(read(y0), read(y1), 5e-3, "tensor_core y");
+  check_rel_bf16(read(dx0), read(dx1), 5e-3, "tensor_core dx");
   check_rel(read(db0), read(db1), 2e-4, "tensor_core dB");
   check_rel(read(da0), read(da1), 2e-4, "tensor_core dA");
   check_rel(read(ds0), read(ds1), 2e-4, "tensor_core ds");
+}
+void tensor_core_fast_bf16_unaligned_check(int rows, int rank, int in,
+                                           int out) {
+  std::mt19937 gen(4343 + rows);
+  DeviceBuffer<bf16> x, g, a, d, y0, y1, dx0, dx1;
+  DeviceBuffer<float> s0, s1, ds0, ds1, db0, db1, da0, da1;
+  fill(x, size_t(rows) * in, gen);
+  fill(g, size_t(rows) * out, gen);
+  fill(a, size_t(rank) * in, gen);
+  fill(d, size_t(out) * rank, gen);
+  fill(y0, size_t(rows) * out, gen);
+  fill(dx0, size_t(rows) * in, gen);
+  fill(db0, size_t(out) * rank, gen);
+  fill(da0, size_t(rank) * in, gen);
+  y1.resize(y0.n, "y1");
+  dx1.resize(dx0.n, "dx1");
+  db1.resize(db0.n, "db1");
+  da1.resize(da0.n, "da1");
+  s0.resize(size_t(rows) * rank, "s0");
+  s1.resize(s0.n, "s1");
+  ds0.resize(s0.n, "ds0");
+  ds1.resize(s0.n, "ds1");
+  gpu_check(cudaMemcpy(y1.p, y0.p, y0.n * 2, cudaMemcpyDeviceToDevice), "cy");
+  gpu_check(cudaMemcpy(dx1.p, dx0.p, dx0.n * 2, cudaMemcpyDeviceToDevice),
+            "cdx");
+  gpu_check(cudaMemcpy(db1.p, db0.p, db0.n * 4, cudaMemcpyDeviceToDevice),
+            "cdb");
+  gpu_check(cudaMemcpy(da1.p, da0.p, da0.n * 4, cudaMemcpyDeviceToDevice),
+            "cda");
+  rwkv_bf16_miss::Linear w0{in, out, rank, 1.0f, d.p, db0.p, a.p, da0.p};
+  rwkv_bf16_miss::Linear w1{in, out, rank, 1.0f, d.p, db1.p, a.p, da1.p};
+  // Compare full unaligned fast_bf16 call against manual chunked reference
+  // (split at rows & ~7) to validate both M-split and K-split with beta=1.
+  rwkv_bf16_nora::set_fast_bf16(true);
+  const int r0 = rows & ~7, r1 = rows - r0;
+  rwkv_bf16_nora::forward(nullptr, r0, w0, x.p, y0.p, s0.p);
+  rwkv_bf16_nora::backward(nullptr, r0, w0, x.p, s0.p, g.p, dx0.p, ds0.p);
+  if (r1 > 0) {
+    rwkv_bf16_nora::forward(nullptr, r1, w0, x.p + size_t(r0) * in,
+                            y0.p + size_t(r0) * out, s0.p + size_t(r0) * rank);
+    rwkv_bf16_nora::backward(nullptr, r1, w0, x.p + size_t(r0) * in,
+                             s0.p + size_t(r0) * rank, g.p + size_t(r0) * out,
+                             dx0.p + size_t(r0) * in,
+                             ds0.p + size_t(r0) * rank);
+  }
+  rwkv_bf16_nora::forward(nullptr, rows, w1, x.p, y1.p, s1.p);
+  rwkv_bf16_nora::backward(nullptr, rows, w1, x.p, s1.p, g.p, dx1.p, ds1.p);
+  rwkv_bf16_nora::set_fast_bf16(false);
+  auto check_rel_f32 = [](const std::vector<float> &ref,
+                          const std::vector<float> &got, double tol,
+                          const char *what) {
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double diff = double(ref[i]) - got[i];
+      err += diff * diff;
+      norm += double(ref[i]) * ref[i];
+    }
+    double rel = std::sqrt(err / std::max(norm, 1e-30));
+    if (!std::isfinite(rel) || rel > tol)
+      throw std::runtime_error(std::string(what) + " rel=" + std::to_string(rel));
+  };
+  auto check_rel_bf16 = [](const std::vector<bf16> &ref,
+                           const std::vector<bf16> &got, double tol,
+                           const char *what) {
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double a = to_float(ref[i]), b = to_float(got[i]);
+      double diff = a - b;
+      err += diff * diff;
+      norm += a * a;
+    }
+    double rel = std::sqrt(err / std::max(norm, 1e-30));
+    if (!std::isfinite(rel) || rel > tol)
+      throw std::runtime_error(std::string(what) + " rel=" + std::to_string(rel));
+  };
+  check_rel_bf16(read(y0), read(y1), 2e-3, "fast_bf16 y");
+  check_rel_bf16(read(dx0), read(dx1), 2e-3, "fast_bf16 dx");
+  check_rel_f32(read(db0), read(db1), 2e-4, "fast_bf16 dB");
+  check_rel_f32(read(da0), read(da1), 2e-4, "fast_bf16 dA");
 }
 int main(int argc, char **argv) {
   try {
@@ -251,7 +346,10 @@ int main(int argc, char **argv) {
 #ifdef RWKV_USE_HIP
     fused_forward_check();
 #endif
-    tensor_core_backward_check(257, 16, 256, 512);
+    for (int rows : {65, 71, 257, 515}) {
+      tensor_core_backward_check(rows, 16, 256, 512);
+      tensor_core_fast_bf16_unaligned_check(rows, 16, 256, 512);
+    }
     tensor_core_backward_check(512, 32, 4096, 4096);
     std::cout << "NoRA optimized projections/expansions passed\n";
   } catch (const std::exception &e) {

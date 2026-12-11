@@ -869,10 +869,77 @@ int main() {
                                  std::to_string(max_diff));
     }
 
+    // Regression test for BF16 linear GEMMs with unaligned row counts (M > 64,
+    // M % 8 != 0) across orig/transposed weights and overwrite/accumulate modes.
+    {
+      constexpr int K = 256, N = 512;
+      std::mt19937 rng(20261211);
+      std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+      std::vector<bf16> h_w(K * N);
+      for (auto &v : h_w)
+        v = to_bf16(dist(rng));
+      DeviceBuffer<bf16> d_w;
+      upload(d_w, h_w);
+      for (int M : {65, 71, 133, 517}) {
+        std::vector<bf16> h_x(size_t(M) * K), h_init(size_t(M) * N);
+        for (auto &v : h_x)
+          v = to_bf16(dist(rng));
+        for (auto &v : h_init)
+          v = to_bf16(dist(rng));
+        DeviceBuffer<bf16> d_x, d_ref, d_got;
+        upload(d_x, h_x);
+        d_ref.resize(h_init.size(), "gemm split ref");
+        d_got.resize(h_init.size(), "gemm split got");
+        for (bool orig : {false, true}) {
+          for (bool accum : {false, true}) {
+            auto run_variant = [&](DeviceBuffer<bf16> &dst) {
+              check(cudaMemcpy(dst.p, h_init.data(),
+                               h_init.size() * sizeof(bf16),
+                               cudaMemcpyHostToDevice));
+              if (!orig && !accum)
+                rwkv7_v3a_linear_bf16_launch(nullptr, M, K, N, d_x.p, d_w.p,
+                                             dst.p);
+              else if (!orig && accum)
+                rwkv7_v3a_linear_bf16_accumulate_launch(nullptr, M, K, N, d_x.p,
+                                                        d_w.p, dst.p);
+              else if (orig && !accum)
+                rwkv7_v3a_linear_bf16_orig_launch(nullptr, M, K, N, d_x.p,
+                                                  d_w.p, dst.p);
+              else
+                rwkv7_v3a_linear_bf16_orig_accumulate_launch(
+                    nullptr, M, K, N, d_x.p, d_w.p, dst.p);
+            };
+            set_consistent_forward(true, false);
+            run_variant(d_ref);
+            set_consistent_forward(false, false);
+            run_variant(d_got);
+            const auto ref = download(d_ref);
+            const auto got = download(d_got);
+            double err = 0.0, norm = 0.0, max_diff = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+              const double a = to_float(ref[i]), b = to_float(got[i]);
+              const double d = std::abs(a - b);
+              max_diff = std::max(max_diff, d);
+              err += d * d;
+              norm += a * a;
+            }
+            const double rel = std::sqrt(err / std::max(norm, 1e-30));
+            if (!std::isfinite(rel) || rel > 5e-3 || max_diff > 2e-2)
+              throw std::runtime_error(
+                  "unaligned BF16 GEMM mismatch M=" + std::to_string(M) +
+                  " orig=" + std::to_string(orig) +
+                  " accum=" + std::to_string(accum) +
+                  " rel=" + std::to_string(rel) +
+                  " max_diff=" + std::to_string(max_diff));
+          }
+        }
+      }
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
                  "long-batch, masked, soft-UL, RKL CE, AdamW/clip, empty-lane shift, "
-                 "PPO/GRPO/TIS/k3-KL, and sparse BF16 CMix passed\n";
+                 "PPO/GRPO/TIS/k3-KL, sparse BF16 CMix, and unaligned BF16 GEMM passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

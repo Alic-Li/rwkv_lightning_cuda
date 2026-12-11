@@ -517,8 +517,9 @@ __global__ void post(int H, const bf16 *x, const bf16 *r, const bf16 *k,
 thread_local bool consistent_forward = false;
 thread_local bool tensor_forward = false;
 thread_local int pin_rows = 64;
-void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
-              const bf16 *w, bf16 *y, bool orig, bool accumulate = false) {
+void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
+                     const bf16 *w, bf16 *y, bool orig,
+                     bool accumulate = false) {
   float a = 1, b = accumulate ? 1.0f : 0.0f;
   struct HipLtPlan {
     hipblasLtMatmulDesc_t desc = nullptr;
@@ -566,7 +567,7 @@ void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
-    if (h.cache.size() >= 2048) {
+    if (h.cache.size() >= 8192) {
       for (auto it_c = h.cache.begin(); it_c != h.cache.end();) {
         if (!it_c->second.tuned) {
           if (it_c->second.lc)
@@ -692,6 +693,26 @@ void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
                          HIPBLAS_GEMM_DEFAULT);
   if (e != HIPBLAS_STATUS_SUCCESS)
     throw std::runtime_error("BF16 hipblasGemmEx");
+}
+void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
+              const bf16 *w, bf16 *y, bool orig, bool accumulate = false) {
+  // On gfx90a, hipBLASLt requires M % 8 == 0 to avoid vectorized Tensile
+  // GRVWB8 aperture faults. For unaligned packed varlen chunks or sparse
+  // LM-head active_rows (M > 64, M % 8 != 0), split zero-copy into an
+  // 8-row-aligned hipBLASLt prefix and a 1..7-row rocBLAS tail. Output rows
+  // are completely disjoint, preserving exact accumulation and rounding.
+  const int m_tail = M & 7;
+  if (M > 64 && m_tail != 0 && (K & 7) == 0 && (N & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
+        reinterpret_cast<uintptr_t>(y)) &
+       15u) == 0) {
+    const int m_main = M - m_tail;
+    gemm_raw_single(st, m_main, K, N, x, w, y, orig, accumulate);
+    gemm_raw_single(st, m_tail, K, N, x + size_t(m_main) * K, w,
+                    y + size_t(m_main) * N, orig, accumulate);
+    return;
+  }
+  gemm_raw_single(st, M, K, N, x, w, y, orig, accumulate);
 }
 // Online BF16 and strict policies make each row independent of the GEMM row
 // count (CUDA: pinned cuBLASLt algorithm; HIP: fixed 32-row tiles) to keep
