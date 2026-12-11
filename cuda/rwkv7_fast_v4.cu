@@ -100,6 +100,65 @@ int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
 }
 
+int ModelBackend::hidden_size() const {
+  return impl_->weights.dims.channels;
+}
+
+int ModelBackend::num_layers() const {
+  return impl_->weights.dims.layers;
+}
+
+const half* ModelBackend::raw_embedding_table_gpu() const {
+  return impl_->ensure_raw_emb_gpu();
+}
+
+const half* ModelBackend::ln0_weight_gpu() const {
+  if (impl_->weights.layers.empty() || !impl_->weights.layers[0].ln0_w) {
+    throw std::runtime_error("blocks.0.ln0.weight is not loaded");
+  }
+  return hp(impl_->weights.layers[0].ln0_w);
+}
+
+const half* ModelBackend::ln0_bias_gpu() const {
+  if (impl_->weights.layers.empty() || !impl_->weights.layers[0].ln0_b) {
+    throw std::runtime_error("blocks.0.ln0.bias is not loaded");
+  }
+  return hp(impl_->weights.layers[0].ln0_b);
+}
+
+void ModelBackend::forward_embeds(
+    const half* d_embeds,
+    int batch_size,
+    int seq_len,
+    bool apply_ln0,
+    GenerationState& state,
+    DeviceLogits& logits,
+    half* d_hidden_out,
+    cudaStream_t stream) const {
+  if (state.request_started == std::chrono::steady_clock::time_point{})
+    state.request_started = std::chrono::steady_clock::now();
+  const auto key = rwkv7_miss::effective_model_key(
+      impl_->runtime_identity, state.adapter.get(),
+      state.initial_state_identity, state.wkv32);
+  if (state.advanced && state.effective_key != key)
+    throw std::runtime_error(
+        "incompatible model/adapter/initial-state cache identity");
+  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
+  state.effective_key = key;
+  state.advanced = true;
+  state.adapter_identity =
+      state.adapter ? state.adapter->identity : std::string{};
+  ForwardEmbedInput embed_in;
+  embed_in.d_embeds = d_embeds;
+  embed_in.B = batch_size;
+  embed_in.T = seq_len;
+  embed_in.apply_ln0 = apply_ln0;
+  embed_in.d_hidden_out = d_hidden_out;
+  embed_in.stream = stream;
+  run_backend_forward(
+      impl_->weights, {}, impl_->use_wkv32, impl_->cmix_sparse, state, logits, true, &embed_in);
+}
+
 const std::string& ModelBackend::model_path() const {
   return impl_->model_path;
 }

@@ -180,7 +180,8 @@ void run_backend_forward(
     const std::string& cmix_sparse,
     GenerationState& state,
     DeviceLogits& out,
-    bool sync_stream) {
+    bool sync_stream,
+    const ForwardEmbedInput* embed_in) {
   const auto& dims = weights.dims;
   // Normal callers prepared the lease on their request thread; this fallback
   // keeps direct backend users working.
@@ -191,9 +192,31 @@ void run_backend_forward(
     if (state.adapter_cold)
       state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
   }
-  const int B = static_cast<int>(token_batches.size());
-  if (B <= 0) {
-    throw std::runtime_error("token_batches must not be empty");
+  int B = 0;
+  int T = 0;
+  if (embed_in != nullptr) {
+    if (embed_in->d_embeds == nullptr) {
+      throw std::runtime_error("d_embeds must not be null");
+    }
+    if (embed_in->B <= 0 || embed_in->T <= 0) {
+      throw std::runtime_error("embedding batch_size and seq_len must be positive");
+    }
+    B = embed_in->B;
+    T = embed_in->T;
+  } else {
+    B = static_cast<int>(token_batches.size());
+    if (B <= 0) {
+      throw std::runtime_error("token_batches must not be empty");
+    }
+    T = static_cast<int>(token_batches.front().size());
+    if (T <= 0) {
+      throw std::runtime_error("token batch length must be positive");
+    }
+    for (const auto& batch : token_batches) {
+      if (static_cast<int>(batch.size()) != T) {
+        throw std::runtime_error("all token batches must share the same length");
+      }
+    }
   }
   if (state.batch_size != B) {
     throw std::runtime_error("state batch size mismatch");
@@ -205,16 +228,6 @@ void run_backend_forward(
   }
   if (state.wkv32 != use_wkv32) {
     throw std::runtime_error("state wkv precision mismatch");
-  }
-
-  const int T = static_cast<int>(token_batches.front().size());
-  if (T <= 0) {
-    throw std::runtime_error("token batch length must be positive");
-  }
-  for (const auto& batch : token_batches) {
-    if (static_cast<int>(batch.size()) != T) {
-      throw std::runtime_error("all token batches must share the same length");
-    }
   }
 
   Case run;
@@ -239,28 +252,35 @@ void run_backend_forward(
                             static_cast<std::size_t>(rows) * F +
                             static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
   resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
-  resources->ensure_stream();
+  cudaStream_t stream = (embed_in != nullptr && embed_in->stream != nullptr) ? embed_in->stream : nullptr;
+  if (stream == nullptr) {
+    resources->ensure_stream();
+    stream = resources->stream;
+  }
   HalfArena& arena = resources->arena;
   DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
-  cudaStream_t stream = resources->stream;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
 
-  if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
-    throw std::runtime_error("cpu emb+ln0 table is not ready");
-  }
+  std::size_t host_x_bytes = 0;
+  std::uint16_t* host_x_ptr = nullptr;
+  if (embed_in == nullptr) {
+    if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
+      throw std::runtime_error("cpu emb+ln0 table is not ready");
+    }
 
-  const std::size_t host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
-  resources->host_x.resize(host_x_bytes);
-  std::uint16_t* host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
-  for (int b = 0; b < B; ++b) {
-    for (int t = 0; t < T; ++t) {
-      const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
-      if (token_id < 0 || token_id >= V) {
-        throw std::runtime_error("token id out of range");
+    host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
+    resources->host_x.resize(host_x_bytes);
+    host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
+    for (int b = 0; b < B; ++b) {
+      for (int t = 0; t < T; ++t) {
+        const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
+        if (token_id < 0 || token_id >= V) {
+          throw std::runtime_error("token id out of range");
+        }
+        const std::size_t row = static_cast<std::size_t>(b) * T + t;
+        const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
+        std::copy(src, src + C, host_x_ptr + row * C);
       }
-      const std::size_t row = static_cast<std::size_t>(b) * T + t;
-      const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
-      std::copy(src, src + C, host_x_ptr + row * C);
     }
   }
 
@@ -317,8 +337,23 @@ void run_backend_forward(
   out.vocab_size = V;
   out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
 
-  check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
-             "copy backend emb rows");
+  if (embed_in != nullptr) {
+    if (embed_in->apply_ln0) {
+      if (!weights.layers[0].ln0_w || !weights.layers[0].ln0_b) {
+        throw std::runtime_error("blocks.0.ln0 weights are required for apply_ln0=true");
+      }
+      rwkv7_v3a_layer_norm_f16_launch(
+          stream, rows, C, embed_in->d_embeds,
+          hp(weights.layers[0].ln0_w), hp(weights.layers[0].ln0_b), x0, kLnEps);
+    } else {
+      check_cuda(
+          cudaMemcpyAsync(x0, embed_in->d_embeds, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+          "copy backend input embeds");
+    }
+  } else {
+    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
+               "copy backend emb rows");
+  }
 
   auto enqueue_forward_body = [&](bool capturing) {
     auto check_launch = [&](const char* what) {
@@ -678,6 +713,16 @@ void run_backend_forward(
     const int profile_advance = profiler.begin(stream, "advance_elapsed");
     rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
     profiler.end(stream, profile_advance);
+    if (embed_in != nullptr && embed_in->d_hidden_out != nullptr) {
+      check_cuda(
+          cudaMemcpyAsync(
+              embed_in->d_hidden_out,
+              final_x,
+              static_cast<std::size_t>(output_rows) * C * sizeof(half),
+              cudaMemcpyDeviceToDevice,
+              stream),
+          "copy backend hidden out");
+    }
     PathConfig head_path;
     head_path.rows = output_rows;
     head_path.use_batched_rkv = false;
@@ -705,6 +750,7 @@ void run_backend_forward(
   };
 
   const bool graph_eligible =
+      embed_in == nullptr &&
       (T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
       !profiler.enabled && !weights.cmix_stats.enabled &&
       !packed_adapters && !uniform_adapter &&
