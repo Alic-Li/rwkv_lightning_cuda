@@ -1,8 +1,10 @@
 # Launcher 控制面 API 与多后端形态
 
+[English](control-plane-api.en.md)
+
 本文是 Launcher 控制面当前实现的接口参考。首次接入先读 [前端与第三方联调指南](integration-guide.md)；工程准备见 [前端开发指南](frontend-development.md)。原生推理 API 见 [完整参考](../../rwkv_lightning_api_doc.md) 与 [示例](../../docs/http-api.zh-CN.md)。
 
-Runtime / Tuning / Quantization 请求体集中定义在 `request_types.go`，路由在 `api.go`。§1–§6 介绍架构与兼容，§7–§8 给出请求字段、返回值与边界；旧设计草案不作为接口契约。
+Runtime / Tuning / Quantization 请求体集中定义在 `request_types.go`，路由在 `api.go`。下面按部署、接口和请求体组织参考。
 
 ## 1. 三种形态、两个角色、一个二进制
 
@@ -20,15 +22,15 @@ Runtime / Tuning / Quantization 请求体集中定义在 `request_types.go`，�
 | `--token` | 空 | Agent 鉴权 token；**监听非 loopback 时必须提供，否则拒绝启动（退出码非 0）** |
 | `--client` | false | 强制纯 Client 形态，不查找本机 runtime 二进制 |
 | `--config` | `~/.rwkv_launcher/launcher.json` | Client 后端注册表落盘位置（JSON，权限 0600） |
-| `--card` | 空 | 本 Agent 的默认选卡（`CUDA_VISIBLE_DEVICES` 风格，如 `0` 或 `0,1`） |
+| `--card` | 空 | 为本 Agent 固定选卡（`CUDA_VISIBLE_DEVICES` 风格，如 `0` 或 `0,1`） |
 
 硬约束（实现于 `validateStartup`）：
 
-- `--listen` 解析出的地址不是 `127.0.0.1`/`::1`/`localhost` 且未提供 `--token` → 直接退出。理由：`/api/*` 能以任意参数 spawn 任意路径的进程，无 token 的公网监听等于无认证 RCE。
-- Client 形态（`--client` 或本机无 runtime 二进制）监听非 loopback → 直接退出。Client 只绑 loopback（§2 分层表）。
+- `--listen` 解析出的地址不是 `127.0.0.1`/`::1`/`localhost` 且未提供 `--token`时拒绝启动。
+- Client 形态（`--client` 或本机无 runtime 二进制）监听非 loopback → 直接退出。Client 只绑 loopback。
 - `host:port` 省略 host（`:18766`）视为绑定全部网卡，同样要求 token。
 
-历史遗留修正：runtime 端口与 launcher HTTP 端口的冲突校验从硬编码 `8088` 改为对比 `--listen` 实际端口；README 与 `vite.config.ts` 同步改为 10721。runtime 端口 8088 现在是合法值。
+Runtime 端口须与 Launcher 的 `--listen` 端口不同。
 
 ### 两层鉴权，不合并
 
@@ -45,46 +47,44 @@ Runtime / Tuning / Quantization 请求体集中定义在 `request_types.go`，�
 
 命名判据：**能被 OpenAI SDK 或第三方客户端调的，留 `/v1`；只有我们自己 WebUI 调的，进 `/api/v1`。**
 
-表中最后一列只用于迁移对照：pre-v1 路径已全部删除，没有 alias，请求它们会得到 404。
-
 ### 节点（Agent）
 
-| 方法 | 路径 | 作用 | 对应的 pre-v1 路径（均已移除） |
-| --- | --- | --- | --- |
-| GET | `/api/v1/node` | role / version / capabilities / runtime 概况 | — |
-| GET | `/api/v1/node/metrics` | GPU 指标 | —（v1 新增） |
-| POST | `/api/v1/node/fs` | 目录浏览（白名单内） | —（v1 新增） |
-| POST | `/api/v1/node/dialog/file` | 宿主机原生文件选择器 | `/api/pick-file` |
-| POST | `/api/v1/node/dialog/directory` | 宿主机原生目录选择器 | `/api/pick-directory` |
-| POST | `/api/v1/node/dialog/reveal` | 在宿主机打开 checkpoint 目录 | `/api/tuning/open-folder` |
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/v1/node` | role / version / capabilities / runtime 概况 |
+| GET | `/api/v1/node/metrics` | GPU 指标 |
+| POST | `/api/v1/node/fs` | 目录浏览（白名单内） |
+| POST | `/api/v1/node/dialog/file` | 宿主机原生文件选择器 |
+| POST | `/api/v1/node/dialog/directory` | 宿主机原生目录选择器 |
+| POST | `/api/v1/node/dialog/reveal` | 在宿主机打开 checkpoint 目录 |
 
 三个 `dialog/*` 仅在 Agent 角色 + loopback 来源下可用；Client 形态或远程调用返回 `400 {"error":"unsupported","reason":"host-local only"}`。能力位 `host_dialog` 只在本机全套形态出现。
 
 ### 推理服务进程（Agent）
 
-| 方法 | 路径 | 作用 | 对应的 pre-v1 路径（均已移除） |
-| --- | --- | --- | --- |
-| GET | `/api/v1/runtime` | runtime 状态 + 配置 | `/api/status`（拆分） |
-| POST | `/api/v1/runtime/start` | 启动，body = RuntimeConfig | `/api/start` |
-| POST | `/api/v1/runtime/stop` | 停止 | `/api/stop` |
-| POST | `/api/v1/runtime/restart` | 用实际运行配置重启 | `/api/restart` |
-| POST | `/api/v1/runtime/load` | 选卡（重）加载：停止 → 以 `visible_devices` 重启 → 等就绪 →（动态模式）加载模型 | — |
-| POST | `/api/v1/runtime/state/import` | 把节点本地 `.pth` 交给推理服务的 multipart `/v1/state/upload` | — |
-| GET | `/api/v1/runtime/logs` | SSE 日志流 | `/logs` |
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/v1/runtime` | runtime 状态 + 配置 |
+| POST | `/api/v1/runtime/start` | 启动，body = RuntimeConfig |
+| POST | `/api/v1/runtime/stop` | 停止 |
+| POST | `/api/v1/runtime/restart` | 用实际运行配置重启 |
+| POST | `/api/v1/runtime/load` | 选卡（重）加载：停止 → 以 `visible_devices` 重启 → 等就绪 →（动态模式）加载模型 |
+| POST | `/api/v1/runtime/state/import` | 把节点本地 `.pth` 交给推理服务的 multipart `/v1/state/upload` |
+| GET | `/api/v1/runtime/logs` | SSE 日志流 |
 
 ### 任务（Agent）
 
-训练与量化在 Go 里本就是同一个 `*process`、同一份 `ProcessStatus` schema，合并为 jobs 只是把既有事实写进路径。**`{id}` 是固定值 `tuning` / `quantization`，不是自增 id**；语义仍是单例，不引入任务队列。
+训练和量化共享 `ProcessStatus` 格式，各有一个任务槽位。`{id}` 固定为 `tuning` 或 `quantization`。
 
-| 方法 | 路径 | 作用 | 对应的 pre-v1 路径（均已移除） |
-| --- | --- | --- | --- |
-| GET | `/api/v1/jobs` | `{"jobs":{"tuning":…,"quantization":…}}` | — |
-| GET | `/api/v1/jobs/{id}` | 单个任务状态 | `/api/tuning/status` · `/api/quantization/status` |
-| POST | `/api/v1/jobs/tuning` | 起训练，body = TuningConfig | `/api/tuning/start` |
-| POST | `/api/v1/jobs/tuning/validate` | 校验 JSONL | `/api/tuning/validate` |
-| POST | `/api/v1/jobs/quantization` | 起量化，body = QuantizationConfig | `/api/quantization/start` |
-| POST | `/api/v1/jobs/{id}/stop` | 停止 | `/api/tuning/stop` · `/api/quantization/stop` |
-| GET | `/api/v1/jobs/{id}/logs` | SSE 日志流 | — |
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/v1/jobs` | `{"jobs":{"tuning":…,"quantization":…}}` |
+| GET | `/api/v1/jobs/{id}` | 单个任务状态 |
+| POST | `/api/v1/jobs/tuning` | 起训练，body = TuningConfig |
+| POST | `/api/v1/jobs/tuning/validate` | 校验 JSONL |
+| POST | `/api/v1/jobs/quantization` | 起量化，body = QuantizationConfig |
+| POST | `/api/v1/jobs/{id}/stop` | 停止 |
+| GET | `/api/v1/jobs/{id}/logs` | SSE 日志流 |
 
 ### 后端注册表（Client）
 
@@ -122,29 +122,15 @@ Runtime / Tuning / Quantization 请求体集中定义在 `request_types.go`，�
 
 `capabilities` 是开放集合：出现未知能力位必须忽略而不是报错。
 
-### 没有跨版本适配
+### Client 与 Agent 版本
 
-Client 与 Agent **必须同版本部署**。曾经存在的旧协议适配层（`legacy.go`）已移除：
-不再把 `/api/v1/*` 映射回 pre-v1 路径，不再把旧 `/api/status` 拼成
-`/api/v1/node` 的形状，`backendView` 也不再有 `legacy` 字段。
-
-探测阶梯因此只剩两级：
-
-1. `GET /api/v1/node` → `role:"agent"` 即为可驱动的节点；
-2. `GET /v1/server/status` → 裸推理服务，`kind:"inference_only"`。
-
-只回应 pre-v1 路径的主机两级都不命中，会被判为不可达并附带原因，**不会**被当成
-半残的 agent。转发白名单只有 `api/v1/` 和 `v1/` 两个前缀。
-
-解码仍然使用 `DisallowUnknownFields`。同版本部署下这是优点（字段拼写错误会立刻
-报错而不是被静默忽略）；一旦将来要支持混版本，这一条需要重新评估，见
-[未决事项](open-items.md)。
+Client 与 Agent 使用同一版本。控制面路径以 `/api/v1` 开头，未知路径返回 JSON 404。JSON 请求体采用严格解析，未知字段和尾随数据会被拒绝。
 
 ## 3. 关键 schema
 
 ### `GET /api/v1/node`（Agent）
 
-在旧 `RuntimeState`（`status/running/error/logs/elapsed/config/base_url/backend`）之上新增：
+节点在 `RuntimeState` 之外还报告以下字段：
 
 ```json
 {
@@ -214,7 +200,7 @@ Client 形态下 `/api/v1/node` 返回 404（`{"error":"client_only", …}`）�
 - `temperature_c` / `power_watts` 是可选字段：取不到就整个字段不出现，不许填 0 或 -1。
 - `own_memory_bytes`（可选）是本 Agent 管理的 runtime 在这张卡上占用的显存：NVML 按进程统计显存，Agent 把 runtime 主进程及其全部子孙进程（按 `/proc` 父进程链判断）的占用相加。只有 NVML 路径提供；`rocm-smi` 无法按进程归属，非 Linux-cgo 构建没有 NVML，二者都**省略**该字段；本 Agent 的 runtime 没在运行时同样省略。取值不超过 `memory_used_bytes`。前端据此把显存条画成两段：自己的在底部，其他进程的叠在上面并打斜线；字段缺失时退回按 `visible_devices` 整卡归属。
 - 取不到任何采样时返回 `{"available": false, "vendor": "unknown", "reason": "nvml: …; rocm-smi: not found in PATH", "gpus": []}`——不许返回全 0 的 gpus 数组。
-- Linux 上以 `CGO_ENABLED=0` 构建的 launcher 没有 NVML 支持（metrics 返回 available=false）；发布包在 Linux 上以 `CGO_ENABLED=1` 构建以启用 NVML。Windows 构建暂无 NVML 路径（后续可经 `syscall.NewLazyDLL` 增加，未列入本轮）。
+- Linux 上以 `CGO_ENABLED=0` 构建的 launcher 没有 NVML 支持（metrics 返回 available=false）；发布包在 Linux 上以 `CGO_ENABLED=1` 构建以启用 NVML。Windows 构建暂无 NVML 路径。
 
 ### 选卡 `visible_devices`（三个请求体的可选字段）
 
@@ -271,29 +257,20 @@ loading on "…" is refused`），runtime/tuning/quantization/`runtime/load` 四
 - 目录内指向白名单外的符号链接仍会列出名字（它确实在该目录里），但不显示类型/大小等目标元信息。
 - `parent` 为空串表示当前已在白名单根（无法再向上）。
 
-## 4. 兼容与不变量
+## 4. 部署约定
 
-- 老 `/api/*` 与 `/logs` 全部保留为 alias，内部转调新 handler，无第二份实现。
-- `/v1/*`（OpenAI 兼容面）冻结：路径、语义、`translate contents→batch` 的 body 改写（仅存量 dist 依赖，等前端改造同批摘除）都保持原样。
-- 角色不变量：Client 不 spawn 进程（I1）；Agent 不知道集群（I2，无 peers/cluster/nodes 字段）；Client 不基于多 Agent 状态做二次判断（I3，探测仅用于展示）；浏览器只与同源 Client 说话（I4，无 CORS、无跨源 fetch）。
-- `/logs` 保持 ticker 轮询 + 上一行比对的 SSE 模型，不换 WebSocket。
-- 单例进程模型不变：一个 Agent 管一个 runtime，多卡多 Agent。
+- Agent 管理一个 runtime 进程。部署多个 GPU 后端时，可由一个 Client 管理多个 Agent。
+- 浏览器同源访问 Client，Client 按后端 ID 把请求转发给 Agent 或直连推理服务。
+- Runtime 和任务的日志通过各自的 SSE 端点读取。
+- Agent 的 `--token` 由部署者配置。轮换时重启 Agent，并更新 Client 后端注册中的凭据。
+- Client 后端注册表默认保存在用户目录的 `.rwkv_launcher/launcher.json`，可用 `--config` 指定路径。
 
-## 5. M0 待填项决议（2026-09-19）
-
-| 项 | 决议 |
-| --- | --- |
-| T1 metrics 字段表 | schema 见上节（§6.3 已定稿）。NVML 字段全量可取（index/name/mem/util/temp/power，可选字段缺失即省略）。**rocm-smi 的实际 key 集合仍需在 W7900 目标机上确认**：解析按 key 后缀匹配（`VRAM Total Memory (B)`、`GPU use (%)`、`Temperature (Sensor junction|edge) (C)`、`Average Graphics Package Power (W)`、`Card series`），上机后如 label 有出入只需调 `metrics.go` 的后缀表 |
-| T2 capabilities 初始清单 | `runtime` / `tuning_state` / `tuning_miss` / `quantization` / `metrics` / `fs` / `state_import` / `host_dialog`（仅本机全套）。量化**不**按位宽拆位：一个 `rwkv_quantize` 二进制支持 W8A16、SB6 W4/W6 三种 format，format 是任务参数不是部署属性 |
-| T3 token 生成与分发 | 由操作者经 `--token` 显式提供，不自动生成（自动生成的 token 会进启动日志）。存储位置：只存在于启动参数/进程内，不落盘。轮换：用新 token 重启 Agent，再在各 Client 上删除再注册对应后端（当前没有更新接口，ID 会变化） |
-| T4 Client 配置文件位置 | `~/.rwkv_launcher/launcher.json`（macOS/Linux `$HOME`，Windows `%USERPROFILE%`），权限 0600，`--config` 可覆盖。理由：注册表是用户级状态，必须活过 launcher 二进制升级与「每卡一个文件夹」的整目录替换；appDir 会随构建/部署位置漂移 |
-
-## 6. 构建注意
+## 5. 构建
 
 - 包已拆为多文件（`main.go` / `request_types.go` / `api.go` / `backends.go` / `fsbrowse.go` / `metrics*.go` / `devices.go`），构建/运行命令用包路径：`go build .` / `go run .`，不能再 `go build main.go`。
 - Linux 启用 NVML 需要 `CGO_ENABLED=1 go build .`（只需 gcc 与 libdl，不需要 CUDA toolkit）；`CGO_ENABLED=0` 构建可用，metrics 走 available=false 分支。macOS/Windows 构建不受影响（NVML 文件带 `//go:build linux && cgo` 约束）。
 
-## 7. 请求体与进程状态完整参考
+## 6. 请求体与进程状态完整参考
 
 以下字段对应 `request_types.go`，JSON 使用 snake_case。控制面 JSON 解码上限 1 MiB，拒绝未知字段与尾随数据；路径都属于 Agent 主机，相对路径按 Launcher 可执行文件目录解释。前端建议提交完整配置，避免误用服务器已有配置或 Go 零值。
 
@@ -319,7 +296,7 @@ body：`{ "model": "<动态模式模型 ID，可省略>", "visible_devices": "<�
 
 body：`{ "path": "<节点上的 .pth 绝对路径>" }`。原生 API 能从服务端路径注册 **adapter**
 （`POST /v1/adapters {adapter_id, path}`），但 **state 只有 multipart 上传**，没有路径形式。
-于是这一跳由 Agent 补：按 §5.5 白名单解析路径（越界 403 且不回显路径）→ 校验是普通文件、
+于是这一跳由 Agent 补：按文件浏览白名单解析路径（越界 403 且不回显路径）→ 校验是普通文件、
 非空、`.pth`、不超过原生 512 MiB 上限 → 以流式 multipart POST 到本机推理服务
 `/v1/state/upload`（multipart 用 Bearer 头鉴权，不读 JSON `password`）→ **原样转发**推理服务的
 状态码与响应体，使「已存在」「不是 state 归档」这类拒绝以原生措辞抵达前端。
@@ -376,7 +353,7 @@ Start / stop / restart 成功均为 `200 {"ok":true}`。start 成功不等于模
 | `lr` / `lr_final` | number | 均 > 0 |
 | `warmup_steps` / `save_every` / `seed` | integer | 均 >= 0 |
 | `optimizer` | string | `adam` 或 `muon`；空值按 adam，MiSS 仅接受 adam |
-| `wkv_tape` | boolean | 共享 WKV tape 开关 |
+| `wkv_tape` | boolean | 兼容字段。训练 CLI 始终使用共享 WKV 重放。 |
 | `rank` | integer | MiSS 必须 1–1024；state 模式不使用 |
 | `alpha` | number | MiSS alpha，透传训练 CLI；state 模式不使用 |
 | `targets` | string | MiSS 的 `all`，或下列目标名的逗号分隔列表，不能重复 |
@@ -473,7 +450,7 @@ type RuntimeState = ProcessStatus & {
 
 日志：`GET /api/v1/runtime/logs` 和 `GET /api/v1/jobs/{id}/logs` 均为 `text/event-stream`，每个 `data:` 内容是一行纯文本，无 JSON 包装、无 `[DONE]`、无 `Last-Event-ID` 支持。停止进程不会关闭日志连接；断开由调用方取消请求完成。重新连接会重发当前缓冲日志。
 
-## 8. 注册表与辅助接口返回值
+## 7. 注册表与辅助接口返回值
 
 | 请求 | 请求体 | 成功返回 |
 | --- | --- | --- |
@@ -487,6 +464,6 @@ type RuntimeState = ProcessStatus & {
 | `POST /api/v1/node/dialog/file` / `directory` | 无 | `{"path":"..."}`；取消时可能为空串 |
 | `POST /api/v1/node/dialog/reveal` | 无 | `{"ok":true}`，打开最近 checkpoint 所在目录，不接受任意 path |
 
-`BackendView` 字段见 §3。`kind` 探测成功为 `agent` / `inference_only`；未探测或失败时可为 `""`。`last_probe` 为 Unix 秒，0 表示未探测；探测结果只存在内存中。Client 启动后每 30 秒对全部后端重跑展示型探测（I3：结果只用于显示，从不作门控），`reachable` 与 `last_probe` 随之刷新。新增后端会先保存配置，再探测，HTTP 200 并不保证 `reachable:true`。没有编辑/更新后端的接口；改 token 或地址需删除再注册，ID 会变化。`local` 不能删除。
+`BackendView` 字段见 §3。`kind` 探测成功为 `agent` / `inference_only`；未探测或失败时可为 `""`。`last_probe` 为 Unix 秒，0 表示未探测；探测结果只存在内存中。Client 启动后每 30 秒对全部后端重跑展示型探测（I3：结果只用于显示，从不作门控），`reachable` 与 `last_probe` 随之刷新。新增后端会先保存配置，再探测，HTTP 200 并不保证 `reachable:true`。使用 `PATCH /api/v1/backends/{id}` 修改地址或 token，保留原 ID。`local` 不能删除。
 
 完整联调流程、错误码、同源约束、第三方 SDK、非 `/v1` 原生路径的转发限制，见 [联调指南](integration-guide.md)。

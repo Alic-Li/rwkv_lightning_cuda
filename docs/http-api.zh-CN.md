@@ -24,10 +24,10 @@ AUTH_HEADER=()
 从仓库根目录执行接口串行冒烟测试：
 
 ```bash
-./test/api_endpoints_test.sh
+./test/e2e/api_endpoints_test.sh
 
 # 自定义 host、端口或密码：
-BASE_URL=http://127.0.0.1:8000 PASSWORD=rwkv7_7.2b ./test/api_endpoints_test.sh
+BASE_URL=http://127.0.0.1:8000 PASSWORD=rwkv7_7.2b ./test/e2e/api_endpoints_test.sh
 ```
 
 ## 状态与适配器端点速查
@@ -37,14 +37,14 @@ BASE_URL=http://127.0.0.1:8000 PASSWORD=rwkv7_7.2b ./test/api_endpoints_test.sh
 | 初始 state 文件 | `POST` | `/v1/state/upload` | 上传单个 `.pth` 文件 |
 | 初始 state 文件 | `GET` / `POST` | `/v1/state/list` | 列出已上传文件 |
 | 初始 state 文件 | `DELETE` / `POST` | `/v1/state/delete` | 按 `state_id` 删除文件 |
-| MiSS 适配器 | `POST` | `/v1/adapters` | 按服务端目录注册推理包 |
-| MiSS 适配器 | `GET` | `/v1/adapters` | 列出版本和缓存指标 |
-| MiSS 适配器 | `DELETE` | `/v1/adapters` | 删除全部或指定版本的注册 |
+| MiSS / NoRA 适配器 | `POST` | `/v1/adapters` | 注册服务端文件或上传推理包 |
+| MiSS / NoRA 适配器 | `GET` | `/v1/adapters` | 列出版本和缓存指标 |
+| MiSS / NoRA 适配器 | `DELETE` | `/v1/adapters` | 删除全部或指定版本的注册 |
 | 会话缓存 | `POST` | `/state/status` | 列出生成期间保存的会话 |
 | 会话缓存 | `POST` | `/state/delete` | 按 `session_id` 删除会话 |
 
 - [初始状态文件：上传、列表与删除](#初始状态文件上传列表与删除)
-- [MiSS 适配器：注册、列表与删除](#miss-适配器注册列表与删除)
+- [适配器注册、列表与删除](#miss-适配器注册列表与删除)
 - [有状态补全与会话缓存](#有状态补全)
 
 ## 服务状态

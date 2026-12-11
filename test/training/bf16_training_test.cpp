@@ -1,8 +1,11 @@
+#include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/training.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -534,9 +537,273 @@ int main() {
       }
     }
     near(download(loss)[0],expected_loss,2e-6,"signed CE loss");
+
+    // Soft-damped Unlikelihood (soft_unlikelihood=true): negative rows minimize
+    // |w| * p_target with exact gradient w * p_target * (p - onehot) / T.
+    {
+      CrossEntropyOptions ul_opts;
+      ul_opts.soft_unlikelihood = true;
+      cross_entropy_forward_backward_bf16(
+          nullptr, 3, 64, masked_logits.p, masked_labels.p, -1, loss.p,
+          masked_dlogits.p, 1.0f, row_weights.p, 0.7f, false, ul_opts);
+      auto ul_grad = download(masked_dlogits);
+      double ul_expected_loss = 0.0;
+      for (int row = 0; row < 3; ++row) {
+        double sum = 0.0;
+        for (int i = 0; i < 64; ++i)
+          sum += std::exp(to_float(signed_logits[row * 64 + i]) / 0.7);
+        const int target = std::array<int, 3>{3, 7, 11}[row];
+        const double rw = std::array<double, 3>{1.5, -2.0, 0.0}[row];
+        const double base_scale = 1.0 / 3.0;
+        const double p_target =
+            std::exp(to_float(signed_logits[row * 64 + target]) / 0.7) / sum;
+        const double eff_scale =
+            rw < 0.0 ? (base_scale * rw * p_target) : (base_scale * rw);
+        if (rw > 0.0) {
+          ul_expected_loss +=
+              (std::log(sum) - to_float(signed_logits[row * 64 + target]) / 0.7) *
+              eff_scale;
+        } else if (rw < 0.0) {
+          ul_expected_loss += (-rw) * p_target * base_scale;
+        }
+        for (int i = 0; i < 64; ++i) {
+          const double p =
+              std::exp(to_float(signed_logits[row * 64 + i]) / 0.7) / sum;
+          const double expected_g = eff_scale * (p - (i == target)) / 0.7;
+          near(to_float(ul_grad[row * 64 + i]), expected_g,
+               1e-6 + std::abs(expected_g) * 4e-3,
+               "soft unlikelihood CE gradient");
+        }
+      }
+      near(download(loss)[0], ul_expected_loss, 2e-5,
+           "soft unlikelihood CE loss");
+    }
+
+    // Online Reverse-KL (single-token m==1 and exact multi-token span m==3):
+    // verifies zero-variance equilibrium on heterogeneous multi-token spans
+    // plus exact positive/negative/clipped advantages in a mixed tile.
+    {
+      constexpr int V = 64;
+      constexpr int R = 6;
+      // Row 0: SFT (non-RKL)
+      // Row 1: single-token RKL (positive unclipped adv)
+      // Rows 2..4: 3-token RKL span at exact equilibrium (row 2 hard, rows 3..4
+      //            easy, teacher_logp == sum student_lp -> zero gradient!)
+      // Row 5: single-token RKL (negative adv -> target_prob damped, clipped)
+      std::vector<bf16> rkl_logits(R * V, to_bf16(0.0f));
+      std::vector<int> rkl_targets = {5, 6, 7, 8, 9, 10};
+      // Make row 2 hard (low target logit), rows 3 & 4 easy (high target logit),
+      // and row 5 confident so teacher_lp << student_lp triggers negative adv.
+      for (int i = 0; i < V; ++i) {
+        rkl_logits[0 * V + i] = to_bf16(0.02f * i - 0.5f);
+        rkl_logits[1 * V + i] = to_bf16(0.01f * i - 0.3f);
+        rkl_logits[2 * V + i] = to_bf16(0.0f);
+        rkl_logits[3 * V + i] = to_bf16(-3.0f);
+        rkl_logits[4 * V + i] = to_bf16(-3.0f);
+        rkl_logits[5 * V + i] = to_bf16(-2.0f);
+      }
+      rkl_logits[2 * V + 7] = to_bf16(-1.5f);
+      rkl_logits[3 * V + 8] = to_bf16(4.0f);
+      rkl_logits[4 * V + 9] = to_bf16(4.0f);
+      rkl_logits[5 * V + 10] = to_bf16(3.0f);
+
+      auto row_student_lp = [&](int row) {
+        double m = -1e30;
+        for (int i = 0; i < V; ++i)
+          m = std::max(m, double(to_float(rkl_logits[row * V + i])));
+        double s = 0.0;
+        for (int i = 0; i < V; ++i)
+          s += std::exp(double(to_float(rkl_logits[row * V + i])) - m);
+        return double(to_float(rkl_logits[row * V + rkl_targets[row]])) - m -
+               std::log(s);
+      };
+      const double s2 = row_student_lp(2);
+      const double s3 = row_student_lp(3);
+      const double s4 = row_student_lp(4);
+      const float eq_span_teacher = static_cast<float>(s2 + s3 + s4);
+
+      const float nan_f = std::numeric_limits<float>::quiet_NaN();
+      std::vector<float> h_weights = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+      std::vector<float> h_teacher = {
+          nan_f, -1.0f, eq_span_teacher, eq_span_teacher, eq_span_teacher,
+          -5.0f};
+      std::vector<int> h_span_start = {0, 1, 2, 2, 2, 5};
+      std::vector<int> h_span_len = {0, 1, 3, 3, 3, 1};
+
+      DeviceBuffer<bf16> d_rkl_logits, d_rkl_grad;
+      DeviceBuffer<int> d_rkl_targets, d_span_start, d_span_len;
+      DeviceBuffer<float> d_rkl_weights, d_teacher, d_scratch;
+      upload(d_rkl_logits, rkl_logits);
+      upload(d_rkl_targets, rkl_targets);
+      upload(d_rkl_weights, h_weights);
+      upload(d_teacher, h_teacher);
+      upload(d_span_start, h_span_start);
+      upload(d_span_len, h_span_len);
+      d_rkl_grad.resize(R * V, "rkl dlogits");
+      d_scratch.resize(R, "rkl student lp scratch");
+
+      CrossEntropyOptions rkl_opts;
+      rkl_opts.soft_unlikelihood = true;
+      rkl_opts.teacher_logprobs = d_teacher.p;
+      rkl_opts.span_start = d_span_start.p;
+      rkl_opts.span_len = d_span_len.p;
+      rkl_opts.rkl_clip = 1.5f;
+      rkl_opts.student_logprobs_scratch = d_scratch.p;
+      rkl_opts.has_multi_token_rkl_spans = true;
+
+      cross_entropy_forward_backward_bf16(
+          nullptr, R, V, d_rkl_logits.p, d_rkl_targets.p, -1, loss.p,
+          d_rkl_grad.p, float(R), d_rkl_weights.p, 1.0f, false, rkl_opts);
+      const auto rkl_grad = download(d_rkl_grad);
+      // Equilibrium 3-token span (rows 2..4) must have ~0 gradient on ALL rows!
+      for (int row : {2, 3, 4}) {
+        for (int i = 0; i < V; ++i)
+          near(to_float(rkl_grad[row * V + i]), 0.0, 1e-4,
+               "multi-token RKL equilibrium zero gradient");
+      }
+      // Verify single-token positive (row 1) and negative clipped+damped (row 5).
+      for (int row : {1, 5}) {
+        const double slp = row_student_lp(row);
+        const double diff = double(h_teacher[row]) - slp;
+        const double adv = std::max(-1.5, std::min(1.5, diff));
+        const double eff = adv < 0.0 ? adv * std::exp(slp) : adv;
+        double m = -1e30, s = 0.0;
+        for (int i = 0; i < V; ++i)
+          m = std::max(m, double(to_float(rkl_logits[row * V + i])));
+        for (int i = 0; i < V; ++i)
+          s += std::exp(double(to_float(rkl_logits[row * V + i])) - m);
+        for (int i = 0; i < V; ++i) {
+          const double p =
+              std::exp(double(to_float(rkl_logits[row * V + i])) - m) / s;
+          const double exp_g = eff * (p - (i == rkl_targets[row]));
+          near(to_float(rkl_grad[row * V + i]), exp_g,
+               1e-5 + std::abs(exp_g) * 5e-3, "single-token RKL gradient");
+        }
+      }
+    }
+
+    // Regression test for Defect #7 (decoupled AdamW) and Defect #4 (grad_scale).
+    {
+      DeviceBuffer<float> param, grad, m1, m2;
+      upload(param, std::vector<float>{2.0f, -4.0f});
+      upload(grad, std::vector<float>{0.0f, 3.0f});
+      upload(m1, std::vector<float>{0.0f, 0.0f});
+      upload(m2, std::vector<float>{0.0f, 0.0f});
+      AdamConfig cfg;
+      cfg.learning_rate = 0.1f;
+      cfg.weight_decay = 0.5f;
+      cfg.grad_scale = 0.5f;
+      adam_update_state_f32(nullptr, param.p, grad.p, m1.p, m2.p, 2, 1, cfg,
+                            true);
+      const auto p_out = download(param);
+      const auto m_out = download(m1);
+      const auto v_out = download(m2);
+      const auto g_out = download(grad);
+      // Element 0 (grad=0): decoupled AdamW decays param without polluting m/v.
+      near(m_out[0], 0.0, 0.0, "decoupled AdamW zero-grad m1");
+      near(v_out[0], 0.0, 0.0, "decoupled AdamW zero-grad m2");
+      near(p_out[0], 2.0 * (1.0 - 0.1 * 0.5), 1e-6,
+           "decoupled AdamW zero-grad param decay");
+      // Element 1 (grad=3, grad_scale=0.5 -> g_eff=1.5): exact decoupled AdamW.
+      const double g_eff = 1.5;
+      const double exp_m = (1.0 - cfg.beta1) * g_eff;
+      const double exp_v = (1.0 - cfg.beta2) * g_eff * g_eff;
+      const double m_hat = exp_m / (1.0 - cfg.beta1);
+      const double v_hat = exp_v / (1.0 - cfg.beta2);
+      const double exp_p = -4.0 * (1.0 - 0.1 * 0.5) -
+                           0.1 * m_hat / (std::sqrt(v_hat) + cfg.epsilon);
+      near(m_out[1], exp_m, 1e-6, "decoupled AdamW scaled m1");
+      near(v_out[1], exp_v, 1e-6, "decoupled AdamW scaled m2");
+      near(p_out[1], exp_p, 1e-5, "decoupled AdamW scaled param");
+      near(g_out[0], 0.0, 0.0, "AdamW zero_gradient[0]");
+      near(g_out[1], 0.0, 0.0, "AdamW zero_gradient[1]");
+    }
+
+    // Regression test for Defect #8: empty packed lane passes final_d_shift
+    // straight through into d_shift instead of zeroing it.
+    {
+      constexpr int B = 3, C = 8, rows = 5;
+      const std::vector<int> h_offsets = {0, 2, 2, 5}; // lane 1 is empty!
+      const std::vector<std::uint8_t> h_doc = {0, 0, 1, 0, 0}; // lane 2 resets!
+      std::vector<bf16> h_grad(rows * C), h_mix(C), h_final_ds(B * C);
+      for (int i = 0; i < rows * C; ++i)
+        h_grad[i] = to_bf16(0.25f * ((i % 7) - 3));
+      for (int c = 0; c < C; ++c)
+        h_mix[c] = to_bf16(0.5f);
+      for (int i = 0; i < B * C; ++i)
+        h_final_ds[i] = to_bf16(0.125f * (i + 1));
+      DeviceBuffer<int> d_offsets;
+      DeviceBuffer<std::uint8_t> d_doc;
+      DeviceBuffer<bf16> d_grad, d_mix, d_dx, d_final_ds, d_ds;
+      upload(d_offsets, h_offsets);
+      upload(d_doc, h_doc);
+      upload(d_grad, h_grad);
+      upload(d_mix, h_mix);
+      upload(d_final_ds, h_final_ds);
+      d_dx.resize(rows * C, "shift test dx");
+      d_ds.resize(B * C, "shift test d_shift");
+      const bf16 *grads_arr[] = {d_grad.p};
+      const bf16 *mixes_arr[] = {d_mix.p};
+      time_mix_backward_input_bf16(nullptr, B, rows, C, 1, grads_arr, mixes_arr,
+                                   d_dx.p, d_ds.p, d_offsets.p, d_doc.p,
+                                   d_final_ds.p);
+      const auto got_ds = download(d_ds);
+      for (int c = 0; c < C; ++c) {
+        // Lane 0 (non-empty, no doc_start): grad[0,c] * mix[c].
+        near(to_float(got_ds[0 * C + c]),
+             to_float(h_grad[0 * C + c]) * to_float(h_mix[c]), 1e-3,
+             "non-empty lane shift grad");
+        // Lane 1 (empty): exact passthrough of final_d_shift[1, c].
+        near(to_float(got_ds[1 * C + c]), to_float(h_final_ds[1 * C + c]), 0.0,
+             "empty packed lane shift grad passthrough");
+        // Lane 2 (non-empty, doc_start[first_row]=1): zero.
+        near(to_float(got_ds[2 * C + c]), 0.0, 0.0,
+             "doc_start lane shift grad reset");
+      }
+    }
+
+    // Regression test for BF16 sparse CMix FFN value down-projection parity
+    // against dense relu(x)^2 + BF16 GEMM (including non-multiple-of-512 F).
+    {
+      constexpr int rows = 5, C = 512, F = 1408;
+      std::mt19937 rng(20261209);
+      std::uniform_real_distribution<float> dist(-2.0f, 0.35f); // ~85% zeros
+      std::uniform_real_distribution<float> wdist(-0.25f, 0.25f);
+      std::vector<bf16> h_pre(rows * F), h_w(F * C);
+      for (auto &x : h_pre)
+        x = to_bf16(dist(rng));
+      for (auto &w : h_w)
+        w = to_bf16(wdist(rng));
+      DeviceBuffer<bf16> d_pre, d_act, d_w, d_dense, d_sparse;
+      DeviceBuffer<float> d_scratch;
+      upload(d_pre, h_pre);
+      upload(d_w, h_w);
+      d_act.resize(rows * F, "sparse test act");
+      d_dense.resize(rows * C, "sparse test dense out");
+      d_sparse.resize(rows * C, "sparse test sparse out");
+      d_scratch.resize(rows * C, "sparse test f32 scratch");
+      rwkv7_relu_square_launch(nullptr, d_pre.p, d_act.p, rows * F);
+      rwkv7_v3a_linear_bf16_launch(nullptr, rows, F, C, d_act.p, d_w.p,
+                                   d_dense.p);
+      rwkv7_cmix_sparse_down_relu_bf16_launch(nullptr, rows, C, F, d_pre.p,
+                                              d_w.p, d_sparse.p, d_scratch.p);
+      const auto got_dense = download(d_dense);
+      const auto got_sparse = download(d_sparse);
+      double max_diff = 0.0;
+      for (int i = 0; i < rows * C; ++i) {
+        max_diff =
+            std::max(max_diff, std::abs(double(to_float(got_dense[i])) -
+                                        double(to_float(got_sparse[i]))));
+      }
+      if (max_diff > 2e-2)
+        throw std::runtime_error("sparse BF16 CMix mismatch vs dense: max_diff=" +
+                                 std::to_string(max_diff));
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
-                 "long-batch and masked CE passed\n";
+                 "long-batch, masked, soft-UL, RKL CE, AdamW/clip, empty-lane shift, "
+                 "and sparse BF16 CMix passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

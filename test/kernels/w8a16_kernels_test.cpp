@@ -257,8 +257,7 @@ void check_packed_mma_simple() {
   std::cerr << "\n";
 }
 
-void check_packed_mma_bn128() {
-  constexpr int M = 64;
+void check_packed_bn128(int M) {
   constexpr int N = 128;
   constexpr int K = 4096;
   std::mt19937 rng(9917);
@@ -435,9 +434,7 @@ void check_sparse() {
   }
 }
 
-void check_sparse_rows(int B, int T, bool use_t512) {
-  constexpr int C = 512;
-  constexpr int F = 512;
+void check_sparse_rows(int B, int T, bool use_t512, int C = 512, int F = 512) {
   const int rows = B * T;
   std::vector<float> preact(static_cast<std::size_t>(rows) * F);
   for (int row = 0; row < rows; ++row) {
@@ -490,8 +487,10 @@ int main(int argc, char** argv) {
   }
   try {
     check_i8_pack();
-    check_packed_mma();
-    check_packed_mma_bn128();
+    if (rwkv7_w8a16_device_info().compute_major >= 8) {
+      check_packed_mma();
+      for (int rows : {1, 32, 64, 129}) check_packed_bn128(rows);
+    }
     for (int M : {1, 2, 4, 8, 12, 16, 32, 64, 100, 128}) {
       check_linear(M, quick ? 256 : 4096, quick ? 128 : 4096, W8BLayout::NK);
       if (M == 1 || M == 8 || M >= 9) {
@@ -501,6 +500,8 @@ int main(int argc, char** argv) {
     check_sparse();
     check_sparse_rows(2, 1, false);
     check_sparse_rows(2, 4, true);
+    check_sparse_rows(16, 1, true, 2048, 1024);
+    check_sparse_rows(64, 1, true, 4096, 1024);
     std::cout << "w8a16 kernels ok\n";
     return 0;
   } catch (const std::exception& error) {

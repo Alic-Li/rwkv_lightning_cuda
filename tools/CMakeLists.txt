@@ -3,7 +3,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 function(rwkv_add_tool target_name source_file)
   add_executable(${target_name} ${source_file})
   target_include_directories(${target_name} PRIVATE
-    ${PROJECT_SOURCE_DIR}/cuda
+    ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
     ${PROJECT_SOURCE_DIR}/quant/gemmv
@@ -31,7 +31,7 @@ rwkv_add_tool(rwkv_quantized_smoke quantized_smoke.cpp)
 rwkv_add_tool(rwkv_quantized_validate validate_quantized.cpp)
 rwkv_add_tool(rwkv_dequantize_reference dequantize_reference.cpp)
 if(RWKV_GPU_BACKEND STREQUAL "HIP")
-  rwkv_add_tool(rwkv_quantized_hip_bench bench_quantized_hip.cpp)
+  rwkv_add_tool(rwkv_quantized_hip_bench ${PROJECT_SOURCE_DIR}/hip/quant/bench_quantized_hip.cpp)
 endif()
 if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_tool(rwkv_w8a16_bench bench_w8a16.cpp)

@@ -8,12 +8,24 @@ import (
 func (s *scheduler) routeDiagnostic(id, version, stateID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	entry := s.adapters[id]
 	state := s.states[stateID]
 	nodes := []map[string]any{}
 	for _, b := range s.backends {
-		node := map[string]any{"backend": b.name, "healthy": !time.Now().Before(b.unhealthy),
-			"state_ready": s.stateReadyLocked(stateID, b), "adapter_ready": s.adapterReadyLocked(id, version, b)}
+		st := b.effectiveStateLocked(now)
+		node := map[string]any{
+			"backend":       b.name,
+			"pool":          b.pool,
+			"state":         st,
+			"healthy":       st == circuitClosed || st == circuitHalfOpen,
+			"drained":       b.drained,
+			"switching":     b.switching,
+			"mismatch":      b.mismatch,
+			"loaded_model":  b.loadedModel,
+			"state_ready":   s.stateReadyLocked(stateID, b),
+			"adapter_ready": s.adapterReadyLocked(id, version, b),
+		}
 		if entry != nil {
 			node["busy"] = entry.busy
 			node["deleted"] = entry.deleted || entry.deletedVersions[version]

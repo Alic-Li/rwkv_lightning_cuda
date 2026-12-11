@@ -59,7 +59,6 @@ bundle/
 ├── tools/online_rl.py
 ├── docs/online-rl.md
 ├── docs/online-rl.zh-CN.md
-├── docs/online-rl-validation.zh-CN.md
 └── rwkv_vocab_v20230424.txt
 ```
 
@@ -68,7 +67,7 @@ CI 根据 `bun.lock` 安装前端依赖，执行 lint/测试，并在编译启�
 变化，不硬编码。Windows 可执行文件使用 `.exe`，运行时 DLL 与可执行文件放在同一目录。
 Linux CI 安装 NCCL 并强制构建、打包
 三个 `*_tune_dp` 多卡程序；Windows 关闭 NCCL 多卡构建。
-包中不包含模型。
+包中不包含模型。启用 PEFT 合并时，包内也包含 `rwkv_peft_weight_merge` 和[中文](peft-weight-merge.zh-CN.md)、[英文](peft-weight-merge.md)使用指南。
 
 解压整个目录，进入后运行 `rwkv_launcher`（Windows 为 `rwkv_launcher.exe`）。
 启动器默认使用附带词表。Linux 库通过相对于可执行文件位置的 RPATH 解析。

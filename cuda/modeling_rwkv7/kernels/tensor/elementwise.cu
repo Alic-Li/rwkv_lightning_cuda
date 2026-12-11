@@ -1,0 +1,152 @@
+#include "elementwise.cuh"
+#include "mixing_kernel_utils.hpp"
+#include <stdexcept>
+
+namespace {
+
+using namespace rwkv7_mixing;
+
+// Scalar fallback for odd extents; the vector path retains its even-size ABI.
+template<int Op>
+__global__ void element_scalar_kernel(const half* x, const half* vec, half* out,
+                                      int C, int64_t elems) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elems) return;
+  const float v = __half2float(x[i]);
+  float result;
+  if constexpr (Op == 0) { const float r = fmaxf(v, 0.0f); result = r*r; }
+  else if constexpr (Op == 1) result = tanhf(v);
+  else if constexpr (Op == 2) result = sigmoid_fast(v);
+  else result = v + __half2float(vec[i % C]);
+  out[i] = __float2half_rn(result);
+}
+
+__global__ void relu_square_kernel(
+    const dtype* __restrict__ x,
+    dtype* __restrict__ out,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) {
+    return;
+  }
+  const int64_t idx = pair_idx * 2;
+  const float2 v = __half22float2(load_h2(x + idx));
+  const float x0 = fmaxf(v.x, 0.0f);
+  const float x1 = fmaxf(v.y, 0.0f);
+  store_h2(out + idx, x0 * x0, x1 * x1);
+}
+
+__global__ void act_tanh_kernel(
+    const dtype* __restrict__ x,
+    dtype* __restrict__ out,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) {
+    return;
+  }
+  const int64_t idx = pair_idx * 2;
+  const float2 v = __half22float2(load_h2(x + idx));
+  store_h2(out + idx, tanhf(v.x), tanhf(v.y));
+}
+
+__global__ void act_sigmoid_kernel(
+    const dtype* __restrict__ x,
+    dtype* __restrict__ out,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) {
+    return;
+  }
+  const int64_t idx = pair_idx * 2;
+  const float2 v = __half22float2(load_h2(x + idx));
+  store_h2(out + idx, sigmoid_fast(v.x), sigmoid_fast(v.y));
+}
+
+__global__ void add_vec_kernel(
+    int C,
+    const dtype* __restrict__ x,
+    const dtype* __restrict__ vec,
+    dtype* __restrict__ out,
+    int64_t total_pairs) {
+  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pair_idx >= total_pairs) {
+    return;
+  }
+  const int c = static_cast<int>((pair_idx % (C >> 1)) << 1);
+  const int64_t idx = pair_idx * 2;
+  const float2 xv = __half22float2(load_h2(x + idx));
+  const float2 vv = __half22float2(load_h2(vec + c));
+  store_h2(out + idx, xv.x + vv.x, xv.y + vv.y);
+}
+
+__global__ void f16_to_f32_kernel(const dtype* __restrict__ src, float* __restrict__ dst, int64_t elems) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= elems) {
+    return;
+  }
+  dst[idx] = load_h1(src + idx);
+}
+
+}  // namespace
+
+void rwkv7_relu_square_launch(cudaStream_t stream, const half* x, half* out, long long elems) {
+  if (elems <= 0) return;
+  if ((elems & 1)) {
+    element_scalar_kernel<0><<<static_cast<int>(ceil_div(elems, 256)), 256, 0, stream>>>(
+        x, nullptr, out, 1, elems);
+    return;
+  }
+  constexpr int threads = 256;
+  const int64_t total_pairs = elems / 2;
+  relu_square_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      x, out, total_pairs);
+}
+
+void rwkv7_act_tanh_launch(cudaStream_t stream, const half* x, half* out, long long elems) {
+  if (elems <= 0) return;
+  if ((elems & 1)) {
+    element_scalar_kernel<1><<<static_cast<int>(ceil_div(elems, 256)), 256, 0, stream>>>(
+        x, nullptr, out, 1, elems);
+    return;
+  }
+  constexpr int threads = 256;
+  const int64_t total_pairs = elems / 2;
+  act_tanh_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      x, out, total_pairs);
+}
+
+void rwkv7_act_sigmoid_launch(cudaStream_t stream, const half* x, half* out, long long elems) {
+  if (elems <= 0) return;
+  if ((elems & 1)) {
+    element_scalar_kernel<2><<<static_cast<int>(ceil_div(elems, 256)), 256, 0, stream>>>(
+        x, nullptr, out, 1, elems);
+    return;
+  }
+  constexpr int threads = 256;
+  const int64_t total_pairs = elems / 2;
+  act_sigmoid_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      x, out, total_pairs);
+}
+
+void rwkv7_add_vec_launch(
+    cudaStream_t stream, int C, const half* x, const half* vec, half* out, long long elems) {
+  if (elems <= 0) return;
+  if (C <= 0) throw std::invalid_argument("add_vec requires positive channels");
+  if (((elems & 1) || (C & 1))) {
+    element_scalar_kernel<3><<<static_cast<int>(ceil_div(elems, 256)), 256, 0, stream>>>(
+        x, vec, out, C, elems);
+    return;
+  }
+  constexpr int threads = 256;
+  const int64_t total_pairs = elems / 2;
+  add_vec_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
+      C, x, vec, out, total_pairs);
+}
+
+void rwkv7_v4_f16_to_f32_launch(
+    cudaStream_t stream, const half* src_f16, float* dst_f32, long long elems) {
+  if (elems <= 0) return;
+  constexpr int threads = 256;
+  f16_to_f32_kernel<<<static_cast<int>(ceil_div(elems, static_cast<int64_t>(threads))), threads, 0, stream>>>(
+      src_f16, dst_f32, elems);
+}

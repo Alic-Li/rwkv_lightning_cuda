@@ -1,5 +1,7 @@
 # 原生 SB6 非对称 W4/W6A16
 
+[English](SB6.en.md)
+
 本实现参考 [RafaelUI/rwkv-quant](https://github.com/RafaelUI/rwkv-quant)
 的非对称分组量化思路，在本项目的 RWKVQ 容器和 CUDA 后端中独立实现。
 它不是外部项目的文件格式适配器；推理不依赖 Python 或参考仓库。

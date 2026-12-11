@@ -9,6 +9,9 @@ namespace rwkv7_server {
 
 struct SamplerPenaltyState {
   rwkv7_fast_v4::DeviceBuffer<std::uint8_t> row_options;
+  std::vector<std::uint8_t> cached_row_options_bytes;
+  std::shared_ptr<int> pinned_outputs_host;
+  std::size_t pinned_outputs_cap = 0;
   int batch_size = 0;
   int vocab_size = 0;
   rwkv7_fast_v4::DeviceBuffer<float> penalties;
@@ -31,7 +34,8 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
 
 std::vector<int> sample_rows(
     const DeviceLogits& logits, SamplerPenaltyState& penalties,
-    const std::vector<GenerateOptions>& options, const std::vector<int>& steps);
+    const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
+    cudaStream_t stream = nullptr);
 
 void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
                       SamplerPenaltyState& dst, int dst_row);

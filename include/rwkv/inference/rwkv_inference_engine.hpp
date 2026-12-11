@@ -1,5 +1,8 @@
 #pragma once
+#include "rwkv/inference/prefix_cache_capacity.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,13 +37,13 @@ class InferenceEngine {
 
   using StatsCallback = std::function<void(const GenerationStats&)>;
 
-  // Prompt cache capacity is measured in CPU-resident rows; zero disables caching.
+  // Both prefix cache arenas are reserved when the model is loaded.
   InferenceEngine(
       std::shared_ptr<IModelBackend> model,
       std::shared_ptr<TrieTokenizer> tokenizer,
       std::string model_name,
       int prefill_chunk_size = 128,
-      size_t prompt_cache_capacity = 256,
+      PrefixCacheCapacity prompt_cache_capacity = {},
       int max_decode_batch_size = 64);
 
   std::vector<std::string> batch_generate(
@@ -52,7 +55,8 @@ class InferenceEngine {
       const std::vector<std::string>& prompts,
       GenerationState& state,
       const GenerateOptions& options,
-      GenerationStats* stats = nullptr) const;
+      GenerationStats* stats = nullptr,
+      const StatsCallback& on_prefill_complete = {}) const;
 
   std::vector<std::string> batch_generate_state(
       const std::vector<std::string>& prompts,
@@ -86,7 +90,8 @@ class InferenceEngine {
       const GenerateOptions& options,
       int chunk_size,
       const StreamCallback& emit,
-      const ControlCallback& should_stop = {}) const;
+      const ControlCallback& should_stop = {},
+      const StatsCallback& on_prefill_complete = {}) const;
 
   int prefill_prompt(
       const std::string& prompt,
@@ -113,16 +118,51 @@ class InferenceEngine {
 
   int count_tokens(const std::string& text) const;
 
+  struct PrefixCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t used_slots = 0;
+    uint64_t capacity_slots = 0;
+  };
+
+  struct ThroughputStats {
+    uint64_t prompt_tokens = 0;
+    uint64_t cached_prompt_tokens = 0;
+    uint64_t generated_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+  };
+
+  PrefixCacheStats prefix_cache_stats() const;
+  ThroughputStats throughput_stats() const;
+
  std::shared_ptr<IModelBackend> model() const { return model_; }
  std::shared_ptr<TrieTokenizer> tokenizer() const { return tokenizer_; }
  const std::string& model_name() const { return model_name_; }
  int prefill_chunk_size() const { return prefill_chunk_size_; }
+ int max_decode_batch_size() const { return max_decode_batch_size_; }
+ WorkspaceFootprint resident_prefill_workspace() const;
+ bool has_active_work() const;
+ void set_prefill_workspace_released_callback(std::function<void()> callback) const;
+ void request_prefill_workspace_reclaim() const;
 
  private:
+  void record_prefill_telemetry(uint64_t prompt_tokens, uint64_t cached_tokens,
+                                double prefill_seconds) const;
+  void record_decode_telemetry(uint64_t generated_tokens,
+                               double decode_seconds) const;
+  mutable std::atomic<uint64_t> total_prompt_tokens_{0};
+  mutable std::atomic<uint64_t> total_cached_prompt_tokens_{0};
+  mutable std::atomic<uint64_t> total_generated_tokens_{0};
+  mutable std::atomic<uint64_t> total_prefill_us_{0};
+  mutable std::atomic<uint64_t> total_decode_us_{0};
+
   struct Scheduler;
   Scheduler& scheduler() const;
   mutable std::mutex scheduler_mutex_;
   mutable std::shared_ptr<Scheduler> scheduler_;
+  mutable std::function<void()> workspace_released_callback_;
   int max_decode_batch_size_ = 64;
   std::vector<int64_t> encode_prompt(const std::string& prompt) const;
   std::vector<std::vector<int64_t>> encode_prompts_sorted(
@@ -140,7 +180,8 @@ class InferenceEngine {
       int stream_index,
       int chunk_size,
       const ControlCallback& should_stop,
-      GenerationStats* stats = nullptr) const;
+      GenerationStats* stats = nullptr,
+      const StatsCallback& on_prefill_complete = {}) const;
 
   struct PromptCache;
   std::shared_ptr<PromptCache> prompt_cache_;

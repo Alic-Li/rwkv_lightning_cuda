@@ -10,8 +10,7 @@ function(rwkv_add_unit_test target_name source_file)
     ${CMAKE_CURRENT_SOURCE_DIR}/inference
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels
     ${CMAKE_CURRENT_SOURCE_DIR}/training
-    ${PROJECT_SOURCE_DIR}/cuda
-    ${PROJECT_SOURCE_DIR}/hip
+    ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
     ${PROJECT_SOURCE_DIR}/quant/gemmv
@@ -40,9 +39,19 @@ rwkv_add_unit_test(rwkv_prefill_admission_test ${CMAKE_CURRENT_SOURCE_DIR}/infer
 rwkv_add_unit_test(rwkv_cuda_non4096_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/cuda_non4096_kernels_test.cpp)
 if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_w8a16_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/w8a16_kernels_test.cpp)
+  rwkv_add_unit_test(rwkv_wkv_dplr_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv_dplr_test.cpp)
+  set_tests_properties(rwkv_wkv_dplr_test PROPERTIES SKIP_RETURN_CODE 77)
 else()
-  rwkv_add_unit_test(rwkv_w8a16_hip_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/w8a16_hip_test.cpp)
+  rwkv_add_unit_test(rwkv_hip_wave64_sparse_ffn_test kernels/hip_wave64_sparse_ffn_test.cpp)
+  set_tests_properties(rwkv_hip_wave64_sparse_ffn_test PROPERTIES SKIP_RETURN_CODE 77)
+  rwkv_add_unit_test(rwkv_w8a16_hip_test ${PROJECT_SOURCE_DIR}/hip/quant/w8a16_hip_test.cpp)
   set_tests_properties(rwkv_w8a16_hip_test PROPERTIES SKIP_RETURN_CODE 77)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    rwkv_add_unit_test(rwkv_hip_lt_fallback_test kernels/hip_lt_fallback_test.cpp)
+    target_link_options(rwkv_hip_lt_fallback_test PRIVATE
+      "LINKER:--wrap=hipblasLtMatmulAlgoGetHeuristic" "LINKER:--wrap=hipblasLtMatmul")
+    set_tests_properties(rwkv_hip_lt_fallback_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 if(RWKV7_STATE_TUNING)
   add_executable(rwkv_state_tuning_api_test training/state_tuning_api_test.cpp)
@@ -73,9 +82,8 @@ endif()
 rwkv_add_unit_test(rwkv_continuous_batching_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/continuous_batching_test.cpp)
 set_tests_properties(rwkv_continuous_batching_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
-add_executable(rwkv_prefix_cache_index_test inference/prefix_cache_index_test.cpp)
-target_include_directories(rwkv_prefix_cache_index_test PRIVATE ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME rwkv_prefix_cache_index_test COMMAND rwkv_prefix_cache_index_test)
+rwkv_add_unit_test(rwkv_prefix_cache_index_test inference/prefix_cache_index_test.cpp)
+set_tests_properties(rwkv_prefix_cache_index_test PROPERTIES SKIP_RETURN_CODE 77)
 if(RWKV7_STATE_TUNING)
   add_executable(rwkv_checkpoint_config_test training/checkpoint_config_test.cpp)
   target_include_directories(rwkv_checkpoint_config_test PRIVATE ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
@@ -119,9 +127,14 @@ if(RWKV7_STATE_TUNING)
   set_tests_properties(rwkv_nora_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-if(RWKV7_STATE_TUNING AND RWKV_GPU_BACKEND STREQUAL "CUDA")
+if(RWKV7_STATE_TUNING)
+  if(RWKV_GPU_BACKEND STREQUAL "HIP")
+    set_source_files_properties(training/nora_training_gemm_test.cu PROPERTIES LANGUAGE HIP)
+  endif()
   add_executable(rwkv_nora_training_gemm_test training/nora_training_gemm_test.cu)
-  target_include_directories(rwkv_nora_training_gemm_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(rwkv_nora_training_gemm_test PRIVATE
+    $<$<STREQUAL:${RWKV_GPU_BACKEND},HIP>:${PROJECT_SOURCE_DIR}/hip/bf16>
+    ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(rwkv_nora_training_gemm_test PRIVATE rwkv_bf16_training)
   rwkv_optimize_backend_target(rwkv_nora_training_gemm_test)
   add_test(NAME rwkv_nora_training_gemm_test COMMAND rwkv_nora_training_gemm_test)

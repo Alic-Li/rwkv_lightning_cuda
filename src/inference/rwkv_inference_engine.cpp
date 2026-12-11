@@ -19,7 +19,7 @@
 
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include "rwkv/inference/text_stop_matcher.hpp"
-#include "rwkv/inference/prefix_cache.hpp"
+#include "rwkv/inference/prefix_cache_pool.hpp"
 #include "rwkv/inference/utf8.hpp"
 #include "rwkv/inference/rwkv_sampler.hpp"
 
@@ -102,98 +102,58 @@ ThinkPromptConfig think_prompt_config(ThinkType think_type) {
 
 }  // namespace
 
-struct HostPromptState {
-  // CPU RAM State Cache，Not save to adapter_gpu。
-  std::shared_ptr<const rwkv7_miss::AdapterHandle> adapter;
-  std::string effective_key;
-  std::string adapter_identity;
-  std::string initial_state_identity;
-  bool advanced = false;
-  bool wkv32 = false;
-
-  std::vector<uint16_t> shift;
-  std::vector<uint16_t> wkv16;
-  std::vector<float> wkv32_data;
-  std::vector<int> elapsed;
-};
-
-namespace {
-
-template <typename Host, typename Device>
-std::vector<Host> download_prompt_buffer(
-    const rwkv7_fast_v4::DeviceBuffer<Device>& buffer) {
-  static_assert(sizeof(Host) == sizeof(Device), "prompt cache element size mismatch");
-  std::vector<Host> host(buffer.n);
-  if (!host.empty()) {
-    rwkv7_fast_v4::check_cuda(
-        cudaMemcpy(host.data(), buffer.p, host.size() * sizeof(Host), cudaMemcpyDeviceToHost),
-        "download prompt cache state");
-  }
-  return host;
-}
-
-template <typename Host, typename Device>
-void upload_prompt_buffer(
-    const std::vector<Host>& host,
-    rwkv7_fast_v4::DeviceBuffer<Device>& buffer) {
-  static_assert(sizeof(Host) == sizeof(Device), "prompt cache element size mismatch");
-  buffer.resize(host.size(), "allocate prompt cache staging state");
-  if (!host.empty()) {
-    rwkv7_fast_v4::check_cuda(
-        cudaMemcpy(buffer.p, host.data(), host.size() * sizeof(Host), cudaMemcpyHostToDevice),
-        "upload prompt cache state");
-  }
-}
-
-HostPromptState download_prompt_state(const GenerationState& gpu) {
-  if (gpu.batch_size != 1) {
-    throw std::runtime_error("prompt cache snapshot requires a single-row state");
-  }
-  HostPromptState host;
-  host.adapter = gpu.adapter;
-  host.effective_key = gpu.effective_key;
-  host.adapter_identity = gpu.adapter_identity;
-  host.initial_state_identity = gpu.initial_state_identity;
-  host.advanced = gpu.advanced;
-  host.wkv32 = gpu.wkv32;
-  host.shift = download_prompt_buffer<uint16_t>(gpu.shift);
-  if (gpu.wkv32) {
-    host.wkv32_data = download_prompt_buffer<float>(gpu.wkv_state32);
-  } else {
-    host.wkv16 = download_prompt_buffer<uint16_t>(gpu.wkv_state);
-  }
-  host.elapsed = download_prompt_buffer<int>(gpu.elapsed);
-  return host;
-}
-
-void upload_prompt_state(const HostPromptState& host, GenerationState& gpu) {
-  if (gpu.batch_size != 1 || gpu.wkv32 != host.wkv32) {
-    throw std::runtime_error("prompt cache staging state shape/precision mismatch");
-  }
-  gpu.adapter_gpu.reset();
-  gpu.adapter = host.adapter;
-  gpu.effective_key = host.effective_key;
-  gpu.adapter_identity = host.adapter_identity;
-  gpu.initial_state_identity = host.initial_state_identity;
-  gpu.advanced = host.advanced;
-  upload_prompt_buffer(host.shift, gpu.shift);
-  if (host.wkv32) {
-    upload_prompt_buffer(host.wkv32_data, gpu.wkv_state32);
-  } else {
-    upload_prompt_buffer(host.wkv16, gpu.wkv_state);
-  }
-  upload_prompt_buffer(host.elapsed, gpu.elapsed);
-}
-
-}  // namespace
-
-// Shared radix index; existing CPU state/logits snapshots retain their format.
 struct InferenceEngine::PromptCache {
-  struct Entry { HostPromptState state; std::vector<float> logits; };
-  explicit PromptCache(size_t limit) : capacity(limit), index(limit) {}
-  size_t capacity;
+  PrefixRowLayout layout;
   std::mutex mutex;
-  PrefixCache<Entry> index;
+  PrefixCachePool index;
+  static constexpr size_t key_bytes = 65;  // effective_model_key is hex SHA-256
+  PromptCache(PrefixCacheCapacity capacity, const IModelBackend& model)
+      : layout(capacity.ram || capacity.vram ? model.prefix_row_layout() : PrefixRowLayout{}),
+        index(capacity, layout.bytes() + key_bytes + size_t(model.vocab_size()) * sizeof(float)) {
+    std::clog << "Prefix cache VRAM=" << capacity.vram << " RAM=" << capacity.ram
+              << " entry_bytes=" << index.entry_bytes() << " slots=" << index.capacity() << '\n';
+  }
+
+  void transfer(unsigned char* slot, bool gpu, GenerationState& state, size_t row,
+                float* logits, size_t vocab, bool save) {
+    char key[key_bytes]{};
+    if (save) {
+      if (state.effective_key.size() >= key_bytes) throw std::runtime_error("invalid effective key");
+      state.effective_key.copy(key, key_bytes);
+      copy_cache_bytes(slot, gpu, key, false, key_bytes);
+    } else {
+      copy_cache_bytes(key, false, slot, gpu, key_bytes);
+      state.effective_key.assign(key);
+      state.advanced = true;
+    }
+    slot += key_bytes;
+    const size_t stride = state_row_stride(state);
+    const auto kind = gpu ? cudaMemcpyDeviceToDevice
+                          : (save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice);
+    auto field = [&](void* base, size_t width, size_t blocks, size_t available) {
+      if (!width || !blocks) return;
+      if (row >= stride || available / stride != width * blocks)
+        throw std::runtime_error("prefix cache state shape mismatch");
+      auto* first = static_cast<unsigned char*>(base) + row * width;
+      if (save) {
+        check_cache_copy(cudaMemcpy2DAsync(slot, width, first, stride * width, width, blocks, kind, nullptr));
+      } else {
+        check_cache_copy(cudaMemcpy2DAsync(first, stride * width, slot, width, width, blocks, kind, nullptr));
+      }
+      slot += width * blocks;
+    };
+    field(state.shift.p, layout.shift_width, layout.shift_blocks, state.shift.n * sizeof(half));
+    if (state.wkv32)
+      field(state.wkv_state32.p, layout.wkv_width, layout.wkv_blocks, state.wkv_state32.n * sizeof(float));
+    else
+      field(state.wkv_state.p, layout.wkv_width, layout.wkv_blocks, state.wkv_state.n * sizeof(half));
+    field(state.elapsed.p, layout.elapsed_bytes, 1, state.elapsed.n * sizeof(int));
+    if (logits) {
+      if (save) copy_cache_bytes(slot, gpu, logits, true, vocab * sizeof(float));
+      else copy_cache_bytes(logits, true, slot, gpu, vocab * sizeof(float));
+    }
+    check_cache_copy(cudaStreamSynchronize(nullptr));
+  }
 };
 
 void InferenceEngine::prefill_cached(
@@ -209,7 +169,7 @@ void InferenceEngine::prefill_cached(
   const auto adapter_identity = state.adapter_identity;
   auto& cache = *prompt_cache_;
   const size_t count = prompt_ids.size();
-  std::vector<std::shared_ptr<PromptCache::Entry>> hits(count);
+  std::unique_lock<std::mutex> lock(cache.mutex);
   std::vector<size_t> offsets(count, 0), order(count);
   // Length-prefixed fields avoid ambiguous namespace concatenations.
   std::string identity;
@@ -217,11 +177,8 @@ void InferenceEngine::prefill_cached(
                            std::string(state.wkv32 ? "fp32" : "fp16")})
     identity += std::to_string(part.size()) + ":" + part;
   for (size_t i = 0; i < count; ++i) {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    auto hit = cache.index.find(identity, prompt_ids[i]);
-    hits[i] = hit.value;
-    offsets[i] = hit.length;
-    stats.cached_prompt_tokens += static_cast<int>(hit.length);
+    offsets[i] = cache.index.length(cache.index.find(identity, prompt_ids[i], false));
+    stats.cached_prompt_tokens += static_cast<int>(offsets[i]);
   }
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -233,63 +190,32 @@ void InferenceEngine::prefill_cached(
   logits.values.resize(count * logits.vocab_size, "prompt cache batch logits");
   std::vector<std::vector<int64_t>> remaining, reordered;
   std::vector<size_t> original;
-  // One temporary GPU row serves multi-row transfers; single-row requests transfer directly.
-  std::optional<GenerationState> staging;
-  auto ensure_staging = [&]() -> GenerationState& {
-    if (!staging) {
-      staging = model_->create_state(1);
-    }
-    return *staging;
-  };
   for (size_t row = 0; row < count; ++row) {
     const auto i = order[row];
-    if (hits[i]) {
-      if (count == 1) {
-        upload_prompt_state(hits[i]->state, state);
-      } else {
-        auto& tmp = ensure_staging();
-        upload_prompt_state(hits[i]->state, tmp);
-        model_->copy_state_slice(tmp, 0, state, static_cast<int>(row), 1);
-      }
-      if (offsets[i] == prompt_ids[i].size()) {
-        if (hits[i]->logits.size() != static_cast<size_t>(logits.vocab_size)) {
-          throw std::runtime_error("prompt cache logits shape mismatch");
-        }
-        rwkv7_fast_v4::check_cuda(
-            cudaMemcpy(logits.values.p + row * logits.vocab_size,
-                       hits[i]->logits.data(), hits[i]->logits.size() * sizeof(float),
-                       cudaMemcpyHostToDevice),
-            "upload prompt cache logits");
-      }
+    const auto hit = cache.index.find(identity, prompt_ids[i]);
+    if (hit != PrefixCachePool::none) {
+      const bool need_logits = offsets[i] == prompt_ids[i].size() || cache.index.needs_promotion(hit);
+      auto* last = need_logits ? logits.values.p + row * logits.vocab_size : nullptr;
+      cache.transfer(cache.index.data(hit), cache.index.gpu(hit), state, row, last, logits.vocab_size, false);
+      cache.index.promote(hit, [&](unsigned char* hot) {
+        cache.transfer(hot, true, state, row, last, logits.vocab_size, true);
+      });
     }
     remaining.emplace_back(prompt_ids[i].begin() + offsets[i], prompt_ids[i].end());
     reordered.push_back(std::move(prompt_ids[i]));
     original.push_back(sorted_to_original[i]);
   }
-  hits.clear();
+  lock.unlock();
   prompt_ids = std::move(reordered);
   sorted_to_original = std::move(original);
   prefill_batch_chunked(remaining, state, logits);
 
   // Snapshot before any sampling/decode can mutate the prompt state.
   for (size_t row = 0; row < count; ++row) {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    if (cache.index.find(identity, prompt_ids[row]).length == prompt_ids[row].size())
-      continue;
-    auto entry = std::make_shared<PromptCache::Entry>();
-    if (count == 1) {
-      entry->state = download_prompt_state(state);
-    } else {
-      auto& tmp = ensure_staging();
-      model_->copy_state_slice(state, static_cast<int>(row), tmp, 0, 1);
-      entry->state = download_prompt_state(tmp);
-    }
-    entry->logits.resize(logits.vocab_size);
-    rwkv7_fast_v4::check_cuda(
-        cudaMemcpy(entry->logits.data(), logits.values.p + row * logits.vocab_size,
-                   entry->logits.size() * sizeof(float), cudaMemcpyDeviceToHost),
-        "download prompt cache logits");
-    cache.index.put(identity, prompt_ids[row], std::move(entry));
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    cache.index.put(identity, prompt_ids[row], [&](unsigned char* slot, bool gpu) {
+      cache.transfer(slot, gpu, state, row, logits.values.p + row * logits.vocab_size, logits.vocab_size, true);
+    });
   }
 }
 
@@ -340,12 +266,16 @@ struct InferenceEngine::Scheduler {
     std::vector<GenerateOptions> options;
     bool wkv32 = false;
   };
-  // One prefill chunk of a request: equal-length token rows for its state.
+  // Multi-chunk prefill job owned by the scheduler until all prompt tokens
+  // finish, eliminating per-chunk HTTP thread ping-pong fragmentation across
+  // concurrent long prompts.
   struct PrefillJob {
     const std::vector<std::vector<int64_t>>* tokens = nullptr;
     GenerationState* state = nullptr;
     DeviceLogits* logits = nullptr;
-    int length = 0;
+    int offset = 0;
+    int total_length = 0;
+    int chunk_size = 0;
     std::exception_ptr error;
     std::promise<void> done;
   };
@@ -367,12 +297,39 @@ struct InferenceEngine::Scheduler {
   // Scratch for merged prefill passes (rows of several requests).
   GenerationState prefill_pack;
   DeviceLogits prefill_logits;
+  std::size_t arena_bytes_per_token = 0;
+  std::size_t arena_bytes_per_output_row = 0;
+  std::chrono::milliseconds prefill_workspace_idle_timeout{15000};
+  std::size_t prefill_workspace_reclaim_threshold_bytes{256ull << 20};
+  std::chrono::steady_clock::time_point last_prefill_time{};
+  std::chrono::steady_clock::time_point last_large_prefill_time{};
+  std::atomic<std::size_t> resident_prefill_arena_bytes{0};
+  std::atomic<std::size_t> resident_prefill_lt_bytes{0};
+  std::atomic<bool> active_work{false};
+  std::atomic<bool> reclaim_requested{false};
+  std::mutex workspace_cb_mutex;
+  std::function<void()> on_workspace_released;
   std::thread worker;
 
   Scheduler(std::shared_ptr<IModelBackend> m, std::shared_ptr<TrieTokenizer> t, int limit,
             int prefill_chunk_size)
       : model(std::move(m)), tokenizer(std::move(t)), max_rows(limit),
         prefill_token_budget(4 * prefill_chunk_size) {
+    if (const char* env = std::getenv("RWKV_PREFILL_TOKEN_BUDGET"); env && *env) {
+      const int v = std::atoi(env);
+      if (v >= prefill_chunk_size) prefill_token_budget = v;
+    }
+    if (const char* env = std::getenv("RWKV_PREFILL_WORKSPACE_IDLE_MS"); env && *env) {
+      const int ms = std::atoi(env);
+      if (ms > 0) prefill_workspace_idle_timeout = std::chrono::milliseconds(ms);
+    }
+    if (const char* env = std::getenv("RWKV_PREFILL_WORKSPACE_RECLAIM_MB"); env && *env) {
+      const int mb = std::atoi(env);
+      if (mb >= 0) prefill_workspace_reclaim_threshold_bytes = static_cast<std::size_t>(mb) << 20;
+    }
+    const auto cap = model->query_prefill_capacity(prefill_chunk_size);
+    arena_bytes_per_token = cap.arena_bytes_per_token;
+    arena_bytes_per_output_row = cap.arena_bytes_per_output_row;
     rwkv7_fast_v4::check_cuda(cudaGetDevice(&device), "get scheduler device");
     worker = std::thread([this] { loop(); });
   }
@@ -382,8 +339,72 @@ struct InferenceEngine::Scheduler {
     worker.join();
   }
 
+  WorkspaceFootprint resident_workspace() const {
+    return {
+        resident_prefill_arena_bytes.load(std::memory_order_acquire),
+        resident_prefill_lt_bytes.load(std::memory_order_acquire),
+    };
+  }
+
+  bool has_active_work() const {
+    return active_work.load(std::memory_order_acquire);
+  }
+
+  void set_workspace_released_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(workspace_cb_mutex);
+    on_workspace_released = std::move(cb);
+  }
+
+  void request_reclaim() {
+    reclaim_requested.store(true, std::memory_order_release);
+    changed.notify_one();
+  }
+
+  void record_prefill_workspace_usage(int rows, int T) {
+    const auto fp = model->workspace_footprint(prefill_workspace);
+    resident_prefill_arena_bytes.store(fp.arena_bytes, std::memory_order_release);
+    resident_prefill_lt_bytes.store(fp.lt_workspace_bytes, std::memory_order_release);
+    const auto now = std::chrono::steady_clock::now();
+    last_prefill_time = now;
+    const std::size_t pass_arena_bytes = arena_bytes_per_token > 0
+        ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(T) * arena_bytes_per_token +
+              static_cast<std::size_t>(rows) * arena_bytes_per_output_row
+        : fp.arena_bytes;
+    if (pass_arena_bytes + fp.lt_workspace_bytes >= prefill_workspace_reclaim_threshold_bytes) {
+      last_large_prefill_time = now;
+    }
+  }
+
+  void reclaim_prefill_workspace(const char* reason) {
+    if (!prefill_workspace) return;
+    const auto fp = model->workspace_footprint(prefill_workspace);
+    // Clear resident counters before freeing device memory so concurrent admission
+    // checks never count freed VRAM alongside stale resident arena capacity.
+    resident_prefill_arena_bytes.store(0, std::memory_order_release);
+    resident_prefill_lt_bytes.store(0, std::memory_order_release);
+    prefill_workspace.reset();
+    last_prefill_time = {};
+    last_large_prefill_time = {};
+    std::printf(
+        "[Scheduler] reclaimed prefill_workspace reason=%s arena_bytes=%zu lt_workspace_bytes=%zu total_bytes=%zu\n",
+        reason,
+        fp.arena_bytes,
+        fp.lt_workspace_bytes,
+        fp.total_bytes());
+    std::fflush(stdout);
+    std::function<void()> cb;
+    {
+      std::lock_guard<std::mutex> lock(workspace_cb_mutex);
+      cb = on_workspace_released;
+    }
+    if (cb) {
+      cb();
+    }
+  }
+
   void forward_prefill(const std::vector<std::vector<int64_t>>& tokens,
-                       GenerationState& state, DeviceLogits& logits) {
+                       GenerationState& state, DeviceLogits& logits,
+                       int chunk_size = 0) {
     if (tokens.empty() || state.batch_size != static_cast<int>(tokens.size()))
       throw std::runtime_error("state batch size mismatch");
     for (const auto& row : tokens) {
@@ -394,12 +415,15 @@ struct InferenceEngine::Scheduler {
     job->tokens = &tokens;
     job->state = &state;
     job->logits = &logits;
-    job->length = static_cast<int>(tokens.front().size());
+    job->offset = 0;
+    job->total_length = static_cast<int>(tokens.front().size());
+    job->chunk_size = chunk_size > 0 ? chunk_size : job->total_length;
     auto result = job->done.get_future();
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (stopping) throw std::runtime_error("scheduler is shutting down");
       prefill.push_back(job);
+      active_work.store(true, std::memory_order_release);
     }
     changed.notify_one();
     result.get();
@@ -448,53 +472,81 @@ struct InferenceEngine::Scheduler {
            std::to_string(reinterpret_cast<std::uintptr_t>(state.adapter_gpu.get())) +
            (state.wkv32 ? "\nfp32" : "\nfp16");
   }
+  struct PrefillPassResult {
+    std::vector<std::shared_ptr<PrefillJob>> finished;
+    std::vector<std::shared_ptr<PrefillJob>> rotated;
+  };
   // One forward for queued prefill chunks (at most one pass between decode
-  // steps). Chunks of different requests share the pass when they have the
-  // same length and use the same adapter and initial-state identity, so every
-  // request is chunked exactly as if it ran alone (the recurrent state is
-  // rounded at the same boundaries); only the row count of the pass grows.
-  // Returns the jobs that finished.
-  std::vector<std::shared_ptr<PrefillJob>> prefill_pass(
+  // steps). Multi-chunk prompts remain owned by the scheduler across chunks,
+  // packing all compatible concurrent prompts into full Tensor Core sweeps
+  // without HTTP thread ping-pong. Unfinished jobs rotate to the back of the
+  // prefill queue so concurrent multi-chunk requests advance together instead
+  // of staggering early arrivals into fragmented decode waves.
+  PrefillPassResult prefill_pass(
       const std::vector<std::shared_ptr<PrefillJob>>& queued) {
     const auto& head = queued.front();
-    const int T = head->length;
+    const int T = std::min(head->chunk_size, head->total_length - head->offset);
     const auto key = prefill_key(*head->state);
     std::vector<std::shared_ptr<PrefillJob>> picked{head};
     int rows = head->state->batch_size;
     for (std::size_t i = 1; i < queued.size(); ++i) {
       const auto& job = queued[i];
       const int n = job->state->batch_size;
-      if (job->length != T || rows + n > max_rows || (rows + n) * T > prefill_token_budget ||
+      const int job_t = std::min(job->chunk_size, job->total_length - job->offset);
+      if (job_t != T || rows + n > max_rows || (rows + n) * T > prefill_token_budget ||
           prefill_key(*job->state) != key)
         continue;
       picked.push_back(job);
       rows += n;
     }
     if (picked.size() == 1) {
-      prefill_single(*head);
+      prefill_single(*head, T);
     } else {
-      prefill_packed(picked, rows);
+      prefill_packed(picked, rows, T);
     }
-    return picked;
+    PrefillPassResult result;
+    for (const auto& job : picked) {
+      if (job->error) {
+        result.finished.push_back(job);
+      } else {
+        job->offset += T;
+        if (job->offset >= job->total_length)
+          result.finished.push_back(job);
+        else
+          result.rotated.push_back(job);
+      }
+    }
+    return result;
   }
 
-  void prefill_single(PrefillJob& job) {
+  void prefill_single(PrefillJob& job, int T) {
     try {
       auto& logits = *job.logits;
       logits.backend_workspace = std::move(prefill_workspace);
       try {
-        model->forward_prefill(*job.tokens, *job.state, logits);
+        if (job.offset == 0 && T == job.total_length) {
+          model->forward_prefill(*job.tokens, *job.state, logits);
+        } else {
+          std::vector<std::vector<int64_t>> slice;
+          slice.reserve(job.tokens->size());
+          for (const auto& row : *job.tokens) {
+            slice.emplace_back(row.begin() + job.offset, row.begin() + job.offset + T);
+          }
+          model->forward_prefill(slice, *job.state, logits);
+        }
       } catch (...) {
         prefill_workspace = std::move(logits.backend_workspace);
+        record_prefill_workspace_usage(static_cast<int>(job.tokens->size()), T);
         throw;
       }
       prefill_workspace = std::move(logits.backend_workspace);
+      record_prefill_workspace_usage(static_cast<int>(job.tokens->size()), T);
     } catch (...) {
       job.error = std::current_exception();
     }
   }
 
-  void prefill_packed(const std::vector<std::shared_ptr<PrefillJob>>& picked, int rows) {
+  void prefill_packed(const std::vector<std::shared_ptr<PrefillJob>>& picked, int rows, int T) {
     try {
       const auto& lead = *picked.front()->state;
       if (prefill_pack.batch_size == 0 || state_row_stride(prefill_pack) < rows ||
@@ -524,7 +576,9 @@ struct InferenceEngine::Scheduler {
           state.request_started = now;
         for (int r = 0; r < state.batch_size; ++r, ++slot) {
           queue_state_row(state, r, pack, slot, gather);
-          tokens.push_back((*job->tokens)[static_cast<std::size_t>(r)]);
+          const auto& src_row = (*job->tokens)[static_cast<std::size_t>(r)];
+          tokens.emplace_back(src_row.begin() + job->offset,
+                              src_row.begin() + job->offset + T);
         }
       }
       model->run_device_copies({gather});
@@ -533,9 +587,11 @@ struct InferenceEngine::Scheduler {
         model->forward_prefill(tokens, pack, prefill_logits);
       } catch (...) {
         prefill_workspace = std::move(prefill_logits.backend_workspace);
+        record_prefill_workspace_usage(rows, T);
         throw;
       }
       prefill_workspace = std::move(prefill_logits.backend_workspace);
+      record_prefill_workspace_usage(rows, T);
       slot = 0;
       for (const auto& job : picked) {
         auto& state = *job->state;
@@ -546,14 +602,18 @@ struct InferenceEngine::Scheduler {
           slot += state.batch_size;
           continue;
         }
+        const bool final_chunk = (job->offset + T >= job->total_length);
         auto& logits = *job->logits;
-        logits.rows = state.batch_size;
-        logits.vocab_size = prefill_logits.vocab_size;
-        logits.values.resize(static_cast<std::size_t>(logits.rows) * logits.vocab_size,
-                             "allocate prefill logits");
+        if (final_chunk) {
+          logits.rows = state.batch_size;
+          logits.vocab_size = prefill_logits.vocab_size;
+          logits.values.resize(static_cast<std::size_t>(logits.rows) * logits.vocab_size,
+                               "allocate prefill logits");
+        }
         for (int r = 0; r < state.batch_size; ++r, ++slot) {
           queue_state_row(pack, slot, state, r, scatter);
-          queue_logits_row(prefill_logits, slot, logits, r, scatter);
+          if (final_chunk)
+            queue_logits_row(prefill_logits, slot, logits, r, scatter);
         }
         state.effective_key = pack.effective_key;
         state.adapter_identity = pack.adapter_identity;
@@ -595,6 +655,7 @@ struct InferenceEngine::Scheduler {
       std::lock_guard<std::mutex> lock(mutex);
       if (stopping) throw std::runtime_error("scheduler is shutting down");
       incoming.push_back(req);
+      active_work.store(true, std::memory_order_release);
     }
     changed.notify_one();
     // Keep state/logits alive even if a callback throws. Cancellation is observed
@@ -832,18 +893,26 @@ struct InferenceEngine::Scheduler {
     rebuild(group, true);
     if (group.rows.empty()) return;
     std::vector<int> steps;
+    steps.reserve(group.rows.size());
     for (const auto& row : group.rows) {
       steps.push_back(row->step);
     }
-    const auto tokens = sample_rows(group.logits, group.sampler, group.options, steps);
+    group.logits.backend_workspace = decode_workspace;
+    const auto tokens = sample_rows(group.logits, group.sampler, group.options, steps,
+                                    model->decode_stream(group.logits));
     std::unordered_set<Request*> sampled;
-    for (const auto& row : group.rows)
-      if (sampled.insert(row->request.get()).second) row->request->metrics->token();
+    // Fast O(B) pass: filter EOS/cancelled rows immediately; heavy detokenize,
+    // TextStopMatcher, UTF-8 framing and SSE flush overlap with GPU decode!
     for (size_t i = 0; i < group.rows.size(); ++i) {
       auto& row = *group.rows[i];
       auto& req = *row.request;
+      if (sampled.insert(&req).second) req.metrics->token();
       const auto& o = req.options;
       row.token = tokens[i];
+      if (req.cancelled) {
+        row.finished = true;
+        continue;
+      }
       if (!o.stop && std::find(o.stop_tokens.begin(), o.stop_tokens.end(), row.token) != o.stop_tokens.end()) {
         req.stats.stop_token = true;
         req.stats.finish_reasons[row.index] = "stop";
@@ -852,6 +921,23 @@ struct InferenceEngine::Scheduler {
       }
       ++row.step;
       ++req.stats.generated_tokens;
+    }
+    // Remove EOS/cancelled rows before forwarding. Length/text-stop rows must
+    // consume their last visible token before exporting a resumable state.
+    rebuild(group);
+    if (group.rows.empty()) return;
+    std::vector<int64_t> decode;
+    decode.reserve(group.rows.size());
+    for (const auto& row : group.rows) decode.push_back(row->token);
+    group.logits.backend_workspace = decode_workspace;
+    model->forward_decode_async(decode, group.state, group.logits);
+    decode_workspace = group.logits.backend_workspace;
+
+    // CPU post-processing runs concurrently while GPU executes decode!
+    for (auto& row_ptr : group.rows) {
+      auto& row = *row_ptr;
+      auto& req = *row.request;
+      const auto& o = req.options;
       const auto decoded = tokenizer->decode(row.token);
       row.pending += decoded;
       ++row.buffered_tokens;
@@ -863,22 +949,13 @@ struct InferenceEngine::Scheduler {
           row.stop_tail.clear();
         }
       }
-      if (req.chunk_size > 0 && row.buffered_tokens >= req.chunk_size) flush(row, false);
+      if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size))
+        flush(row, false);
+      if (row.step >= req.options.max_tokens ||
+          req.stats.finish_reasons[row.index] == "stop")
+        row.finished = true;
     }
-    // Remove EOS/cancelled rows before forwarding. Length/text-stop rows must
-    // consume their last visible token before exporting a resumable state.
-    rebuild(group);
-    if (group.rows.empty()) return;
-    std::vector<int64_t> decode;
-    for (const auto& row : group.rows) decode.push_back(row->token);
-    group.logits.backend_workspace = decode_workspace;
-    model->forward_decode(decode, group.state, group.logits);
-    decode_workspace = group.logits.backend_workspace;
-    for (auto& row : group.rows) {
-      auto& req = *row->request;
-      if (row->step >= req.options.max_tokens ||
-          req.stats.finish_reasons[row->index] == "stop") row->finished = true;
-    }
+    model->sync_decode(group.logits);
     rebuild(group);
   }
 
@@ -940,11 +1017,40 @@ struct InferenceEngine::Scheduler {
       bool shutdown;
       {
         std::unique_lock<std::mutex> lock(mutex);
-        if (groups.empty() && incoming.empty() && prefill.empty() && !stopping) {
-          if (pending_rows.empty())
-            changed.wait(lock, [&] { return stopping || !incoming.empty() || !prefill.empty(); });
-          else
+        if (groups.empty() && incoming.empty() && prefill.empty() && !stopping &&
+            !reclaim_requested.load(std::memory_order_acquire)) {
+          if (!pending_rows.empty()) {
             changed.wait_for(lock, std::chrono::milliseconds(10));
+          } else {
+            const std::size_t resident_total =
+                resident_prefill_arena_bytes.load(std::memory_order_acquire) +
+                resident_prefill_lt_bytes.load(std::memory_order_acquire);
+            if (prefill_workspace && resident_total >= prefill_workspace_reclaim_threshold_bytes) {
+              const auto now = std::chrono::steady_clock::now();
+              auto deadline = now + prefill_workspace_idle_timeout;
+              bool has_deadline = false;
+              if (last_prefill_time != std::chrono::steady_clock::time_point{}) {
+                deadline = last_prefill_time + prefill_workspace_idle_timeout;
+                has_deadline = true;
+              }
+              if (last_large_prefill_time != std::chrono::steady_clock::time_point{}) {
+                const auto peak_deadline = last_large_prefill_time + prefill_workspace_idle_timeout * 2;
+                deadline = has_deadline ? std::min(deadline, peak_deadline) : peak_deadline;
+                has_deadline = true;
+              }
+              if (has_deadline && deadline > now) {
+                changed.wait_until(lock, deadline, [&] {
+                  return stopping || !incoming.empty() || !prefill.empty() ||
+                         reclaim_requested.load(std::memory_order_acquire);
+                });
+              }
+            } else {
+              changed.wait(lock, [&] {
+                return stopping || !incoming.empty() || !prefill.empty() ||
+                       reclaim_requested.load(std::memory_order_acquire);
+              });
+            }
+          }
         }
         arrivals.swap(incoming);
         queued.assign(prefill.begin(), prefill.end());
@@ -956,13 +1062,22 @@ struct InferenceEngine::Scheduler {
       // At most one prefill pass between decode sweeps. New long prompts
       // therefore cannot monopolize the owner while existing rows decode.
       if (!queued.empty()) {
-        const auto finished = prefill_pass(queued);
+        const auto pass = prefill_pass(queued);
         {
           std::lock_guard<std::mutex> lock(mutex);
-          for (const auto& job : finished)
-            prefill.erase(std::find(prefill.begin(), prefill.end(), job));
+          for (const auto& job : pass.finished) {
+            auto it = std::find(prefill.begin(), prefill.end(), job);
+            if (it != prefill.end()) prefill.erase(it);
+          }
+          for (const auto& job : pass.rotated) {
+            auto it = std::find(prefill.begin(), prefill.end(), job);
+            if (it != prefill.end()) {
+              prefill.erase(it);
+              prefill.push_back(job);
+            }
+          }
         }
-        for (const auto& job : finished) {
+        for (const auto& job : pass.finished) {
           if (job->error) job->done.set_exception(job->error);
           else job->done.set_value();
         }
@@ -997,13 +1112,40 @@ struct InferenceEngine::Scheduler {
       groups.erase(std::remove_if(groups.begin(), groups.end(), [](const auto& group) {
         return group->rows.empty() && group->incoming.empty();
       }), groups.end());
-      // Merged-prefill scratch is kept across a burst, released when idle.
-      if (groups.empty() && pending_rows.empty() && prefill_pack.batch_size != 0) {
+      // Merged-prefill scratch and large prefill workspace are kept across a burst,
+      // then released at a safe idle point when no prefill or decode work is active.
+      const char* reclaim_reason = nullptr;
+      if (groups.empty() && pending_rows.empty()) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (prefill.empty()) {
-          prefill_pack = {};
-          prefill_logits = {};
+        if (prefill.empty() && incoming.empty()) {
+          active_work.store(false, std::memory_order_release);
+          if (prefill_pack.batch_size != 0) {
+            prefill_pack = {};
+            prefill_logits = {};
+          }
+          if (prefill_workspace) {
+            const std::size_t ws_total =
+                resident_prefill_arena_bytes.load(std::memory_order_acquire) +
+                resident_prefill_lt_bytes.load(std::memory_order_acquire);
+            const auto now = std::chrono::steady_clock::now();
+            if (reclaim_requested.exchange(false, std::memory_order_acq_rel)) {
+              reclaim_reason = "vram_pressure";
+            } else if (ws_total >= prefill_workspace_reclaim_threshold_bytes &&
+                       last_prefill_time != std::chrono::steady_clock::time_point{} &&
+                       now - last_prefill_time >= prefill_workspace_idle_timeout) {
+              reclaim_reason = "idle_timeout";
+            } else if (ws_total >= prefill_workspace_reclaim_threshold_bytes &&
+                       last_large_prefill_time != std::chrono::steady_clock::time_point{} &&
+                       now - last_large_prefill_time >= prefill_workspace_idle_timeout * 2) {
+              reclaim_reason = "downsize_after_peak";
+            }
+          } else {
+            reclaim_requested.store(false, std::memory_order_release);
+          }
         }
+      }
+      if (reclaim_reason != nullptr) {
+        reclaim_prefill_workspace(reclaim_reason);
       }
       if (shutdown) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1015,9 +1157,41 @@ struct InferenceEngine::Scheduler {
 
 InferenceEngine::Scheduler& InferenceEngine::scheduler() const {
   std::lock_guard<std::mutex> lock(scheduler_mutex_);
-  if (!scheduler_) scheduler_ = std::make_shared<Scheduler>(model_, tokenizer_, max_decode_batch_size_,
-                                                       prefill_chunk_size_);
+  if (!scheduler_) {
+    scheduler_ = std::make_shared<Scheduler>(model_, tokenizer_, max_decode_batch_size_,
+                                             prefill_chunk_size_);
+    if (workspace_released_callback_) {
+      scheduler_->set_workspace_released_callback(workspace_released_callback_);
+    }
+  }
   return *scheduler_;
+}
+
+WorkspaceFootprint InferenceEngine::resident_prefill_workspace() const {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (!scheduler_) return {};
+  return scheduler_->resident_workspace();
+}
+
+bool InferenceEngine::has_active_work() const {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (!scheduler_) return false;
+  return scheduler_->has_active_work();
+}
+
+void InferenceEngine::set_prefill_workspace_released_callback(std::function<void()> callback) const {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  workspace_released_callback_ = callback;
+  if (scheduler_) {
+    scheduler_->set_workspace_released_callback(std::move(callback));
+  }
+}
+
+void InferenceEngine::request_prefill_workspace_reclaim() const {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (scheduler_) {
+    scheduler_->request_reclaim();
+  }
 }
 
 InferenceEngine::InferenceEngine(
@@ -1025,10 +1199,10 @@ InferenceEngine::InferenceEngine(
     std::shared_ptr<TrieTokenizer> tokenizer,
     std::string model_name,
     int prefill_chunk_size,
-    size_t prompt_cache_capacity,
+    PrefixCacheCapacity prompt_cache_capacity,
     int max_decode_batch_size)
     : max_decode_batch_size_(max_decode_batch_size),
-      prompt_cache_(std::make_shared<PromptCache>(prompt_cache_capacity)),
+      prompt_cache_(std::make_shared<PromptCache>(prompt_cache_capacity, *model)),
       model_(std::move(model)),
       tokenizer_(std::move(tokenizer)),
       model_name_(std::move(model_name)),
@@ -1036,6 +1210,21 @@ InferenceEngine::InferenceEngine(
   if (max_decode_batch_size_ <= 0) throw std::invalid_argument("decode batch size must be positive");
   if (prefill_chunk_size_ <= 0) {
     throw std::runtime_error("prefill chunk size must be positive");
+  }
+  const auto cap = model_->query_prefill_capacity(prefill_chunk_size_);
+  if (cap.max_decode_batch_size > 0 && max_decode_batch_size_ > cap.max_decode_batch_size) {
+    std::fprintf(
+        stderr,
+        "[InferenceEngine] requested decode_batch_size=%d exceeds GPU sustainable limit=%d "
+        "(free_vram_bytes=%zu reserve_vram_bytes=%zu bytes_per_decode_row=%zu); clamping decode_batch_size to %d\n",
+        max_decode_batch_size_,
+        cap.max_decode_batch_size,
+        cap.free_vram_bytes,
+        cap.reserve_vram_bytes,
+        cap.bytes_per_decode_row,
+        cap.max_decode_batch_size);
+    std::fflush(stderr);
+    max_decode_batch_size_ = cap.max_decode_batch_size;
   }
 }
 
@@ -1082,6 +1271,25 @@ void InferenceEngine::prefill_batch_chunked(
   }
   if (state.batch_size != batch_size) {
     throw std::runtime_error("prefill state batch size mismatch");
+  }
+
+  bool uniform_nonempty = true;
+  const size_t first_len = sorted_prompt_ids.front().size();
+  if (first_len == 0) {
+    uniform_nonempty = false;
+  } else {
+    for (int i = 1; i < batch_size; ++i) {
+      if (sorted_prompt_ids[static_cast<size_t>(i)].size() != first_len) {
+        uniform_nonempty = false;
+        break;
+      }
+    }
+  }
+  if (uniform_nonempty) {
+    // Submit the full multi-chunk prompt once to the scheduler so concurrent
+    // long prompts pack into full Tensor Core sweeps with zero thread ping-pong.
+    scheduler().forward_prefill(sorted_prompt_ids, state, logits, prefill_chunk_size_);
+    return;
   }
 
   std::vector<int> lengths;
@@ -1146,14 +1354,21 @@ std::string InferenceEngine::generate_one(
     int stream_index,
     int chunk_size,
     const ControlCallback& should_stop,
-    GenerationStats* out_stats) const {
+    GenerationStats* out_stats,
+    const StatsCallback& on_prefill_complete) const {
   bind_adapter(state, options.adapter);
   model_->prepare_adapter(state);
   GenerationStats stats;
   stats.finish_reasons = {"length"};
   stats.matched_stops.resize(1);
   DeviceLogits logits;
+  const auto prefill_begin = std::chrono::steady_clock::now();
   stats.prompt_tokens = prefill_prompt(prompt, state, logits);
+  stats.prefill_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_begin).count();
+  if (on_prefill_complete) {
+    on_prefill_complete(stats);
+  }
 
   std::string result;
   const auto decode = scheduler().generate(state, logits, options, chunk_size,
@@ -1161,6 +1376,9 @@ std::string InferenceEngine::generate_one(
         result += text;
         return !emit || (*emit)(stream_index, text);
       }, should_stop, {});
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, decode.generated_tokens)),
+      decode.decode_seconds);
   const int prompt_tokens = stats.prompt_tokens;
   stats = decode;
   stats.prompt_tokens = prompt_tokens;
@@ -1185,10 +1403,12 @@ std::vector<std::string> InferenceEngine::batch_generate_with_state(
     const std::vector<std::string>& prompts,
     GenerationState& state,
     const GenerateOptions& options,
-    GenerationStats* out_stats) const {
+    GenerationStats* out_stats,
+    const StatsCallback& on_prefill_complete) const {
   std::vector<std::string> outputs(prompts.size());
   auto stats = batch_generate_stream_with_state(prompts, state, options, 32,
-      [&](int row, const std::string& text) { outputs.at(row) += text; return true; });
+      [&](int row, const std::string& text) { outputs.at(row) += text; return true; },
+      {}, on_prefill_complete);
   if (out_stats) *out_stats = std::move(stats);
   return outputs;
 }
@@ -1252,7 +1472,7 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
 
   DeviceLogits logits;
   const auto prefill_begin = std::chrono::steady_clock::now();
-  if (prompt_cache_state_id && prompt_cache_->capacity > 0) {
+  if (prompt_cache_state_id && prompt_cache_->index.capacity() > 0) {
     prefill_cached(sorted_prompt_ids, sorted_to_original, state, logits,
                    *prompt_cache_state_id, options.adapter_id, stats);
   } else {
@@ -1260,6 +1480,10 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
   }
   const auto prefill_end = std::chrono::steady_clock::now();
   stats.prefill_seconds = std::chrono::duration<double>(prefill_end - prefill_begin).count();
+  record_prefill_telemetry(
+      static_cast<uint64_t>(std::max(0, stats.prompt_tokens)),
+      static_cast<uint64_t>(std::max(0, stats.cached_prompt_tokens)),
+      stats.prefill_seconds);
   if (on_prefill_complete) {
     on_prefill_complete(stats);
   }
@@ -1276,11 +1500,15 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
     decoded.prefill_seconds = stats.prefill_seconds;
     return decoded;
   };
-  return remap(scheduler().generate(state, logits, options, chunk_size,
+  auto decoded = scheduler().generate(state, logits, options, chunk_size,
       [&](int row, const std::string& text) { return emit(int(sorted_to_original[row]), text); },
-      should_stop, [&](const GenerationStats& decoded) {
-        if (on_row_stop) on_row_stop(remap(decoded));
-      }));
+      should_stop, [&](const GenerationStats& row_decoded) {
+        if (on_row_stop) on_row_stop(remap(row_decoded));
+      });
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, decoded.generated_tokens)),
+      decoded.decode_seconds);
+  return remap(std::move(decoded));
 }
 
 InferenceEngine::GenerationStats InferenceEngine::batch_generate_state_stream(
@@ -1289,12 +1517,13 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_state_stream(
     const GenerateOptions& options,
     int chunk_size,
     const StreamCallback& emit,
-    const ControlCallback& should_stop) const {
+    const ControlCallback& should_stop,
+    const StatsCallback& on_prefill_complete) const {
   if (prompts.size() != 1 || state.batch_size != 1) {
     throw std::runtime_error("stateful generation only supports single prompt batch");
   }
   GenerationStats stats;
-  generate_one(prompts.front(), state, options, &emit, 0, chunk_size, should_stop, &stats);
+  generate_one(prompts.front(), state, options, &emit, 0, chunk_size, should_stop, &stats, on_prefill_complete);
   return stats;
 }
 
@@ -1308,7 +1537,13 @@ int InferenceEngine::prefill_prompt(
   model_->prepare_adapter(state);
   const auto prompt_ids = encode_prompt(prompt);
   std::vector<std::vector<int64_t>> prefill_batch{prompt_ids};
+  const auto prefill_begin = std::chrono::steady_clock::now();
   prefill_batch_chunked(prefill_batch, state, logits);
+  const auto prefill_end = std::chrono::steady_clock::now();
+  record_prefill_telemetry(
+      static_cast<uint64_t>(prompt_ids.size()),
+      0,
+      std::chrono::duration<double>(prefill_end - prefill_begin).count());
   return static_cast<int>(prompt_ids.size());
 }
 
@@ -1325,7 +1560,61 @@ InferenceEngine::GenerationStats InferenceEngine::generate_from_logits_stream(
     throw std::runtime_error("logit continuation only supports single prompt batch");
   }
 
-  return scheduler().generate(state, logits, options, chunk_size, emit, should_stop, {});
+  auto stats = scheduler().generate(state, logits, options, chunk_size, emit, should_stop, {});
+  record_decode_telemetry(
+      static_cast<uint64_t>(std::max(0, stats.generated_tokens)),
+      stats.decode_seconds);
+  return stats;
+}
+
+void InferenceEngine::record_prefill_telemetry(
+    uint64_t prompt_tokens, uint64_t cached_tokens,
+    double prefill_seconds) const {
+  if (prompt_tokens > 0) {
+    total_prompt_tokens_.fetch_add(prompt_tokens, std::memory_order_relaxed);
+  }
+  if (cached_tokens > 0) {
+    total_cached_prompt_tokens_.fetch_add(cached_tokens, std::memory_order_relaxed);
+  }
+  if (prefill_seconds > 0.0) {
+    total_prefill_us_.fetch_add(
+        static_cast<uint64_t>(prefill_seconds * 1e6), std::memory_order_relaxed);
+  }
+}
+
+void InferenceEngine::record_decode_telemetry(
+    uint64_t generated_tokens, double decode_seconds) const {
+  if (generated_tokens > 0) {
+    total_generated_tokens_.fetch_add(generated_tokens, std::memory_order_relaxed);
+  }
+  if (decode_seconds > 0.0) {
+    total_decode_us_.fetch_add(
+        static_cast<uint64_t>(decode_seconds * 1e6), std::memory_order_relaxed);
+  }
+}
+
+InferenceEngine::PrefixCacheStats InferenceEngine::prefix_cache_stats() const {
+  PrefixCacheStats out;
+  if (!prompt_cache_) {
+    return out;
+  }
+  std::lock_guard<std::mutex> lock(prompt_cache_->mutex);
+  out.hits = prompt_cache_->index.hits();
+  out.misses = prompt_cache_->index.misses();
+  out.evictions = prompt_cache_->index.evictions();
+  out.used_slots = static_cast<uint64_t>(prompt_cache_->index.size());
+  out.capacity_slots = static_cast<uint64_t>(prompt_cache_->index.capacity());
+  return out;
+}
+
+InferenceEngine::ThroughputStats InferenceEngine::throughput_stats() const {
+  ThroughputStats out;
+  out.prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);
+  out.cached_prompt_tokens = total_cached_prompt_tokens_.load(std::memory_order_relaxed);
+  out.generated_tokens = total_generated_tokens_.load(std::memory_order_relaxed);
+  out.prefill_ms = static_cast<double>(total_prefill_us_.load(std::memory_order_relaxed)) / 1000.0;
+  out.decode_ms = static_cast<double>(total_decode_us_.load(std::memory_order_relaxed)) / 1000.0;
+  return out;
 }
 
 std::string InferenceEngine::format_openai_prompt(

@@ -1,6 +1,7 @@
 #include "rwkv_w8a16.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <vector>
 
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -72,6 +74,15 @@ struct W8A16TuneKey {
 
 std::mutex g_tuning_mutex;
 std::map<W8A16TuneKey, int> g_tuning_splits;
+std::atomic<std::uint64_t> g_tuning_epoch{1};
+
+struct W8A16FlatTuneEntry {
+  int K;
+  int N;
+  int layout;
+  int m_bucket;
+  int split_k;
+};
 
 int tune_m_bucket(int M) {
   if (M <= 8) return 8;
@@ -89,9 +100,33 @@ int layout_key(W8BLayout layout) {
 int lookup_tuned_split(int K, int N, W8BLayout layout, int M) {
   const int m_bucket = tune_m_bucket(M);
   if (m_bucket == 0) return 0;
-  std::lock_guard<std::mutex> lock(g_tuning_mutex);
-  const auto it = g_tuning_splits.find({current_device(), K, N, layout_key(layout), m_bucket});
-  return it == g_tuning_splits.end() ? 0 : it->second;
+  struct ThreadTuneCache {
+    std::uint64_t epoch = 0;
+    int device = -1;
+    std::vector<W8A16FlatTuneEntry> entries;
+  };
+  thread_local ThreadTuneCache cache;
+  const std::uint64_t cur_epoch = g_tuning_epoch.load(std::memory_order_acquire);
+  const int dev = current_device();
+  if (cache.epoch != cur_epoch || cache.device != dev) {
+    std::lock_guard<std::mutex> lock(g_tuning_mutex);
+    cache.entries.clear();
+    for (const auto& kv : g_tuning_splits) {
+      if (kv.first.device == dev) {
+        cache.entries.push_back(
+            {kv.first.K, kv.first.N, kv.first.layout, kv.first.m_bucket, kv.second});
+      }
+    }
+    cache.device = dev;
+    cache.epoch = cur_epoch;
+  }
+  const int lk = layout_key(layout);
+  for (const auto& e : cache.entries) {
+    if (e.K == K && e.N == N && e.layout == lk && e.m_bucket == m_bucket) {
+      return e.split_k;
+    }
+  }
+  return 0;
 }
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -123,15 +158,15 @@ struct W8QTileStorage<BLOCK_N, BLOCK_K, true> {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_async_16(void* shared_ptr, const void* global_ptr) {
   const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(shared_address), "l"(global_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(shared_address), "l"(global_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 __device__ __forceinline__ void cp_async_wait() {
-  asm volatile("cp.async.wait_group 0;");
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
 }
 #else
 __device__ __forceinline__ void cp_async_16(void* shared_ptr, const void* global_ptr) {
@@ -532,22 +567,33 @@ __device__ __forceinline__ void w8_cp_async_16(
         "{ .reg .pred p; .reg .b64 policy; setp.ne.b32 p, %0, 0; "
         "createpolicy.fractional.L2::evict_first.b64 policy, 1.0; "
         "@p cp.async.cg.shared.global.L2::cache_hint [%1], [%2], 16, policy; }"
-        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr));
+        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr)
+        : "memory");
   } else {
     asm volatile(
         "{ .reg .pred p; setp.ne.b32 p, %0, 0; "
         "@p cp.async.cg.shared.global [%1], [%2], 16; }"
-        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr));
+        :: "r"(static_cast<int>(pred)), "r"(shared_address), "l"(global_ptr)
+        : "memory");
   }
 }
 
+__device__ __forceinline__ void w8_cp_async_16_z(
+    void* shared_ptr, const void* global_ptr, int src_bytes) {
+  const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16, %2;"
+      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes)
+      : "memory");
+}
+
 __device__ __forceinline__ void w8_cp_async_commit() {
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 template <int Wait>
 __device__ __forceinline__ void w8_cp_async_wait() {
-  asm volatile("cp.async.wait_group %0;" :: "n"(Wait));
+  asm volatile("cp.async.wait_group %0;" :: "n"(Wait) : "memory");
 }
 
 __device__ __forceinline__ void w8_ldmatrix(W8FragA& frag, const void* shared_ptr) {
@@ -556,6 +602,15 @@ __device__ __forceinline__ void w8_ldmatrix(W8FragA& frag, const void* shared_pt
   asm volatile(
       "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
       : "=r"(values[0]), "=r"(values[1]), "=r"(values[2]), "=r"(values[3])
+      : "r"(shared_address));
+}
+
+__device__ __forceinline__ void w8_ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* shared_ptr) {
+  const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
+  asm volatile(
+      "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
       : "r"(shared_address));
 }
 
@@ -574,19 +629,244 @@ __device__ __forceinline__ W8FragB w8_dequant_packed(uint32_t word) {
 }
 
 __device__ __forceinline__ int w8_raw_physical_col(int row, int col) {
-  return ((col >> 4) ^ (row & 3)) * 16 + (col & 15);
+  // w8_dequant_raw accesses rows spaced by 2 (k = k_part*16 + (lane&3)*2), so
+  // swizzling by (row >> 1) & 3 maps the 4 concurrent warp rows to 4 disjoint
+  // 16B chunks (zero shared-memory bank conflicts for both BN=64 and BN=128).
+  return ((col >> 4) ^ ((row >> 1) & 3)) * 16 + (col & 15);
 }
 
 __device__ __forceinline__ W8FragB w8_dequant_raw(const uint8_t* tile, int stride, int k, int n) {
-  const auto shifted = [&](int row) -> uint32_t {
-    const int value = static_cast<int>(static_cast<int8_t>(tile[row * stride + w8_raw_physical_col(row, n)])) + 128;
-    return static_cast<uint32_t>(value & 0xff);
+  // Caller always passes even k, so k, k+1, k+8, k+9 share ((row >> 1) & 3)
+  // and therefore share the exact same physical column offset.
+  // Keep 32-bit offset indexing to avoid holding 64-bit generic pointers in registers.
+  const int off = k * stride + w8_raw_physical_col(k, n);
+  const uint32_t b0 = tile[off];
+  const uint32_t b1 = tile[off + stride];
+  const uint32_t b2 = tile[off + 8 * stride];
+  const uint32_t b3 = tile[off + 9 * stride];
+  // Each b_i is zero-extended 0x000000XX, so byte_perm(b0, b1, 0x5410) = 0x00YY00XX,
+  // and XOR 0x64806480 injects FP16 exponent 0x64 (1024.0) + sign-bit flip (^ 0x80) in 1 op.
+  constexpr uint32_t kMagic1152 = 0x64806480u;
+  const uint32_t lo_bits = __byte_perm(b0, b1, 0x5410u) ^ kMagic1152;
+  const uint32_t hi_bits = __byte_perm(b2, b3, 0x5410u) ^ kMagic1152;
+  W8FragB result;
+  result.value[0] = __hsub2(
+      *reinterpret_cast<const half2*>(&lo_bits),
+      *reinterpret_cast<const half2*>(&kMagic1152));
+  result.value[1] = __hsub2(
+      *reinterpret_cast<const half2*>(&hi_bits),
+      *reinterpret_cast<const half2*>(&kMagic1152));
+  return result;
+}
+#endif
+
+// High-bandwidth Warp-GEMV directly on PackedNK weights for M == 1 decode.
+// Each CTA computes 8 output rows (one ns group) using WarpsPerCta warps splitting K,
+// with 4x unrolled __ldcs loads for maximal DRAM MLP, zero loop barriers, minimal
+// SMEM (<=128B), 100% coalesced 128B warp loads, and exact FP32 accumulation.
+template <int MaxM, int WarpsPerCta = 2>
+__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w8a16_packed_gemv_kernel(
+    int M,
+    int K,
+    int N,
+    const half* __restrict__ x,
+    const std::int8_t* __restrict__ weight,
+    const half* __restrict__ scales,
+    half* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int r = lane & 3;
+  const int block_ns = static_cast<int>(blockIdx.x);
+  const int nt = block_ns >> 3;
+  const int ns = block_ns & 7;
+  const int k_tiles16 = K >> 4;
+
+  const uint32_t* w_words = reinterpret_cast<const uint32_t*>(weight);
+  const std::int64_t nt_base = static_cast<std::int64_t>(nt) * k_tiles16;
+  const uint32_t* w_ptr = w_words + ((nt_base + warp) * 8 + ns) * 32 + lane;
+
+  float acc[MaxM];
+#pragma unroll
+  for (int m = 0; m < MaxM; ++m) acc[m] = 0.0f;
+
+  constexpr uint32_t kMagic1152 = 0x64806480u;
+  constexpr int k_stride_words = WarpsPerCta * 8 * 32;
+  const half2 hmagic = *reinterpret_cast<const half2*>(&kMagic1152);
+  auto accum_word = [&](uint32_t word, int kt_cur) {
+    const uint32_t lo = __byte_perm(word, 0x64646464u, 0x4140u);
+    const uint32_t hi = __byte_perm(word, 0x64646464u, 0x4342u);
+    const float2 wfa = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&lo), hmagic));
+    const float2 wfb = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&hi), hmagic));
+    const int k0 = kt_cur * 16 + r * 2;
+#pragma unroll
+    for (int m = 0; m < MaxM; ++m) {
+      if (m < M) {
+        const half* xm = x + static_cast<std::int64_t>(m) * K + k0;
+        const float2 xa = __half22float2(__ldg(reinterpret_cast<const half2*>(xm)));
+        const float2 xb = __half22float2(__ldg(reinterpret_cast<const half2*>(xm + 8)));
+        acc[m] = fmaf(xa.x, wfa.x, acc[m]);
+        acc[m] = fmaf(xa.y, wfa.y, acc[m]);
+        acc[m] = fmaf(xb.x, wfb.x, acc[m]);
+        acc[m] = fmaf(xb.y, wfb.y, acc[m]);
+      }
+    }
   };
-  const uint32_t word = shifted(k) | (shifted(k + 1) << 8) |
-                        (shifted(k + 8) << 16) | (shifted(k + 9) << 24);
-  return w8_dequant_packed(word);
+
+  int kt = warp;
+  for (; kt + 3 * WarpsPerCta < k_tiles16; kt += 4 * WarpsPerCta) {
+    const uint32_t w0 = __ldcs(w_ptr);
+    const uint32_t w1 = __ldcs(w_ptr + k_stride_words);
+    const uint32_t w2 = __ldcs(w_ptr + 2 * k_stride_words);
+    const uint32_t w3 = __ldcs(w_ptr + 3 * k_stride_words);
+    w_ptr += 4 * k_stride_words;
+    accum_word(w0, kt);
+    accum_word(w1, kt + WarpsPerCta);
+    accum_word(w2, kt + 2 * WarpsPerCta);
+    accum_word(w3, kt + 3 * WarpsPerCta);
+  }
+  for (; kt < k_tiles16; kt += WarpsPerCta) {
+    const uint32_t word = __ldcs(w_ptr);
+    w_ptr += k_stride_words;
+    accum_word(word, kt);
+  }
+
+  __shared__ float partial[WarpsPerCta][MaxM][8];
+#pragma unroll
+  for (int m = 0; m < MaxM; ++m) {
+    float v = acc[m];
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    if (r == 0) partial[warp][m][g] = v;
+  }
+  __syncthreads();
+
+  if (warp == 0 && lane < 4) {
+    const int out_n = nt * 64 + ns * 8 + lane * 2;
+    const float2 s2 = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + out_n)));
+#pragma unroll
+    for (int m = 0; m < MaxM; ++m) {
+      if (m < M) {
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WarpsPerCta; ++w) {
+          sum0 += partial[w][m][lane * 2];
+          sum1 += partial[w][m][lane * 2 + 1];
+        }
+        *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(m) * N + out_n) =
+            __floats2half2_rn(sum0 * s2.x, sum1 * s2.y);
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)N; (void)x; (void)weight; (void)scales; (void)y;
+#endif
 }
 
+// 3-way fused PackedNK Warp-GEMV for M == 1 (blockIdx.y selects matrix 0/1/2),
+// eliminating 2 launches & 2 GPU pipeline drains per layer for att_r/k/v.
+template <int WarpsPerCta = 2>
+__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w8a16_packed_gemv_3way_m1_kernel(
+    int K,
+    int N,
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const half* __restrict__ x2,
+    const std::int8_t* __restrict__ qw0,
+    const std::int8_t* __restrict__ qw1,
+    const std::int8_t* __restrict__ qw2,
+    const half* __restrict__ s0,
+    const half* __restrict__ s1,
+    const half* __restrict__ s2,
+    half* __restrict__ y0,
+    half* __restrict__ y1,
+    half* __restrict__ y2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const int grp = static_cast<int>(blockIdx.y);
+  const half* x = (grp == 0) ? x0 : ((grp == 1) ? x1 : x2);
+  const std::int8_t* weight = (grp == 0) ? qw0 : ((grp == 1) ? qw1 : qw2);
+  const half* scales = (grp == 0) ? s0 : ((grp == 1) ? s1 : s2);
+  half* y = (grp == 0) ? y0 : ((grp == 1) ? y1 : y2);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int r = lane & 3;
+  const int block_ns = static_cast<int>(blockIdx.x);
+  const int nt = block_ns >> 3;
+  const int ns = block_ns & 7;
+  const int k_tiles16 = K >> 4;
+
+  const uint32_t* w_words = reinterpret_cast<const uint32_t*>(weight);
+  const std::int64_t nt_base = static_cast<std::int64_t>(nt) * k_tiles16;
+  const uint32_t* w_ptr = w_words + ((nt_base + warp) * 8 + ns) * 32 + lane;
+
+  float acc = 0.0f;
+  constexpr uint32_t kMagic1152 = 0x64806480u;
+  constexpr int k_stride_words = WarpsPerCta * 8 * 32;
+  const half2 hmagic = *reinterpret_cast<const half2*>(&kMagic1152);
+  auto accum_word = [&](uint32_t word, int kt_cur) {
+    const uint32_t lo = __byte_perm(word, 0x64646464u, 0x4140u);
+    const uint32_t hi = __byte_perm(word, 0x64646464u, 0x4342u);
+    const float2 wfa = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&lo), hmagic));
+    const float2 wfb = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&hi), hmagic));
+    const int k0 = kt_cur * 16 + r * 2;
+    const float2 xa = __half22float2(__ldg(reinterpret_cast<const half2*>(x + k0)));
+    const float2 xb = __half22float2(__ldg(reinterpret_cast<const half2*>(x + k0 + 8)));
+    acc = fmaf(xa.x, wfa.x, acc);
+    acc = fmaf(xa.y, wfa.y, acc);
+    acc = fmaf(xb.x, wfb.x, acc);
+    acc = fmaf(xb.y, wfb.y, acc);
+  };
+
+  int kt = warp;
+  for (; kt + 3 * WarpsPerCta < k_tiles16; kt += 4 * WarpsPerCta) {
+    const uint32_t w0 = __ldcs(w_ptr);
+    const uint32_t w1 = __ldcs(w_ptr + k_stride_words);
+    const uint32_t w2 = __ldcs(w_ptr + 2 * k_stride_words);
+    const uint32_t w3 = __ldcs(w_ptr + 3 * k_stride_words);
+    w_ptr += 4 * k_stride_words;
+    accum_word(w0, kt);
+    accum_word(w1, kt + WarpsPerCta);
+    accum_word(w2, kt + 2 * WarpsPerCta);
+    accum_word(w3, kt + 3 * WarpsPerCta);
+  }
+  for (; kt < k_tiles16; kt += WarpsPerCta) {
+    const uint32_t word = __ldcs(w_ptr);
+    w_ptr += k_stride_words;
+    accum_word(word, kt);
+  }
+
+  __shared__ float partial[WarpsPerCta][8];
+  acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+  if (r == 0) partial[warp][g] = acc;
+  __syncthreads();
+
+  if (warp == 0 && lane < 4) {
+    const int out_n = nt * 64 + ns * 8 + lane * 2;
+    const float2 sc = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + out_n)));
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WarpsPerCta; ++w) {
+      sum0 += partial[w][lane * 2];
+      sum1 += partial[w][lane * 2 + 1];
+    }
+    *reinterpret_cast<half2*>(y + out_n) = __floats2half2_rn(sum0 * sc.x, sum1 * sc.y);
+  }
+#else
+  (void)K; (void)N; (void)x0; (void)x1; (void)x2;
+  (void)qw0; (void)qw1; (void)qw2; (void)s0; (void)s1; (void)s2;
+  (void)y0; (void)y1; (void)y2;
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ half* w8_x_addr(half* stage, int row, int chunk) {
   const int physical_chunk = chunk ^ (row & 7);
   return stage + row * 64 + physical_chunk * 8;
@@ -841,6 +1121,171 @@ __global__ __launch_bounds__(256, 1) void w8a16_mma_kernel(
 }
 
 template <bool Packed>
+__global__ __launch_bounds__(256, 2) void w8a16_mma_bm32_bn128_kernel(
+    int M,
+    int K,
+    int N,
+    const half* __restrict__ x,
+    const std::int8_t* __restrict__ weight,
+    const half* __restrict__ scales,
+    int k_begin,
+    int k_end,
+    half* __restrict__ y,
+    float* __restrict__ scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int THREADS = 256;
+  constexpr int BLOCK_M = 32;
+  constexpr int BN = 128;
+  constexpr int BK = 64;
+  constexpr int STAGES = 3;
+  constexpr int N_GROUPS_PER_WARP = 4;
+  constexpr int WORDS_PER_64 = (BK / 16) * 8 * 32;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = warp >> 2;
+  const int warp_n = warp & 3;
+  const int block_m = static_cast<int>(blockIdx.x) * BLOCK_M;
+  const int block_n = static_cast<int>(blockIdx.y) * BN;
+  const int total_k_tiles = k_end - k_begin;
+  const int tiles_per_split = (total_k_tiles + static_cast<int>(gridDim.z) - 1) /
+                              static_cast<int>(gridDim.z);
+  const int local_k_begin = k_begin + static_cast<int>(blockIdx.z) * tiles_per_split;
+  const int local_k_end = min(k_end, local_k_begin + tiles_per_split);
+
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  extern __shared__ unsigned char shared[];
+  half* x_shared = reinterpret_cast<half*>(shared);
+  std::uint8_t* b_shared = shared + STAGES * x_stage_bytes;
+
+  W8FragC acc[N_GROUPS_PER_WARP];
+#pragma unroll
+  for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[n].value[i] = 0.0f;
+  }
+
+  const int k_tiles = max(0, local_k_end - local_k_begin);
+  auto fetch_stage = [&](int stage, int tile, bool pred) {
+    half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+    const int x_segments = BLOCK_M * 8;
+    for (int index = tid; index < x_segments; index += THREADS) {
+      const int row = index / 8;
+      const int chunk = index & 7;
+      const int global_row = block_m + row;
+      const int global_k = (local_k_begin + tile) * BK + chunk * 8;
+      const bool valid = pred && global_row < M;
+      if (valid) {
+        w8_cp_async_16<false>(
+            w8_x_addr(x_stage, row, chunk),
+            x + static_cast<std::int64_t>(global_row) * K + global_k,
+            true);
+      } else {
+        *reinterpret_cast<uint4*>(w8_x_addr(x_stage, row, chunk)) = make_uint4(0, 0, 0, 0);
+      }
+    }
+    std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+    const int b_segments = (BK * BN) / 16;
+    for (int vector = tid; vector < b_segments; vector += THREADS) {
+      if constexpr (Packed) {
+        const int group = vector / 256;
+        const int local = vector & 255;
+        const int nt = block_n / 64 + group;
+        const int kt16 = (local_k_begin + tile) * 4;
+        const std::int64_t word_base =
+            (static_cast<std::int64_t>(nt) * (K / 16) + kt16) * 8 * 32;
+        w8_cp_async_16<false>(
+            b_stage + static_cast<std::size_t>(group) * BK * 64 + local * 16,
+            weight + word_base * 4 + static_cast<std::int64_t>(local) * 16,
+            pred);
+      } else {
+        const int chunks_per_row = BN / 16;
+        const int row = vector / chunks_per_row;
+        const int chunk = vector & (chunks_per_row - 1);
+        const int global_k = (local_k_begin + tile) * BK + row;
+        w8_cp_async_16<false>(
+            b_stage + row * BN + w8_raw_physical_col(row, chunk * 16),
+            weight + static_cast<std::int64_t>(global_k) * N + block_n + chunk * 16,
+            pred);
+      }
+    }
+    w8_cp_async_commit();
+  };
+
+  for (int stage = 0; stage < STAGES - 1; ++stage) {
+    fetch_stage(stage, stage, stage < k_tiles);
+  }
+  for (int tile = 0; tile < k_tiles; ++tile) {
+    w8_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    const int next = tile + STAGES - 1;
+    fetch_stage((tile + STAGES - 1) % STAGES, next, next < k_tiles);
+    const int stage = tile % STAGES;
+    half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+    const std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+#pragma unroll
+    for (int k_part = 0; k_part < 4; ++k_part) {
+      W8FragA a;
+      const int row = warp_m * 16 + (lane & 15);
+      const int chunk = k_part * 2 + (lane >> 4);
+      w8_ldmatrix(a, w8_x_addr(x_stage, row, chunk));
+#pragma unroll
+      for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
+        const int n_group = warp_n * N_GROUPS_PER_WARP + n;
+        W8FragB b;
+        if constexpr (Packed) {
+          const int word_offset = (n_group / 8) * WORDS_PER_64 +
+                                  (k_part * 8 + (n_group & 7)) * 32 + lane;
+          const uint32_t word = *reinterpret_cast<const uint32_t*>(b_stage + word_offset * 4);
+          b = w8_dequant_packed(word);
+        } else {
+          const int n0 = n_group * 8 + (lane >> 2);
+          b = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
+        }
+        w8_mma(a, b, acc[n]);
+      }
+    }
+  }
+  w8_cp_async_wait<0>();
+  __syncthreads();
+
+  const int g = lane >> 2;
+  const int r = lane & 3;
+  const int row0 = block_m + warp_m * 16 + g;
+  const int row1 = row0 + 8;
+  const bool split = scratch != nullptr;
+#pragma unroll
+  for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
+    const int col = block_n + (warp_n * N_GROUPS_PER_WARP + n) * 8 + 2 * r;
+    const W8FragC& total = acc[n];
+    if (row0 < M) {
+      if (split) {
+        atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col, total.value[0]);
+        atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col + 1, total.value[1]);
+      } else {
+        const float2 s = __half22float2(*reinterpret_cast<const half2*>(scales + col));
+        *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row0) * N + col) =
+            __floats2half2_rn(total.value[0] * s.x, total.value[1] * s.y);
+      }
+    }
+    if (row1 < M) {
+      if (split) {
+        atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col, total.value[2]);
+        atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col + 1, total.value[3]);
+      } else {
+        const float2 s = __half22float2(*reinterpret_cast<const half2*>(scales + col));
+        *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row1) * N + col) =
+            __floats2half2_rn(total.value[2] * s.x, total.value[3] * s.y);
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)N; (void)x; (void)weight; (void)scales;
+  (void)k_begin; (void)k_end; (void)y; (void)scratch;
+#endif
+}
+
+template <bool Packed>
 __global__ __launch_bounds__(256, 2) void w8a16_mma_bm64_bn128_kernel(
     int M,
     int K,
@@ -954,27 +1399,23 @@ __global__ __launch_bounds__(256, 2) void w8a16_mma_bm64_bn128_kernel(
         const int chunk = k_part * 2 + (lane >> 4);
         w8_ldmatrix(a[m], w8_x_addr(x_stage, row, chunk));
       }
-      W8FragB b[N_GROUPS_PER_WARP];
 #pragma unroll
       for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
         const int n_group = warp_n * N_GROUPS_PER_WARP + n;
+        W8FragB b;
         if constexpr (Packed) {
           const int word_offset = (n_group / 8) * WORDS_PER_64 +
                                   (k_part * 8 + (n_group & 7)) * 32 + lane;
           const uint32_t word = *reinterpret_cast<const uint32_t*>(b_stage + word_offset * 4);
-          b[n] = w8_dequant_packed(word);
+          b = w8_dequant_packed(word);
         } else {
           const int n0 = n_group * 8 + (lane >> 2);
-          b[n] = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
+          b = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
         }
-      }
-#pragma unroll
-      for (int m = 0; m < 2; ++m) {
-#pragma unroll
-        for (int n = 0; n < N_GROUPS_PER_WARP; ++n) w8_mma(a[m], b[n], acc[m][n]);
+        w8_mma(a[0], b, acc[0][n]);
+        w8_mma(a[1], b, acc[1][n]);
       }
     }
-    __syncthreads();
   }
   w8_cp_async_wait<0>();
   __syncthreads();
@@ -1019,7 +1460,7 @@ __global__ __launch_bounds__(256, 2) void w8a16_mma_bm64_bn128_kernel(
 }
 
 template <bool Packed, int BN>
-__global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
+__global__ __launch_bounds__(256, 1) void w8a16_mma_bm128_kernel(
     int M,
     int K,
     int N,
@@ -1031,10 +1472,14 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
     half* __restrict__ y,
     float* __restrict__ scratch) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  constexpr int THREADS = 512;
+  // 256 threads (2x4 warps, 4x4 MMA per warp): each dequantized W8FragB feeds 4 MMAs
+  // instead of 2 (halving B SMEM loads & dequant ALU work for both Packed and Raw-KN),
+  // 3 stages (72 KiB SMEM leaving 28 KiB L1), and 1 CTA barrier per K-tile.
+  constexpr int THREADS = 256;
   constexpr int BLOCK_M = 128;
   constexpr int BK = 64;
-  constexpr int STAGES = 4;
+  constexpr int STAGES = 3;
+  constexpr int M_SUBS = 4;
   constexpr int N_GROUPS_PER_WARP = BN / 32;
   constexpr int WORDS_PER_64 = (BK / 16) * 8 * 32;
   const int tid = threadIdx.x;
@@ -1053,9 +1498,9 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
   half* x_shared = reinterpret_cast<half*>(shared);
   std::uint8_t* b_shared = shared + STAGES * x_stage_bytes;
 
-  W8FragC acc[2][N_GROUPS_PER_WARP];
+  W8FragC acc[M_SUBS][N_GROUPS_PER_WARP];
 #pragma unroll
-  for (int m = 0; m < 2; ++m) {
+  for (int m = 0; m < M_SUBS; ++m) {
 #pragma unroll
     for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
 #pragma unroll
@@ -1083,10 +1528,11 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
       }
     }
     std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
-    if (tid < (BK * BN) / 16) {
+    const int b_segments = (BK * BN) / 16;
+    for (int vector = tid; vector < b_segments; vector += THREADS) {
       if constexpr (Packed) {
-        const int group = tid / 256;
-        const int local = tid & 255;
+        const int group = vector / 256;
+        const int local = vector & 255;
         const int nt = block_n / 64 + group;
         const int kt16 = (local_k_begin + tile) * 4;
         const std::int64_t word_base =
@@ -1097,8 +1543,8 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
             pred);
       } else {
         const int chunks_per_row = BN / 16;
-        const int row = tid / chunks_per_row;
-        const int chunk = tid % chunks_per_row;
+        const int row = vector / chunks_per_row;
+        const int chunk = vector & (chunks_per_row - 1);
         const int global_k = (local_k_begin + tile) * BK + row;
         w8_cp_async_16<false>(
             b_stage + row * BN + w8_raw_physical_col(row, chunk * 16),
@@ -1121,34 +1567,30 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
     half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
     const std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
     for (int k_part = 0; k_part < 4; ++k_part) {
-      W8FragA a[2];
+      W8FragA a[M_SUBS];
 #pragma unroll
-      for (int m = 0; m < 2; ++m) {
-        const int row = (warp_m * 2 + m) * 16 + (lane & 15);
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
         const int chunk = k_part * 2 + (lane >> 4);
         w8_ldmatrix(a[m], w8_x_addr(x_stage, row, chunk));
       }
-      W8FragB b[N_GROUPS_PER_WARP];
 #pragma unroll
       for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
         const int n_group = warp_n * N_GROUPS_PER_WARP + n;
+        W8FragB b;
         if constexpr (Packed) {
           const int word_offset = (n_group / 8) * WORDS_PER_64 +
                                   (k_part * 8 + (n_group & 7)) * 32 + lane;
           const uint32_t word = *reinterpret_cast<const uint32_t*>(b_stage + word_offset * 4);
-          b[n] = w8_dequant_packed(word);
+          b = w8_dequant_packed(word);
         } else {
           const int n0 = n_group * 8 + (lane >> 2);
-          b[n] = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
+          b = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
         }
-      }
 #pragma unroll
-      for (int m = 0; m < 2; ++m) {
-#pragma unroll
-        for (int n = 0; n < N_GROUPS_PER_WARP; ++n) w8_mma(a[m], b[n], acc[m][n]);
+        for (int m = 0; m < M_SUBS; ++m) w8_mma(a[m], b, acc[m][n]);
       }
     }
-    __syncthreads();
   }
   w8_cp_async_wait<0>();
   __syncthreads();
@@ -1156,11 +1598,11 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
   const int g = lane >> 2;
   const int r = lane & 3;
 #pragma unroll
-  for (int m = 0; m < 2; ++m) {
+  for (int m = 0; m < M_SUBS; ++m) {
 #pragma unroll
     for (int n = 0; n < N_GROUPS_PER_WARP; ++n) {
       const int col = block_n + (warp_n * N_GROUPS_PER_WARP + n) * 8 + 2 * r;
-      const int row0 = block_m + (warp_m * 2 + m) * 16 + g;
+      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
       const int row1 = row0 + 8;
       const W8FragC& total = acc[m][n];
       const bool split = scratch != nullptr;
@@ -1192,18 +1634,635 @@ __global__ __launch_bounds__(512, 1) void w8a16_mma_bm128_kernel(
 #endif
 }
 
+struct W8ThreeWayParams {
+  const half* x[3];
+  const std::int8_t* qw[3];
+  const half* s[3];
+  half* y[3];
+};
+
+template <int BLOCK_M, int BK, int STAGES, bool Packed, bool FuseRelu2>
+__device__ __forceinline__ void w8a16_mma_4w_bn64_core(
+    int M,
+    int K,
+    int N,
+    const half* __restrict__ x,
+    const std::int8_t* __restrict__ weight,
+    const half* __restrict__ scales,
+    int local_k_begin,
+    int local_k_end,
+    half* __restrict__ y,
+    float* __restrict__ scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  // 128 threads (1x4 warps for BM=16; 2x2 warps for BM=32/64/128), BN=64, 0% SMEM
+  // bank conflicts, L2 group-M swizzle, double-buffered register prefetching for
+  // A/B fragments, and cp.async overlapped inside the MMA loop.
+  static_assert(BLOCK_M == 16 || BLOCK_M == 32 || BLOCK_M == 64 || BLOCK_M == 128,
+                "BLOCK_M must be 16, 32, 64, or 128");
+  static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
+  static_assert(STAGES >= 3, "STAGES must be >= 3 for single-barrier overlap");
+  constexpr int THREADS = 128;
+  constexpr int BN = 64;
+  constexpr int WARP_M = (BLOCK_M == 16) ? 1 : 2;
+  constexpr int WARP_N = 4 / WARP_M;
+  constexpr int M_SUBS = BLOCK_M / (WARP_M * 16);  // 1 for BM=16/32, 2 for BM=64, 4 for BM=128
+  constexpr int N_GROUPS = BN / (WARP_N * 8);      // 2 for BM=16, 4 for BM=32/64/128
+  constexpr int N_HALF = N_GROUPS / 2;
+  constexpr int K_PARTS = BK / 16;      // 2 for BK=32, 4 for BK=64
+  constexpr int X_CHUNKS = BK / 8;      // 4 for BK=32, 8 for BK=64
+  constexpr int GROUP_M = 8;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = (WARP_M == 1) ? 0 : (warp >> 1);
+  const int warp_n = (WARP_M == 1) ? warp : (warp & 1);
+
+  // L2-friendly Group-M CTA swizzling
+  const int m_tiles = static_cast<int>(gridDim.x);
+  const int n_tiles = static_cast<int>(gridDim.y);
+  const int linear = static_cast<int>(blockIdx.y) * m_tiles + static_cast<int>(blockIdx.x);
+  const int group_size = GROUP_M * n_tiles;
+  const int group_id = linear / group_size;
+  const int first_m = group_id * GROUP_M;
+  const int cur_group_m = min(m_tiles - first_m, GROUP_M);
+  const int tile_in_group = linear - group_id * group_size;
+  const int tile_m = first_m + (tile_in_group % cur_group_m);
+  const int tile_n = tile_in_group / cur_group_m;
+  const int block_m = tile_m * BLOCK_M;
+  const int block_n = tile_n * BN;
+
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  extern __shared__ unsigned char shared[];
+  half* x_shared = reinterpret_cast<half*>(shared);
+  std::uint8_t* b_shared = shared + STAGES * x_stage_bytes;
+
+  auto x_addr = [](half* stage, int row, int chunk) -> half* {
+    if constexpr (BK == 64) {
+      return stage + row * 64 + (chunk ^ (row & 7)) * 8;
+    } else {
+      // BK == 32 (64B/row = 16 banks/row): XOR by (row >> 1) & 3 gives 0% BC on ldmatrix.x4
+      return stage + row * 32 + (chunk ^ ((row >> 1) & 3)) * 8;
+    }
+  };
+
+  W8FragC acc[M_SUBS][N_GROUPS];
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+#pragma unroll
+    for (int n = 0; n < N_GROUPS; ++n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[m][n].value[i] = 0.0f;
+    }
+  }
+
+  const int k_tiles = max(0, local_k_end - local_k_begin);
+
+  auto fetch_x = [&](int stage, int tile, bool pred) {
+    if (!pred) return;
+    half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+    constexpr int x_segments = BLOCK_M * X_CHUNKS;
+#pragma unroll
+    for (int index = tid; index < x_segments; index += THREADS) {
+      const int row = index / X_CHUNKS;
+      const int chunk = index & (X_CHUNKS - 1);
+      const int global_row = block_m + row;
+      const int safe_row = (global_row < M) ? global_row : (M - 1);
+      const int global_k = (local_k_begin + tile) * BK + chunk * 8;
+      w8_cp_async_16_z(
+          x_addr(x_stage, row, chunk),
+          x + static_cast<std::int64_t>(safe_row) * K + global_k,
+          (global_row < M) ? 16 : 0);
+    }
+  };
+
+  auto fetch_b = [&](int stage, int tile, bool pred) {
+    if (!pred) return;
+    std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+    constexpr int b_segments = (BK * BN) / 16;
+    if constexpr (Packed) {
+      const int nt = block_n / 64;
+      const int k16_total = K / 16;
+      const int kt16 = (local_k_begin + tile) * K_PARTS;
+      const std::int64_t byte_base =
+          (static_cast<std::int64_t>(nt) * k16_total + kt16) * (8 * 32 * 4);
+#pragma unroll
+      for (int vector = tid; vector < b_segments; vector += THREADS) {
+        w8_cp_async_16<false>(
+            b_stage + vector * 16,
+            weight + byte_base + static_cast<std::int64_t>(vector) * 16,
+            true);
+      }
+    } else {
+#pragma unroll
+      for (int vector = tid; vector < b_segments; vector += THREADS) {
+        const int row = vector >> 2;
+        const int chunk = vector & 3;
+        const int global_k = (local_k_begin + tile) * BK + row;
+        w8_cp_async_16<false>(
+            b_stage + row * BN + w8_raw_physical_col(row, chunk * 16),
+            weight + static_cast<std::int64_t>(global_k) * N + block_n + chunk * 16,
+            true);
+      }
+    }
+  };
+
+  auto load_a = [&](half* x_stage, int k_part, W8FragA (&a)[M_SUBS]) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
+      const int chunk = k_part * 2 + (lane >> 4);
+      w8_ldmatrix(a[m], x_addr(x_stage, row, chunk));
+    }
+  };
+
+  constexpr bool kRawTrans = (!Packed && N_GROUPS == 4);
+  auto load_b = [&](const std::uint8_t* b_stage, int k_part, W8FragB (&b)[N_GROUPS]) {
+    if constexpr (kRawTrans) {
+      // Single 0%-BC ldmatrix.x4.trans loads all 4 B-fragments (16 rows x 32 cols = 512B),
+      // replacing 16 scalar ld.shared.u8 loads per k-step.
+      const int lm_row = k_part * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
+      const int lm_col = warp_n * 32 + (lane >> 4) * 16;
+      uint32_t r0, r1, r2, r3;
+      w8_ldmatrix_x4_trans(r0, r1, r2, r3,
+                           b_stage + lm_row * BN + w8_raw_physical_col(lm_row, lm_col));
+      r0 ^= 0x80808080u;
+      r1 ^= 0x80808080u;
+      r2 ^= 0x80808080u;
+      r3 ^= 0x80808080u;
+      constexpr uint32_t kMagic1152 = 0x64806480u;
+      const half2 hmagic = *reinterpret_cast<const half2*>(&kMagic1152);
+      auto unpack_pair = [&](uint32_t lo_w, uint32_t hi_w, W8FragB& b_even, W8FragB& b_odd) {
+        const uint32_t e0 = __byte_perm(lo_w, 0x64646464u, 0x4240u);
+        const uint32_t e1 = __byte_perm(hi_w, 0x64646464u, 0x4240u);
+        const uint32_t o0 = __byte_perm(lo_w, 0x64646464u, 0x4341u);
+        const uint32_t o1 = __byte_perm(hi_w, 0x64646464u, 0x4341u);
+        b_even.value[0] = __hsub2(*reinterpret_cast<const half2*>(&e0), hmagic);
+        b_even.value[1] = __hsub2(*reinterpret_cast<const half2*>(&e1), hmagic);
+        b_odd.value[0]  = __hsub2(*reinterpret_cast<const half2*>(&o0), hmagic);
+        b_odd.value[1]  = __hsub2(*reinterpret_cast<const half2*>(&o1), hmagic);
+      };
+      unpack_pair(r0, r1, b[0], b[1]);
+      unpack_pair(r2, r3, b[2], b[3]);
+    } else {
+#pragma unroll
+      for (int n = 0; n < N_GROUPS; ++n) {
+        const int n_group = warp_n * N_GROUPS + n;
+        if constexpr (Packed) {
+          const int word_offset = (k_part * 8 + n_group) * 32 + lane;
+          const uint32_t word = *reinterpret_cast<const uint32_t*>(b_stage + word_offset * 4);
+          b[n] = w8_dequant_packed(word);
+        } else {
+          const int n0 = n_group * 8 + (lane >> 2);
+          b[n] = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
+        }
+      }
+    }
+  };
+
+  for (int stage = 0; stage < STAGES - 1; ++stage) {
+    const bool pred = stage < k_tiles;
+    fetch_x(stage, stage, pred);
+    fetch_b(stage, stage, pred);
+    w8_cp_async_commit();
+  }
+
+  if (k_tiles > 0) {
+    W8FragA a_buf[2][M_SUBS];
+    W8FragB b_buf[2][N_GROUPS];
+
+    w8_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    load_a(x_shared, 0, a_buf[0]);
+    load_b(b_shared, 0, b_buf[0]);
+
+    for (int tile = 0; tile < k_tiles; ++tile) {
+      const int stage = tile % STAGES;
+      const int write_stage = (tile + STAGES - 1) % STAGES;
+      const int next_tile = tile + STAGES - 1;
+      const bool next_pred = next_tile < k_tiles;
+
+      half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+      const std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+
+#pragma unroll
+      for (int k_part = 0; k_part < K_PARTS; ++k_part) {
+        const int cur = k_part & 1;
+        const int nxt = cur ^ 1;
+
+        if (k_part == 0) {
+          fetch_x(write_stage, next_tile, next_pred);
+        }
+
+        // First half of N groups
+#pragma unroll
+        for (int n = 0; n < N_HALF; ++n) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            w8_mma(a_buf[cur][m], b_buf[cur][n], acc[m][n]);
+          }
+        }
+
+        if (k_part + 1 < K_PARTS) {
+          // Intra-tile register prefetch + B cp.async overlapped between MMA halves
+          load_a(x_stage, k_part + 1, a_buf[nxt]);
+          if (k_part == 0) {
+            fetch_b(write_stage, next_tile, next_pred);
+            w8_cp_async_commit();
+          }
+          load_b(b_stage, k_part + 1, b_buf[nxt]);
+        } else if (tile + 1 < k_tiles) {
+          // Cross-tile register prefetch: cur_stage was fully read during k_part-1,
+          // so sync for (tile + 1) and preload next tile's k_part=0 into slot 0
+          // (cur == 1 since K_PARTS is even), hiding SMEM latency behind second-half MMAs!
+          w8_cp_async_wait<STAGES - 2>();
+          __syncthreads();
+          const int next_stage = (tile + 1) % STAGES;
+          half* next_x_stage = x_shared + static_cast<std::size_t>(next_stage) * BLOCK_M * BK;
+          const std::uint8_t* next_b_stage = b_shared + static_cast<std::size_t>(next_stage) * BK * BN;
+          load_a(next_x_stage, 0, a_buf[0]);
+          load_b(next_b_stage, 0, b_buf[0]);
+        }
+
+        // Second half of N groups
+#pragma unroll
+        for (int n = N_HALF; n < N_GROUPS; ++n) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            w8_mma(a_buf[cur][m], b_buf[cur][n], acc[m][n]);
+          }
+        }
+      }
+    }
+  }
+  w8_cp_async_wait<0>();
+  __syncthreads();
+
+  const int g = lane >> 2;
+  const int r = lane & 3;
+  const bool split = scratch != nullptr;
+  auto apply_relu2 = [](half2 h2) -> half2 {
+    if constexpr (FuseRelu2) {
+      const float2 f2 = __half22float2(h2);
+      const float r0 = fmaxf(f2.x, 0.0f);
+      const float r1 = fmaxf(f2.y, 0.0f);
+      return __floats2half2_rn(r0 * r0, r1 * r1);
+    } else {
+      return h2;
+    }
+  };
+  if constexpr (kRawTrans) {
+    float2 s_reg[N_GROUPS];
+    if (!split) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int col = block_n + warp_n * 32 + p * 16 + 4 * r;
+        s_reg[2 * p]     = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col)));
+        s_reg[2 * p + 1] = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col + 2)));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
+      const int row1 = row0 + 8;
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int col = block_n + warp_n * 32 + p * 16 + 4 * r;
+        const W8FragC& te = acc[m][2 * p];
+        const W8FragC& to = acc[m][2 * p + 1];
+        if (row0 < M) {
+          if (split) {
+            float* dst = scratch + static_cast<std::int64_t>(row0) * N + col;
+            atomicAdd(dst + 0, te.value[0]);
+            atomicAdd(dst + 1, to.value[0]);
+            atomicAdd(dst + 2, te.value[1]);
+            atomicAdd(dst + 3, to.value[1]);
+          } else {
+            half* dst = y + static_cast<std::int64_t>(row0) * N + col;
+            *reinterpret_cast<half2*>(dst) =
+                apply_relu2(__floats2half2_rn(te.value[0] * s_reg[2 * p].x, to.value[0] * s_reg[2 * p].y));
+            *reinterpret_cast<half2*>(dst + 2) =
+                apply_relu2(__floats2half2_rn(te.value[1] * s_reg[2 * p + 1].x, to.value[1] * s_reg[2 * p + 1].y));
+          }
+        }
+        if (row1 < M) {
+          if (split) {
+            float* dst = scratch + static_cast<std::int64_t>(row1) * N + col;
+            atomicAdd(dst + 0, te.value[2]);
+            atomicAdd(dst + 1, to.value[2]);
+            atomicAdd(dst + 2, te.value[3]);
+            atomicAdd(dst + 3, to.value[3]);
+          } else {
+            half* dst = y + static_cast<std::int64_t>(row1) * N + col;
+            *reinterpret_cast<half2*>(dst) =
+                apply_relu2(__floats2half2_rn(te.value[2] * s_reg[2 * p].x, to.value[2] * s_reg[2 * p].y));
+            *reinterpret_cast<half2*>(dst + 2) =
+                apply_relu2(__floats2half2_rn(te.value[3] * s_reg[2 * p + 1].x, to.value[3] * s_reg[2 * p + 1].y));
+          }
+        }
+      }
+    }
+  } else {
+    float2 s_reg[N_GROUPS];
+    if (!split) {
+#pragma unroll
+      for (int n = 0; n < N_GROUPS; ++n) {
+        const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
+        s_reg[n] = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col)));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
+      const int row1 = row0 + 8;
+#pragma unroll
+      for (int n = 0; n < N_GROUPS; ++n) {
+        const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
+        const W8FragC& total = acc[m][n];
+        if (row0 < M) {
+          if (split) {
+            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col, total.value[0]);
+            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col + 1, total.value[1]);
+          } else {
+            *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row0) * N + col) =
+                apply_relu2(__floats2half2_rn(total.value[0] * s_reg[n].x, total.value[1] * s_reg[n].y));
+          }
+        }
+        if (row1 < M) {
+          if (split) {
+            atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col, total.value[2]);
+            atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col + 1, total.value[3]);
+          } else {
+            *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row1) * N + col) =
+                apply_relu2(__floats2half2_rn(total.value[2] * s_reg[n].x, total.value[3] * s_reg[n].y));
+          }
+        }
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)N; (void)x; (void)weight; (void)scales;
+  (void)local_k_begin; (void)local_k_end; (void)y; (void)scratch;
+#endif
+}
+
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS, bool Packed, bool FuseRelu2 = false>
+__global__ __launch_bounds__(128, MIN_BLOCKS) void w8a16_mma_4w_bn64_kernel(
+    int M,
+    int K,
+    int N,
+    const half* __restrict__ x,
+    const std::int8_t* __restrict__ weight,
+    const half* __restrict__ scales,
+    int k_begin,
+    int k_end,
+    half* __restrict__ y,
+    float* __restrict__ scratch) {
+  const int total_k_tiles = k_end - k_begin;
+  const int tiles_per_split = (total_k_tiles + static_cast<int>(gridDim.z) - 1) / static_cast<int>(gridDim.z);
+  const int local_k_begin = k_begin + static_cast<int>(blockIdx.z) * tiles_per_split;
+  const int local_k_end = min(k_end, local_k_begin + tiles_per_split);
+  w8a16_mma_4w_bn64_core<BLOCK_M, BK, STAGES, Packed, FuseRelu2>(
+      M, K, N, x, weight, scales, local_k_begin, local_k_end, y, scratch);
+}
+
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS) void w8a16_mma_4w_bn64_3way_kernel(
+    int M,
+    int K,
+    int N,
+    W8ThreeWayParams params,
+    int k_tiles_total) {
+  const int grp = static_cast<int>(blockIdx.z);
+  w8a16_mma_4w_bn64_core<BLOCK_M, BK, STAGES, true, false>(
+      M, K, N, params.x[grp], params.qw[grp], params.s[grp], 0, k_tiles_total, params.y[grp], nullptr);
+}
+
 __global__ void w8a16_zero_f32_kernel(float* data, std::size_t count) {
   const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index < count) data[index] = 0.0f;
 }
 
+template <bool FuseRelu2 = false>
 __global__ void w8a16_scale_epilogue_kernel(
-    const float* scratch, const half* scales, half* y, int M, int N) {
-  const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t count = static_cast<std::size_t>(M) * N;
-  if (index >= count) return;
-  const int n = static_cast<int>(index % N);
-  y[index] = __float2half_rn(scratch[index] * __half2float(scales[n]));
+    const float* __restrict__ scratch,
+    const half* __restrict__ scales,
+    half* __restrict__ y,
+    int M,
+    int N) {
+  const std::size_t pair_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total_pairs = static_cast<std::size_t>(M) * (N >> 1);
+  if (pair_idx >= total_pairs) return;
+  const int n2 = static_cast<int>(pair_idx % static_cast<std::size_t>(N >> 1));
+  const float2 v = reinterpret_cast<const float2*>(scratch)[pair_idx];
+  const float2 s = __half22float2(__ldg(reinterpret_cast<const half2*>(scales) + n2));
+  half2 h2 = __floats2half2_rn(v.x * s.x, v.y * s.y);
+  if constexpr (FuseRelu2) {
+    const float2 f2 = __half22float2(h2);
+    const float r0 = fmaxf(f2.x, 0.0f);
+    const float r1 = fmaxf(f2.y, 0.0f);
+    h2 = __floats2half2_rn(r0 * r0, r1 * r1);
+  }
+  reinterpret_cast<half2*>(y)[pair_idx] = h2;
+}
+
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS, bool Packed, bool FuseRelu2 = false>
+void launch_mma_4w_bn64(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x,
+    const std::int8_t* weight,
+    const half* scales,
+    half* y,
+    void* workspace,
+    std::size_t workspace_bytes,
+    int force_split_k) {
+  constexpr int BN = 64;
+  const int k_tiles_total = K / BK;
+  const int m_tiles = (M + BLOCK_M - 1) / BLOCK_M;
+  const int n_tiles = N / BN;
+  int split_k = 1;
+  if (force_split_k > 0) {
+    split_k = force_split_k;
+  } else if (workspace == nullptr || workspace_bytes < static_cast<std::size_t>(M) * N * sizeof(float)) {
+    split_k = 1;
+  } else {
+    const int sm = std::max(1, cached_device_info().sm_count);
+    const int grid_tiles = n_tiles * m_tiles;
+    const int target_ctas = (M <= 64) ? (sm * 2) : sm;
+    while (grid_tiles * split_k < target_ctas && split_k * 2 <= k_tiles_total / 4 &&
+           static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
+      split_k *= 2;
+    }
+    // For very deep K (e.g. 7.2B FFN value K=16384 at M=128, or 2.9B K=10240 at M=256)
+    // with < 4 CTAs/SM, split_k=2 improves multi-wave occupancy while keeping scratch in L2.
+    if (split_k == 1 && (K >= 16384 || (K >= 10240 && M >= 256)) && grid_tiles < sm * 4 &&
+        static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
+      split_k = 2;
+    }
+  }
+  if (split_k < 1) split_k = 1;
+  if (split_k > k_tiles_total) split_k = k_tiles_total;
+  float* scratch = nullptr;
+  if (split_k > 1) {
+    const std::size_t count = static_cast<std::size_t>(M) * N;
+    const std::size_t required = count * sizeof(float);
+    if (workspace == nullptr || workspace_bytes < required) {
+      std::fprintf(stderr, "W8A16 split-K workspace too small: need %zu bytes, have %zu\n",
+                   required, workspace_bytes);
+      std::exit(1);
+    }
+    scratch = reinterpret_cast<float*>(workspace);
+    constexpr int threads = 256;
+    w8a16_zero_f32_kernel<<<static_cast<int>((count + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, count);
+  }
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  const std::size_t b_stage_bytes = static_cast<std::size_t>(BK) * BN;
+  const std::size_t shared_bytes = STAGES * (x_stage_bytes + b_stage_bytes);
+  configure_shared_memory(w8a16_mma_4w_bn64_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS, Packed, FuseRelu2>, shared_bytes);
+  const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
+  w8a16_mma_4w_bn64_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS, Packed, FuseRelu2><<<grid, 128, shared_bytes, stream>>>(
+      M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
+  if (scratch != nullptr) {
+    constexpr int threads = 256;
+    const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+    w8a16_scale_epilogue_kernel<FuseRelu2><<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, scales, y, M, N);
+  }
+}
+
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS>
+void launch_mma_4w_bn64_3way(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const W8ThreeWayParams& params) {
+  constexpr int BN = 64;
+  const int k_tiles_total = K / BK;
+  const int m_tiles = (M + BLOCK_M - 1) / BLOCK_M;
+  const int n_tiles = N / BN;
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  const std::size_t b_stage_bytes = static_cast<std::size_t>(BK) * BN;
+  const std::size_t shared_bytes = STAGES * (x_stage_bytes + b_stage_bytes);
+  configure_shared_memory(w8a16_mma_4w_bn64_3way_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS>, shared_bytes);
+  const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles), 3u);
+  w8a16_mma_4w_bn64_3way_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS><<<grid, 128, shared_bytes, stream>>>(
+      M, K, N, params, k_tiles_total);
+}
+
+bool use_w8a16_gemv_2w() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_GEMV_2W")) {
+      if (env[0] == '1' && env[1] == '\0') return true;
+    }
+    return false;
+  }();
+  return enabled;
+}
+
+bool use_w8a16_3way() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_3WAY")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool use_w8a16_prefill_4w() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_PREFILL_4W")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool use_w8a16_decode_4w() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_4W_DECODE")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool use_w8a16_prefill_bm128() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_PREFILL_BM128")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+template <bool Packed>
+void launch_mma_bm32_bn128(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x,
+    const std::int8_t* weight,
+    const half* scales,
+    half* y,
+    void* workspace,
+    std::size_t workspace_bytes,
+    int force_split_k) {
+  constexpr int BK = 64;
+  constexpr int BN = 128;
+  constexpr int STAGES = 3;
+  const int k_tiles_total = K / BK;
+  const int m_tiles = (M + 31) / 32;
+  const int n_tiles = N / BN;
+  int split_k = 1;
+  if (force_split_k > 0) {
+    split_k = force_split_k;
+  } else if (const int tuned = lookup_tuned_split(K, N, Packed ? W8BLayout::PackedNK : W8BLayout::KN, M); tuned > 0) {
+    split_k = tuned;
+  } else if (workspace == nullptr || workspace_bytes < static_cast<std::size_t>(M) * N * sizeof(float)) {
+    split_k = 1;
+  } else {
+    while (n_tiles * m_tiles * split_k < 2 * std::max(1, cached_device_info().sm_count) &&
+           split_k * 2 <= k_tiles_total / 4) split_k *= 2;
+  }
+  if (split_k < 1) split_k = 1;
+  if (split_k > k_tiles_total) split_k = k_tiles_total;
+  float* scratch = nullptr;
+  if (split_k > 1) {
+    const std::size_t count = static_cast<std::size_t>(M) * N;
+    const std::size_t required = count * sizeof(float);
+    if (workspace == nullptr || workspace_bytes < required) {
+      std::fprintf(stderr, "W8A16 split-K workspace too small: need %zu bytes, have %zu\n",
+                   required, workspace_bytes);
+      std::exit(1);
+    }
+    scratch = reinterpret_cast<float*>(workspace);
+    constexpr int threads = 256;
+    w8a16_zero_f32_kernel<<<static_cast<int>((count + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, count);
+  }
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(32) * BK * sizeof(half);
+  const std::size_t b_stage_bytes = static_cast<std::size_t>(BK) * BN;
+  const std::size_t shared_bytes = STAGES * (x_stage_bytes + b_stage_bytes);
+  configure_shared_memory(w8a16_mma_bm32_bn128_kernel<Packed>, shared_bytes);
+  const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
+  w8a16_mma_bm32_bn128_kernel<Packed><<<grid, 256, shared_bytes, stream>>>(
+      M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
+  if (scratch != nullptr) {
+    constexpr int threads = 256;
+    const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+    w8a16_scale_epilogue_kernel<false><<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, scales, y, M, N);
+  }
 }
 
 template <bool Packed>
@@ -1261,8 +2320,8 @@ void launch_mma_bm64_bn128(
       M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
   if (scratch != nullptr) {
     constexpr int threads = 256;
-    const std::size_t count = static_cast<std::size_t>(M) * N;
-    w8a16_scale_epilogue_kernel<<<static_cast<int>((count + threads - 1) / threads), threads, 0, stream>>>(
+    const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+    w8a16_scale_epilogue_kernel<false><<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(
         scratch, scales, y, M, N);
   }
 }
@@ -1281,7 +2340,7 @@ void launch_mma_bm128(
     std::size_t workspace_bytes,
     int force_split_k) {
   constexpr int BK = 64;
-  constexpr int STAGES = 4;
+  constexpr int STAGES = 3;
   const int k_tiles_total = K / BK;
   const int m_tiles = (M + 127) / 128;
   const int n_tiles = N / BN;
@@ -1293,7 +2352,9 @@ void launch_mma_bm128(
   } else if (workspace == nullptr || workspace_bytes < static_cast<std::size_t>(M) * N * sizeof(float)) {
     split_k = 1;
   } else {
-    while (n_tiles * m_tiles * split_k < 2 * std::max(1, cached_device_info().sm_count) &&
+    // bm128 runs at 1 block/SM (72KB SMEM), so n_tiles * m_tiles >= sm_count already
+    // saturates every SM without paying FP32 atomicAdd + zero/epilogue launch overhead.
+    while (n_tiles * m_tiles * split_k < std::max(1, cached_device_info().sm_count) &&
            split_k * 2 <= k_tiles_total / 4) split_k *= 2;
   }
   if (split_k < 1) split_k = 1;
@@ -1316,11 +2377,12 @@ void launch_mma_bm128(
   const std::size_t shared_bytes = STAGES * (x_stage_bytes + b_stage_bytes);
   configure_shared_memory(w8a16_mma_bm128_kernel<Packed, BN>, shared_bytes);
   const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
-  w8a16_mma_bm128_kernel<Packed, BN><<<grid, 512, shared_bytes, stream>>>(
+  w8a16_mma_bm128_kernel<Packed, BN><<<grid, 256, shared_bytes, stream>>>(
       M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
   if (scratch != nullptr) {
     constexpr int threads = 256;
-    w8a16_scale_epilogue_kernel<<<static_cast<int>((static_cast<std::size_t>(M) * N + threads - 1) / threads), threads, 0, stream>>>(
+    const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+    w8a16_scale_epilogue_kernel<false><<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(
         scratch, scales, y, M, N);
   }
 }
@@ -1381,9 +2443,97 @@ void launch_mma_gemm(
       M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
   if (scratch != nullptr) {
     constexpr int threads = 256;
-    w8a16_scale_epilogue_kernel<<<static_cast<int>((static_cast<std::size_t>(M) * N + threads - 1) / threads), threads, 0, stream>>>(
+    const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+    w8a16_scale_epilogue_kernel<false><<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(
         scratch, scales, y, M, N);
   }
+}
+
+__global__ void w8a16_relu2_inplace_kernel(half* __restrict__ y, std::size_t pairs) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= pairs) return;
+  const float2 f = __half22float2(reinterpret_cast<const half2*>(y)[idx]);
+  const float r0 = fmaxf(f.x, 0.0f);
+  const float r1 = fmaxf(f.y, 0.0f);
+  reinterpret_cast<half2*>(y)[idx] = __floats2half2_rn(r0 * r0, r1 * r1);
+}
+
+template <bool FuseRelu2>
+bool launch_sm80_w8a16_4w(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x,
+    const std::int8_t* qweight,
+    const half* scale,
+    W8BLayout layout,
+    half* y,
+    void* workspace,
+    std::size_t workspace_bytes,
+    int force_split_k) {
+  const bool packed = (layout == W8BLayout::PackedNK);
+  const int sm = std::max(1, cached_device_info().sm_count);
+  if (M <= 16) {
+    if (!use_w8a16_decode_4w() || !packed) return false;
+    // At M <= 16, 8-warp mma_gemm<16> (2 K-warps per N-tile) beats 4-warp bn64 on
+    // mid-sized N (4096..16384), while 4w_bn64<16> wins when N-tiles < SM (e.g. N=2560)
+    // or very wide N (head N=65536) where per-CTA K-reduction overhead dominates.
+    if (!FuseRelu2 && (N / 64) >= sm && N < 32768) return false;
+    launch_mma_4w_bn64<16, 64, 4, 4, true, FuseRelu2>(
+        stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    return true;
+  }
+  if (M <= 32) {
+    if (!use_w8a16_decode_4w()) return false;
+    // At M == 32 with N % 128 == 0, bm32_bn128 reads X half as many times (BN=128, BK=64):
+    // it wins for KN (!packed) and for wide PackedNK (N/128 >= 2*SM, e.g. 7.2B ffn_key/head),
+    // while 4w_bn64<32,32> eliminates SM underutilization on N/128 < 2*SM (att_r/k/v/out).
+    if (!FuseRelu2 && M == 32 && (N % 128 == 0) && (!packed || (N / 128) >= sm * 2)) {
+      return false;
+    }
+    if (packed) {
+      launch_mma_4w_bn64<32, 32, 4, 5, true, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    } else {
+      launch_mma_4w_bn64<32, 32, 4, 5, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    }
+    return true;
+  }
+  if (M <= 64) {
+    if (!use_w8a16_decode_4w()) return false;
+    if (packed) {
+      launch_mma_4w_bn64<64, 32, 4, 4, true, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    } else {
+      launch_mma_4w_bn64<64, 32, 4, 4, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    }
+    return true;
+  }
+  if (!use_w8a16_prefill_4w()) return false;
+  const bool use_bm128 =
+      M >= 512 && use_w8a16_prefill_bm128() &&
+      ((M + 127) / 128) * (N / 64) >= sm * 4;
+  if (use_bm128) {
+    if (packed) {
+      launch_mma_4w_bn64<128, 32, 3, 2, true, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    } else {
+      launch_mma_4w_bn64<128, 32, 3, 2, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    }
+    return true;
+  }
+  if (packed) {
+    launch_mma_4w_bn64<64, 32, 4, 4, true, FuseRelu2>(
+        stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+  } else {
+    launch_mma_4w_bn64<64, 32, 4, 4, false, FuseRelu2>(
+        stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+  }
+  return true;
 }
 
 }  // namespace
@@ -1395,6 +2545,7 @@ W8A16DeviceInfo rwkv7_w8a16_device_info() {
 void rwkv7_w8a16_tuning_reset() {
   std::lock_guard<std::mutex> lock(g_tuning_mutex);
   g_tuning_splits.clear();
+  g_tuning_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void rwkv7_w8a16_tuning_set(int K, int N, W8BLayout layout, int m_bucket, int split_k) {
@@ -1402,6 +2553,7 @@ void rwkv7_w8a16_tuning_set(int K, int N, W8BLayout layout, int m_bucket, int sp
   if (K <= 0 || N <= 0 || bucket == 0 || split_k <= 0) return;
   std::lock_guard<std::mutex> lock(g_tuning_mutex);
   g_tuning_splits[{current_device(), K, N, layout_key(layout), bucket}] = split_k;
+  g_tuning_epoch.fetch_add(1, std::memory_order_release);
 }
 
 int rwkv7_w8a16_tuning_get(int K, int N, W8BLayout layout, int M) {
@@ -1435,17 +2587,29 @@ void rwkv7_w8a16_linear_launch(
     throw std::invalid_argument("W8A16 launch grid exceeds device limits");
   const int major = cached_device_info().compute_major;
   if (major >= 8 && (layout == W8BLayout::PackedNK || layout == W8BLayout::KN)) {
-    // This exact M=32 boundary is measured, not a typo: BM64xBN128 regresses
-    // M=16 by 2.60% (28.7038 -> 29.4487 ms) but improves M=32 by 1.17%
-    // (34.2084 -> 33.8133 ms), placing the crossover between 16 and 32.
-    // M=17..31 remain conservatively on gemm<32>; dynamic batching should A/B
-    // M=20/24/28 before widening this condition.
+    // At M == 1, Tensor-Core mma<16> wastes 15/16 rows and suffers SM/wave-tail
+    // underutilization; the dedicated PackedNK Warp-GEMV hits ~90%+ peak DRAM BW.
+    // For M >= 2, Tensor-Core mma<16> has higher throughput than scalar FMA GEMV.
+    if (layout == W8BLayout::PackedNK && M == 1 && force_split_k == 0) {
+      const dim3 grid(static_cast<unsigned>(N / 8), 1, 1);
+      if (use_w8a16_gemv_2w()) {
+        w8a16_packed_gemv_kernel<1, 2><<<grid, 64, 0, stream>>>(M, K, N, x, qweight, scale, y);
+      } else {
+        w8a16_packed_gemv_kernel<1, 4><<<grid, 128, 0, stream>>>(M, K, N, x, qweight, scale, y);
+      }
+      return;
+    }
+    if (launch_sm80_w8a16_4w<false>(stream, M, K, N, x, qweight, scale, layout, y,
+                                    workspace, workspace_bytes, force_split_k)) {
+      return;
+    }
+    // Dedicated BM=32xBN=128 kernel avoids wasting 50% of BM=64 Tensor-Core rows at M=32.
     if (M == 32 && N % 128 == 0) {
       if (layout == W8BLayout::PackedNK) {
-        launch_mma_bm64_bn128<true>(stream, M, K, N, x, qweight, scale, y,
+        launch_mma_bm32_bn128<true>(stream, M, K, N, x, qweight, scale, y,
                                     workspace, workspace_bytes, force_split_k);
       } else {
-        launch_mma_bm64_bn128<false>(stream, M, K, N, x, qweight, scale, y,
+        launch_mma_bm32_bn128<false>(stream, M, K, N, x, qweight, scale, y,
                                      workspace, workspace_bytes, force_split_k);
       }
       return;
@@ -1483,6 +2647,17 @@ void rwkv7_w8a16_linear_launch(
           launch_mma_gemm<64, false>(stream, M, K, N, x, qweight, scale, y,
                                      workspace, workspace_bytes, force_split_k);
         }
+      }
+    } else if (use_w8a16_prefill_4w()) {
+      // 4-warp BM=64xBN=64xBK=32 (4 stages, 24 KiB SMEM -> 4 CTAs/SM, cross-tile
+      // register prefetch + L2 Group-M swizzle): eliminates bm128 wave quantization
+      // and reaches ~83-87% Tensor Core active across M > 64 Prefill shapes.
+      if (layout == W8BLayout::PackedNK) {
+        launch_mma_4w_bn64<64, 32, 4, 4, true>(stream, M, K, N, x, qweight, scale, y,
+                                               workspace, workspace_bytes, force_split_k);
+      } else {
+        launch_mma_4w_bn64<64, 32, 4, 4, false>(stream, M, K, N, x, qweight, scale, y,
+                                                workspace, workspace_bytes, force_split_k);
       }
     } else if (M <= 128) {
       if (N % 128 == 0) {
@@ -1585,4 +2760,130 @@ void rwkv7_w8a16_linear_launch(
       launch_gemm<64, 128, 64, 256>(stream, M, K, N, x, qweight, scale, layout, y);
     }
   }
+}
+
+void rwkv7_w8a16_linear_relu2_launch(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x,
+    const std::int8_t* qweight,
+    const half* scale,
+    W8BLayout layout,
+    half* y,
+    void* workspace,
+    std::size_t workspace_bytes,
+    int force_split_k) {
+  if (M <= 0 || K <= 0 || N <= 0) return;
+  if (N % 64 || K % 64 || !x || !qweight || !scale || !y || force_split_k < 0 ||
+      (layout != W8BLayout::NK && layout != W8BLayout::KN && layout != W8BLayout::PackedNK) ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 ||
+      reinterpret_cast<std::uintptr_t>(qweight) % 16 ||
+      reinterpret_cast<std::uintptr_t>(scale) % 4 ||
+      reinterpret_cast<std::uintptr_t>(y) % 4 ||
+      (workspace && reinterpret_cast<std::uintptr_t>(workspace) % alignof(float)))
+    throw std::invalid_argument("W8A16 requires valid buffers, layout, and aligned dimensions/pointers");
+  const int major = cached_device_info().compute_major;
+  if (major >= 8 && (layout == W8BLayout::PackedNK || layout == W8BLayout::KN) && M >= 2) {
+    if (launch_sm80_w8a16_4w<true>(stream, M, K, N, x, qweight, scale, layout, y,
+                                   workspace, workspace_bytes, force_split_k)) {
+      return;
+    }
+  }
+  rwkv7_w8a16_linear_launch(
+      stream, M, K, N, x, qweight, scale, layout, y, workspace, workspace_bytes, force_split_k);
+  constexpr int threads = 256;
+  const std::size_t pairs = static_cast<std::size_t>(M) * (N / 2);
+  w8a16_relu2_inplace_kernel<<<static_cast<int>((pairs + threads - 1) / threads), threads, 0, stream>>>(y, pairs);
+}
+
+void rwkv7_w8a16_linear_3way_m1_launch(
+    cudaStream_t stream,
+    int K,
+    int N,
+    const half* x0,
+    const half* x1,
+    const half* x2,
+    const std::int8_t* qw0,
+    const std::int8_t* qw1,
+    const std::int8_t* qw2,
+    const half* s0,
+    const half* s1,
+    const half* s2,
+    half* y0,
+    half* y1,
+    half* y2) {
+  if (K <= 0 || N <= 0) return;
+  const int major = cached_device_info().compute_major;
+  if (major >= 8 && (K % 64 == 0) && (N % 64 == 0)) {
+    const dim3 grid(static_cast<unsigned>(N / 8), 3, 1);
+    if (use_w8a16_gemv_2w()) {
+      w8a16_packed_gemv_3way_m1_kernel<2><<<grid, 64, 0, stream>>>(
+          K, N, x0, x1, x2, qw0, qw1, qw2, s0, s1, s2, y0, y1, y2);
+    } else {
+      w8a16_packed_gemv_3way_m1_kernel<4><<<grid, 128, 0, stream>>>(
+          K, N, x0, x1, x2, qw0, qw1, qw2, s0, s1, s2, y0, y1, y2);
+    }
+    return;
+  }
+  rwkv7_w8a16_linear_launch(stream, 1, K, N, x0, qw0, s0, W8BLayout::PackedNK, y0);
+  rwkv7_w8a16_linear_launch(stream, 1, K, N, x1, qw1, s1, W8BLayout::PackedNK, y1);
+  rwkv7_w8a16_linear_launch(stream, 1, K, N, x2, qw2, s2, W8BLayout::PackedNK, y2);
+}
+
+void rwkv7_w8a16_linear_3way_launch(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x0,
+    const half* x1,
+    const half* x2,
+    const std::int8_t* qw0,
+    const std::int8_t* qw1,
+    const std::int8_t* qw2,
+    const half* s0,
+    const half* s1,
+    const half* s2,
+    half* y0,
+    half* y1,
+    half* y2,
+    void* workspace,
+    std::size_t workspace_bytes) {
+  if (M <= 0 || K <= 0 || N <= 0) return;
+  if (M == 1) {
+    rwkv7_w8a16_linear_3way_m1_launch(stream, K, N, x0, x1, x2, qw0, qw1, qw2, s0, s1, s2, y0, y1, y2);
+    return;
+  }
+  const int major = cached_device_info().compute_major;
+  const int sm = std::max(1, cached_device_info().sm_count);
+  const bool aligned =
+      (K % 64 == 0) && (N % 64 == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(x0) | reinterpret_cast<std::uintptr_t>(x1) |
+         reinterpret_cast<std::uintptr_t>(x2) | reinterpret_cast<std::uintptr_t>(qw0) |
+         reinterpret_cast<std::uintptr_t>(qw1) | reinterpret_cast<std::uintptr_t>(qw2)) & 15u) == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(s0) | reinterpret_cast<std::uintptr_t>(s1) |
+         reinterpret_cast<std::uintptr_t>(s2) | reinterpret_cast<std::uintptr_t>(y0) |
+         reinterpret_cast<std::uintptr_t>(y1) | reinterpret_cast<std::uintptr_t>(y2)) & 3u) == 0);
+  if (major >= 8 && aligned && use_w8a16_3way() && 3 * (N / 64) >= sm) {
+    W8ThreeWayParams params{{x0, x1, x2}, {qw0, qw1, qw2}, {s0, s1, s2}, {y0, y1, y2}};
+    if (M <= 16) {
+      launch_mma_4w_bn64_3way<16, 64, 4, 4>(stream, M, K, N, params);
+      return;
+    }
+    if (M <= 32) {
+      launch_mma_4w_bn64_3way<32, 32, 4, 5>(stream, M, K, N, params);
+      return;
+    }
+    if (M >= 512 && use_w8a16_prefill_bm128() && 3 * ((M + 127) / 128) * (N / 64) >= sm * 4) {
+      launch_mma_4w_bn64_3way<128, 32, 3, 2>(stream, M, K, N, params);
+      return;
+    }
+    launch_mma_4w_bn64_3way<64, 32, 4, 4>(stream, M, K, N, params);
+    return;
+  }
+  rwkv7_w8a16_linear_launch(stream, M, K, N, x0, qw0, s0, W8BLayout::PackedNK, y0, workspace, workspace_bytes);
+  rwkv7_w8a16_linear_launch(stream, M, K, N, x1, qw1, s1, W8BLayout::PackedNK, y1, workspace, workspace_bytes);
+  rwkv7_w8a16_linear_launch(stream, M, K, N, x2, qw2, s2, W8BLayout::PackedNK, y2, workspace, workspace_bytes);
 }

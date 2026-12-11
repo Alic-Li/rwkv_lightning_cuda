@@ -2,7 +2,7 @@
 
 [English](run.md) | 简体中文 | [返回 README](../README_zh.md)
 
-在线训练使用独立的 [MiSS / State 在线 RL Server](online-rl.zh-CN.md)，其启动参数和 API 与下面的推理服务不同。
+在线训练使用独立的 [MiSS、State 和 NoRA 在线 RL Server](online-rl.zh-CN.md)，其启动参数和 API 与下面的推理服务不同。
 
 ## 运行服务端
 
@@ -17,6 +17,7 @@
 ```
 
 `--chunk-size` 控制 prompt prefill 的分块大小，缺省为 `128`。
+`--decode-batch-size` 控制连续批处理的活动解码行数，默认 `64`。详见[连续批处理](continuous-batching.zh-CN.md)。
 `--state-db-path` 缺省为当前工作目录下的 `rwkv_sessions.db`。
 W8A16 调优缓存属于服务实例本地的状态：除非显式传入 `--tune-cache`，否则它默认与
 state 数据库存放在同一目录（同样是当前工作目录）。部署时请把缓存和 state 数据库放在
@@ -94,7 +95,7 @@ curl -sS -X POST "http://127.0.0.1:8000/v1/model/load" \
   --batch-size 8
 ```
 
-训练使用独立的原生 BF16 backbone，不支持量化基模。样本会在 `--ctx` 处截断；`--chunk` 控制 checkpoint/recompute 长度并做反向 state
+训练使用独立的原生 BF16 backbone，不支持量化基模。超过 `--ctx` 个预测位置的行会被拒绝。`--chunk` 控制 checkpoint/recompute 长度并做反向 state
 梯度传播。`--batch-size N` 在每次优化器更新中累积 N 条变长样本。checkpoint 只包含
 state 张量，可直接上传到现有推理后端使用。掩码 `segments`
 格式和实现细节见 [状态微调文档](../src/state_tuning/README.zh-CN.md)。

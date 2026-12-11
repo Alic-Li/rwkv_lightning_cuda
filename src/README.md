@@ -1,14 +1,17 @@
 # 源码结构
 
+[English](README.en.md)
+
 源码按职责组织。BF16 是训练实现的数值类型，不再作为容纳所有训练代码的顶层目录。
 
 | 目录 | 职责 |
 | --- | --- |
 | `app/` | 可执行程序入口；`rwkv_tune.cpp` 共享 state、MiSS、NoRA 的参数解析和训练循环，`rwkv_fast_server.cpp` 启动推理服务 |
 | `training/` | 训练执行调度、chunk/tape 生命周期、适配器参数管理和优化器调用；`adapter_checkpoint.cpp` 管理训练恢复和导出流程 |
-| `model/bf16/` | RWKV block/model 的 BF16 前向、反向组合与工作区布局 |
-| `backend/bf16/` | BF16 基础 GPU 算子、反向算子、损失与优化器内核；不负责文件或 CLI |
-| `backend/` | 现有推理后端实现 |
+| `model_train/bf16/` | RWKV block/model 的 BF16 前向、反向组合、CUDA 训练算子与工作区布局 |
+| `../hip/model_train/bf16/` | HIP 模型和 block 前后向执行、WKV 工作区大小计算 |
+| `../hip/bf16/` | HIP BF16 基础 GPU 算子、反向算子、损失与优化器内核；不负责文件或 CLI |
+| `../cuda/modeling_rwkv7/`、`../hip/modeling_rwkv7/` | 模型权重加载、前向计算、状态管理和推理算子 |
 | `io/` | PTH 档案、张量、指纹；`bf16_model_loader.cpp` 流式加载冻结基模，`bf16_state.cpp` 读写 state，`bf16_adapter_writer.cpp` 编码适配器格式 |
 | `miss/`、`nora/` | 各适配器算法；`kernels.cu` 用于推理，`training_kernels.cu` 用于 BF16 训练 |
 | `state_tuning/` | 训练数据集加载与使用文档 |

@@ -9,11 +9,21 @@ public:
           const std::string &targets, int time, Json::Value config,
           cudaStream_t stream);
   void bind_tapes(std::vector<rwkv_bf16_training::BlockTapeView> &);
-  double update(float lr, std::uint64_t step);
+  double update(float lr, std::uint64_t step, float max_grad_norm = 0.0f);
   void zero_gradient();
   // Contiguous FP32 trainable gradients, reduced before optimizer execution.
   float *gradient_data() { return gradient_.p; }
   std::size_t gradient_size() const { return gradient_.n; }
+  int num_layers() const {
+    return layer_offsets_.empty() ? 0 : static_cast<int>(layer_offsets_.size()) - 1;
+  }
+  // Contiguous [offset, count) slice of gradient_data() owned by `layer`.
+  std::pair<std::size_t, std::size_t> layer_grad_range(int layer) const {
+    if (layer < 0 || static_cast<std::size_t>(layer + 1) >= layer_offsets_.size())
+      return {0, 0};
+    return {layer_offsets_[layer],
+            layer_offsets_[layer + 1] - layer_offsets_[layer]};
+  }
   // Load validated package into the existing FP32 master/BF16 forward weights.
   // Cold starts intentionally zero Adam moments; resume() restores optimizer state.
   void load_adapter(const rwkv7_miss::Package &);
@@ -35,6 +45,7 @@ private:
   int rank_;
   float alpha_;
   std::vector<HostTensor> targets_;
+  std::vector<std::size_t> layer_offsets_;
   rwkv_bf16_training::DeviceBuffer<float> master_, gradient_, m_, v_;
   rwkv_bf16_training::DeviceBuffer<double> norm_sq_;
   rwkv_bf16_training::DeviceBuffer<int> bad_flag_;

@@ -66,7 +66,6 @@ bundle/
 ├── tools/online_rl.py
 ├── docs/online-rl.md
 ├── docs/online-rl.zh-CN.md
-├── docs/online-rl-validation.zh-CN.md
 └── rwkv_vocab_v20230424.txt
 ```
 
@@ -75,7 +74,7 @@ CI installs frontend dependencies from `bun.lock`, runs lint/tests, and rebuilds
 executable and copied into the archive. Asset hashes and library names vary with
 the build and CUDA version; they are not hardcoded. Windows executables use `.exe`
 and runtime DLLs sit beside them. Linux CI installs NCCL and requires all three
-`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included.
+`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included. With PEFT merge enabled, the archive also contains `rwkv_peft_weight_merge` and both [English](peft-weight-merge.md) and [Chinese](peft-weight-merge.zh-CN.md) merge guides.
 
 Extract the whole directory, change into it, and run `rwkv_launcher` (Windows:
 `rwkv_launcher.exe`). The launcher uses the included vocabulary by default.

@@ -4,18 +4,26 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
-
 void register_translation_routes(
-    HttpAppFramework& app, InferenceEngine& engine,
-    const std::shared_ptr<PrefillAdmissionController>& admission) {
+    HttpAppFramework& app, ModelRouter& models) {
   app.registerHandler(
       "/translate/v1/batch-translate",
-      asynchronous_generation([&engine, admission](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+      asynchronous_generation([&models](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
           return;
         }
+        std::shared_ptr<ModelRouter::Lease> lease;
+        try {
+          lease = std::make_shared<ModelRouter::Lease>(models.acquire());
+        } catch (const std::exception& error) {
+          cb(json_response(make_error(error.what()), k503ServiceUnavailable));
+          return;
+        }
+        auto& engine = lease->engine();
+        auto admission = lease->admission();
+
         std::string state_id;
         try {
           state_id = state_id_from_request(req, *json);
@@ -56,11 +64,20 @@ void register_translation_routes(
           return;
         }
 
+        std::vector<int> prompt_lengths;
+        prompt_lengths.reserve(prompts.size());
+        for (const auto& prompt : prompts) {
+          prompt_lengths.push_back(std::max(1, engine.count_tokens(prompt)));
+        }
+
         std::optional<PrefillAdmissionController::Permit> permit;
         try {
           permit = admission->acquire(
-              static_cast<int>(prompts.size()),
-              "batch.translate");
+              PrefillRequest{
+                  static_cast<int>(prompts.size()),
+                  prompt_lengths,
+                  true,
+                  "batch.translate"});
         } catch (const PrefillBatchLimitExceeded& error) {
           cb(json_response(prefill_limit_error(error), k400BadRequest));
           return;
@@ -70,7 +87,11 @@ void register_translation_routes(
         try {
           auto state = create_request_state(
               engine, state_id, static_cast<int>(prompts.size()));
-          results = engine.batch_generate_with_state(prompts, state, options, &stats);
+          results = engine.batch_generate_with_state(
+              prompts, state, options, &stats,
+              [&permit](const InferenceEngine::GenerationStats&) {
+                permit->release();
+              });
         } catch (const std::exception& error) {
           cb(json_response(make_error(error.what()), k400BadRequest));
           return;

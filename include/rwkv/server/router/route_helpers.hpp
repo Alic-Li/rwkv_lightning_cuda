@@ -26,6 +26,7 @@ using GenerationHttpHandler = std::function<void(
 void configure_generation_workers(size_t count);
 void shutdown_generation_workers();
 GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler);
+GenerationHttpHandler asynchronous_model_load(GenerationHttpHandler handler);
 
 inline constexpr const char* kSessionIdHeader = "X-RWKV-Session-Id";
 inline constexpr const char* kStateIdHeader = "X-RWKV-State-Id";
@@ -110,13 +111,6 @@ Json::Value build_choices(const std::vector<std::string>& texts,
 
 HttpResponsePtr make_sse_response(const std::function<void(ResponseStreamPtr)>& producer);
 
-bool send_finish_chunk(
-    const ResponseStreamPtr& stream,
-    const std::string& id,
-    const std::string& model,
-    const InferenceEngine::GenerationStats& stats,
-    const std::vector<bool>& finished);
-
 InferenceEngine::GenerationStats cancelled_generation(int choices);
 
 void start_streaming_task(
@@ -155,6 +149,7 @@ Json::Value build_models_response(const InferenceEngine& engine);
 
 Json::Value build_status_response(
     const InferenceEngine& engine,
-    PrefillAdmissionController& admission);
+    PrefillAdmissionController& admission,
+    bool dynamic_loading = false);
 
 }  // namespace rwkv7_server::router

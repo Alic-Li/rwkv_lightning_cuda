@@ -1,8 +1,14 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cuda.h>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include "rwkv7_fast_v4_kernels.cuh"
 #include "utils/sampling.h"
@@ -65,14 +71,15 @@ void wkv(int B, int T) {
   const auto input = pattern(std::size_t(B)*T*C);
   const auto initial = pattern(std::size_t(B)*H*64*64, 0.001f);
   Buffer<half> x(input), state(initial), reference_state(initial), y(input.size()), reference_y(input.size());
+  Buffer<half> value(pattern(input.size(), 0.035f));
   Buffer<int> elapsed(std::vector<int>(B, 0));
-  rwkv7_wkv_fp16_seq_launch(nullptr,B,T,C,H,state.p,x.p,x.p,x.p,x.p,x.p,x.p,y.p,elapsed.p);
+  rwkv7_wkv_fp16_seq_launch(nullptr,B,T,C,H,state.p,x.p,x.p,x.p,value.p,x.p,x.p,y.p,elapsed.p);
   // Independent sequence/decode launches must give the same recurrence.
   for (int b = 0; b < B; ++b) for (int t = 0; t < T; ++t) {
     elapsed.set(std::vector<int>(B, t));
     const auto offset = (std::size_t(b)*T+t)*C;
     rwkv7_wkv_fp16_one_launch(nullptr,1,C,H,reference_state.p+std::size_t(b)*H*64*64,
-        x.p+offset,x.p+offset,x.p+offset,x.p+offset,x.p+offset,x.p+offset,reference_y.p+offset,elapsed.p);
+        x.p+offset,x.p+offset,x.p+offset,value.p+offset,x.p+offset,x.p+offset,reference_y.p+offset,elapsed.p);
   }
   near(y.get(), reference_y.get(), 0.002f, "FP16 WKV sequence/decode");
   near(state.get(), reference_state.get(), 0.002f, "FP16 WKV state");
@@ -118,6 +125,15 @@ void odd_linear() {
   rwkv7_v3a_linear_wagv_rank_in_f16_launch(nullptr,M,K,N,N,N,N,x.p,x.p,x.p,x.p,w.p,w.p,w.p,w.p,
       y.p,y1.p,y2.p,y3.p);
   for (auto output : {&y,&y1,&y2,&y3}) near(output->get(),ref.get(),0.002f,"odd K rank projection");
+}
+void sliced_exact_output() {
+  constexpr int M=2,K=128,N=8;
+  Buffer<half> x(pattern(M*K)), w(pattern(N*K)), out(M*N+1), ref(M*N);
+  rwkv7_v3a_linear_f16_orig_launch(nullptr,M,K,N,x.p,w.p,ref.p);
+  rwkv7_v3a_linear_orig_rows_exact_f16_launch(nullptr,M,K,N,x.p,w.p,64,2,true,out.p+1);
+  auto actual=out.get();
+  actual.erase(actual.begin());
+  near(actual,ref.get(),0.002f,"unaligned exact GEMV output");
 }
 template<class T> void state_slices() {
   // Check every destination element, including untouched rows and spare slots.
@@ -218,6 +234,7 @@ void normalization_tiles() {
 }
 void quantized_batch() {
   constexpr int K=320;
+  const bool supports_packed = rwkv7_w8a16_device_info().compute_major >= 8;
   for (int N : {128,192}) for (int M : {1,3,8,24,32,33,64,65,129,257,1024}) {
     Buffer<half> x(std::vector<half>(M*K,__float2half(0.125f))), y(M*N),
         scales(std::vector<half>(N,__float2half(0.125f)));
@@ -225,6 +242,7 @@ void quantized_batch() {
     Buffer<float> workspace(M*N);
     rwkv7_v4_i8_pack_launch(nullptr,q.p,packed.p,N,K);
     for (auto layout : {W8BLayout::NK,W8BLayout::KN,W8BLayout::PackedNK}) {
+      if (layout == W8BLayout::PackedNK && !supports_packed) continue;
       for (int split : {0,1,3,5}) {
         rwkv7_w8a16_linear_launch(nullptr,M,K,N,x.p,
             layout == W8BLayout::PackedNK ? packed.p : q.p,scales.p,layout,
@@ -254,15 +272,472 @@ void concurrent_linear() {
   }));
   for (auto& job:jobs) job.get();
 }
+
+std::string strip_cpp_comments(const std::string& src) {
+  std::string out;
+  out.reserve(src.size());
+  bool in_str = false;
+  bool in_char = false;
+  bool esc = false;
+  for (std::size_t i = 0; i < src.size(); ++i) {
+    const char c = src[i];
+    const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+    if (in_str) {
+      out.push_back(c);
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+    } else if (in_char) {
+      out.push_back(c);
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '\'') {
+        in_char = false;
+      }
+    } else if (c == '/' && next == '/') {
+      i += 2;
+      while (i < src.size() && src[i] != '\n') ++i;
+      if (i < src.size()) out.push_back('\n');
+    } else if (c == '/' && next == '*') {
+      i += 2;
+      while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
+        if (src[i] == '\n') out.push_back('\n');
+        ++i;
+      }
+      ++i;
+    } else {
+      if (c == '"') in_str = true;
+      else if (c == '\'') in_char = true;
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+bool is_ident_char(char c) {
+  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+void ptx_inline_asm_audit() {
+#ifdef RWKV_TEST_REPO_ROOT
+  namespace fs = std::filesystem;
+  const fs::path repo_root(RWKV_TEST_REPO_ROOT);
+  std::size_t ldmatrix_count = 0;
+  std::size_t cp_async_count = 0;
+  std::vector<std::string> errors;
+
+  for (const char* sub : {"cuda", "quant"}) {
+    const fs::path base = repo_root / sub;
+    if (!fs::exists(base)) continue;
+    for (const auto& entry : fs::recursive_directory_iterator(base)) {
+      if (!entry.is_regular_file()) continue;
+      const auto ext = entry.path().extension().string();
+      if (ext != ".cu" && ext != ".cuh" && ext != ".hpp" && ext != ".h") continue;
+      bool skip = false;
+      for (const auto& part : entry.path()) {
+        const auto s = part.string();
+        if (s == "bak" || s == "build" || s == "build_sm120" || s == "third_party") {
+          skip = true;
+          break;
+        }
+      }
+      if (skip) continue;
+
+      std::ifstream in(entry.path(), std::ios::binary);
+      require(in.good(), "open source for PTX audit");
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      const std::string clean = strip_cpp_comments(ss.str());
+      const std::string rel = fs::relative(entry.path(), repo_root).generic_string();
+
+      std::size_t pos = 0;
+      while (pos < clean.size()) {
+        std::size_t hit = std::string::npos;
+        std::size_t tok_len = 0;
+        for (const char* kw : {"asm", "__asm__", "__asm"}) {
+          const std::size_t klen = std::strlen(kw);
+          std::size_t p = clean.find(kw, pos);
+          while (p != std::string::npos) {
+            const bool left_ok = (p == 0 || !is_ident_char(clean[p - 1]));
+            const bool right_ok = (p + klen >= clean.size() || !is_ident_char(clean[p + klen]));
+            if (left_ok && right_ok) {
+              if (p < hit) {
+                hit = p;
+                tok_len = klen;
+              }
+              break;
+            }
+            p = clean.find(kw, p + 1);
+          }
+        }
+        if (hit == std::string::npos) break;
+
+        std::size_t cur = hit + tok_len;
+        auto skip_ws = [&]() {
+          while (cur < clean.size() && std::isspace(static_cast<unsigned char>(clean[cur]))) ++cur;
+        };
+        skip_ws();
+        for (const char* q : {"volatile", "__volatile__", "__volatile"}) {
+          const std::size_t qlen = std::strlen(q);
+          if (clean.compare(cur, qlen, q) == 0 &&
+              (cur + qlen >= clean.size() || !is_ident_char(clean[cur + qlen]))) {
+            cur += qlen;
+            skip_ws();
+            break;
+          }
+        }
+        if (cur >= clean.size() || clean[cur] != '(') {
+          pos = hit + tok_len;
+          continue;
+        }
+
+        const std::size_t line_no =
+            static_cast<std::size_t>(std::count(clean.begin(), clean.begin() + hit, '\n')) + 1;
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+        std::vector<std::string> sections(1);
+        std::size_t i = cur;
+        for (; i < clean.size(); ++i) {
+          const char c = clean[i];
+          if (in_str) {
+            sections.back().push_back(c);
+            if (esc) {
+              esc = false;
+            } else if (c == '\\') {
+              esc = true;
+            } else if (c == '"') {
+              in_str = false;
+            }
+            continue;
+          }
+          if (c == '"') {
+            in_str = true;
+            sections.back().push_back(c);
+          } else if (c == '(') {
+            ++depth;
+            if (depth > 1) sections.back().push_back(c);
+          } else if (c == ')') {
+            --depth;
+            if (depth == 0) {
+              ++i;
+              break;
+            }
+            sections.back().push_back(c);
+          } else if (c == ':' && depth == 1) {
+            sections.emplace_back();
+          } else if (depth >= 1) {
+            sections.back().push_back(c);
+          }
+        }
+        pos = i;
+        if (sections.empty()) continue;
+
+        const std::string& ptx = sections[0];
+        const std::string clobbers = sections.size() >= 4 ? sections[3] : std::string();
+
+        if (ptx.find("ldmatrix") != std::string::npos) {
+          ++ldmatrix_count;
+          if (ptx.find(".shared") == std::string::npos) {
+            errors.push_back(rel + ":" + std::to_string(line_no) + ": ldmatrix missing .shared qualifier");
+          }
+        }
+        if (ptx.find("stmatrix") != std::string::npos) {
+          if (ptx.find(".shared") == std::string::npos) {
+            errors.push_back(rel + ":" + std::to_string(line_no) + ": stmatrix missing .shared qualifier");
+          }
+        }
+        if (ptx.find("cp.async.") != std::string::npos) {
+          ++cp_async_count;
+          const bool is_sync_op =
+              ptx.find("commit_group") != std::string::npos ||
+              ptx.find("wait_group") != std::string::npos ||
+              ptx.find("wait_all") != std::string::npos ||
+              ptx.find("mbarrier") != std::string::npos;
+          if (!is_sync_op &&
+              (ptx.find(".shared") == std::string::npos || ptx.find(".global") == std::string::npos)) {
+            errors.push_back(rel + ":" + std::to_string(line_no) + ": cp.async missing .shared/.global qualifier");
+          }
+          if (clobbers.find("\"memory\"") == std::string::npos) {
+            errors.push_back(rel + ":" + std::to_string(line_no) + ": cp.async missing \"memory\" clobber");
+          }
+        }
+        if (ptx.find("bar.sync") != std::string::npos) {
+          if (clobbers.find("\"memory\"") == std::string::npos) {
+            errors.push_back(rel + ":" + std::to_string(line_no) + ": bar.sync missing \"memory\" clobber");
+          }
+        }
+      }
+    }
+  }
+
+  if (!errors.empty()) {
+    std::ostringstream msg;
+    msg << "inline PTX static audit failed:\n";
+    for (const auto& e : errors) msg << "  " << e << '\n';
+    throw std::runtime_error(msg.str());
+  }
+  require(ldmatrix_count > 0 && cp_async_count > 0, "inline PTX audit scanned zero PTX blocks");
+#endif
+}
+
+struct CudaVmmApi {
+  using FnDeviceGetAttr = CUresult(CUDAAPI*)(int*, CUdevice_attribute, CUdevice);
+  using FnGetGranularity = CUresult(CUDAAPI*)(std::size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+  using FnAddrReserve = CUresult(CUDAAPI*)(CUdeviceptr*, std::size_t, std::size_t, CUdeviceptr, unsigned long long);
+  using FnAddrFree = CUresult(CUDAAPI*)(CUdeviceptr, std::size_t);
+  using FnCreate = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle*, std::size_t, const CUmemAllocationProp*, unsigned long long);
+  using FnRelease = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle);
+  using FnMap = CUresult(CUDAAPI*)(CUdeviceptr, std::size_t, std::size_t, CUmemGenericAllocationHandle, unsigned long long);
+  using FnUnmap = CUresult(CUDAAPI*)(CUdeviceptr, std::size_t);
+  using FnSetAccess = CUresult(CUDAAPI*)(CUdeviceptr, std::size_t, const CUmemAccessDesc*, std::size_t);
+
+  FnDeviceGetAttr device_get_attr = nullptr;
+  FnGetGranularity get_granularity = nullptr;
+  FnAddrReserve addr_reserve = nullptr;
+  FnAddrFree addr_free = nullptr;
+  FnCreate create = nullptr;
+  FnRelease release = nullptr;
+  FnMap map = nullptr;
+  FnUnmap unmap = nullptr;
+  FnSetAccess set_access = nullptr;
+  std::size_t granularity = 0;
+  int device = 0;
+  bool available = false;
+
+  template <class Fn>
+  static bool load_symbol(const char* name, Fn& out) {
+    void* ptr = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
+    const cudaError_t err = cudaGetDriverEntryPointByVersion(name, &ptr, 12000, cudaEnableDefault);
+#else
+    const cudaError_t err = cudaGetDriverEntryPoint(name, &ptr, cudaEnableDefault);
+#endif
+    if (err != cudaSuccess || ptr == nullptr) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    out = reinterpret_cast<Fn>(ptr);
+    return true;
+  }
+
+  static const CudaVmmApi& instance() {
+    static const CudaVmmApi api = []() {
+      CudaVmmApi a;
+      check(cudaFree(nullptr));
+      if (cudaGetDevice(&a.device) != cudaSuccess) return a;
+      if (!load_symbol("cuDeviceGetAttribute", a.device_get_attr) ||
+          !load_symbol("cuMemGetAllocationGranularity", a.get_granularity) ||
+          !load_symbol("cuMemAddressReserve", a.addr_reserve) ||
+          !load_symbol("cuMemAddressFree", a.addr_free) ||
+          !load_symbol("cuMemCreate", a.create) ||
+          !load_symbol("cuMemRelease", a.release) ||
+          !load_symbol("cuMemMap", a.map) ||
+          !load_symbol("cuMemUnmap", a.unmap) ||
+          !load_symbol("cuMemSetAccess", a.set_access)) {
+        return a;
+      }
+      int vmm_supported = 0;
+      if (a.device_get_attr(&vmm_supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, a.device) != CUDA_SUCCESS ||
+          !vmm_supported) {
+        return a;
+      }
+      CUmemAllocationProp prop{};
+      prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+      prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      prop.location.id = a.device;
+      if (a.get_granularity(&a.granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+          a.granularity == 0) {
+        return a;
+      }
+      a.available = true;
+      return a;
+    }();
+    return api;
+  }
+};
+
+// Allocates a GPU buffer whose final 16-byte-aligned element ends directly at
+// an unmapped virtual guard page, trapping any unclamped tail pointer access.
+template <class T>
+struct GuardPageBuffer {
+  T* p = nullptr;
+  std::size_t size = 0;
+  CUdeviceptr va_base = 0;
+  std::size_t total_va = 0;
+  std::size_t mapped_bytes = 0;
+  CUmemGenericAllocationHandle handle = 0;
+  bool uses_vmm = false;
+
+  explicit GuardPageBuffer(std::size_t n) : size(n) {
+    const auto& vmm = CudaVmmApi::instance();
+    const std::size_t raw_bytes = n * sizeof(T);
+    const std::size_t tail_bytes = ((raw_bytes + 15) / 16) * 16;
+    if (!vmm.available || tail_bytes == 0) {
+      check(cudaMalloc(&p, std::max<std::size_t>(raw_bytes, 16)));
+      return;
+    }
+    const std::size_t gran = vmm.granularity;
+    mapped_bytes = ((tail_bytes + gran - 1) / gran) * gran;
+    total_va = mapped_bytes + gran;
+    require(vmm.addr_reserve(&va_base, total_va, gran, 0, 0) == CUDA_SUCCESS, "guard page cuMemAddressReserve");
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = vmm.device;
+    require(vmm.create(&handle, mapped_bytes, &prop, 0) == CUDA_SUCCESS, "guard page cuMemCreate");
+    require(vmm.map(va_base, mapped_bytes, 0, handle, 0) == CUDA_SUCCESS, "guard page cuMemMap");
+    CUmemAccessDesc access{};
+    access.location = prop.location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    require(vmm.set_access(va_base, mapped_bytes, &access, 1) == CUDA_SUCCESS, "guard page cuMemSetAccess");
+    uses_vmm = true;
+    p = reinterpret_cast<T*>(va_base + (mapped_bytes - tail_bytes));
+  }
+
+  explicit GuardPageBuffer(const std::vector<T>& v) : GuardPageBuffer(v.size()) { set(v); }
+  ~GuardPageBuffer() {
+    if (uses_vmm) {
+      const auto& vmm = CudaVmmApi::instance();
+      vmm.unmap(va_base, mapped_bytes);
+      vmm.release(handle);
+      vmm.addr_free(va_base, total_va);
+    } else if (p != nullptr) {
+      cudaFree(p);
+    }
+  }
+  GuardPageBuffer(const GuardPageBuffer&) = delete;
+  GuardPageBuffer& operator=(const GuardPageBuffer&) = delete;
+
+  void set(const std::vector<T>& v) {
+    require(v.size() == size, "guard buffer size");
+    check(cudaMemcpy(p, v.data(), size * sizeof(T), cudaMemcpyHostToDevice));
+  }
+  std::vector<T> get() const {
+    std::vector<T> v(size);
+    check(cudaMemcpy(v.data(), p, size * sizeof(T), cudaMemcpyDeviceToHost));
+    return v;
+  }
+};
+
+void guard_page_tail_safety() {
+  (void)CudaVmmApi::instance();
+
+  const auto dev_info = rwkv7_w8a16_device_info();
+  const bool sm80_plus = dev_info.compute_major >= 8;
+
+  if (sm80_plus) {
+    require(rwkv7_wkv_fp16_uses_chunk_dplr(1, 47, 4), "guard page test must exercise chunk DPLR partial tail");
+  }
+  for (int T : {1, 7, 17, 31, 41, 47, 55, 63}) {
+    constexpr int B = 1, H = 4, C = H * 64;
+    const auto r_host = pattern(std::size_t(B) * T * C, 0.02f);
+    const auto w_host = pattern(std::size_t(B) * T * C, 0.02f);
+    const auto k_host = pattern(std::size_t(B) * T * C, 0.02f);
+    const auto v_host = pattern(std::size_t(B) * T * C, 0.03f);
+    const auto a_host = pattern(std::size_t(B) * T * C, 0.015f);
+    const auto b_host = pattern(std::size_t(B) * T * C, 0.015f);
+    const auto w0_host = pattern(C, 0.01f);
+    const auto init_state = pattern(std::size_t(B) * H * 64 * 64, 0.001f);
+
+    GuardPageBuffer<half> r(r_host), w(w_host), k(k_host), v(v_host), a(a_host), b(b_host);
+    GuardPageBuffer<half> w0(w0_host), state(init_state), y(r_host.size());
+    Buffer<int> elapsed(std::vector<int>(B, 0));
+
+    rwkv7_wkv_fp16_seq_launch(nullptr, B, T, C, H, state.p, r.p, w.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
+    check(cudaDeviceSynchronize());
+
+    state.set(init_state);
+    rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, state.p, r.p, w.p, w0.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
+    check(cudaDeviceSynchronize());
+    const auto y_out = y.get();
+    for (half hv : y_out) require(std::isfinite(__half2float(hv)), "guard page WKV output finite");
+  }
+
+  {
+    constexpr int K = 256, N = 128;
+    std::vector<std::int8_t> q_host(std::size_t(N) * K, 1);
+    std::vector<half> s_host(N, __float2half(0.125f));
+    GuardPageBuffer<std::int8_t> q_kn(q_host), q_packed(q_host.size());
+    GuardPageBuffer<half> scales(s_host);
+    rwkv7_v4_i8_pack_launch(nullptr, q_kn.p, q_packed.p, N, K);
+    check(cudaDeviceSynchronize());
+
+    for (int M : {1, 5, 17, 33, 65}) {
+      GuardPageBuffer<half> x0(std::vector<half>(std::size_t(M) * K, __float2half(0.125f)));
+      GuardPageBuffer<half> y0(std::size_t(M) * N);
+      Buffer<float> ws(std::size_t(M) * N);
+      rwkv7_w8a16_linear_launch(nullptr, M, K, N, x0.p, q_kn.p, scales.p, W8BLayout::KN, y0.p, ws.p,
+                                std::size_t(M) * N * sizeof(float), 1);
+      check(cudaDeviceSynchronize());
+      for (half hv : y0.get()) require(__half2float(hv) == 4.0f, "guard page W8 KN");
+
+      if (sm80_plus) {
+        rwkv7_w8a16_linear_launch(nullptr, M, K, N, x0.p, q_packed.p, scales.p, W8BLayout::PackedNK, y0.p, ws.p,
+                                  std::size_t(M) * N * sizeof(float), 1);
+        check(cudaDeviceSynchronize());
+        for (half hv : y0.get()) require(__half2float(hv) == 4.0f, "guard page W8 PackedNK");
+
+        GuardPageBuffer<half> x1(std::vector<half>(std::size_t(M) * K, __float2half(0.125f)));
+        GuardPageBuffer<half> x2(std::vector<half>(std::size_t(M) * K, __float2half(0.125f)));
+        GuardPageBuffer<half> y1(std::size_t(M) * N), y2(std::size_t(M) * N);
+        rwkv7_w8a16_linear_3way_launch(nullptr, M, K, N, x0.p, x1.p, x2.p,
+                                       q_packed.p, q_packed.p, q_packed.p,
+                                       scales.p, scales.p, scales.p,
+                                       y0.p, y1.p, y2.p, ws.p, std::size_t(M) * N * sizeof(float));
+        check(cudaDeviceSynchronize());
+        for (const auto* buf : {&y0, &y1, &y2}) {
+          for (half hv : buf->get()) require(__half2float(hv) == 4.0f, "guard page W8 3-way");
+        }
+      }
+    }
+  }
+
+  {
+    constexpr int C = 256, R = 64;
+    GuardPageBuffer<half> w1_t(pattern(std::size_t(R) * C, 0.02f));
+    GuardPageBuffer<half> w2_t(pattern(std::size_t(C) * R, 0.02f));
+    GuardPageBuffer<half> v0(pattern(C, 0.01f));
+    for (int M : {5, 17, 33}) {
+      GuardPageBuffer<half> x(pattern(std::size_t(M) * C, 0.02f));
+      GuardPageBuffer<half> lat_w(std::size_t(M) * R), lat_a(std::size_t(M) * R),
+                            lat_g(std::size_t(M) * R), lat_v(std::size_t(M) * R);
+      rwkv7_v3a_linear_wagv_rank_in_f16_launch(
+          nullptr, M, C, R, R, R, R,
+          x.p, x.p, x.p, x.p, w1_t.p, w1_t.p, w1_t.p, w1_t.p,
+          lat_w.p, lat_a.p, lat_g.p, lat_v.p);
+      check(cudaDeviceSynchronize());
+
+      GuardPageBuffer<half> ow(std::size_t(M) * C), oa(std::size_t(M) * C),
+                            og(std::size_t(M) * C), ov(std::size_t(M) * C);
+      rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+          nullptr, M, C, R, R, R, R,
+          lat_w.p, lat_a.p, lat_g.p, lat_v.p,
+          w2_t.p, w2_t.p, w2_t.p, w2_t.p,
+          x.p, x.p, v0.p, ow.p, oa.p, og.p, ov.p);
+      check(cudaDeviceSynchronize());
+      for (half hv : ov.get()) require(std::isfinite(__half2float(hv)), "guard page low-rank MMA finite");
+    }
+  }
+}
 }
 int main() {
   try {
+    ptx_inline_asm_audit();
     int count=0; if (cudaGetDeviceCount(&count)!=cudaSuccess || !count) return 77;
     sampling();
     state_slices<std::uint16_t>(); state_slices<float>();
-    for (auto bt : {std::pair<int,int>{1,8},{4,4},{3,3},{65,1},{129,1}}) wkv(bt.first,bt.second);
+    for (auto bt : {std::pair<int,int>{1,8},{4,4},{3,3},{8,1},{65,1},{129,1}}) wkv(bt.first,bt.second);
     sparse(256,512,2); sparse(768,384,2); sparse(512,1024,2);
-    odd_linear(); odd_elementwise(); normalization_tiles(); quantized_batch(); concurrent_linear();
-    std::cout << "kernel safety regressions passed\n";
+    odd_linear(); sliced_exact_output(); odd_elementwise(); normalization_tiles(); quantized_batch(); concurrent_linear();
+    guard_page_tail_safety();
+    std::cout << "kernel safety regressions passed (ptx_audit=ok guard_page_vmm="
+              << (CudaVmmApi::instance().available ? "on" : "fallback") << ")\n";
   } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

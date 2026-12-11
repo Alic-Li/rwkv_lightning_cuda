@@ -4,7 +4,11 @@
 #include <cstdio>
 #include <stdexcept>
 #include <future>
+#include <mutex>
+#include <unordered_set>
+#include <trantor/net/EventLoop.h>
 #include <trantor/utils/ConcurrentTaskQueue.h>
+#include <trantor/utils/SerialTaskQueue.h>
 
 #include "rwkv/server/rwkv_uploaded_state_store.hpp"
 
@@ -14,17 +18,20 @@ using namespace drogon;
 
 namespace {
 std::shared_ptr<trantor::ConcurrentTaskQueue> generation_workers;
+std::shared_ptr<trantor::SerialTaskQueue> model_loader_worker;
 int generation_device = 0;
 }
 
 void configure_generation_workers(size_t count) {
   rwkv7_fast_v4::check_cuda(cudaGetDevice(&generation_device), "get HTTP worker device");
   generation_workers = std::make_shared<trantor::ConcurrentTaskQueue>(count, "generation");
+  model_loader_worker = std::make_shared<trantor::SerialTaskQueue>("model-loader");
 }
 
 void shutdown_generation_workers() {
   RequestRegistry::instance().stop_active();
   if (generation_workers) generation_workers->stop();
+  if (model_loader_worker) model_loader_worker->stop();
 }
 
 GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler) {
@@ -42,6 +49,29 @@ GenerationHttpHandler asynchronous_generation(GenerationHttpHandler handler) {
       };
       try {
         rwkv7_fast_v4::check_cuda(cudaSetDevice(device), "select HTTP worker device");
+        handler(req, std::function<void(const HttpResponsePtr&)>(reply));
+      } catch (const std::exception& error) {
+        reply(json_response(make_error(error.what()), k400BadRequest));
+      }
+    });
+  };
+}
+
+GenerationHttpHandler asynchronous_model_load(GenerationHttpHandler handler) {
+  // Isolate model switches onto a dedicated serial worker so draining/loading
+  // never competes with generation_workers needed by in-flight SSE tasks.
+  if (!model_loader_worker) configure_generation_workers(64);
+  const auto loader = model_loader_worker;
+  const int device = generation_device;
+  return [handler = std::move(handler), loader, device](
+      const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+    loader->runTaskInQueue([handler, req, cb = std::move(cb), device]() mutable {
+      auto replied = std::make_shared<std::atomic<bool>>(false);
+      auto reply = [cb = std::move(cb), replied](const HttpResponsePtr& response) {
+        if (!replied->exchange(true)) cb(response);
+      };
+      try {
+        rwkv7_fast_v4::check_cuda(cudaSetDevice(device), "select model-loader GPU device");
         handler(req, std::function<void(const HttpResponsePtr&)>(reply));
       } catch (const std::exception& error) {
         reply(json_response(make_error(error.what()), k400BadRequest));
@@ -279,8 +309,70 @@ HttpResponsePtr make_sse_response(const std::function<void(ResponseStreamPtr)>& 
   return resp;
 }
 
+namespace {
+// Drogon creates the response stream on its connection's I/O loop. Keep the
+// stream there through destruction: ResponseStream's destructor also sends.
+class StreamLoop {
+ public:
+  static std::shared_ptr<StreamLoop> current() {
+    thread_local auto owner = [] {
+      auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+      auto owner = std::make_shared<StreamLoop>(loop);
+      loop->runOnQuit([owner] {
+        std::lock_guard lock(owner->mutex_);
+        owner->loop_ = nullptr;
+        owner->streams.clear();
+      });
+      return owner;
+    }();
+    return owner;
+  }
+
+  explicit StreamLoop(trantor::EventLoop* loop) : loop_(loop) {}
+
+  bool post(std::function<void()> callback) {
+    std::lock_guard lock(mutex_);
+    if (!loop_) return false;
+    loop_->queueInLoop(std::move(callback));
+    return true;
+  }
+
+  // Only the I/O loop accesses this set. Workers hold weak stream handles.
+  std::unordered_set<std::shared_ptr<ResponseStream>> streams;
+
+ private:
+  std::mutex mutex_;
+  trantor::EventLoop* loop_;
+};
+
+class GenerationStream {
+ public:
+  explicit GenerationStream(ResponseStreamPtr response) : owner_(StreamLoop::current()) {
+    stream_ = *owner_->streams.emplace(std::move(response)).first;
+  }
+
+  bool send(std::string frame) const {
+    if (stream_.expired()) return false;
+    return owner_->post([owner = owner_, weak = stream_, frame = std::move(frame)] {
+      if (auto stream = weak.lock(); stream && !stream->send(frame)) {
+        owner->streams.erase(stream);
+      }
+    });
+  }
+
+  ~GenerationStream() {
+    owner_->post([owner = owner_, weak = stream_] {
+      if (auto stream = weak.lock()) owner->streams.erase(stream);
+    });
+  }
+
+ private:
+  std::shared_ptr<StreamLoop> owner_;
+  std::weak_ptr<ResponseStream> stream_;
+};
+
 bool send_finish_chunk(
-    const ResponseStreamPtr& stream,
+    const GenerationStream& stream,
     const std::string& id,
     const std::string& model,
     const InferenceEngine::GenerationStats& stats,
@@ -310,8 +402,10 @@ bool send_finish_chunk(
   Json::StreamWriterBuilder builder;
   builder["emitUTF8"] = true;
   builder["indentation"] = "";
-  return stream->send("data: " + Json::writeString(builder, payload) + "\n\n");
+  return stream.send("data: " + Json::writeString(builder, payload) + "\n\n");
 }
+
+}  // namespace
 
 InferenceEngine::GenerationStats cancelled_generation(int choices) {
   InferenceEngine::GenerationStats stats;
@@ -328,7 +422,7 @@ void start_streaming_task(
     const std::function<InferenceEngine::GenerationStats(const InferenceEngine::StreamCallback&)>& task,
     const std::function<void()>& on_done,
     std::shared_ptr<std::vector<std::string>> matched_stops) {
-  auto job = std::make_shared<std::packaged_task<void()>>([stream = std::move(stream),
+  auto job = std::make_shared<std::packaged_task<void()>>([stream = std::make_shared<GenerationStream>(std::move(stream)),
                id = std::move(id),
                model = std::move(model),
                choice_count,
@@ -377,7 +471,7 @@ void start_streaming_task(
       if (stats.finish_reasons.size() != static_cast<size_t>(choice_count)) {
         throw std::runtime_error("generation returned incomplete finish reasons");
       }
-      send_finish_chunk(stream, id, model, stats, finished);
+      send_finish_chunk(*stream, id, model, stats, finished);
     } catch (const PrefillBatchLimitExceeded& e) {
       Json::StreamWriterBuilder builder;
       builder["indentation"] = "";
@@ -390,7 +484,7 @@ void start_streaming_task(
       stream->send("data: " + Json::writeString(builder, err) + "\n\n");
     }
     stream->send("data: [DONE]\n\n");
-    stream->close();
+    stream.reset();
     if (on_done) {
       on_done();
     }

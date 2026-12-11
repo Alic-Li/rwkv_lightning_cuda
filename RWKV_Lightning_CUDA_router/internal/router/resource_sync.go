@@ -28,7 +28,15 @@ func (r resourceResponse) failure() error {
 // delete and discovery. All configured workers participate, including workers
 // in cooldown; inference eligibility is maintained separately.
 func (p *proxy) broadcastResource(r *http.Request, body []byte, policy uploadRetryPolicy, retry bool, uuid string) []resourceResponse {
-	backends, release := p.scheduler.acquireAll()
+	responses, _ := p.broadcastResourceWithOptions(r, body, policy, retry, uuid, false)
+	return responses
+}
+
+func (p *proxy) broadcastResourceWithOptions(r *http.Request, body []byte, policy uploadRetryPolicy, retry bool, uuid string, stripAuth bool) ([]resourceResponse, error) {
+	backends, release, err := p.scheduler.acquireForResource(requestPoolFilter(r))
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	budget := policy.Budget(retry)
 	if p.timeout > 0 && p.timeout < budget {
@@ -38,19 +46,28 @@ func (p *proxy) broadcastResource(r *http.Request, body []byte, policy uploadRet
 	defer cancel()
 	targets := make([]broadcast.Target, len(backends))
 	for i, b := range backends {
-		targets[i] = broadcast.Target{Name: b.name, URL: b.baseURL}
+		var targetHdr http.Header
+		if b.backendPassword != "" {
+			targetHdr = http.Header{"Authorization": []string{"Bearer " + b.backendPassword}}
+		}
+		targets[i] = broadcast.Target{Name: b.name, URL: b.baseURL, Header: targetHdr}
 	}
 	headers := make(http.Header)
 	copyHeaders(headers, r.Header)
+	headers.Del("Content-Length")
+	if stripAuth {
+		headers.Del("Authorization")
+	}
 	if uuid != "" {
 		headers.Set("X-RWKV-State-Upload-UUID", uuid)
 	}
-	results := broadcast.Run(ctx, p.client, targets, broadcast.Request{Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery, Header: headers, Body: body}, policy, retry, func(i int) { p.scheduler.failed(backends[i]) })
+	cleanPath := canonicalPath(r.URL.Path)
+	results := broadcast.Run(ctx, p.client, targets, broadcast.Request{Method: r.Method, Path: cleanPath, RawQuery: r.URL.RawQuery, Header: headers, Body: body}, policy, retry, func(i int) { p.scheduler.failed(backends[i]) })
 	responses := make([]resourceResponse, len(results))
 	for i, result := range results {
 		responses[i] = resourceResponse{backend: backends[i], status: result.Status, header: result.Header, body: result.Body, err: result.Err}
 	}
-	return responses
+	return responses, nil
 }
 
 // Only definitive pre-mutation rejections may restore previous readiness.

@@ -17,8 +17,9 @@ import (
 )
 
 type Target struct {
-	Name string
-	URL  *url.URL
+	Name   string
+	URL    *url.URL
+	Header http.Header // optional per-target header overrides (e.g. backend auth)
 }
 type Request struct {
 	Method, Path, RawQuery string
@@ -95,6 +96,15 @@ func request(ctx context.Context, client *http.Client, target Target, req Reques
 		return Response{Err: err}
 	}
 	upstream.Header = req.Header.Clone()
+	if upstream.Header == nil {
+		upstream.Header = make(http.Header)
+	}
+	for k, values := range target.Header {
+		upstream.Header.Del(k)
+		for _, v := range values {
+			upstream.Header.Add(k, v)
+		}
+	}
 	upstream.Host = u.Host
 	// A redirect is not an acknowledgment from the configured worker.
 	transport := *client

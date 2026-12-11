@@ -13,6 +13,9 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 #include <drogon/drogon.h>
@@ -45,6 +48,7 @@ void print_usage(const char* program) {
       << "  --port <port>           TCP port to bind. Default: 8000.\n"
       << "  --decode-batch-size <rows> Maximum active continuous decode rows. Default: 64.\n"
       << "  --chunk-size <tokens>   Prefill chunk size. Default: 128.\n"
+      << "  --prefix-cache-capacity vram:XG,ram:XG (default vram:0G,ram:2G)\n"
       << "  --state-db-path <path>  SQLite state cache path. Default: rwkv_sessions.db in cwd.\n"
       << "  --password <token>      Require a bearer token or JSON password field.\n"
       << "  --wkv32                 Use fp32 WKV state with fp16 IO.\n"
@@ -54,6 +58,7 @@ void print_usage(const char* program) {
       << "                          Cache is per-service local state; keep it with the state DB.\n"
       << "  --retune                Force W8A16 tuning even when cache exists.\n"
       << "  --enable-dynamic-loading Treat --model-path as a directory of .pth/.rwkvq models.\n"
+      << "  --initial-model <id>    Preload this model ID at startup in dynamic-loading mode.\n"
       << "  --help, -h              Show this help text.\n"
       << "  --version, -v           Print the version and exit.\n";
 }
@@ -141,10 +146,12 @@ int run_server(int argc, char* argv[]) {
   std::string state_db_path = "rwkv_sessions.db";
   uint16_t port = 8000;
   int prefill_chunk_size = 128;
+  rwkv7_server::PrefixCacheCapacity cache_capacity;
   int max_decode_batch_size = 64;
   bool use_wkv32 = false;
   bool chunk_load = false;
   bool enable_dynamic_loading = false;
+  std::string initial_model;
   std::string cmix_sparse = "no-fc";
   std::string tune_cache;
   bool retune = false;
@@ -160,6 +167,8 @@ int run_server(int argc, char* argv[]) {
     };
     if (arg == "--model-path") {
       model_path = require_value(arg);
+    } else if (arg == "--prefix-cache-capacity") {
+      cache_capacity = rwkv7_server::parse_prefix_cache_capacity(require_value(arg));
     } else if (arg == "--decode-batch-size") {
       max_decode_batch_size = parse_positive_int(arg, require_value(arg));
     } else if (arg == "--vocab-path") {
@@ -186,6 +195,8 @@ int run_server(int argc, char* argv[]) {
       retune = true;
     } else if (arg == "--enable-dynamic-loading") {
       enable_dynamic_loading = true;
+    } else if (arg == "--initial-model") {
+      initial_model = require_value(arg);
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -205,6 +216,9 @@ int run_server(int argc, char* argv[]) {
   if (host.empty()) {
     throw std::runtime_error("--host must not be empty");
   }
+  if (!initial_model.empty() && !enable_dynamic_loading) {
+    throw std::runtime_error("--initial-model requires --enable-dynamic-loading");
+  }
 
   const std::filesystem::path state_db_parent = std::filesystem::path(state_db_path).parent_path();
   const std::string tune_cache_directory = state_db_parent.empty()
@@ -217,15 +231,23 @@ int run_server(int argc, char* argv[]) {
   }
 
   std::unique_ptr<rwkv7_server::ModelRouter> models;
+  int effective_decode_batch_size = max_decode_batch_size;
   if (enable_dynamic_loading) {
     models = std::make_unique<rwkv7_server::ModelRouter>(
         model_path, tokenizer, prefill_chunk_size, use_wkv32, chunk_load, cmix_sparse,
-        tune_cache, retune, tune_cache_directory, max_decode_batch_size);
+        tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity);
+    if (!initial_model.empty()) {
+      models->load(initial_model);
+      if (auto lease = models->try_acquire(); lease.has_value()) {
+        effective_decode_batch_size = lease->engine().max_decode_batch_size();
+      }
+    }
   } else {
     auto model = std::make_shared<rwkv7_server::ModelBackend>(
         model_path, use_wkv32, chunk_load, cmix_sparse, tune_cache, retune,
         tune_cache_directory);
-    auto engine = std::make_shared<rwkv7_server::InferenceEngine>(model, tokenizer, model->model_name(), prefill_chunk_size, 256, max_decode_batch_size);
+    auto engine = std::make_shared<rwkv7_server::InferenceEngine>(model, tokenizer, model->model_name(), prefill_chunk_size, cache_capacity, max_decode_batch_size);
+    effective_decode_batch_size = engine->max_decode_batch_size();
     models = std::make_unique<rwkv7_server::ModelRouter>(std::move(engine));
   }
   rwkv7_server::StateCacheManager::instance().initialize(16, 32, state_db_path);
@@ -233,10 +255,12 @@ int run_server(int argc, char* argv[]) {
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
 
-  rwkv7_server::router::configure_generation_workers(std::max(64, max_decode_batch_size));
+  rwkv7_server::router::configure_generation_workers(std::max(64, effective_decode_batch_size));
   rwkv7_server::register_api_routes(*models, password);
   if (enable_dynamic_loading) {
-    std::cout << "rwkv_lighting_cuda dynamic_model_directory=" << model_path << std::endl;
+    std::cout << "rwkv_lighting_cuda dynamic_model_directory=" << model_path
+              << " initial_model=" << (models->current_model_id().empty() ? "none" : models->current_model_id())
+              << std::endl;
   } else {
     std::cout << "rwkv_lighting_cuda model_name=" << models->current_model_id()
               << " model_path=" << model_path << std::endl;
@@ -245,7 +269,7 @@ int run_server(int argc, char* argv[]) {
             << " state_db_path=" << state_db_path
             << " host=" << host
             << " port=" << port
-            << " decode_batch_size=" << max_decode_batch_size
+            << " decode_batch_size=" << effective_decode_batch_size
             << " prefill_chunk_size=" << prefill_chunk_size
             << " wkv=" << (use_wkv32 ? "fp32io16" : "fp16")
             << " chunk_load=" << (chunk_load ? "enabled" : "disabled")
@@ -280,7 +304,15 @@ int run_server(int argc, char* argv[]) {
 
   drogon::app()
       .addListener(host, port)
+#ifndef _WIN32
+      .setAfterAcceptSockOptCallback([](int fd) {
+        int on = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+      })
+#endif
       .setThreadNum(4)
+      .setIdleConnectionTimeout(600)
+      .enableCompressedRequest(true)
       .setClientMaxBodySize(rwkv7_server::kMaxUploadedStateBytes + (1ull << 20))
       .run();
 

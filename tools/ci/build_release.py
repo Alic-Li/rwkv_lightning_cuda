@@ -170,13 +170,15 @@ def main():
                  bundle / "router.config.example.toml")
     shutil.copytree(ROOT / "RWKV_Lightning_CUDA_Launcher/dist", bundle / "dist")
     shutil.copy2(ROOT / "assets/rwkv_vocab_v20230424.txt", bundle)
+    shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     (bundle / "tools").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "tools/online_rl.py", bundle / "tools")
     (bundle / "docs").mkdir(exist_ok=True)
-    for guide in ("online-rl.md", "online-rl.zh-CN.md", "online-rl-validation.zh-CN.md"):
+    for guide in ("online-rl.md", "online-rl.zh-CN.md"):
         shutil.copy2(ROOT / "docs" / guide, bundle / "docs")
     if include_peft:
-        shutil.copy2(ROOT / "docs/peft-weight-merge.zh-CN.md", bundle / "docs")
+        for guide in ("peft-weight-merge.md", "peft-weight-merge.zh-CN.md"):
+            shutil.copy2(ROOT / "docs" / guide, bundle / "docs")
     # Check relocated CLIs with a clean library path, without loading a model.
     smoke_env = os.environ.copy()
     smoke_env.pop("LD_LIBRARY_PATH", None)

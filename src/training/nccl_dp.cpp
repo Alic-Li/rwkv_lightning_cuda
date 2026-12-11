@@ -1,4 +1,5 @@
 #include "nccl_dp.hpp"
+#include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -459,9 +460,36 @@ Group::Group() {
   bind_numa_cpu_affinity(device);
   check(ncclCommInitRank(&comm_, world, unique_id, worker_rank));
   scalar_.resize(1 + size_t(world), "DP collective scalars");
-  std::fprintf(stderr, "DP rank=%d/%d device=%d\n", worker_rank, world, device);
+  rwkv_bf16_training::gpu_check(
+      cudaStreamCreateWithFlags(&comm_stream_, cudaStreamNonBlocking),
+      "DP create async comm stream");
+  rwkv_bf16_training::gpu_check(
+      cudaEventCreateWithFlags(&comm_done_event_, cudaEventDisableTiming),
+      "DP create async comm event");
+  // Keep FP32 gradient AllReduce by default (including multi-node DP) to avoid
+  // BF16 7-bit mantissa swallowing small-rank gradients; opt-in via env only.
+  if (const char *env = std::getenv("RWKV_DP_BF16_ALLREDUCE"); env && *env) {
+    bf16_allreduce_ = std::string(env) != "0";
+  }
+  if (const char *env = std::getenv("RWKV_DP_ASYNC_ALLREDUCE"); env && *env) {
+    async_allreduce_ = std::string(env) != "0";
+  }
+  std::fprintf(
+      stderr,
+      "DP rank=%d/%d device=%d bf16_allreduce=%d async_allreduce=%d\n",
+      worker_rank, world, device, bf16_allreduce_ ? 1 : 0,
+      async_allreduce_ ? 1 : 0);
 }
 Group::~Group() {
+  if (comm_stream_ && !std::uncaught_exceptions())
+    (void)cudaStreamSynchronize(comm_stream_);
+  for (auto ev : bucket_events_)
+    if (ev)
+      (void)cudaEventDestroy(ev);
+  if (comm_done_event_)
+    (void)cudaEventDestroy(comm_done_event_);
+  if (comm_stream_)
+    (void)cudaStreamDestroy(comm_stream_);
   if (comm_) {
     if (std::uncaught_exceptions())
       ncclCommAbort(comm_);
@@ -472,6 +500,54 @@ Group::~Group() {
 void Group::sum(float *values, size_t count, cudaStream_t stream) {
   check(
       ncclAllReduce(values, values, count, ncclFloat, ncclSum, comm_, stream));
+}
+void Group::sum_grads(float *values, size_t count, cudaStream_t stream) {
+  if (!bf16_allreduce_ || count < 1024) {
+    sum(values, count, stream);
+    return;
+  }
+  constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch
+  const size_t buf_elems = std::min(count, kChunk);
+  if (bf16_buf_.n < buf_elems)
+    bf16_buf_.resize(buf_elems, "DP BF16 allreduce scratch");
+  for (size_t off = 0; off < count; off += buf_elems) {
+    const size_t n = std::min(buf_elems, count - off);
+    rwkv_bf16_training::cast_f32_to_bf16(stream, values + off, bf16_buf_.p, n);
+    check(ncclAllReduce(bf16_buf_.p, bf16_buf_.p, n, ncclBfloat16, ncclSum,
+                        comm_, stream));
+    rwkv_bf16_training::cast_bf16_to_f32(stream, bf16_buf_.p, values + off, n);
+  }
+}
+void Group::sum_grads_async(float *values, size_t count,
+                            cudaStream_t compute_stream, int bucket_idx) {
+  if (!count)
+    return;
+  if (bucket_idx < 0)
+    throw std::invalid_argument("invalid DP bucket index");
+  if (static_cast<size_t>(bucket_idx) >= bucket_events_.size()) {
+    const size_t old_sz = bucket_events_.size();
+    bucket_events_.resize(static_cast<size_t>(bucket_idx) + 1, nullptr);
+    for (size_t i = old_sz; i < bucket_events_.size(); ++i) {
+      rwkv_bf16_training::gpu_check(
+          cudaEventCreateWithFlags(&bucket_events_[i], cudaEventDisableTiming),
+          "DP create bucket event");
+    }
+  }
+  rwkv_bf16_training::gpu_check(
+      cudaEventRecord(bucket_events_[bucket_idx], compute_stream),
+      "DP record bucket ready");
+  rwkv_bf16_training::gpu_check(
+      cudaStreamWaitEvent(comm_stream_, bucket_events_[bucket_idx], 0),
+      "DP wait bucket ready on comm stream");
+  sum_grads(values, count, comm_stream_);
+}
+void Group::wait_async_grads(cudaStream_t compute_stream) {
+  rwkv_bf16_training::gpu_check(
+      cudaEventRecord(comm_done_event_, comm_stream_),
+      "DP record comm done");
+  rwkv_bf16_training::gpu_check(
+      cudaStreamWaitEvent(compute_stream, comm_done_event_, 0),
+      "DP wait comm done on compute stream");
 }
 float Group::sum_loss(float value, cudaStream_t stream) {
   using rwkv_bf16_training::gpu_check;
