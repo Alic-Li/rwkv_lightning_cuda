@@ -39,6 +39,8 @@ C:\vcpkg\vcpkg.exe install sqlite3:x64-windows drogon:x64-windows
 
 ## Build the CUDA backend
 
+> **Note:** CI and the primary build guide standardize on `-G Ninja` (from an x64 Native Tools Command Prompt for VS). The walkthrough below keeps `-G "Visual Studio 17 2022"` for users who prefer the multi-config `Release\` layout.
+
 Run from the repository root:
 
 ```powershell

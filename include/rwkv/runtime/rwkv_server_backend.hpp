@@ -16,12 +16,29 @@
 
 namespace rwkv7_server {
 
+struct WorkspaceFootprint {
+  std::size_t arena_bytes = 0;
+  std::size_t lt_workspace_bytes = 0;
+  std::size_t total_bytes() const { return arena_bytes + lt_workspace_bytes; }
+};
+
 struct PrefillCapacity {
   std::size_t free_vram_bytes = 0;
   std::size_t total_vram_bytes = 0;
   std::size_t reserve_vram_bytes = 0;
   std::size_t bytes_per_batch = 0;
   int max_batch_size = 0;
+
+  // Detailed per-component memory model (0 when unpopulated by mock backends).
+  std::size_t state_bytes_per_row = 0;
+  std::size_t logits_bytes_per_row = 0;
+  std::size_t sampler_bytes_per_row = 0;
+  std::size_t arena_bytes_per_token = 0;
+  std::size_t arena_bytes_per_output_row = 0;
+  std::size_t cublas_lt_workspace_bytes = 0;
+  std::size_t bytes_per_decode_row = 0;
+  int max_decode_batch_size = 0;
+  int default_chunk_size = 0;
 };
 
 enum class ThinkType {
@@ -192,6 +209,16 @@ class IModelBackend {
       const std::vector<int64_t>& token_batch,
       GenerationState& state,
       DeviceLogits& logits) const = 0;
+  // Optional non-blocking decode hooks so the scheduler can overlap CPU
+  // detokenization/stop-matching/SSE flush with GPU decode execution.
+  virtual void forward_decode_async(
+      const std::vector<int64_t>& token_batch,
+      GenerationState& state,
+      DeviceLogits& logits) const {
+    forward_decode(token_batch, state, logits);
+  }
+  virtual void sync_decode(const DeviceLogits&) const {}
+  virtual cudaStream_t decode_stream(const DeviceLogits&) const { return nullptr; }
   virtual void copy_state_slice(
       const GenerationState& src,
       int src_offset,
@@ -218,6 +245,9 @@ class IModelBackend {
     run_device_copies_serially(phases);
   }
   virtual PrefillCapacity query_prefill_capacity(int prefill_chunk_size) const = 0;
+  virtual WorkspaceFootprint workspace_footprint(const std::shared_ptr<void>&) const {
+    return {};
+  }
 
   virtual int vocab_size() const = 0;
   virtual const std::string& model_path() const = 0;
@@ -254,6 +284,12 @@ class ModelBackend final : public IModelBackend {
       const std::vector<int64_t>& token_batch,
       GenerationState& state,
       DeviceLogits& logits) const override;
+  void forward_decode_async(
+      const std::vector<int64_t>& token_batch,
+      GenerationState& state,
+      DeviceLogits& logits) const override;
+  void sync_decode(const DeviceLogits& logits) const override;
+  cudaStream_t decode_stream(const DeviceLogits& logits) const override;
   void copy_state_slice(
       const GenerationState& src,
       int src_offset,
@@ -272,6 +308,7 @@ class ModelBackend final : public IModelBackend {
       std::vector<DeviceCopy>& out) const override;
   void run_device_copies(const std::vector<std::vector<DeviceCopy>>& phases) const override;
   PrefillCapacity query_prefill_capacity(int prefill_chunk_size) const override;
+  WorkspaceFootprint workspace_footprint(const std::shared_ptr<void>& workspace) const override;
 
   int vocab_size() const override;
   const std::string& model_path() const override;

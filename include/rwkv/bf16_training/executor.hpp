@@ -1,6 +1,7 @@
 #pragma once
 #include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/bf16_training/training.hpp"
+#include <functional>
 #include <memory>
 
 namespace rwkv_bf16_training {
@@ -32,6 +33,11 @@ public:
   // Reserve the maximum sequence's boundary checkpoints once. Backward keeps
   // this high-water allocation, including across shorter micro-batches.
   void reserve_sequence(int tokens);
+  // Maximum total rows that fit in the stride=1 layer-input cache (0 if unallocated).
+  size_t stride1_row_capacity() const;
+  // Optional callback invoked on the final backward chunk right after layer `l`
+  // finishes backward (layers L-1 down to 0), enabling async AllReduce overlap.
+  void set_layer_backward_hook(std::function<void(int)> hook);
   void reset(const float *initial);
   // Last computes only the final token's output head; None advances states
   // without an output head. last_logits() is unavailable after None.
@@ -97,11 +103,23 @@ public:
   void download(int row, std::vector<float> &state,
                 std::vector<bf16> &shifts) const;
   void copy_snapshot_row(int row, void* state, void* shifts, bool device) const;
-  // Advances every row by tokens[row]. Callers feed any valid token to rows
-  // they no longer read.
+  // Advances every active row by tokens[row].
   void forward(const FrozenModelView &, const int *tokens);
+  // Advances every active row by tokens[row] and (when sample_now=true) runs
+  // fused GPU online-softmax inverse-CDF sampling, returning only B token IDs
+  // and B logprobs over PCIe (zero [B, V] logits D2H). Uses Full CUDA Graph
+  // capture on CUDA streams (opt-out via RWKV_RL_CUDA_GRAPH=0).
+  void forward_and_sample(const FrozenModelView &, const int *tokens,
+                          float temperature, const float *u01, int *out_tokens,
+                          float *out_logprobs, bool sample_now = true);
+  // Downloads only one row's [vocab] logits from GPU (for prefix caching).
+  void row_logits_f32(int row, std::vector<float> &out) const;
+  // Drops any cached CUDA Graphs (call when policy adapter snapshots rotate).
+  void invalidate_graphs();
   // rows * vocab logits of the last forward, row-major.
   std::vector<float> logits() const;
+  // Pinned-host BF16 view of rows * vocab logits of the last forward.
+  const bf16 *logits_bf16() const;
 
 private:
   struct Impl;

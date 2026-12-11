@@ -385,4 +385,10 @@ void run_backend_forward(
   if (T == 1) cache.release(std::move(decode_ws));
 }
 
+WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace) {
+  if (!workspace) return {};
+  auto resources = std::static_pointer_cast<ForwardWorkspace>(workspace);
+  return {resources->arena.storage.n * sizeof(half), resources->lt.n};
+}
+
 }  // namespace rwkv7_server::modeling

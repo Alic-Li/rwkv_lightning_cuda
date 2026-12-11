@@ -19,7 +19,7 @@ NoRA 使用 NoRA-init（随机按列归一化 A、零 B），要求 `alpha/rank 
 依赖沿用项目的 CUDA、Drogon、JsonCpp 等；C++ 服务不依赖 Python/PyTorch。
 
 ```bash
-cmake -S . -B build -DRWKV7_STATE_TUNING=ON
+cmake -S . -B build -G Ninja -DRWKV7_STATE_TUNING=ON
 cmake --build build -j8 --target rwkv_miss_tune_server rwkv_state_tune_server rwkv_nora_tune_server
 ```
 

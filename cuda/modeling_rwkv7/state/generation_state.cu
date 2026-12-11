@@ -362,18 +362,37 @@ PrefillCapacity ModelBackend::query_prefill_capacity(int prefill_chunk_size) con
   // via prefill_token_budget), while other admitted requests only reside in
   // decode state + per-row decode scratch. Reserve the shared prefill arena
   // once instead of multiplying it by every concurrent request.
-  const std::size_t prefill_arena_half_elements =
-      tokens * channels * 21 + channels + tokens * ffn +
-      tokens * static_cast<std::size_t>(kLowrankMax) * 4 + vocab;
-  const std::size_t one_prefill_arena_bytes = prefill_arena_half_elements * sizeof(half);
+  const std::size_t arena_bytes_per_token =
+      (channels * 21 + ffn + static_cast<std::size_t>(kLowrankMax) * 4) * sizeof(half);
+  const std::size_t arena_bytes_per_output_row = (channels + vocab) * sizeof(half);
+  const std::size_t one_prefill_arena_bytes =
+      tokens * arena_bytes_per_token + arena_bytes_per_output_row;
   const std::size_t decode_row_arena_bytes =
-      (channels * 22 + ffn + static_cast<std::size_t>(kLowrankMax) * 4 + vocab) * sizeof(half);
+      arena_bytes_per_token + arena_bytes_per_output_row;
   const std::size_t logits_bytes = vocab * sizeof(float);
-  // Count 2x state_bytes per request (request owner + packed decode group slot).
-  capacity.bytes_per_batch = 2 * state_bytes + decode_row_arena_bytes + logits_bytes;
+  // SamplerPenaltyState: penalties + probs (float[B*V] each) + outputs (int[B]) + curand states.
+  const std::size_t sampler_bytes_per_row =
+      2 * vocab * sizeof(float) + sizeof(int) + 64;
 
   constexpr std::size_t kMinimumReserveBytes = static_cast<std::size_t>(512) << 20;
   constexpr std::size_t kCublasLtWorkspaceBytes = static_cast<std::size_t>(128) << 20;
+
+  capacity.state_bytes_per_row = state_bytes;
+  capacity.logits_bytes_per_row = logits_bytes;
+  capacity.sampler_bytes_per_row = sampler_bytes_per_row;
+  capacity.arena_bytes_per_token = arena_bytes_per_token;
+  capacity.arena_bytes_per_output_row = arena_bytes_per_output_row;
+  capacity.cublas_lt_workspace_bytes = kCublasLtWorkspaceBytes;
+  capacity.default_chunk_size = prefill_chunk_size;
+
+  // Count 2x state_bytes per request (request owner + packed decode group slot).
+  capacity.bytes_per_batch = 2 * state_bytes + decode_row_arena_bytes + logits_bytes;
+  // Sustainable continuous decode row budget: request state+logits, packed group
+  // state+logits+sampler, T=1 decode arena, plus 0.5x transient doubling headroom.
+  capacity.bytes_per_decode_row =
+      2 * state_bytes + 2 * logits_bytes + sampler_bytes_per_row + decode_row_arena_bytes +
+      (state_bytes + logits_bytes + sampler_bytes_per_row) / 2;
+
   capacity.reserve_vram_bytes = std::max(kMinimumReserveBytes, capacity.free_vram_bytes / 10);
   const std::size_t shared_prefill_bytes =
       capacity.free_vram_bytes > capacity.reserve_vram_bytes + kCublasLtWorkspaceBytes + 4 * one_prefill_arena_bytes
@@ -389,6 +408,20 @@ PrefillCapacity ModelBackend::query_prefill_capacity(int prefill_chunk_size) con
       : 0;
   capacity.max_batch_size = static_cast<int>(
       std::min<std::size_t>(max_batch, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+
+  const std::size_t min_prefill_headroom = one_prefill_arena_bytes + kCublasLtWorkspaceBytes;
+  const std::size_t decode_fixed =
+      capacity.reserve_vram_bytes + kCublasLtWorkspaceBytes + min_prefill_headroom;
+  const std::size_t decode_usable = capacity.free_vram_bytes > decode_fixed
+      ? capacity.free_vram_bytes - decode_fixed
+      : 0;
+  const std::size_t max_decode = capacity.bytes_per_decode_row > 0
+      ? decode_usable / capacity.bytes_per_decode_row
+      : 0;
+  capacity.max_decode_batch_size = std::max(
+      1,
+      static_cast<int>(
+          std::min<std::size_t>(max_decode, static_cast<std::size_t>(std::numeric_limits<int>::max()))));
   return capacity;
 }
 

@@ -114,7 +114,7 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "bf16";
+  std::string gemm_mode = "auto";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, versions = 2,
       rank = 16, max_tokens = 1024, micro_bsz = 1, max_policy_lag = 0;
@@ -153,7 +153,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
+             "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
              "  --role colocated|actor|learner (default: colocated; actor/learner splits GPUs)\n"
              "  --max-policy-lag INT (allow stale rollouts up to N steps behind learner, default 0)\n"
              "  --weights-shm PATH (optional /dev/shm binary file for millisecond delta weight sync)\n"
@@ -283,7 +283,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.batch < 1 || o.batch > 1024 || o.micro_bsz < 1 ||
       int64_t(o.chunk) * o.micro_bsz > 65535 || o.versions < 1 ||
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
-      (o.gemm_mode != "bf16" && o.gemm_mode != "strict") ||
+      (o.gemm_mode != "bf16" && o.gemm_mode != "auto" && o.gemm_mode != "strict") ||
       (o.role != "colocated" && o.role != "actor" && o.role != "learner") ||
       o.max_policy_lag < 0 || o.max_policy_lag > 30 ||
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
@@ -1469,9 +1469,15 @@ public:
     }
     active_slots = std::move(next_active);
 
-    // 2. Run ONE decode step across all active_slots simultaneously.
+    // 2. Run ONE decode step across all active_slots simultaneously (Full CUDA
+    // Graph + fused GPU online-softmax sampler when sampling).
     const int cur_slots = int(active_slots.size());
     std::vector<int> feed(cur_slots, 0);
+    std::vector<float> u01(cur_slots, 0.0f);
+    std::vector<int> next_tok(cur_slots, 0);
+    std::vector<float> next_lp(cur_slots, 0.0f);
+    std::vector<float> cache_logits_f32;
+    std::uniform_real_distribution<float> unif(0.0f, 1.0f);
     std::vector<int> finished_cache_slots;
     std::vector<std::shared_ptr<ContinuousReq>> completed_reqs;
     int still_active = 0;
@@ -1493,25 +1499,28 @@ public:
         if (--req.remaining_rows == 0)
           completed_reqs.push_back(active_slots[s].req);
       } else {
+        u01[s] = unif(row.rng);
         ++still_active;
       }
     }
     const bool need_sample = (still_active > 0);
     if (need_sample || !finished_cache_slots.empty()) {
-      decoder_->forward(view, feed.data());
-      auto logits = decoder_->logits();
+      decoder_->forward_and_sample(view, feed.data(), active_temp, u01.data(),
+                                   next_tok.data(), next_lp.data(),
+                                   need_sample);
       for (int s : finished_cache_slots) {
         auto &row = active_slots[s].req->rows[active_slots[s].row_idx];
-        cache_put(p, row.prefix, logits.data() + size_t(s) * V, s);
+        decoder_->row_logits_f32(s, cache_logits_f32);
+        cache_put(p, row.prefix, cache_logits_f32.data(), s);
       }
       if (need_sample) {
-        parallel_for(size_t(cur_slots), [&](size_t s) {
+        for (int s = 0; s < cur_slots; ++s) {
           auto &row = active_slots[s].req->rows[active_slots[s].row_idx];
           if (row.active) {
-            std::tie(row.next, row.next_logprob) =
-                sample(logits.data() + s * V, V, active_temp, row.rng);
+            row.next = next_tok[s];
+            row.next_logprob = next_lp[s];
           }
-        });
+        }
       }
     }
     // Resolve completed HTTP requests immediately while other requests keep
@@ -1591,6 +1600,11 @@ public:
     std::vector<int> slot_to_row(B);
     std::iota(slot_to_row.begin(), slot_to_row.end(), 0);
     std::vector<int> feed(B, 0);
+    std::vector<float> u01(B, 0.0f);
+    std::vector<int> next_tok(B, 0);
+    std::vector<float> next_lp(B, 0.0f);
+    std::vector<float> cache_logits_f32;
+    std::uniform_real_distribution<float> unif(0.0f, 1.0f);
     parallel_for(slot_to_row.size(), [&](size_t s) {
       const int i = slot_to_row[s];
       auto &row = rows[i];
@@ -1602,12 +1616,16 @@ public:
     for (int j = 0; j < max_new && active; ++j) {
       const int cur_slots = int(slot_to_row.size());
       feed.resize(cur_slots);
+      u01.resize(cur_slots);
+      next_tok.resize(cur_slots);
+      next_lp.resize(cur_slots);
       std::vector<int> finished_slots;
       int next_active = active;
       for (int s = 0; s < cur_slots; ++s) {
         auto &row = rows[slot_to_row[s]];
         if (!row.active) {
           feed[s] = row.next;
+          u01[s] = 0.0f;
           continue;
         }
         row.generated.push_back(row.next);
@@ -1622,6 +1640,8 @@ public:
           --next_active;
           if (use_cache)
             finished_slots.push_back(s);
+        } else if (j + 1 < max_new) {
+          u01[s] = unif(row.rng);
         }
       }
       active = next_active;
@@ -1629,24 +1649,24 @@ public:
       // Advance through the FINAL generated token too when caching or still
       // decoding so cached state & logits describe the entire returned history.
       if (need_sample || !finished_slots.empty() || use_cache) {
-        decoder_->forward(run_view, feed.data());
-        auto logits = decoder_->logits();
+        decoder_->forward_and_sample(run_view, feed.data(), temperature,
+                                     u01.data(), next_tok.data(),
+                                     next_lp.data(), need_sample);
         for (int s : finished_slots) {
           auto &row = rows[slot_to_row[s]];
-          cache_put(*p, row.prefix, logits.data() + size_t(s) * V, s);
-        }
-        if (need_sample) {
-          parallel_for(size_t(cur_slots), [&](size_t s) {
-            auto &row = rows[slot_to_row[s]];
-            if (row.active) {
-              std::tie(row.next, row.next_logprob) =
-                  sample(logits.data() + s * V, V, temperature, row.rng);
-            }
-          });
+          decoder_->row_logits_f32(s, cache_logits_f32);
+          cache_put(*p, row.prefix, cache_logits_f32.data(), s);
         }
       }
       if (!need_sample)
         break;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (row.active) {
+          row.next = next_tok[s];
+          row.next_logprob = next_lp[s];
+        }
+      }
       // Compact finished rows out of BatchDecoder so short sequences stop
       // wasting dense GEMM/WKV compute.
       if (active > 0 && active < cur_slots &&
@@ -1974,8 +1994,11 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
-      // Update fixed-address rollout mirror in-place: zero CUDA Graph re-capture!
+      // Update fixed-address rollout mirror in-place: CUDA Graphs keyed on
+      // active_view_ survive across publish() without re-capture.
       sync_active_policy_inplace();
+      if (decoder_ && policies_.size() >= size_t(o_.versions))
+        decoder_->invalidate_graphs();
     } else
       next = policies_.back();
     Json::Value out;
@@ -2078,15 +2101,17 @@ class Worker {
   std::thread thread_;
 
 public:
-  Worker(bool strict_gemm, Runtime *runtime = nullptr,
+  Worker(const std::string &gemm_mode, Runtime *runtime = nullptr,
          bool continuous_batching = false)
       : continuous_(continuous_batching && runtime != nullptr),
         runtime_(runtime) {
     int dev = 0;
     gpu_check(cudaGetDevice(&dev), "Worker query device");
-    thread_ = std::thread([this, strict_gemm, dev] {
+    const bool consistent = (gemm_mode != "auto");
+    const bool tensor_cores = (gemm_mode == "bf16");
+    thread_ = std::thread([this, consistent, tensor_cores, dev] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
-      set_consistent_forward(true, !strict_gemm);
+      set_consistent_forward(consistent, tensor_cores, 512);
       if (!continuous_) {
         for (;;) {
           std::function<void()> job;
@@ -2297,7 +2322,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
 #else
     Runtime runtime(o, miss, nora);
 #endif
-    Worker worker(o.gemm_mode == "strict", &runtime, o.continuous_batching);
+    Worker worker(o.gemm_mode, &runtime, o.continuous_batching);
 
     int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
@@ -2547,7 +2572,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
     return 0;
 #else
     Runtime runtime(o, miss, nora);
-    Worker worker(o.gemm_mode == "strict", &runtime, o.continuous_batching);
+    Worker worker(o.gemm_mode, &runtime, o.continuous_batching);
     auto route = [&](const std::string &path, drogon::HttpMethod method,
                      auto action) {
       drogon::app().registerHandler(

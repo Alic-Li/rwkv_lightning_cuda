@@ -231,18 +231,23 @@ int run_server(int argc, char* argv[]) {
   }
 
   std::unique_ptr<rwkv7_server::ModelRouter> models;
+  int effective_decode_batch_size = max_decode_batch_size;
   if (enable_dynamic_loading) {
     models = std::make_unique<rwkv7_server::ModelRouter>(
         model_path, tokenizer, prefill_chunk_size, use_wkv32, chunk_load, cmix_sparse,
         tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity);
     if (!initial_model.empty()) {
       models->load(initial_model);
+      if (auto lease = models->try_acquire(); lease.has_value()) {
+        effective_decode_batch_size = lease->engine().max_decode_batch_size();
+      }
     }
   } else {
     auto model = std::make_shared<rwkv7_server::ModelBackend>(
         model_path, use_wkv32, chunk_load, cmix_sparse, tune_cache, retune,
         tune_cache_directory);
     auto engine = std::make_shared<rwkv7_server::InferenceEngine>(model, tokenizer, model->model_name(), prefill_chunk_size, cache_capacity, max_decode_batch_size);
+    effective_decode_batch_size = engine->max_decode_batch_size();
     models = std::make_unique<rwkv7_server::ModelRouter>(std::move(engine));
   }
   rwkv7_server::StateCacheManager::instance().initialize(16, 32, state_db_path);
@@ -250,7 +255,7 @@ int run_server(int argc, char* argv[]) {
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
 
-  rwkv7_server::router::configure_generation_workers(std::max(64, max_decode_batch_size));
+  rwkv7_server::router::configure_generation_workers(std::max(64, effective_decode_batch_size));
   rwkv7_server::register_api_routes(*models, password);
   if (enable_dynamic_loading) {
     std::cout << "rwkv_lighting_cuda dynamic_model_directory=" << model_path
@@ -264,7 +269,7 @@ int run_server(int argc, char* argv[]) {
             << " state_db_path=" << state_db_path
             << " host=" << host
             << " port=" << port
-            << " decode_batch_size=" << max_decode_batch_size
+            << " decode_batch_size=" << effective_decode_batch_size
             << " prefill_chunk_size=" << prefill_chunk_size
             << " wkv=" << (use_wkv32 ? "fp32io16" : "fp16")
             << " chunk_load=" << (chunk_load ? "enabled" : "disabled")

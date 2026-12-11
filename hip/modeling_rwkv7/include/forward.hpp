@@ -44,4 +44,6 @@ void run_backend_forward(
     GenerationState& state,
     DeviceLogits& out);
 
+WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace);
+
 }  // namespace rwkv7_server::modeling

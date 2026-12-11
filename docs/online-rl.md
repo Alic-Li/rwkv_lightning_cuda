@@ -23,7 +23,7 @@ The original inference server and training CLIs remain separate.
 From the source checkout, with the project's CUDA and Drogon dependencies installed:
 
 ```bash
-cmake -S . -B build -DRWKV7_STATE_TUNING=ON
+cmake -S . -B build -G Ninja -DRWKV7_STATE_TUNING=ON
 cmake --build build --parallel 2 --target rwkv_miss_tune_server rwkv_state_tune_server rwkv_nora_tune_server
 ```
 

@@ -55,7 +55,8 @@ class InferenceEngine {
       const std::vector<std::string>& prompts,
       GenerationState& state,
       const GenerateOptions& options,
-      GenerationStats* stats = nullptr) const;
+      GenerationStats* stats = nullptr,
+      const StatsCallback& on_prefill_complete = {}) const;
 
   std::vector<std::string> batch_generate_state(
       const std::vector<std::string>& prompts,
@@ -89,7 +90,8 @@ class InferenceEngine {
       const GenerateOptions& options,
       int chunk_size,
       const StreamCallback& emit,
-      const ControlCallback& should_stop = {}) const;
+      const ControlCallback& should_stop = {},
+      const StatsCallback& on_prefill_complete = {}) const;
 
   int prefill_prompt(
       const std::string& prompt,
@@ -139,6 +141,11 @@ class InferenceEngine {
  std::shared_ptr<TrieTokenizer> tokenizer() const { return tokenizer_; }
  const std::string& model_name() const { return model_name_; }
  int prefill_chunk_size() const { return prefill_chunk_size_; }
+ int max_decode_batch_size() const { return max_decode_batch_size_; }
+ WorkspaceFootprint resident_prefill_workspace() const;
+ bool has_active_work() const;
+ void set_prefill_workspace_released_callback(std::function<void()> callback) const;
+ void request_prefill_workspace_reclaim() const;
 
  private:
   void record_prefill_telemetry(uint64_t prompt_tokens, uint64_t cached_tokens,
@@ -155,6 +162,7 @@ class InferenceEngine {
   Scheduler& scheduler() const;
   mutable std::mutex scheduler_mutex_;
   mutable std::shared_ptr<Scheduler> scheduler_;
+  mutable std::function<void()> workspace_released_callback_;
   int max_decode_batch_size_ = 64;
   std::vector<int64_t> encode_prompt(const std::string& prompt) const;
   std::vector<std::vector<int64_t>> encode_prompts_sorted(
@@ -172,7 +180,8 @@ class InferenceEngine {
       int stream_index,
       int chunk_size,
       const ControlCallback& should_stop,
-      GenerationStats* stats = nullptr) const;
+      GenerationStats* stats = nullptr,
+      const StatsCallback& on_prefill_complete = {}) const;
 
   struct PromptCache;
   std::shared_ptr<PromptCache> prompt_cache_;

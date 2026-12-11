@@ -47,7 +47,7 @@ FFN key 增量在 ReLU² 前加入，FFN value 使用 ReLU² 的输出。推理�
 清单与 SHA-256 身份标识需要 JsonCpp 和 OpenSSL。只有独立验证脚本需要 Python/PyTorch。
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j 6
 ./build/rwkv_miss_tune --model model.pth --data train.jsonl --output miss_output \
   --vocab ./assets/rwkv_vocab_v20230424.txt \

@@ -80,14 +80,14 @@ Windows 下用 `.\rwkv_lighting_cuda.exe`，参数相同，文件路径换成 Wi
 Ubuntu 24.04 下先安装源码构建使用的宿主开发依赖：
 
 ```bash
-sudo apt install -y build-essential cmake pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
+sudo apt install -y build-essential cmake ninja-build pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
 ```
 
 系统没有合适的 Drogon 开发包时，可从源码安装：
 
 ```bash
 git clone --branch v1.9.14 --recurse-submodules https://github.com/drogonframework/drogon.git
-cmake -S drogon -B drogon/build -DCMAKE_BUILD_TYPE=Release
+cmake -S drogon -B drogon/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build drogon/build -j
 sudo cmake --install drogon/build
 ```
@@ -95,7 +95,7 @@ sudo cmake --install drogon/build
 在 RWKV Lightning CUDA 仓库根目录配置并打包 CUDA 目标：
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
 cmake --build build -j --config Release --target bundle_all
 ```
 

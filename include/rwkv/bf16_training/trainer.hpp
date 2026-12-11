@@ -28,6 +28,16 @@ public:
   static void bind_layout_to_view(rwkv_bf16_training::FrozenModelView &model,
                                   const std::vector<HostTensor> &targets,
                                   int rank, float alpha, bool nora, bf16 *buf);
+  int num_layers() const {
+    return layer_offsets_.empty() ? 0 : static_cast<int>(layer_offsets_.size()) - 1;
+  }
+  // Contiguous [offset, count) slice of gradient_data() owned by `layer`.
+  std::pair<std::size_t, std::size_t> layer_grad_range(int layer) const {
+    if (layer < 0 || static_cast<std::size_t>(layer + 1) >= layer_offsets_.size())
+      return {0, 0};
+    return {layer_offsets_[layer],
+            layer_offsets_[layer + 1] - layer_offsets_[layer]};
+  }
   // Load validated package into the existing FP32 master/BF16 forward weights.
   // Cold starts intentionally zero Adam moments; resume() restores optimizer state.
   void load_adapter(const rwkv7_miss::Package &);
@@ -49,6 +59,7 @@ private:
   int rank_;
   float alpha_;
   std::vector<HostTensor> targets_;
+  std::vector<std::size_t> layer_offsets_;
   rwkv_bf16_training::DeviceBuffer<float> master_, gradient_, m_, v_;
   rwkv_bf16_training::DeviceBuffer<double> norm_sq_;
   rwkv_bf16_training::DeviceBuffer<int> bad_flag_;
