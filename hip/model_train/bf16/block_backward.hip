@@ -478,7 +478,8 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   const bf16 *ffn_mixes[] = {w.ffn_mix};
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 1, ffn_grads,
                                ffn_mixes, d_ln2, state_grad.ffn_shift_grad,
-                               tape.offsets, tape.doc_start);
+                               tape.offsets, tape.doc_start,
+                               state_grad.final_ffn_shift_grad);
   add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln2,
                           state_grad.final_ffn_shift_grad, tape.offsets);
   layer_norm_backward_input_bf16(stream, rows, C, tape.x_after_att,
@@ -626,7 +627,8 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   }
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 6, tmix_grads,
                                tmix_weights, d_ln1, state_grad.att_shift_grad,
-                               tape.offsets, tape.doc_start);
+                               tape.offsets, tape.doc_start,
+                               state_grad.final_att_shift_grad);
   if (grad_in) {
     add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln1,
                             state_grad.final_att_shift_grad, tape.offsets);

@@ -40,6 +40,9 @@ include(RwkvCompilerOptions)
 include(RwkvPackaging)
 include(RwkvVersion)
 
+string(TOLOWER "${RWKV_GPU_BACKEND}" rwkv_backend_folder)
+set(RWKV_MODELING_DIR "${PROJECT_SOURCE_DIR}/${rwkv_backend_folder}/modeling_rwkv7")
+
 add_subdirectory(src)
 add_subdirectory(tools)
 

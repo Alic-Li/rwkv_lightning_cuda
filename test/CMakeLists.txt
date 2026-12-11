@@ -10,8 +10,7 @@ function(rwkv_add_unit_test target_name source_file)
     ${CMAKE_CURRENT_SOURCE_DIR}/inference
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels
     ${CMAKE_CURRENT_SOURCE_DIR}/training
-    ${PROJECT_SOURCE_DIR}/cuda
-    ${PROJECT_SOURCE_DIR}/hip
+    ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
     ${PROJECT_SOURCE_DIR}/quant/gemmv
@@ -38,6 +37,8 @@ rwkv_add_unit_test(rwkv_prefill_admission_test ${CMAKE_CURRENT_SOURCE_DIR}/infer
 rwkv_add_unit_test(rwkv_cuda_non4096_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/cuda_non4096_kernels_test.cpp)
 if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_w8a16_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/w8a16_kernels_test.cpp)
+  rwkv_add_unit_test(rwkv_wkv_dplr_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv_dplr_test.cpp)
+  set_tests_properties(rwkv_wkv_dplr_test PROPERTIES SKIP_RETURN_CODE 77)
 else()
   rwkv_add_unit_test(rwkv_hip_wave64_sparse_ffn_test kernels/hip_wave64_sparse_ffn_test.cpp)
   set_tests_properties(rwkv_hip_wave64_sparse_ffn_test PROPERTIES SKIP_RETURN_CODE 77)

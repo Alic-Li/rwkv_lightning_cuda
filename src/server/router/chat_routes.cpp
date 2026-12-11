@@ -61,7 +61,7 @@ void register_chat_routes(
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
 
         if ((*json).get("stream", false).asBool()) {
-          cb(make_sse_response([lease, admission, prompt, state_id, options, active, finish_guard, model,
+          cb(make_sse_response([lease, admission, prompt, prompt_tokens, state_id, options, active, finish_guard, model,
                                 chunk_size = parse_chunk_size(*json, 2)](
                                    ResponseStreamPtr stream) {
             start_streaming_task(
@@ -69,12 +69,14 @@ void register_chat_routes(
                 active->id,
                 model,
                 1,
-                [lease, admission, active, prompt, state_id, options, chunk_size](
+                [lease, admission, active, prompt, prompt_tokens, state_id, options, chunk_size](
                     const InferenceEngine::StreamCallback& emit) {
                   auto& engine = lease->engine();
-                  auto permit = admission->acquire(1, "chat.completions", [active]() {
-                    return active->stop_requested.load() || active->pause_requested.load();
-                  });
+                  auto permit = admission->acquire(
+                      PrefillRequest{1, {std::max(1, prompt_tokens)}, true, "chat.completions"},
+                      [active]() {
+                        return active->stop_requested.load() || active->pause_requested.load();
+                      });
                   if (!permit.has_value()) {
                     return cancelled_generation(1);
                   }
@@ -85,6 +87,7 @@ void register_chat_routes(
                   bind_adapter(*state_ptr, options.adapter);
                   const int prefill_tokens = engine.prefill_prompt(prompt, *state_ptr, *logits_ptr);
                   const auto prefill_end = std::chrono::steady_clock::now();
+                  permit->release();
                   record_prefill_metrics(active, prefill_tokens, prefill_begin, prefill_end);
 
                   const auto decode_begin = std::chrono::steady_clock::now();
@@ -131,9 +134,11 @@ void register_chat_routes(
 
         std::optional<PrefillAdmissionController::Permit> permit;
         try {
-          permit = admission->acquire(1, "chat.completions", [active]() {
-            return active->stop_requested.load() || active->pause_requested.load();
-          });
+          permit = admission->acquire(
+              PrefillRequest{1, {std::max(1, prompt_tokens)}, true, "chat.completions"},
+              [active]() {
+                return active->stop_requested.load() || active->pause_requested.load();
+              });
         } catch (const PrefillBatchLimitExceeded& error) {
           RequestRegistry::instance().finish(active);
           cb(json_response(prefill_limit_error(error), k400BadRequest));
@@ -161,6 +166,7 @@ void register_chat_routes(
         const int prefill_tokens =
             engine.prefill_prompt(prompt, *state_ptr, *logits_ptr);
         const auto prefill_end = std::chrono::steady_clock::now();
+        permit->release();
         record_prefill_metrics(active, prefill_tokens, prefill_begin, prefill_end);
 
         const auto decode_begin = std::chrono::steady_clock::now();

@@ -1,4 +1,5 @@
 #pragma once
+#include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/bf16_training/training.hpp"
 #include <functional>
 #include <memory>
@@ -51,7 +52,9 @@ public:
   float backward(const FrozenModelView &, const std::vector<int> &tokens,
                  const std::vector<float> &weights, const float *initial,
                  size_t normalizer, float temperature = 1.0f,
-                 const std::vector<int> *label_ids = nullptr);
+                 const std::vector<int> *label_ids = nullptr,
+                 const std::vector<TokenRklMeta> *rkl_meta = nullptr,
+                 const BackwardOptions &options = {});
   // Teacher-forced log softmax(logits / temperature) of tokens[i + 1] given
   // tokens[0..i], for every i: tokens.size() - 1 values. Starts from
   // `initial` with zero shifts and uses the same forward as backward().
@@ -60,12 +63,13 @@ public:
   // back; finished lanes contribute no rows. Equals the sum of backward() over
   // the samples with the same initial state and normalizer, up to summation
   // order. Returns the summed loss.
-  float backward_packed(const FrozenModelView &,
-                        const std::vector<std::vector<int>> &tokens,
-                        const std::vector<std::vector<float>> &weights,
-                        const float *initial, size_t normalizer,
-                        float temperature = 1.0f,
-                        const std::vector<std::vector<int>> *label_ids = nullptr);
+  float backward_packed(
+      const FrozenModelView &, const std::vector<std::vector<int>> &tokens,
+      const std::vector<std::vector<float>> &weights, const float *initial,
+      size_t normalizer, float temperature = 1.0f,
+      const std::vector<std::vector<int>> *label_ids = nullptr,
+      const std::vector<std::vector<TokenRklMeta>> *rkl_meta = nullptr,
+      const BackwardOptions &options = {});
   std::vector<float> score(const FrozenModelView &,
                            const std::vector<int> &tokens, const float *initial,
                            float temperature = 1.0f);
@@ -87,6 +91,10 @@ public:
   BatchDecoder(const BatchDecoder &) = delete;
   BatchDecoder &operator=(const BatchDecoder &) = delete;
   int rows() const;
+  int capacity() const;
+  void reset_rows(int rows);
+  // Compacts active rows in-place to keep_rows.size() dense rows [0..new_B-1].
+  void compact(const std::vector<int> &keep_rows);
   // Copies one sequence's [L,H,K,V] state and [L,2,C] shifts (device memory,
   // e.g. Executor::state()/shifts()) into `row`.
   void load(int row, const float *state, const bf16 *shifts);
@@ -94,11 +102,23 @@ public:
   void download(int row, std::vector<float> &state,
                 std::vector<bf16> &shifts) const;
   void copy_snapshot_row(int row, void* state, void* shifts, bool device) const;
-  // Advances every row by tokens[row]. Callers feed any valid token to rows
-  // they no longer read.
+  // Advances every active row by tokens[row].
   void forward(const FrozenModelView &, const int *tokens);
+  // Advances every active row by tokens[row] and (when sample_now=true) runs
+  // fused GPU online-softmax inverse-CDF sampling, returning only B token IDs
+  // and B logprobs over PCIe (zero [B, V] logits D2H). Uses Full CUDA Graph
+  // capture on CUDA streams (opt-out via RWKV_RL_CUDA_GRAPH=0).
+  void forward_and_sample(const FrozenModelView &, const int *tokens,
+                          float temperature, const float *u01, int *out_tokens,
+                          float *out_logprobs, bool sample_now = true);
+  // Downloads only one row's [vocab] logits from GPU (for prefix caching).
+  void row_logits_f32(int row, std::vector<float> &out) const;
+  // Drops any cached CUDA Graphs (call when policy adapter snapshots rotate).
+  void invalidate_graphs();
   // rows * vocab logits of the last forward, row-major.
   std::vector<float> logits() const;
+  // Pinned-host BF16 view of rows * vocab logits of the last forward.
+  const bf16 *logits_bf16() const;
 
 private:
   struct Impl;

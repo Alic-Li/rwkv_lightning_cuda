@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 
@@ -113,11 +114,13 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
 
 std::vector<int> sample_rows(
     const DeviceLogits& logits, SamplerPenaltyState& penalties,
-    const std::vector<GenerateOptions>& options, const std::vector<int>& steps) {
+    const std::vector<GenerateOptions>& options, const std::vector<int>& steps,
+    cudaStream_t stream) {
   if (logits.rows != penalties.batch_size || logits.vocab_size != penalties.vocab_size ||
       options.size() != static_cast<size_t>(logits.rows) || steps.size() != options.size())
     throw std::invalid_argument("row sampler shape mismatch");
   std::vector<rwkv_sampling::RowSamplingOptions> rows;
+  rows.reserve(options.size());
   for (size_t i = 0; i < options.size(); ++i) {
     const auto& o = options[i];
     if (!(o.temperature >= 0.001 && o.temperature <= 1000))
@@ -130,17 +133,58 @@ std::vector<int> sample_rows(
                     float(1.44269504088896340736 / o.temperature), k, float(p),
                     o.force_reasoning && step >= 1 && step <= 2});
   }
-  penalties.row_options.resize(rows.size() * sizeof(rows[0]), "allocate row sampling options");
-  rwkv7_fast_v4::check_cuda(cudaMemcpy(penalties.row_options.p, rows.data(),
-      rows.size() * sizeof(rows[0]), cudaMemcpyHostToDevice), "upload row sampling options");
+  const std::size_t opt_bytes = rows.size() * sizeof(rows[0]);
+  const bool options_changed =
+      penalties.cached_row_options_bytes.size() != opt_bytes ||
+      penalties.row_options.n < opt_bytes ||
+      (opt_bytes > 0 &&
+       std::memcmp(penalties.cached_row_options_bytes.data(), rows.data(),
+                   opt_bytes) != 0);
+  if (options_changed) {
+    penalties.row_options.resize(opt_bytes, "allocate row sampling options");
+    rwkv7_fast_v4::check_cuda(
+        cudaMemcpyAsync(penalties.row_options.p, rows.data(), opt_bytes,
+                        cudaMemcpyHostToDevice, stream),
+        "upload row sampling options");
+    penalties.cached_row_options_bytes.resize(opt_bytes);
+    if (opt_bytes > 0)
+      std::memcpy(penalties.cached_row_options_bytes.data(), rows.data(),
+                  opt_bytes);
+  }
   rwkv7_fast_v4::check_cuda(rwkv_sampling::sample_rows_raw(logits.values.p,
       penalties.penalties.p, penalties.outputs.p, penalties.rand_states.p, penalties.probs.p,
       logits.rows, logits.vocab_size,
-      reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p), 0),
+      reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p), stream),
       "sample independent rows");
-  std::vector<int> tokens(logits.rows);
-  rwkv7_fast_v4::check_cuda(cudaMemcpy(tokens.data(), penalties.outputs.p,
-      tokens.size() * sizeof(int), cudaMemcpyDeviceToHost), "download row samples");
+  std::vector<int> tokens(static_cast<std::size_t>(logits.rows));
+  if (penalties.pinned_outputs_cap < tokens.size()) {
+    int* raw = nullptr;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&raw), tokens.size() * sizeof(int),
+                      cudaHostAllocDefault) == cudaSuccess &&
+        raw != nullptr) {
+      penalties.pinned_outputs_host.reset(raw, [](int* p) {
+        if (p) (void)cudaFreeHost(p);
+      });
+      penalties.pinned_outputs_cap = tokens.size();
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  if (penalties.pinned_outputs_host && penalties.pinned_outputs_cap >= tokens.size()) {
+    rwkv7_fast_v4::check_cuda(
+        cudaMemcpyAsync(penalties.pinned_outputs_host.get(), penalties.outputs.p,
+                        tokens.size() * sizeof(int), cudaMemcpyDeviceToHost, stream),
+        "download row samples async");
+    rwkv7_fast_v4::check_cuda(cudaStreamSynchronize(stream), "sync row samples");
+    std::memcpy(tokens.data(), penalties.pinned_outputs_host.get(),
+                tokens.size() * sizeof(int));
+  } else {
+    rwkv7_fast_v4::check_cuda(
+        cudaMemcpyAsync(tokens.data(), penalties.outputs.p,
+                        tokens.size() * sizeof(int), cudaMemcpyDeviceToHost, stream),
+        "download row samples");
+    rwkv7_fast_v4::check_cuda(cudaStreamSynchronize(stream), "sync row samples");
+  }
   return tokens;
 }
 

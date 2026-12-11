@@ -1,5 +1,7 @@
 # 前端开发与第三方 API 联调指南
 
+[English](integration-guide.en.md)
+
 本文描述当前 Launcher 的可用接口；新前端应从这里开始。完整控制面字段见 [控制面 API](control-plane-api.md)，原生推理字段见 [原生 API 参考](../../rwkv_lightning_api_doc.md) 与 [curl 示例](../../docs/http-api.zh-CN.md)。工程启动、Bun 和 Tailwind CSS 见 [前端开发指南](frontend-development.md)。
 
 ## 1. 选择接入方式
@@ -15,7 +17,7 @@
 
 **Base URL 约定不同**：注册后端时填写根地址，不带 `/api` 或 `/v1`；OpenAI SDK 的 `base_url` 则必须包含 `/v1`。不要把 SDK 地址直接存入后端注册表。
 
-Launcher 转发当前只支持 `/v1/*`、`/api/v1/*` 及有限旧控制路径。原生 `/state/*` 和 `/translate/v1/*` 不在转发白名单内，也没有本机 Launcher 代理；这些接口需要直连原生服务或使用支持它们的 router。新 WebUI 的翻译使用 `/v1/batch/completions`。
+Launcher 转发当前只支持 `/v1/*`和 `/api/v1/*`。原生 `/state/*` 和 `/translate/v1/*` 不在转发白名单内，也没有本机 Launcher 代理；这些接口需要直连原生服务或使用支持它们的 router。新 WebUI 的翻译使用 `/v1/batch/completions`。
 
 ## 2. 最小联调流程
 
@@ -151,7 +153,7 @@ OpenAI 兼容主要面向 Chat Completions；不要假设 Responses、工具调�
 - 文件浏览用 `POST /api/v1/node/fs`；`{}` 返回 `{"roots":[...]}`，`{"path":"..."}` 返回目录内容。返回的路径要原样回传，不用浏览器平台的路径规则重写 Windows 路径。用户也可手动填写远端路径；白名单外目录不能直接浏览。
 - 只有明确支持 `host_dialog` 的本机节点才调用原生文件选择器。远程服务器应使用目录浏览；原生对话框弹在服务器上没有意义。
 - Agent token 只在添加表单中短暂输入并交给 Client，不写 localStorage；列表只显示 `has_token`。runtime `config.password` 总是脱敏为空，不能拿空串冒充原密码重新启动。
-- `visible_devices` 是字符串：缺省表示沿用 Agent 的配置，空字符串表示显式不注入。不要把它转换成数字数组或默认发送空字符串。注意 runtime start 会在已保存配置上解码：此前指定过选卡时，省略字段会保留该值，详见 API 参考。
+- `visible_devices` 是字符串：缺省表示沿用 Agent 的配置，空字符串表示显式不注入。不要把它转换成数字数组或默认发送空字符串。Runtime Start 对选卡按请求和 Agent 配置重新解析，Restart 使用实际保存的配置。
 - runtime / jobs 是单例，不是任务队列。`jobs/{id}` 只接受 `tuning`、`quantization`；能力探测供 UI 展示，真正的启动与显卡互斥校验由 Agent 执行。
 
 ## 4. SSE、返回值与错误处理
@@ -175,18 +177,16 @@ OpenAI 兼容主要面向 Chat Completions；不要假设 Responses、工具调�
 | 401 | Agent 或 Client token 错误；也可能是上游推理鉴权失败 |
 | 403 | Host/Origin 检查失败或目录超出白名单 |
 | 404 | 新控制面路径/方法不匹配、未知 backend/job、Client 上无本地 Agent |
-| 405 | 旧 `/api/*` alias 的方法不匹配 |
-| 501 | 旧 Agent 不支持对应的新控制能力 |
 | 502 | 代理无法连接目标或 runtime；body 可能不是 JSON |
 
-新控制面 JSON 解码限制为 1 MiB，拒绝未知字段和尾随 JSON；这个上限不是 `/v1/state/upload` 的 multipart 限制。注册表暂不支持分页或编辑接口。模型加载可能等待现有推理结束，不要用状态轮询的 4 秒超时去限制它；不要对启动、上传、生成等操作做无条件自动重试。
+新控制面 JSON 解码限制为 1 MiB，拒绝未知字段和尾随 JSON；这个上限不是 `/v1/state/upload` 的 multipart 限制。更新后端使用 `PATCH /api/v1/backends/{id}`，注册表列表一次返回全部条目。模型加载可能等待现有推理结束，不要用状态轮询的 4 秒超时去限制它；不要对启动、上传、生成等操作做无条件自动重试。
 
 ## 5. 联调验收建议
 
 1. Client 空列表正常；添加正确/错误 token 后分别显示可达/认证失败；重启后列表仍在并能重新探测。
 2. 通过 backend 前缀完成 runtime start → ready → stop；日志流实时可见；切换节点不串日志或模型信息。
 3. Chat 流式完成与主动中止、batch 原始续写、模型显式加载、state 上传和 adapter 注册均使用同一目标节点。
-4. 裸推理节点及旧 Agent 能正确降级；未知 capability 不导致页面报错。
+4. 裸推理节点只展示推理功能；未知 capability 不导致页面报错。
 5. 文件浏览覆盖根列表、正常目录、越界 403；指标不可用时显示原因；选卡区分缺省、空串和 `"0"`。
 
 自动化基线：Launcher 目录内 `bun run test`、`bun run lint`、`bun run build`、`go test -race .`、`go vet .`。GPU 实机推理/训练、AMD 字段和跨平台部署需另做验收；mock 与本地单测不代表这些项目已完成。

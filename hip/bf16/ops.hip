@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <tuple>
@@ -824,6 +825,205 @@ void rwkv7_relu_square_launch(hipStream_t s, const bf16 *x, bf16 *y,
   }
   element<<<(n + 255) / 256, 256, 0, s>>>(x, nullptr, y, n, 0, 3);
 }
+namespace {
+struct alignas(8) Bf16x4Ops {
+  bf16 v[4];
+};
+__device__ __forceinline__ Bf16x4Ops ld4_ops(const bf16 *p) {
+  Bf16x4Ops out;
+  *reinterpret_cast<uint2 *>(&out) = *reinterpret_cast<const uint2 *>(p);
+  return out;
+}
+__device__ __forceinline__ void st4_ops(bf16 *p, Bf16x4Ops val) {
+  *reinterpret_cast<uint2 *>(p) = *reinterpret_cast<const uint2 *>(&val);
+}
+
+// Sparse BF16 FFN down-projection: out = relu(preact)^2 * value_fc
+// Wave64/Wave32 portable compaction over 512-element F tiles with FP32 atomic
+// accumulation into out_f32, followed by vectorized FP32 -> BF16 cast.
+__global__ __launch_bounds__(128) void cmix_sparse_down_relu_bf16_kernel(
+    int C, int F, const bf16 *__restrict__ preact,
+    const bf16 *__restrict__ value_fc, float *__restrict__ out_f32) {
+  constexpr int kThreads = 128;
+  constexpr int kTile = 512;
+#if defined(__GFX8__) || defined(__GFX9__)
+  constexpr int kWaveSize = 64;
+#else
+  constexpr int kWaveSize = 32;
+#endif
+  constexpr int kWaves = kTile / kWaveSize;
+  __shared__ float vec_slice[kTile];
+  __shared__ int nnz_ids[kTile];
+  __shared__ int wave_counts[kWaves];
+  __shared__ int wave_prefix[kWaves];
+  __shared__ int nnz_count;
+
+  const int f_block = blockIdx.x;
+  const int c_block = blockIdx.y;
+  const int row = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int lane = tid & (kWaveSize - 1);
+  const int wave_id = tid / kWaveSize;
+  const int start_f = f_block * kTile;
+  const bf16 *pre_row = preact + static_cast<std::size_t>(row) * F;
+
+  for (int idx = tid; idx < kTile; idx += kThreads) {
+    const int actual_f = start_f + idx;
+    float v = 0.0f;
+    if (actual_f < F) {
+      const float x = to_float(pre_row[actual_f]);
+      if (x > 0.0f)
+        v = to_float(to_bf16(x * x));
+    }
+    vec_slice[idx] = v;
+  }
+  __syncthreads();
+
+  for (int w = wave_id; w < kWaves; w += kThreads / kWaveSize) {
+    const int local_f = w * kWaveSize + lane;
+    const bool nz = vec_slice[local_f] > 0.0f;
+    const unsigned long long mask = __ballot(nz);
+    if (lane == 0)
+      wave_counts[w] = __popcll(mask);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int total = 0;
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) {
+      wave_prefix[w] = total;
+      total += wave_counts[w];
+    }
+    nnz_count = total;
+  }
+  __syncthreads();
+
+  if (nnz_count == 0)
+    return;
+
+  const unsigned long long lower_mask = (1ULL << lane) - 1ULL;
+  for (int w = wave_id; w < kWaves; w += kThreads / kWaveSize) {
+    const int local_f = w * kWaveSize + lane;
+    const bool nz = vec_slice[local_f] > 0.0f;
+    const unsigned long long mask = __ballot(nz);
+    const int pos = __popcll(mask & lower_mask);
+    if (nz)
+      nnz_ids[wave_prefix[w] + pos] = local_f;
+  }
+  __syncthreads();
+
+  const int c_offset = c_block * (kThreads * 4) + tid * 4;
+  if (c_offset + 3 >= C)
+    return;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  int i = 0;
+  for (; i + 1 < nnz_count; i += 2) {
+    const int lf0 = nnz_ids[i];
+    const int lf1 = nnz_ids[i + 1];
+    const float v0 = vec_slice[lf0];
+    const float v1 = vec_slice[lf1];
+    const Bf16x4Ops w0 =
+        ld4_ops(value_fc + static_cast<std::size_t>(start_f + lf0) * C + c_offset);
+    const Bf16x4Ops w1 =
+        ld4_ops(value_fc + static_cast<std::size_t>(start_f + lf1) * C + c_offset);
+    acc0 = fmaf(v0, to_float(w0.v[0]), acc0);
+    acc1 = fmaf(v0, to_float(w0.v[1]), acc1);
+    acc2 = fmaf(v0, to_float(w0.v[2]), acc2);
+    acc3 = fmaf(v0, to_float(w0.v[3]), acc3);
+    acc0 = fmaf(v1, to_float(w1.v[0]), acc0);
+    acc1 = fmaf(v1, to_float(w1.v[1]), acc1);
+    acc2 = fmaf(v1, to_float(w1.v[2]), acc2);
+    acc3 = fmaf(v1, to_float(w1.v[3]), acc3);
+  }
+  if (i < nnz_count) {
+    const int lf = nnz_ids[i];
+    const float v = vec_slice[lf];
+    const Bf16x4Ops w =
+        ld4_ops(value_fc + static_cast<std::size_t>(start_f + lf) * C + c_offset);
+    acc0 = fmaf(v, to_float(w.v[0]), acc0);
+    acc1 = fmaf(v, to_float(w.v[1]), acc1);
+    acc2 = fmaf(v, to_float(w.v[2]), acc2);
+    acc3 = fmaf(v, to_float(w.v[3]), acc3);
+  }
+
+  float *dst = out_f32 + static_cast<std::size_t>(row) * C + c_offset;
+  atomicAdd(dst + 0, acc0);
+  atomicAdd(dst + 1, acc1);
+  atomicAdd(dst + 2, acc2);
+  atomicAdd(dst + 3, acc3);
+}
+
+__global__ void f32_to_bf16_scalar_kernel(const float *__restrict__ src,
+                                          bf16 *__restrict__ dst,
+                                          std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    dst[i] = to_bf16(src[i]);
+}
+
+__global__ __launch_bounds__(256) void f32_to_bf16_vec4_kernel(
+    const float *__restrict__ src, bf16 *__restrict__ dst, std::size_t n_vec4) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec4)
+    return;
+  const float4 v = reinterpret_cast<const float4 *>(src)[i];
+  Bf16x4Ops out;
+  out.v[0] = to_bf16(v.x);
+  out.v[1] = to_bf16(v.y);
+  out.v[2] = to_bf16(v.z);
+  out.v[3] = to_bf16(v.w);
+  st4_ops(dst + (i << 2), out);
+}
+} // namespace
+
+int rl_cmix_sparse_max_rows() {
+  static const int cached = []() {
+    if (const char *env = std::getenv("RWKV_RL_CMIX_SPARSE_MAX_B");
+        env && *env) {
+      return std::max(0, std::atoi(env));
+    }
+    if (const char *env = std::getenv("RWKV_RL_CMIX_SPARSE"); env && *env) {
+      const std::string v(env);
+      if (v == "0" || v == "off" || v == "false")
+        return 0;
+    }
+    return 12;
+  }();
+  return cached;
+}
+
+void rwkv7_cmix_sparse_down_relu_bf16_launch(hipStream_t s, int rows, int C,
+                                             int F, const bf16 *preact,
+                                             const bf16 *value_fc, bf16 *out,
+                                             float *fp32_scratch) {
+  if (rows <= 0 || C <= 0 || F <= 0 || (C % 4) != 0 || !preact || !value_fc ||
+      !out || !fp32_scratch)
+    throw std::invalid_argument("invalid sparse BF16 CMix arguments");
+  const std::size_t total = static_cast<std::size_t>(rows) * C;
+  gpu_check(hipMemsetAsync(fp32_scratch, 0, total * sizeof(float), s),
+            "zero sparse CMix FP32 accumulator");
+  const int f_blocks = (F + 511) / 512;
+  const int c_blocks = (C + 511) / 512;
+  cmix_sparse_down_relu_bf16_kernel<<<dim3(f_blocks, c_blocks, rows), 128, 0,
+                                      s>>>(C, F, preact, value_fc,
+                                           fp32_scratch);
+  const bool aligned =
+      ((reinterpret_cast<std::uintptr_t>(fp32_scratch) & 15u) == 0u) &&
+      ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u);
+  if (aligned) {
+    const std::size_t n_vec4 = total / 4;
+    f32_to_bf16_vec4_kernel<<<static_cast<int>((n_vec4 + 255) / 256), 256, 0,
+                              s>>>(fp32_scratch, out, n_vec4);
+  } else {
+    f32_to_bf16_scalar_kernel<<<static_cast<int>((total + 255) / 256), 256, 0,
+                                s>>>(fp32_scratch, out, total);
+  }
+}
+
 void rwkv7_add_vec_launch(hipStream_t s, int C, const bf16 *x, const bf16 *v,
                           bf16 *y, long long n) {
   if ((n & 7) == 0 && (C & 7) == 0 && aligned16_ops(x) && aligned16_ops(v) &&

@@ -15,9 +15,9 @@
 
 RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. The inference server loads supported BlinkDL `.pth` checkpoints directly and provides OpenAI-compatible chat, native batch generation, and SSE streaming. The release includes a Go router and a launcher with a Web UI.
 
-- **Serving** — FP16 and W8A16 inference on CUDA and HIP, plus SB6 W4/W6 on CUDA. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.zh-CN.md)
-- **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](src/backend/rwkv7_fast_v4.cu)
-- **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/README.md)
+- **Serving** — FP16 and W8A16 inference on CUDA and HIP, plus SB6 W4/W6 on CUDA. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.md)
+- **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](cuda/modeling_rwkv7/forward/forward.cu)
+- **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/doc/README.md)
 
 ## Inference, PEFT, and online RL
 
@@ -29,7 +29,7 @@ MiSS and NoRA both expose `--rank` and `--alpha` in the training CLI and the onl
 
 ## Prefix caching and session state
 
-- **Automatic tiered prefix cache** — the inference and online RL servers reserve VRAM and RAM pools via `--prefix-cache-capacity "vram:0G,ram:2G"` by default. Matching token prefixes can be reused without a `session_id`. Set either tier to zero to disable that tier. When both tiers are enabled, evicted VRAM snapshots move to RAM and RAM hits can promote to VRAM. Online RL policy versions share the pool while keeping their entries isolated. [Inference scheduler](docs/continuous-batching.zh-CN.md) · [Online RL cache](docs/online-rl.md)
+- **Automatic tiered prefix cache** — the inference and online RL servers reserve VRAM and RAM pools via `--prefix-cache-capacity "vram:0G,ram:2G"` by default. Matching token prefixes can be reused without a `session_id`. Set either tier to zero to disable that tier. When both tiers are enabled, evicted VRAM snapshots move to RAM and RAM hits can promote to VRAM. Online RL policy versions share the pool while keeping their entries isolated. [Inference scheduler](docs/continuous-batching.md) · [Online RL cache](docs/online-rl.md)
 - **Explicit session state persistence** — the inference API saves and resumes recurrent conversation state by `session_id` across L1 VRAM, L2 RAM, and L3 SQLite. Load a compatible `.pth` state and select it with `state_id` to start a conversation or initialize multiple branches from a common state. [HTTP API](docs/http-api.md)
 
 ## Benchmark
@@ -75,21 +75,21 @@ From the extracted directory on Linux:
 curl -sS http://127.0.0.1:8000/v1/server/status
 ```
 
-On Windows, run `.\rwkv_lighting_cuda.exe` with the same options and Windows paths. To configure and launch a server from the Web UI, open the bundled `rwkv_launcher` or `rwkv_launcher.exe`. [Launcher guide](RWKV_Lightning_CUDA_Launcher/README.md)
+On Windows, run `.\rwkv_lighting_cuda.exe` with the same options and Windows paths. To configure and launch a server from the Web UI, open the bundled `rwkv_launcher` or `rwkv_launcher.exe`. [Launcher guide](RWKV_Lightning_CUDA_Launcher/README.en.md)
 
 ### Build from Source
 
 On Ubuntu 24.04, install the host development dependencies for a source build:
 
 ```bash
-sudo apt install -y build-essential cmake pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
+sudo apt install -y build-essential cmake ninja-build pkg-config uuid-dev zlib1g-dev libssl-dev libsqlite3-dev libjsoncpp-dev
 ```
 
 If your system does not provide a suitable Drogon package, build it from source:
 
 ```bash
 git clone --branch v1.9.14 --recurse-submodules https://github.com/drogonframework/drogon.git
-cmake -S drogon -B drogon/build -DCMAKE_BUILD_TYPE=Release
+cmake -S drogon -B drogon/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build drogon/build -j
 sudo cmake --install drogon/build
 ```
@@ -97,7 +97,7 @@ sudo cmake --install drogon/build
 From the RWKV Lightning CUDA repository, configure and bundle the CUDA targets:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75;80;86;87;89;90;100;120"
 cmake --build build -j --config Release --target bundle_all
 ```
 
@@ -105,19 +105,17 @@ For the complete toolchain and dependency setup, including Windows and AMD ROCm,
 
 ## Documentation
 
-| Guide | Description |
+For a walkthrough from installation to inference and fine-tuning, see the [RWKV community tutorial (Chinese)](https://www.rwkv.cn/tutorials/intermediate/rwkv_lightning). The guides below describe this repository's implementation. [中文文档](README_zh.md#中文文档)
+
+| Task | Guides |
 |---|---|
-| [Build](docs/build.md) | CMake build for CUDA and ROCm, W8A16 / SB6 W4/W6 quantization tool, Go launcher; step-by-step [Windows guide](docs/windows-build-run.md) |
-| [Run](docs/run.md) | Server flags, Windows runtime, dynamic model loading, standalone state tuning |
-| [HTTP API](docs/http-api.md) | curl examples for every endpoint; complete reference in [rwkv_lightning_api_doc.md](rwkv_lightning_api_doc.md) |
-| [Launcher integration (Chinese)](RWKV_Lightning_CUDA_Launcher/docs/integration-guide.md) | Client / Agent, control APIs, authentication and multi-backend integration |
-| [MiSS adapters and PEFT](src/miss/README.md) | Frozen-base adapter training, checkpoint/resume, export, dynamic serving, caches, and validation |
-| [Online RL](docs/online-rl.md) | BF16 rollout, signed-advantage updates, and actor publishing |
-| [State tuning](src/state_tuning/README.md) | Standalone `time_state` training and checkpoint format |
-| [Router](RWKV_Lightning_CUDA_router/README.md) | Multi-backend load-balancing reverse proxy with session affinity and state fan-out |
-| [Quantization](quant/README.md) / [measured results](quant/VALIDATION.zh-CN.md) | Original W8A16, SB6 W4/W6, calibration, performance and FP16 accuracy comparison |
-| [Benchmark](docs/benchmark.md) | RTX PRO 6000 vs irwkv, RTX 4060 Ti 16 GB reference, scripts and raw data |
-| [Releasing](docs/releasing.md) | CI packaging matrix and how to publish a versioned release |
+| Install and serve | [Build](docs/build.md) · [Windows setup](docs/windows-build-run.md) · [AMD ROCm/HIP](hip/doc/README.md) · [Run the server](docs/run.md) |
+| Use the API | [HTTP examples](docs/http-api.md) · [Endpoint reference](rwkv_lightning_api_doc.en.md) |
+| Deploy multiple backends | [Launcher](RWKV_Lightning_CUDA_Launcher/README.en.md) · [Router](RWKV_Lightning_CUDA_router/README.md) · [Continuous batching](docs/continuous-batching.md) |
+| Quantize and benchmark | [W8A16 and SB6 W4/W6](quant/README.md) · [Benchmarks](docs/benchmark.md) |
+| Fine-tune and deploy | [State](src/state_tuning/README.md) · [MiSS](src/miss/README.md) · [NoRA](src/nora/README.md) · [Merge adapters](docs/peft-weight-merge.md) |
+| Train with multiple GPUs or online RL | [NCCL/RCCL data parallelism](src/training/NCCL_DP.en.md) · [Online RL](docs/online-rl.md) |
+| Develop and release | [Source layout](src/README.en.md) · [BF16 training backend and dataset format](src/training/README.md) · [Release workflow](docs/releasing.md) |
 
 ## CI / Release
 
@@ -129,7 +127,7 @@ publish a new Release with Linux/Windows binaries and SHA-256 checksums; see
 ## Project layout
 
 - `include/rwkv/`: public headers grouped into `common`, `io`, `runtime`, `inference`, and `server` APIs.
-- `src/backend/`: CUDA inference backend integration. HIP inference and training kernels live under `hip/`.
+- `cuda/rwkv7_fast_v4.cu` and `hip/rwkv7_fast_v4.hip` are the model backend entry points. Each uses the modules in its sibling `modeling_rwkv7/` directory.
 - `src/inference/`: tokenization, sampling, and generation orchestration.
 - `src/io/`: PTH archive and tensor readers.
 - `src/server/`: HTTP API, model routing, admission control, and state storage.
@@ -141,7 +139,7 @@ The root `CMakeLists.txt` only selects the GPU backend and composes these module
 
 ## Continuous batching
 
-The server merges concurrent requests into one persistent GPU decode scheduler, with independent row sampling; base and MiSS/NoRA adapter rows share one batch. `--decode-batch-size` caps active decode rows (default 64); `--chunk-size` controls interleaved prefill chunks. See the [scheduler notes](docs/continuous-batching.zh-CN.md) and [`tools/bench_continuous_http.py`](tools/bench_continuous_http.py) for configuration and benchmarking.
+The server merges concurrent requests into one persistent GPU decode scheduler, with independent row sampling; base and MiSS/NoRA adapter rows share one batch. `--decode-batch-size` caps active decode rows (default 64); `--chunk-size` controls interleaved prefill chunks. See the [scheduler notes](docs/continuous-batching.md) and [`tools/bench_continuous_http.py`](tools/bench_continuous_http.py) for configuration and benchmarking.
 
 ## Acknowledgments
 

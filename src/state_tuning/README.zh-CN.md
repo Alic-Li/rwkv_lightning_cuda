@@ -23,7 +23,7 @@ MiSS 的 FP16 表示仍用于在线推理，训练使用 BF16；主参数与优�
 - 支持 CUDA 或 ROCm/HIP，注意力头大小为 64。
 - 使用 BF16 计算，WKV 状态、主参数和优化器张量为 FP32。
 - 不支持 W8A16/INT8 训练路径。
-- 样本只按 `--ctx` 截断；`--chunk` 控制激活内存。前向计算在分块边界保存 WKV、注意力移位和 FFN 移位状态；反向按逆序重算各分块，并跨边界传递这三类状态梯度，不截断循环计算图。
+- CLI 会拒绝超过 `--ctx` 个预测位置的数据行。`--chunk` 控制激活内存。前向计算在分块边界保存 WKV、注意力移位和 FFN 移位状态；反向按逆序重算各分块，并跨边界传递这三类状态梯度，不截断循环计算图。
 - 复用一份分块激活记录。边界检查点目前保留在 GPU 上，显存占用随分块数量增长。
 - `--batch-size N`（别名 `--batch`）累积 N 个独立样本后执行一次优化器更新。损失和梯度按批次中有效 token 的总数加权。
 - `--micro-bsz N` 让其中 N 个样本不加 padding 一起计算：每个分块步把各样本接下来的 token 首尾相接地拼在一起，已经结束的样本不占行。激活内存随 `N * chunk` 增长。`rwkv_miss_tune`、`rwkv_nora_tune` 和在线 RL 服务器同样支持。
@@ -63,10 +63,9 @@ token 作为 loss 目标：
   训练全部 token。
 - 各片段分别分词后拼接，因此应在自然的 token 边界切分，例如紧跟在 `Assistant:` 之后。
 - loss 和梯度按批次内参与训练的 token 数取平均。不训练的前缀仍会做前向和反向，因为
-  初始 state 的梯度要经过它们回传；最后一个训练 token 之后的部分会被丢弃。`--ctx`
-  范围内没有训练 token 的行会被跳过。
+  初始 state 的梯度要经过它们回传；最后一个训练目标之后的 token 会被丢弃。没有有效预测目标的行会被跳过。
 - 进度行中 `tokens=` 是送入模型的位置数（用于计算 tok/s），`trained=` 是 loss 目标数。
-- `rwkv_miss_tune` 读取相同格式。
+- MiSS 和 NoRA 使用同一套[数据格式](../training/README.md#jsonl-datasets-and-training-objectives)。
 
 状态导出只包含 BF16 `blocks.N.att.time_state` 张量，采用 PyTorch `[H,V,K]` 布局。
 写入器使用与推理相同的 PTH 解析器校验文件，然后将其发布为
@@ -75,7 +74,7 @@ token 作为 loss 目标：
 GPU 回归测试将 WKV 输入/状态导数与 CPU 双精度有限差分对比，并验证分块边界的伴随梯度。
 完整模型的 PyTorch 梯度对齐仍需单独验证。
 
-ROCm 构建命令和已测试的训练示例见 [HIP 后端](../../hip/README.zh-CN.md)。
+ROCm 构建命令和已测试的训练示例见 [HIP 后端](../../hip/doc/README.zh-CN.md)。
 大模型可使用 `--chunk-load` 限制加载权重时的暂存缓冲区大小。
 训练结果的 HTTP 上传与使用见 [初始状态文件接口](../../docs/http-api.zh-CN.md#初始状态文件上传列表与删除)。
 
@@ -93,8 +92,7 @@ Muon 和 Adam 的学习率不能直接互换，比较时应显式设置。例如
 
 ### 共享 WKV 计算记录
 
-添加 `--wkv_tape` 可启用各层共享的 FP32 WKV 计算记录，与 `--optimizer adam|muon` 独立。
-不指定该选项时，沿用原来的逐层记录路径。
+Adam 和 Muon 都始终使用各层共享的 FP32 WKV 计算记录。`--wkv_tape` 作为兼容选项保留。
 
 前向保存每层的分块初始 WKV 状态，跳过逐 token 状态记录。在每个块反向计算前，从保存的
 状态重放 WKV 递推，写入同一份共享记录。共享记录每 16 行只保存一个状态检查点，WKV
@@ -109,5 +107,5 @@ FFN。所有层在同一流上顺序执行，分块边界的梯度保持连通�
 ```bash
 ./build/rwkv_state_tune --model /path/to/model.pth \
   --data /path/to/train.jsonl --output ./state_output \
-  --ctx 2048 --chunk 256 --optimizer adam --wkv_tape
+  --ctx 2048 --chunk 256 --optimizer adam
 ```

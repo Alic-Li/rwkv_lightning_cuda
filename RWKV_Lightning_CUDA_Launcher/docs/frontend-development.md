@@ -1,5 +1,7 @@
 # 前端开发指南
 
+[English](frontend-development.en.md)
+
 ## 技术栈与选型
 
 | 层 | 当前选择 | 职责 |

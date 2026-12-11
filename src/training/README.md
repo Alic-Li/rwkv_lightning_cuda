@@ -4,7 +4,7 @@
 [`src/app/rwkv_tune.cpp`](../app/rwkv_tune.cpp) and link `rwkv_bf16_training`
 (`rwkv::training`), independently of `rwkv7_fast_backend_core`.
 This directory owns training orchestration and the training library build;
-see [the source layout](../README.md) for model, kernel and I/O ownership. The existing
+see [the source layout](../README.en.md) for model, kernel and I/O ownership. The existing
 FP16 inference backend remains unchanged and serves base or offline-merged
 checkpoints directly, while accepting BF16 state files. The legacy FP16 training sidecar has been removed. The layer forward/reverse
 implementations preserve its execution order; the linear, normalization, mixing and activation primitives
@@ -23,7 +23,7 @@ implement the same RWKV ordering with BF16 inputs and outputs.
   current checkpoint configuration exactly; legacy fields are not migrated.
 
 WKV is **not forked here**. CUDA directly compiles and calls
-[`cuda/rwkv7_statepassing_clampw.cu`](../../cuda/rwkv7_statepassing_clampw.cu) and
+[`cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`](../../cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu) and
 [its shape helper](../model_train/bf16/rwkv7_statepassing_clampw.cpp), selecting
 `IoType::BF16`. HIP uses the existing corresponding HIP operator. The shared
 operator retains its FP16 specialization, but training execution only selects
@@ -64,11 +64,24 @@ and initial state remain FP32 for exact resume. The configuration identifies
 `training_dtype=bfloat16`. FP16-backbone checkpoints are rejected for BF16 exact
 resume instead of silently changing the numerical model.
 
-The inference server accepts BF16 state exports directly. Standalone training
-and online RL tools (`rwkv_miss_tune_server`, `rwkv_nora_tune_server`,
-`rwkv_state_tune_server`) load BF16 MiSS/NoRA exports and `training.pth` files;
-for deployment in the FP16/quantized inference server, merge the trained adapter
-into the base checkpoint offline with `rwkv_peft_weight_merge`.
+The inference server accepts BF16 state exports and supports registering [MiSS](../miss/README.md) and [NoRA](../nora/README.md) inference packages at `POST /v1/adapters`. To deploy a standalone checkpoint with an adapter baked in, use [`rwkv_peft_weight_merge`](../../docs/peft-weight-merge.md).
+
+## JSONL datasets and training objectives
+
+The standalone State, MiSS and NoRA CLIs, including the data-parallel variants, accept one JSON object per line. Use `{"text":"..."}` for standard next-token training on the whole row. To mask prompt tokens or choose an objective per segment, use `segments`.
+
+```json
+{"segments":[{"text":"User: Hi\n\nAssistant:","train":false},{"text":" Hello!","train":true,"weight":1.0}]}
+```
+
+| Segment field | Effect |
+|---|---|
+| `text`, `train` | Required string and boolean. Each segment is tokenized separately. Masked segments remain in context. |
+| `weight` or `advantage` | Optional aliases for the same signed value. Positive values weight SFT cross-entropy, zero masks the segment, and negative values apply soft Unlikelihood with loss `abs(weight) * p(target)`. The default weight is 1. |
+| `teacher_logp` | Optional nonpositive teacher log probability summed over the segment's text span. With a positive weight, training uses Reverse-KL. Set the per-token advantage clip with `--rkl-clip` (default 2 nats). If a span crosses a chunk or output-head tile, the trainer divides the teacher log probability over its tokens. |
+| `end_target: 0` | Adds EOS supervision at the next position after a nonempty trained segment. That position must exist and be masked. |
+
+The initial token has no preceding token to predict it. A row with more than `--ctx` prediction positions fails validation before trailing masked positions are removed. Split oversized rows into appropriate context buckets before training.
 
 ## Validation
 
@@ -89,5 +102,5 @@ Linux builds with NCCL (CUDA) or RCCL (HIP) also provide `rwkv_state_tune_dp`,
 process per GPU; `--batch-size` remains global and `--micro-bsz` is per GPU.
 Gradients are summed after normalization by the global trained-token count.
 Boundary checkpoints are reserved once and reused to stabilize VRAM usage.
-See [NCCL DP](NCCL_DP.md) for build options, launch examples, checkpoint
+See [NCCL/RCCL multi-GPU training](NCCL_DP.en.md) for build options, launch examples, checkpoint
 semantics, profiling, and the multi-GPU acceptance test.

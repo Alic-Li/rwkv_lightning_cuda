@@ -21,7 +21,7 @@ One input/latent-adjoint workspace is shared across layers, avoiding an extra
 full activation per layer and projection. No dense base dW or delta-W is created.
 
 CUDA training and inference kernels use `include/rwkv/runtime/nora_gemm.cuh`.
-HIP training (`hip/bf16/nora/`) and inference (`hip/nora_kernels.hip`) use
+HIP training (`hip/bf16/nora/`) and inference (`hip/modeling_rwkv7/adapters/nora/nora_kernels.hip`) use
 their own tiled product and fused kernels in `hip/include/rwkv/hip/nora_gemm.hpp`.
 Adapter views, serialization, the trainer and request/cache lifecycle reuse
 the MiSS infrastructure. A non-null A selects NoRA.
@@ -32,7 +32,7 @@ the MiSS infrastructure. A non-null A selects NoRA.
 `rwkv_nora_tune_server`. Both are included in runtime/release bundles.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j 4
 
 ./build/rwkv_nora_tune \
@@ -106,7 +106,7 @@ rate. The state tuning server can also use a frozen NoRA adapter.
 ctest --test-dir build --output-on-failure
 python tools/check_nora.py --build build --work /tmp/nora-acceptance
 python tools/check_miss_http.py --method nora --build build --work /tmp/nora-acceptance
-python test/online_rl_http_test.py --modes nora --build build \
+python test/training/online_rl_http_test.py --modes nora --build build \
   --model /tmp/nora-acceptance/tiny.pth --vocab /tmp/nora-acceptance/vocab.txt \
   --adapter /tmp/nora-acceptance/learn/adapter-final.pth --work /tmp/nora-online-acceptance
 ```

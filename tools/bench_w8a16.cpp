@@ -218,15 +218,21 @@ double bench_f16(
 
 int main(int argc, char** argv) {
   int force_split_k = 0;
-  if (argc == 3 && std::string(argv[1]) == "--force-split-k") {
-    force_split_k = std::atoi(argv[2]);
-    if (force_split_k < 1) {
-      std::cerr << "--force-split-k must be positive\n";
+  bool prefill_mode = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--force-split-k" && i + 1 < argc) {
+      force_split_k = std::atoi(argv[++i]);
+      if (force_split_k < 1) {
+        std::cerr << "--force-split-k must be positive\n";
+        return 2;
+      }
+    } else if (arg == "--prefill") {
+      prefill_mode = true;
+    } else {
+      std::cerr << "usage: rwkv_w8a16_bench [--force-split-k N] [--prefill]\n";
       return 2;
     }
-  } else if (argc != 1) {
-    std::cerr << "usage: rwkv_w8a16_bench [--force-split-k N]\n";
-    return 2;
   }
   check(cudaSetDevice(0), "cudaSetDevice");
   cudaStream_t stream;
@@ -238,15 +244,29 @@ int main(int argc, char** argv) {
   workspace.resize(static_cast<std::size_t>(128) << 20);
 
   std::vector<Matrix> owned;
-  owned.emplace_back(make_matrix(4096, 4096, W8BLayout::NK, 1));
-  owned.emplace_back(make_matrix(4096, 16384, W8BLayout::NK, 2));
-  owned.emplace_back(make_matrix(16384, 4096, W8BLayout::KN, 3));
-  owned.emplace_back(make_matrix(4096, 65536, W8BLayout::NK, 4));
+  std::vector<int> batches;
+  if (prefill_mode) {
+    owned.emplace_back(make_matrix(2560, 2560, W8BLayout::NK, 11));
+    owned.emplace_back(make_matrix(2560, 10240, W8BLayout::NK, 12));
+    owned.emplace_back(make_matrix(10240, 2560, W8BLayout::KN, 13));
+    owned.emplace_back(make_matrix(4096, 4096, W8BLayout::NK, 1));
+    owned.emplace_back(make_matrix(4096, 16384, W8BLayout::NK, 2));
+    owned.emplace_back(make_matrix(16384, 4096, W8BLayout::KN, 3));
+    batches = {64, 128, 256, 512, 1024};
+  } else {
+    owned.emplace_back(make_matrix(4096, 4096, W8BLayout::NK, 1));
+    owned.emplace_back(make_matrix(4096, 16384, W8BLayout::NK, 2));
+    owned.emplace_back(make_matrix(16384, 4096, W8BLayout::KN, 3));
+    owned.emplace_back(make_matrix(4096, 65536, W8BLayout::NK, 4));
+    batches = {1, 2, 4, 8, 16, 32, 64, 128};
+  }
   std::vector<Matrix*> matrices;
   for (Matrix& matrix : owned) matrices.push_back(&matrix);
 
-  for (int M : {1, 2, 4, 8, 16, 32, 64, 128}) {
-    std::vector<half> host_x(owned.back().K * M, __float2half(0.0f));
+  for (int M : batches) {
+    int max_k = 0;
+    for (const Matrix& matrix : owned) max_k = std::max(max_k, matrix.K);
+    std::vector<half> host_x(static_cast<std::size_t>(max_k) * M, __float2half(0.0f));
     std::mt19937 rng(static_cast<unsigned>(M));
     for (Matrix& matrix : owned) {
       std::vector<Matrix*> one{&matrix};

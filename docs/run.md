@@ -2,7 +2,7 @@
 
 [English](run.md) | [简体中文](run.zh-CN.md) | [Back to README](../README.md)
 
-For online training, use the separate [MiSS / State online RL servers](online-rl.md); their startup flags and API differ from the inference server below.
+For online training, use the separate [MiSS, State and NoRA online RL servers](online-rl.md); their startup flags and API differ from the inference server below.
 
 ## Run server
 
@@ -17,6 +17,7 @@ For online training, use the separate [MiSS / State online RL servers](online-rl
 ```
 
 `--chunk-size` controls prompt prefill chunking and defaults to `128` when omitted.
+`--decode-batch-size` caps active continuous decode rows (default `64`). See [continuous batching](continuous-batching.md).
 `--state-db-path` defaults to `rwkv_sessions.db` in the current working directory.
 The W8A16 tuning cache is per-service-instance local state: unless `--tune-cache`
 is provided, it is stored alongside the state database (also in the current working
@@ -102,11 +103,10 @@ to compute loss only on selected segments such as assistant replies:
 ```
 
 Training uses the independent native BF16 backbone and rejects quantized base
-weights. Samples are truncated at
-`--ctx`; `--chunk` controls checkpoint/recompute length with reverse state
+weights. A row exceeding `--ctx` prediction positions is rejected. `--chunk` controls checkpoint/recompute length with reverse state
 gradient propagation. `--batch-size N` accumulates N variable-length samples
 per optimizer update. Checkpoints contain only state tensors and can be uploaded to the
-existing inference backend. See `../src/state_tuning/README.md` for the masked
+existing inference backend. See the [State Tuning guide](../src/state_tuning/README.md) for masked
 `segments` format and implementation details.
 
 ## MiSS adapter tuning and serving

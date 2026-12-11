@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 The supported quantized formats are original per-row **W8A16**, asymmetric
 **SB6 W4** and **SB6 W6**. FP16 remains the unquantized inference baseline.
-See the [unified performance and accuracy report](VALIDATION.zh-CN.md).
+See the [unified performance and accuracy report](VALIDATION.md).
 
 | Format / CLI name | CUDA | HIP | Aligned quantized weights: disk / device bpw |
 |---|---|---|---|
@@ -39,7 +39,7 @@ build/rwkv_lighting_cuda --model-path model.sb6_w4.rwkvq \
 
 The backend detects the archive format automatically and retains packed weights
 on device. CUDA W8 uses its existing tuning cache; SB6 uses deterministic shape
-selection. HIP accepts W8 only; see [HIP support](../hip/QUANTIZATION.md).
+selection. HIP accepts W8 only; see [HIP support](../hip/doc/quantization/w8a16.md).
 Keep the generated `.rwkvq.source.json` beside each model for adapter identity.
 The Launcher exposes the three formats; SB6 export requires an already prepared
 `manifest.json`. Offline calibration is described in the
@@ -53,7 +53,7 @@ rejected and never reused. Export old archives again from the source checkpoint.
 The legacy signed W4 G32/G128, SB6 W5, Autopick and GPTQ workflows have been
 removed. Existing W8 archives and their quantization grid remain unchanged.
 
-[SB6 layout and kernels](SB6.md) describes bit planes, metadata and rounding.
+[SB6 layout and kernels](SB6.en.md) describes bit planes, metadata and rounding.
 This project uses its own archive format; external RWKVQ files are not compatible.
 
 ## Validation and local artifacts

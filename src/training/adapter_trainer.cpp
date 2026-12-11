@@ -133,7 +133,9 @@ void Trainer::bind_tapes(
   for (const auto &t : targets_)
     tapes[t.layer].miss_reduced[t.target] = reduced_[t.layer][t.target].p;
 }
-double Trainer::update(float lr, uint64_t step) {
+double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
+  if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
+    throw std::invalid_argument("max_grad_norm must be finite and >= 0");
   // Check the whole accumulated gradient on-device before touching optimizer state.
   rwkv_bf16_training::gradient_norm_and_check_f32(
       stream_, gradient_.p, gradient_.n, norm_sq_.p, bad_flag_.p);
@@ -147,12 +149,16 @@ double Trainer::update(float lr, uint64_t step) {
   if (bad || !std::isfinite(norm_sq))
     throw std::runtime_error(
         "nonfinite/overflow adapter gradient; optimizer not executed");
+  const double grad_norm = std::sqrt(norm_sq);
   rwkv_bf16_training::AdamConfig adam;
   adam.learning_rate = lr;
+  if (max_grad_norm > 0.0f && grad_norm > static_cast<double>(max_grad_norm))
+    adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
+                                         grad_norm);
   rwkv_bf16_training::adam_update_state_f32(
       stream_, master_.p, gradient_.p, m_.p, v_.p, master_.n, step, adam, true);
   sync_forward_weights();
-  return std::sqrt(norm_sq);
+  return grad_norm;
 }
 void Trainer::zero_gradient() {
   check(cudaMemsetAsync(gradient_.p, 0, gradient_.n * 4, stream_));

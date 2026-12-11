@@ -23,7 +23,7 @@ The original inference server and training CLIs remain separate.
 From the source checkout, with the project's CUDA and Drogon dependencies installed:
 
 ```bash
-cmake -S . -B build -DRWKV7_STATE_TUNING=ON
+cmake -S . -B build -G Ninja -DRWKV7_STATE_TUNING=ON
 cmake --build build --parallel 2 --target rwkv_miss_tune_server rwkv_state_tune_server rwkv_nora_tune_server
 ```
 
@@ -129,7 +129,7 @@ drop on retirement, but never exceeds the budget. Each `policies[]` item adds
 `reference_cache_bytes` and `reference_cache_enabled` expose the reference cache;
 while reference is retained, these overlap its policy counters, not extra storage.
 
-Both modes directly reuse `cuda/rwkv7_statepassing_clampw.cu`: BF16 sequence
+Both modes directly reuse `cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`: BF16 sequence
 inputs/outputs and gradients, FP32 recurrent state and state adjoints. `/health`
 reports the GEMM mode, kernel and dtypes. Prefill computes only the final output
 head. Checkpoint sweeps and masked-only chunks skip unnecessary output heads,
@@ -334,6 +334,5 @@ Updating the server executable requires restarting the process.
 
 CI validates compilation, CPU tests, bundled dependencies and relocated `--help`.
 Hosted runners have no GPU; GPU training is not exercised there. Local HTTP tests
-in `test/online_rl_http_test.py` cover all three modes; `--check-idle-timeout` adds a
-75-second silent-connection check per mode. See the
-[GPU validation record](online-rl-validation.zh-CN.md).
+in `test/training/online_rl_http_test.py` cover all three modes when run with `--modes miss state nora`. `--check-idle-timeout` adds a
+75-second silent-connection check per mode.

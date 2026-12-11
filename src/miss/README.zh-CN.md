@@ -13,9 +13,7 @@
 - [推理包](#推理包)
 - [HTTP API 与缓存](#http-api-与缓存)
 - [性能分析](#性能分析)
-- [验证与当前限制](#验证与当前限制)
-
-大模型实测基线和分阶段性能优化工作记录在 [优化计划](OPTIMIZATION_PLAN.zh-CN.md) 中。
+- [验证](#验证)
 
 ## 数学形式与注入位置
 
@@ -49,7 +47,7 @@ FFN key 增量在 ReLU² 前加入，FFN value 使用 ReLU² 的输出。推理�
 清单与 SHA-256 身份标识需要 JsonCpp 和 OpenSSL。只有独立验证脚本需要 Python/PyTorch。
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j 6
 ./build/rwkv_miss_tune --model model.pth --data train.jsonl --output miss_output \
   --vocab ./assets/rwkv_vocab_v20230424.txt \
@@ -85,16 +83,16 @@ cmake --build build -j 6
 | `--state` | 可选的冻结初始 WKV 状态；注意力和 FFN 移位状态仍从零开始 |
 | `--lr`、`--lr-final`、`--warmup-steps` | Adam 学习率调度 |
 | `--ctx`、`--chunk` | 每个样本的最大 token 数、状态传递分块长度 |
-| `--batch-size` | 一次优化器更新前累积的独立样本数 |
+| `--batch-size` | 每次优化器更新的样本数 |
+| `--micro-bsz` | 同时处理的 packed 样本数（默认 1） |
 | `--epochs`、`--max-steps` | 数据集遍历轮数、可选的优化器更新次数上限 |
 | `--save-every`、`--resume` | 可续训检查点的保存间隔、续训检查点目录 |
-| `--wkv_tape` | 各层共享 WKV 重放记录，以额外 WKV 重算换取更低显存占用 |
+| `--wkv_tape` | 兼容选项。共享 WKV 重放始终启用。 |
 
 默认值为 `epochs=1`、`rank=16`、`alpha=rank`、`ctx=128`、`chunk=64`、`batch-size=1`。
 步数指优化器更新次数，不是分块数。学习率调度总步数由轮数和数据集大小确定；
 中断运行时若只修改 `--max-steps`，该调度总步数保持不变。
-目前批次内的样本按顺序执行，按有效 token 数加权累积梯度，并非 GPU 并行批次，
-因此可能限制大型 GPU 的利用率。
+每个 micro-batch 将样本打包后并行执行，无需 padding。梯度按本次更新的有效目标 token 数归一化。
 
 ### 检查点与续训
 
@@ -172,7 +170,7 @@ RWKV_ADAPTER_STAGING_MIB=128
 注册在 HTTP 工作线程池执行，基模指纹在加载完成后于后台计算，冷切换不会卡住其他流。
 
 RTX 4060 Ti、1.5B FP16、rank 16、全部目标、每请求贪心生成 256 token
-（`test/adapter_hotswap_bench.py`），总吞吐 tokens/s：
+（`test/e2e/adapter_hotswap_bench.py`），总吞吐 tokens/s：
 
 | 并发 | 基模 | MiSS | NoRA | 基模 + MiSS | 基模 + MiSS + NoRA |
 |---|---:|---:|---:|---:|---:|
@@ -205,31 +203,14 @@ nvidia-smi dmon -i 0 \
 和主要耗时算子。只有驱动允许访问 GPU 性能计数器时，Nsight Compute 才能测出算子级
 实际吞吐量，否则会报 `ERR_NVGPUCTRPERM`。
 
-## 验证与当前限制
+## 验证
+
+在仓库根目录执行，Python 检查脚本需要 PyTorch。每次运行使用新的工作目录。
 
 ```bash
 ctest --test-dir build --output-on-failure
-python tools/check_miss.py --build build --work /tmp/miss-acceptance
-python tools/check_miss_http.py --build build --work /tmp/miss-acceptance
+python tools/check_miss.py --build build --work /tmp/miss-training-check
+python tools/check_miss_http.py --build build --work /tmp/miss-http-check
 ```
 
-工作目录必须是新目录。测试覆盖显式 A/autograd dD/dX、有限差分、不完整分块、梯度累积、
-两层完整模型 autograd、完整序列与分块梯度、顺序批次累积、共享 WKV 记录、损失下降、
-逐位一致的检查点续训/导出、无适配器与零 scale 输出、并发版本/scale、SQLite 身份往返、
-GPU 准入/LRU/重载、解码不重复上传，以及动态 FP16/W8A16/SB6 W4/W6 推理。
-
-在 RTX PRO 6000 Blackwell 上，两层测试的损失在 16 次更新后由 5.2124 降至 2.9414。
-CUDA 数值和运行时测试通过。HIP 使用同一 MiSS 算子源码和等效钩子，但
-**尚未在本验证环境中构建或在 AMD 硬件上运行**。
-
-解码的归约、投影和加法融合为一个无全局工作区的算子。小规模训练投影也在该算子中
-保存 S；较大的训练投影将归约与投影分开，避免重复归约输入。
-反向在短分块时使用每参数线程，较长、较宽的投影使用共享内存 16×16 G/S 分块，
-进行确定性归约，不生成完整 A 或 delta-W。这些算子以正确性为先，尚未实现大规模
-预填充/dD 的 Tensor Core 分块。沿用的顺序微批次/WKV 路径也限制了利用率。
-
-已采集 Nsight Systems 训练追踪。本机 Nsight Compute 报 `ERR_NVGPUCTRPERM`，
-硬件性能计数器访问需管理员配置驱动。目前不声称 GPU FLOP 利用率已饱和或 HIP 性能
-已对齐，大模型吞吐优化和 AMD 执行仍待验收。
-
-实测误差、微基准结果和尚未完成的验收范围详见 [验证记录](VALIDATION.zh-CN.md)。
+训练检查覆盖梯度对照、分块执行和精确续训。HTTP 检查覆盖推理包注册、版本与 scale，以及浮点和量化基模推理。数据字段及 packed micro-batch 见 [BF16 训练指南](../training/README.md)。

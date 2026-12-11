@@ -576,6 +576,14 @@ __device__ __forceinline__ void w8_cp_async_16(
   }
 }
 
+__device__ __forceinline__ void w8_cp_async_16_z(
+    void* shared_ptr, const void* global_ptr, int src_bytes) {
+  const unsigned shared_address = __cvta_generic_to_shared(shared_ptr);
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16, %2;"
+      :: "r"(shared_address), "l"(global_ptr), "r"(src_bytes));
+}
+
 __device__ __forceinline__ void w8_cp_async_commit() {
   asm volatile("cp.async.commit_group;");
 }
@@ -624,8 +632,19 @@ __device__ __forceinline__ W8FragB w8_dequant_raw(const uint8_t* tile, int strid
   const uint32_t b1 = tile[off + stride];
   const uint32_t b2 = tile[off + 8 * stride];
   const uint32_t b3 = tile[off + 9 * stride];
-  const uint32_t word = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ 0x80808080u;
-  return w8_dequant_packed(word);
+  // Each b_i is zero-extended 0x000000XX, so byte_perm(b0, b1, 0x5410) = 0x00YY00XX,
+  // and XOR 0x64806480 injects FP16 exponent 0x64 (1024.0) + sign-bit flip (^ 0x80) in 1 op.
+  constexpr uint32_t kMagic1152 = 0x64806480u;
+  const uint32_t lo_bits = __byte_perm(b0, b1, 0x5410u) ^ kMagic1152;
+  const uint32_t hi_bits = __byte_perm(b2, b3, 0x5410u) ^ kMagic1152;
+  W8FragB result;
+  result.value[0] = __hsub2(
+      *reinterpret_cast<const half2*>(&lo_bits),
+      *reinterpret_cast<const half2*>(&kMagic1152));
+  result.value[1] = __hsub2(
+      *reinterpret_cast<const half2*>(&hi_bits),
+      *reinterpret_cast<const half2*>(&kMagic1152));
+  return result;
 }
 #endif
 
@@ -1532,6 +1551,360 @@ __global__ __launch_bounds__(256, 1) void w8a16_mma_bm128_kernel(
 #endif
 }
 
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS, bool Packed>
+__global__ __launch_bounds__(128, MIN_BLOCKS) void w8a16_mma_4w_bn64_kernel(
+    int M,
+    int K,
+    int N,
+    const half* __restrict__ x,
+    const std::int8_t* __restrict__ weight,
+    const half* __restrict__ scales,
+    int k_begin,
+    int k_end,
+    half* __restrict__ y,
+    float* __restrict__ scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  // 128 threads (2x2 warps), BN=64, 0% SMEM bank conflicts, L2 group-M swizzle,
+  // double-buffered register prefetching for A/B fragments, and cp.async
+  // overlapped inside the MMA loop.
+  static_assert(BLOCK_M == 64 || BLOCK_M == 128, "BLOCK_M must be 64 or 128");
+  static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
+  static_assert(STAGES >= 3, "STAGES must be >= 3 for single-barrier overlap");
+  constexpr int THREADS = 128;
+  constexpr int BN = 64;
+  constexpr int M_SUBS = BLOCK_M / 32;  // 2 for BM=64, 4 for BM=128
+  constexpr int N_GROUPS = 4;           // 2 warps split BN=64 -> 32 cols = 4x8 per warp
+  constexpr int K_PARTS = BK / 16;      // 2 for BK=32, 4 for BK=64
+  constexpr int X_CHUNKS = BK / 8;      // 4 for BK=32, 8 for BK=64
+  constexpr int GROUP_M = 8;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = warp >> 1;
+  const int warp_n = warp & 1;
+
+  // L2-friendly Group-M CTA swizzling
+  const int m_tiles = static_cast<int>(gridDim.x);
+  const int n_tiles = static_cast<int>(gridDim.y);
+  const int linear = static_cast<int>(blockIdx.y) * m_tiles + static_cast<int>(blockIdx.x);
+  const int group_size = GROUP_M * n_tiles;
+  const int group_id = linear / group_size;
+  const int first_m = group_id * GROUP_M;
+  const int cur_group_m = min(m_tiles - first_m, GROUP_M);
+  const int tile_in_group = linear - group_id * group_size;
+  const int tile_m = first_m + (tile_in_group % cur_group_m);
+  const int tile_n = tile_in_group / cur_group_m;
+  const int block_m = tile_m * BLOCK_M;
+  const int block_n = tile_n * BN;
+
+  const int total_k_tiles = k_end - k_begin;
+  const int tiles_per_split = (total_k_tiles + static_cast<int>(gridDim.z) - 1) / static_cast<int>(gridDim.z);
+  const int local_k_begin = k_begin + static_cast<int>(blockIdx.z) * tiles_per_split;
+  const int local_k_end = min(k_end, local_k_begin + tiles_per_split);
+
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  extern __shared__ unsigned char shared[];
+  half* x_shared = reinterpret_cast<half*>(shared);
+  std::uint8_t* b_shared = shared + STAGES * x_stage_bytes;
+
+  auto x_addr = [](half* stage, int row, int chunk) -> half* {
+    if constexpr (BK == 64) {
+      return stage + row * 64 + (chunk ^ (row & 7)) * 8;
+    } else {
+      // BK == 32 (64B/row = 16 banks/row): XOR by (row >> 1) & 3 gives 0% BC on ldmatrix.x4
+      return stage + row * 32 + (chunk ^ ((row >> 1) & 3)) * 8;
+    }
+  };
+
+  W8FragC acc[M_SUBS][N_GROUPS];
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+#pragma unroll
+    for (int n = 0; n < N_GROUPS; ++n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[m][n].value[i] = 0.0f;
+    }
+  }
+
+  const int k_tiles = max(0, local_k_end - local_k_begin);
+
+  auto fetch_x = [&](int stage, int tile, bool pred) {
+    if (!pred) return;
+    half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+    constexpr int x_segments = BLOCK_M * X_CHUNKS;
+#pragma unroll
+    for (int index = tid; index < x_segments; index += THREADS) {
+      const int row = index / X_CHUNKS;
+      const int chunk = index & (X_CHUNKS - 1);
+      const int global_row = block_m + row;
+      const int safe_row = (global_row < M) ? global_row : (M - 1);
+      const int global_k = (local_k_begin + tile) * BK + chunk * 8;
+      w8_cp_async_16_z(
+          x_addr(x_stage, row, chunk),
+          x + static_cast<std::int64_t>(safe_row) * K + global_k,
+          (global_row < M) ? 16 : 0);
+    }
+  };
+
+  auto fetch_b = [&](int stage, int tile, bool pred) {
+    if (!pred) return;
+    std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+    constexpr int b_segments = (BK * BN) / 16;
+    if constexpr (Packed) {
+      const int nt = block_n / 64;
+      const int k16_total = K / 16;
+      const int kt16 = (local_k_begin + tile) * K_PARTS;
+      const std::int64_t byte_base =
+          (static_cast<std::int64_t>(nt) * k16_total + kt16) * (8 * 32 * 4);
+#pragma unroll
+      for (int vector = tid; vector < b_segments; vector += THREADS) {
+        w8_cp_async_16<false>(
+            b_stage + vector * 16,
+            weight + byte_base + static_cast<std::int64_t>(vector) * 16,
+            true);
+      }
+    } else {
+#pragma unroll
+      for (int vector = tid; vector < b_segments; vector += THREADS) {
+        const int row = vector >> 2;
+        const int chunk = vector & 3;
+        const int global_k = (local_k_begin + tile) * BK + row;
+        w8_cp_async_16<false>(
+            b_stage + row * BN + w8_raw_physical_col(row, chunk * 16),
+            weight + static_cast<std::int64_t>(global_k) * N + block_n + chunk * 16,
+            true);
+      }
+    }
+  };
+
+  auto load_a = [&](half* x_stage, int k_part, W8FragA (&a)[M_SUBS]) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
+      const int chunk = k_part * 2 + (lane >> 4);
+      w8_ldmatrix(a[m], x_addr(x_stage, row, chunk));
+    }
+  };
+
+  auto load_b = [&](const std::uint8_t* b_stage, int k_part, W8FragB (&b)[N_GROUPS]) {
+#pragma unroll
+    for (int n = 0; n < N_GROUPS; ++n) {
+      const int n_group = warp_n * N_GROUPS + n;
+      if constexpr (Packed) {
+        const int word_offset = (k_part * 8 + n_group) * 32 + lane;
+        const uint32_t word = *reinterpret_cast<const uint32_t*>(b_stage + word_offset * 4);
+        b[n] = w8_dequant_packed(word);
+      } else {
+        const int n0 = n_group * 8 + (lane >> 2);
+        b[n] = w8_dequant_raw(b_stage, BN, k_part * 16 + ((lane & 3) * 2), n0);
+      }
+    }
+  };
+
+  for (int stage = 0; stage < STAGES - 1; ++stage) {
+    const bool pred = stage < k_tiles;
+    fetch_x(stage, stage, pred);
+    fetch_b(stage, stage, pred);
+    w8_cp_async_commit();
+  }
+
+  if (k_tiles > 0) {
+    W8FragA a_buf[2][M_SUBS];
+    W8FragB b_buf[2][N_GROUPS];
+
+    w8_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    load_a(x_shared, 0, a_buf[0]);
+    load_b(b_shared, 0, b_buf[0]);
+
+    for (int tile = 0; tile < k_tiles; ++tile) {
+      const int stage = tile % STAGES;
+      const int write_stage = (tile + STAGES - 1) % STAGES;
+      const int next_tile = tile + STAGES - 1;
+      const bool next_pred = next_tile < k_tiles;
+
+      half* x_stage = x_shared + static_cast<std::size_t>(stage) * BLOCK_M * BK;
+      const std::uint8_t* b_stage = b_shared + static_cast<std::size_t>(stage) * BK * BN;
+
+#pragma unroll
+      for (int k_part = 0; k_part < K_PARTS; ++k_part) {
+        const int cur = k_part & 1;
+        const int nxt = cur ^ 1;
+
+        if (k_part == 0) {
+          fetch_x(write_stage, next_tile, next_pred);
+        }
+
+        // First half of N groups (n = 0, 1)
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            w8_mma(a_buf[cur][m], b_buf[cur][n], acc[m][n]);
+          }
+        }
+
+        if (k_part + 1 < K_PARTS) {
+          // Intra-tile register prefetch + B cp.async overlapped between MMA halves
+          load_a(x_stage, k_part + 1, a_buf[nxt]);
+          if (k_part == 0) {
+            fetch_b(write_stage, next_tile, next_pred);
+            w8_cp_async_commit();
+          }
+          load_b(b_stage, k_part + 1, b_buf[nxt]);
+        } else if (tile + 1 < k_tiles) {
+          // Cross-tile register prefetch: cur_stage was fully read during k_part-1,
+          // so sync for (tile + 1) and preload next tile's k_part=0 into slot 0
+          // (cur == 1 since K_PARTS is even), hiding SMEM latency behind n=2..3 MMAs!
+          w8_cp_async_wait<STAGES - 2>();
+          __syncthreads();
+          const int next_stage = (tile + 1) % STAGES;
+          half* next_x_stage = x_shared + static_cast<std::size_t>(next_stage) * BLOCK_M * BK;
+          const std::uint8_t* next_b_stage = b_shared + static_cast<std::size_t>(next_stage) * BK * BN;
+          load_a(next_x_stage, 0, a_buf[0]);
+          load_b(next_b_stage, 0, b_buf[0]);
+        }
+
+        // Second half of N groups (n = 2, 3)
+#pragma unroll
+        for (int n = 2; n < N_GROUPS; ++n) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            w8_mma(a_buf[cur][m], b_buf[cur][n], acc[m][n]);
+          }
+        }
+      }
+    }
+  }
+  w8_cp_async_wait<0>();
+  __syncthreads();
+
+  const int g = lane >> 2;
+  const int r = lane & 3;
+  const bool split = scratch != nullptr;
+  float2 s_reg[N_GROUPS];
+  if (!split) {
+#pragma unroll
+    for (int n = 0; n < N_GROUPS; ++n) {
+      const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
+      s_reg[n] = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col)));
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+    const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
+    const int row1 = row0 + 8;
+#pragma unroll
+    for (int n = 0; n < N_GROUPS; ++n) {
+      const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
+      const W8FragC& total = acc[m][n];
+      if (row0 < M) {
+        if (split) {
+          atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col, total.value[0]);
+          atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col + 1, total.value[1]);
+        } else {
+          *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row0) * N + col) =
+              __floats2half2_rn(total.value[0] * s_reg[n].x, total.value[1] * s_reg[n].y);
+        }
+      }
+      if (row1 < M) {
+        if (split) {
+          atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col, total.value[2]);
+          atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col + 1, total.value[3]);
+        } else {
+          *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row1) * N + col) =
+              __floats2half2_rn(total.value[2] * s_reg[n].x, total.value[3] * s_reg[n].y);
+        }
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)N; (void)x; (void)weight; (void)scales;
+  (void)k_begin; (void)k_end; (void)y; (void)scratch;
+#endif
+}
+
+__global__ void w8a16_zero_f32_kernel(float* data, std::size_t count);
+__global__ void w8a16_scale_epilogue_kernel(
+    const float* scratch, const half* scales, half* y, int M, int N);
+
+template <int BLOCK_M, int BK, int STAGES, int MIN_BLOCKS, bool Packed>
+void launch_mma_4w_bn64(
+    cudaStream_t stream,
+    int M,
+    int K,
+    int N,
+    const half* x,
+    const std::int8_t* weight,
+    const half* scales,
+    half* y,
+    void* workspace,
+    std::size_t workspace_bytes,
+    int force_split_k) {
+  constexpr int BN = 64;
+  const int k_tiles_total = K / BK;
+  const int m_tiles = (M + BLOCK_M - 1) / BLOCK_M;
+  const int n_tiles = N / BN;
+  int split_k = 1;
+  if (force_split_k > 0) {
+    split_k = force_split_k;
+  } else if (workspace == nullptr || workspace_bytes < static_cast<std::size_t>(M) * N * sizeof(float)) {
+    split_k = 1;
+  } else {
+    const int sm = std::max(1, cached_device_info().sm_count);
+    const int grid_tiles = n_tiles * m_tiles;
+    while (grid_tiles * split_k < sm && split_k * 2 <= k_tiles_total / 4) {
+      split_k *= 2;
+    }
+    // For very deep K (e.g. 7.2B FFN value K=16384 at M=128) with < 4 CTAs/SM,
+    // split_k=2 improves multi-wave occupancy while keeping the FP32 scratch in L2.
+    if (split_k == 1 && K >= 16384 && grid_tiles < sm * 4 &&
+        static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
+      split_k = 2;
+    }
+  }
+  if (split_k < 1) split_k = 1;
+  if (split_k > k_tiles_total) split_k = k_tiles_total;
+  float* scratch = nullptr;
+  if (split_k > 1) {
+    const std::size_t count = static_cast<std::size_t>(M) * N;
+    const std::size_t required = count * sizeof(float);
+    if (workspace == nullptr || workspace_bytes < required) {
+      std::fprintf(stderr, "W8A16 split-K workspace too small: need %zu bytes, have %zu\n",
+                   required, workspace_bytes);
+      std::exit(1);
+    }
+    scratch = reinterpret_cast<float*>(workspace);
+    constexpr int threads = 256;
+    w8a16_zero_f32_kernel<<<static_cast<int>((count + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, count);
+  }
+  const std::size_t x_stage_bytes = static_cast<std::size_t>(BLOCK_M) * BK * sizeof(half);
+  const std::size_t b_stage_bytes = static_cast<std::size_t>(BK) * BN;
+  const std::size_t shared_bytes = STAGES * (x_stage_bytes + b_stage_bytes);
+  configure_shared_memory(w8a16_mma_4w_bn64_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS, Packed>, shared_bytes);
+  const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
+  w8a16_mma_4w_bn64_kernel<BLOCK_M, BK, STAGES, MIN_BLOCKS, Packed><<<grid, 128, shared_bytes, stream>>>(
+      M, K, N, x, weight, scales, 0, k_tiles_total, y, scratch);
+  if (scratch != nullptr) {
+    constexpr int threads = 256;
+    const std::size_t count = static_cast<std::size_t>(M) * N;
+    w8a16_scale_epilogue_kernel<<<static_cast<int>((count + threads - 1) / threads), threads, 0, stream>>>(
+        scratch, scales, y, M, N);
+  }
+}
+
+bool use_w8a16_prefill_4w() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_W8A16_PREFILL_4W")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
 __global__ void w8a16_zero_f32_kernel(float* data, std::size_t count) {
   const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index < count) data[index] = 0.0f;
@@ -1892,6 +2265,17 @@ void rwkv7_w8a16_linear_launch(
           launch_mma_gemm<64, false>(stream, M, K, N, x, qweight, scale, y,
                                      workspace, workspace_bytes, force_split_k);
         }
+      }
+    } else if (use_w8a16_prefill_4w()) {
+      // 4-warp BM=64xBN=64xBK=32 (4 stages, 24 KiB SMEM -> 4 CTAs/SM, cross-tile
+      // register prefetch + L2 Group-M swizzle): eliminates bm128 wave quantization
+      // and reaches ~83-87% Tensor Core active across M > 64 Prefill shapes.
+      if (layout == W8BLayout::PackedNK) {
+        launch_mma_4w_bn64<64, 32, 4, 4, true>(stream, M, K, N, x, qweight, scale, y,
+                                               workspace, workspace_bytes, force_split_k);
+      } else {
+        launch_mma_4w_bn64<64, 32, 4, 4, false>(stream, M, K, N, x, qweight, scale, y,
+                                                workspace, workspace_bytes, force_split_k);
       }
     } else if (M <= 128) {
       if (N % 128 == 0) {

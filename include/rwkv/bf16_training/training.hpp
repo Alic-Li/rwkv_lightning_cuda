@@ -47,12 +47,15 @@ void group_norm_backward_input_bf16(cudaStream_t stream, int rows, int channels,
 
 // Backward of branches of x + (prev-x)*mix. d_shift may be null. With device
 // offsets[batch + 1], batch is the lane count and time the packed row count.
+// When final_d_shift is provided, empty packed lanes pass final_d_shift through
+// unchanged into d_shift (exact adjoint of forward's identity on empty lanes).
 void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
                                   int channels, int branches,
                                   const bf16 *const *branch_grads,
                                   const bf16 *const *frozen_mixes, bf16 *dx,
                                   bf16 *d_shift, const int *offsets = nullptr,
-                                  const std::uint8_t *doc_start = nullptr);
+                                  const std::uint8_t *doc_start = nullptr,
+                                  const bf16 *final_d_shift = nullptr);
 
 void relu_square_backward_input_bf16(cudaStream_t stream, const bf16 *x,
                                      const bf16 *dy, bf16 *dx,
@@ -226,6 +229,34 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                bf16 *workspace, std::size_t workspace_elements,
                                bool layer_zero);
 
+// Optional per-row supervision controls for multi-mode training (mixed SFT,
+// soft-damped Unlikelihood, and online byte-span Reverse-KL distillation).
+// All pointer fields are optional device arrays of length `rows`.
+struct CrossEntropyOptions {
+  // When true, negative row_weights use target_prob-damped soft Unlikelihood
+  // (loss = |w| * p_target, dL/dz = w * p_target * (p - onehot) / T) instead
+  // of raw signed REINFORCE.
+  bool soft_unlikelihood = false;
+  // Optional device array [rows]: finite value <= 0 enables online Reverse-KL
+  // for that row; NaN (or null pointer) selects standard SFT / signed-weight
+  // mode for that row.
+  const float *teacher_logprobs = nullptr;
+  // Optional device arrays [rows]: for multi-token RKL spans (m > 1) contained
+  // within the tile, span_len[row] == m and span_start[row] is the tile-local
+  // first row of the span, while teacher_logprobs[row] holds the span's total
+  // teacher log-probability. Single-token RKL (m <= 1) and non-RKL rows run in
+  // one fused pass with zero extra overhead.
+  const int *span_start = nullptr;
+  const int *span_len = nullptr;
+  // Symmetric clip bound for Reverse-KL advantage (nats per token, > 0).
+  float rkl_clip = 2.0f;
+  // Optional device scratch [rows] for multi-token RKL span student log-probs.
+  // Required only when has_multi_token_rkl_spans is true.
+  float *student_logprobs_scratch = nullptr;
+  // Host hint: true only when at least one row in this tile has span_len > 1.
+  bool has_multi_token_rkl_spans = false;
+};
+
 // Cross entropy over rows. loss must point to one FP32 device scalar and is
 // overwritten with the sum over kept rows of (row loss * gradient_scale /
 // rows). Rows whose target equals ignore_index add no loss and get zero
@@ -233,14 +264,14 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
 // tokens across chunks/samples pass rows / kept. gradient_scale is not loss
 // scaling. d_logits is BF16. Optional signed row_weights multiply CE and its
 // derivative (REINFORCE); temperature applies to logits and its chain rule.
-void cross_entropy_forward_backward_bf16(cudaStream_t stream, int rows,
-                                         int vocab, const bf16 *logits,
-                                         const int *targets, int ignore_index,
-                                         float *loss, bf16 *d_logits,
-                                         float gradient_scale = 1.0f,
-                                         const float *row_weights = nullptr,
-                                         float temperature = 1.0f,
-                                         bool accumulate_loss = false);
+// Optional CrossEntropyOptions enables soft-damped Unlikelihood and online
+// single-/multi-token byte-span Reverse-KL distillation per row.
+void cross_entropy_forward_backward_bf16(
+    cudaStream_t stream, int rows, int vocab, const bf16 *logits,
+    const int *targets, int ignore_index, float *loss, bf16 *d_logits,
+    float gradient_scale = 1.0f, const float *row_weights = nullptr,
+    float temperature = 1.0f, bool accumulate_loss = false,
+    const CrossEntropyOptions &options = {});
 
 void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
                                  std::size_t elements, double *out_norm_sq,
@@ -251,6 +282,18 @@ void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
 void target_logprobs_bf16(cudaStream_t stream, int rows, int vocab,
                           const bf16 *logits, const int *targets, float *out,
                           float temperature = 1.0f);
+
+// Fused GPU online-softmax inverse-CDF sampler for BF16 rollout logits.
+// Reads fixed device pointers so it is 100% CUDA Graph capture-safe:
+// - inv_temperature: device scalar (1.0f / temperature)
+// - u01: device array [rows] of uniform draws in [0, 1)
+// - out_tokens: device array [rows] of sampled token IDs
+// - out_logprobs: device array [rows] of exact log-softmax(logits/T)[tok]
+// - bad_flag: device scalar set to 1 if any logit is non-finite
+void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
+                        const bf16 *logits, const float *inv_temperature,
+                        const float *u01, int *out_tokens, float *out_logprobs,
+                        int *bad_flag);
 
 // Short-context model forward. input is the existing emb+ln0 BF16 table
 // result [B,T,C]. time_state is FP32 [L,H,K,V] and is broadcast across B.
@@ -311,6 +354,7 @@ struct MuonConfig {
   int ns_steps = 5;
   bool nesterov = true;
   float weight_decay = 0.0f;
+  float grad_scale = 1.0f;
 };
 
 void muon_update_state_f32(cudaStream_t stream, float *time_state,
@@ -324,6 +368,7 @@ struct AdamConfig {
   float beta2 = 0.999f;
   float epsilon = 1.0e-8f;
   float weight_decay = 0.0f;
+  float grad_scale = 1.0f;
 };
 
 // The optimizer owns no model weights: only time_state, its gradient and the

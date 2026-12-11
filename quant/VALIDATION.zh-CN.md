@@ -1,6 +1,8 @@
-# W8A16、SB6 W4/W6 统一验证报告
+# CUDA 量化性能与精度
 
-日期：2026-11-14。清理后的原生 CUDA 后端，使用用户指定的 7.2B 权重重新测量。旧实验报告由本文替代。
+[English](VALIDATION.md)
+
+以下是 2026-11-14 在同一 GPU 和同一 7.2B 基模上的实测，用于比较权重占用、前向吞吐和精度。
 
 ## 结论
 
@@ -19,7 +21,7 @@
 
 ## 模型与测量条件
 
-- 来源：`/mnt/nvme0n1/no22/rwkv7-g1l-7.2b-20261031-ctx34304.pth`；32 层、C=4096、FFN=16384、词表 65536。
+- 来源：`rwkv7-g1l-7.2b-20261031-ctx34304.pth`；32 层、C=4096、FFN=16384、词表 65536。
 - GPU：NVIDIA RTX PRO 6000 Blackwell Workstation Edition，97,887 MiB；驱动 615.78.08。CUDA 版本、二进制及源码 SHA256 见 [results.json](validation/results.json)。
 - 原生 C++ CUDA 推理：FP16 权重/激活、FP32 WKV 状态，`cmix-sparse=no-fc`。W8 使用原有逐行量化和调优缓存，未修改 W8 CUDA 算子。
 - SB6 使用 AW/加权最小二乘，16×256 校准 token、batch=4、seed=42。W4 的 192 个投影量化，layer 0 attention output 保留 BF16；W6 量化全部 193 个目标投影。Embedding、归一化和低秩张量保持浮点。
@@ -75,22 +77,13 @@ SB6 的高位读取、参数展开与分组计算影响实际吞吐；压缩位�
 
 SB6 W6 的本轮 PPL 略优于 W8，不代表在所有任务上更准确；W4 的约 2.6% PPL 增幅也不能换算成 2.6% 的任务正确率下降。这里只覆盖这一模型的 4K/16K 回归文本，未测 34K 全上下文或下游任务。详见 [accuracy.csv](validation/accuracy.csv)。
 
-## 清理结果与支持范围
+## 复现
 
-- 保留原始 W8A16、SB6 W4、SB6 W6 和 FP16 基线；删除旧对称 W4 G32/G128、SB6 W5、Autopick、GPTQ 的实现、入口、测试目标、旧报告及性能数据。AW 统计收集与 SB6 参数搜索继续保留。
-- dtype 3/5 明确拒绝，不复用旧编号。旧模型必须从源 PTH 重新导出；原始 W8 文件继续兼容。
-- Launcher 的类型、表单、默认值、API 参数和导出流程已同步，只能提交三个保留格式；SB6 需提供离线校准 manifest。
-- 删除旧实验及过期构建文件共 67,791,229,901 字节，约 **63.14 GiB**。来源 PTH 保持原位，三个最终量化文件及 `.source.json` 经哈希检查后迁入 `artifacts/quantization/models/`。
-- `artifacts/quantization/data/` 保存可复用统计和评测数据；`validation/` 保存本轮日志、CSV、调优缓存和运行配置，整个目录不进入 Git。版本化目录只保留本报告及其小型图表/结果数据。
-- CUDA 支持全部三个格式；HIP 保留 W8，SB6 明确拒绝。本机没有 ROCm 编译器/AMD GPU，本轮没有验证清理后的 HIP 构建或性能。
-
-## 验证与复现
-
-完整 CUDA Release 构建通过，目标架构为 SM75/80/86/87/89/90/100/120。归档、W8 内核、SB6 内核、非零量化模型的四项 CTest 通过；Python 校准与导出测试通过；Launcher 前端 83 项测试、lint、生产构建和 Go race tests 通过。SB6 memcheck 为 0 errors，racecheck 为 0 errors / 0 warnings；MiSS 适配器在 FP16/W8A16/SB6 W4/SB6 W6 基模上的完整兼容回归通过。检查生成的临时模型与 payload 已删除，日志保存在 `artifacts/quantization/validation/`。
+准备同一来源的浮点与量化模型，以及英文和多语种评测文本，再为验证脚本提供本地配置。
 
 ```bash
 python tools/validate_quantization.py \
-  artifacts/quantization/validation/config.json \
+  /path/to/validation-config.json \
   --output artifacts/quantization/validation --rounds 3
 ```
 

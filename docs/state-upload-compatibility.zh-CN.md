@@ -1,5 +1,7 @@
 # State 上传与权重兼容性
 
+[English](state-upload-compatibility.md)
+
 ## 请求路径
 
 - 浏览器文件：Client `/api/v1/backends/{id}/v1/state/upload` → Agent 代理 → C++ 推理层。
@@ -51,10 +53,10 @@ dtype 为 BF16 或 FP32、存储大小与 stride 范围合法。其他非 `time_
 核对原始权重 SHA-256；当前上传协议/State 导出没有提供强制的来源哈希绑定。
 BF16 权重与由它量化产生的权重在相同结构下可以通过以上检查，量化后的实际效果需验证。
 
-另一个机制是**生成后的会话缓存身份**：模型运行身份、MiSS adapter、初始 State 文件
+另一个机制是**生成后的会话缓存身份**：模型运行身份、MiSS 或 NoRA adapter、初始 State 文件
 指纹和 WKV 精度会参与 `effective_key`，已推进的缓存遇到身份变化时拒绝复用。
 这用于避免缓存串用，不能反过来证明一个新上传的 State 由当前权重训练。
-MiSS adapter 自身还会校验 `base_fingerprint`，其约束比初始 State 的结构检查更强。
+适配器还会校验 `base_fingerprint`，其约束比初始 State 的结构检查更强。
 
 ## 生命周期
 
@@ -66,4 +68,4 @@ MiSS adapter 自身还会校验 `base_fingerprint`，其约束比初始 State �
 State 未确认状态。部分成功返回 502 并携带 `state_id` 与节点结果，没有就绪副本时
 推理返回 503。网关重启或遇到未知 ID 时先查询节点 list，恢复副本确认记录。
 没有错误返回后的无限后台补传；详细配置见 [网关说明](../RWKV_Lightning_CUDA_router/README.zh-CN.md)。
-所有运行时需与新网关一起升级。
+路由器及各副本应使用支持相同上传协议的版本。

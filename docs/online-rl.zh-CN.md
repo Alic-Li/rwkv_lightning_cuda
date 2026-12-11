@@ -19,7 +19,7 @@ NoRA 使用 NoRA-init（随机按列归一化 A、零 B），要求 `alpha/rank 
 依赖沿用项目的 CUDA、Drogon、JsonCpp 等；C++ 服务不依赖 Python/PyTorch。
 
 ```bash
-cmake -S . -B build -DRWKV7_STATE_TUNING=ON
+cmake -S . -B build -G Ninja -DRWKV7_STATE_TUNING=ON
 cmake --build build -j8 --target rwkv_miss_tune_server rwkv_state_tune_server rwkv_nora_tune_server
 ```
 
@@ -232,7 +232,7 @@ CPU 以数值稳定的普通 `softmax(logits / temperature)` 和标准离散分�
 cuBLASLt 算法（按 64 行选出，不用 workspace、不做 split-K），每一行的结果与这次 GEMM 有多少行无关，所以
 rollout 解码、prefill 和训练逐位一致，且一次 GEMM 只读一遍权重，不再按 32 行分块重复读取；HIP 仍按 32 行分块。
 输入、权重、激活和 WKV 的序列梯度都是 BF16，WKV State/状态梯度和 Adam 参数仍为 FP32。
-前向、重算和反向直接复用 `cuda/rwkv7_statepassing_clampw.cu`，没有另建 RL WKV Kernel。
+前向、重算和反向直接复用 `cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`，没有另建 RL WKV Kernel。
 `--gemm-mode strict` 使用同样的固定算法与 pedantic FP32 累加，速度较慢。
 `/health` 返回 `gemm_mode`、`gemm_pinned_rows`（HIP 为 `gemm_tile_rows`）、`wkv_kernel`、`wkv_io_dtype` 和 `wkv_state_dtype`；导出的 `policy.json` 记录 GEMM 模式。
 离线 CLI（`rwkv_*_tune`）现在同样默认 `--gemm-mode bf16`（按 256 行选算法），`--gemm-mode auto` 恢复旧的逐次自选行为。CUDA 路径已验证，HIP 不保证相同的精度及性能。
@@ -524,7 +524,7 @@ Actions 会编译三个 Server、打包依赖并在打包目录执行 `--help`�
 HTTP 验收脚本可加 `--check-idle-timeout`，对每种 Server 检查同一条连接静默 75 秒后
 仍能得到响应，然后执行 rollout/train/publish/冷启动闭环。
 
-- `src/miss_tune_server/`、`src/state_tune_server/`：独立 main 和 CMake Target。
+- `src/miss_tune_server/`、`src/state_tune_server/` 和 `src/nora_tune_server/` 提供各训练服务的入口与构建目标。
 - `src/online_rl/`：公共 Drogon 路由、常驻 Learner、版本快照及调度。
 - `bf16_training::Executor`：从原 CLI 提取的共享 Chunk 执行器；CLI 和 Server 都调用它，保留 WKV 与 attention/FFN shift 的跨 Chunk 反向 adjoint。
 - `inference/prefix_cache_pool.hpp`：预分配双层快照池与按前缀长度查询的 SHA-256 索引。
@@ -540,11 +540,10 @@ uv run --with torch --with numpy python tools/check_miss.py \
 build/test/rwkv_online_rl_training_test /tmp/miss-acceptance/tiny.pth
 build/test/rwkv_online_rl_forward_test /tmp/miss-acceptance/tiny.pth \
   /tmp/miss-acceptance/learn/adapter-final.pth /tmp/miss-acceptance/initial.pth
-python3 test/online_rl_http_test.py --build build \
+python3 test/training/online_rl_http_test.py --build build \
   --model /tmp/miss-acceptance/tiny.pth --vocab /tmp/miss-acceptance/vocab.txt \
   --adapter /tmp/miss-acceptance/learn/adapter-final.pth \
   --state /tmp/miss-acceptance/initial.pth --work /tmp/online-http
 ```
 
 测试覆盖 Signed CE/temperature 与 FP64 softmax 对照、全长与跨 Chunk 梯度、早期 Masked 上下文梯度、正负梯度反转、最长前缀/分层 LRU 随机对照、原 Batch Cache、合批解码与 batch=1 逐位一致、教师强制 logprob，以及 HTTP 多轮、并发、合批采样、字符串/Token 序列 stop、冻结 Actor、旧版本隔离、参考策略、连续更新、导出重载和 `--resume` 恢复。
-CUDA 实测记录见 [验证记录](online-rl-validation.zh-CN.md)。HIP 路径保留同一套源代码和构建依赖，此次未在 AMD 硬件验证。

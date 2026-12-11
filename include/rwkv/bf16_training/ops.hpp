@@ -40,6 +40,16 @@ void rwkv7_cmix_mix_launch(cudaStream_t stream, int B, int T, int C,
                            const std::uint8_t *doc_start = nullptr);
 void rwkv7_relu_square_launch(cudaStream_t stream, const bf16 *x, bf16 *out,
                               long long elems);
+// Sparse BF16 FFN down-projection: out = relu(preact)^2 * value_fc
+// where preact is [rows, F] BF16, value_fc is [F, C] row-major BF16, out is
+// [rows, C] BF16, and fp32_scratch has at least rows * C FP32 elements.
+void rwkv7_cmix_sparse_down_relu_bf16_launch(cudaStream_t stream, int rows,
+                                             int C, int F, const bf16 *preact,
+                                             const bf16 *value_fc, bf16 *out,
+                                             float *fp32_scratch);
+// Max decode batch size for BF16 sparse FFN in BatchDecoder (0 disables;
+// controlled by RWKV_RL_CMIX_SPARSE_MAX_B, default 12).
+int rl_cmix_sparse_max_rows();
 void rwkv7_act_tanh_launch(cudaStream_t stream, const bf16 *x, bf16 *out,
                            long long elems);
 void rwkv7_act_sigmoid_launch(cudaStream_t stream, const bf16 *x, bf16 *out,

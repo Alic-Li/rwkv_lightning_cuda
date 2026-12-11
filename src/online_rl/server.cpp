@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include "rwkv/inference/prefix_cache_pool.hpp"
@@ -107,12 +108,13 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "bf16";
+  std::string gemm_mode = "auto";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, versions = 2,
       rank = 16, max_tokens = 1024, micro_bsz = 1;
   rwkv7_server::PrefixCacheCapacity cache_capacity;
   float alpha = 16;
+  float max_grad_norm = 1.0f;
   bool rank_set = false, alpha_set = false, targets_set = false;
 };
 Options parse(int argc, char **argv, bool miss, bool nora) {
@@ -121,6 +123,13 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     o.port = 8849;
   if (nora)
     o.port = 8850;
+  if (const char *env = std::getenv("RWKV_MAX_GRAD_NORM"); env && *env) {
+    size_t used = 0;
+    float n = std::stof(env, &used);
+    if (used != std::string(env).size() || !std::isfinite(n) || n < 0.0f)
+      throw std::invalid_argument("invalid RWKV_MAX_GRAD_NORM");
+    o.max_grad_norm = n;
+  }
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i];
     if (key == "--help" || key == "-h") {
@@ -137,7 +146,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode bf16|strict (default: bf16 Tensor Cores)\n"
+             "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
+             "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
              "  --stop JSON (default: [\"</tool_call>\",\"</answer>\",\"\\n\\nUser:\"])\n"
              "  --vocab PATH --rank 16 --alpha 16 --targets all (inferred from "
@@ -200,6 +210,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.output = v;
     else if (key == "--gemm-mode")
       o.gemm_mode = v;
+    else if (key == "--max-grad-norm")
+      o.max_grad_norm = floating();
     else if (key == "--max-tokens")
       o.max_tokens = integer();
     else if (key == "--stop") {
@@ -240,10 +252,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.batch < 1 || o.batch > 1024 || o.micro_bsz < 1 ||
       int64_t(o.chunk) * o.micro_bsz > 65535 || o.versions < 1 ||
       o.versions > 32 || o.rank < 1 || o.rank > 1024 ||
-      (o.gemm_mode != "bf16" && o.gemm_mode != "strict") ||
-      o.max_tokens < 1 || o.max_tokens > 1048576)
+      (o.gemm_mode != "bf16" && o.gemm_mode != "auto" && o.gemm_mode != "strict") ||
+      o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
-        "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/max-tokens");
+        "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/max-tokens/max-grad-norm");
   if (!o.alpha_set)
     o.alpha = float(o.rank);
   if (nora && o.alpha_set &&
@@ -314,21 +326,45 @@ struct Rollout {
 };
 std::pair<int, float> sample(const float *logits, int vocab, float temperature,
                              std::mt19937_64 &rng) {
-  // Ordinary softmax on the CPU: no sampler kernel, filters or penalties.
-  const float maximum = *std::max_element(logits, logits + vocab);
-  std::vector<float> weights(vocab);
-  double sum = 0;
+  float maximum = -std::numeric_limits<float>::infinity();
   for (int i = 0; i < vocab; ++i) {
-    if (!std::isfinite(logits[i]))
+    const float v = logits[i];
+    if (!std::isfinite(v))
       throw std::runtime_error("nonfinite rollout logits");
-    weights[i] = std::exp((logits[i] - maximum) / temperature);
-    sum += weights[i];
+    if (v > maximum)
+      maximum = v;
   }
-  std::discrete_distribution<int> distribution(weights.begin(), weights.end());
-  int id = distribution(rng);
+  thread_local std::vector<double> cdf;
+  if (static_cast<int>(cdf.size()) != vocab)
+    cdf.resize(vocab);
+  const float inv_t = 1.0f / temperature;
+  double sum = 0.0;
+  for (int i = 0; i < vocab; ++i) {
+    sum += std::exp(double(logits[i] - maximum) * inv_t);
+    cdf[i] = sum;
+  }
+  const double target = std::generate_canonical<double, 53>(rng) * sum;
+  auto it = std::lower_bound(cdf.begin(), cdf.end(), target);
+  int id = it == cdf.end() ? (vocab - 1) : int(it - cdf.begin());
   float logprob =
-      float((double(logits[id]) - maximum) / temperature - std::log(sum));
+      float(double(logits[id] - maximum) * inv_t - std::log(sum));
   return {id, logprob};
+}
+[[maybe_unused]] std::pair<int, float> sample_bf16(const bf16 *logits, int vocab,
+                                  float temperature, std::mt19937_64 &rng) {
+  float maximum = -std::numeric_limits<float>::infinity();
+  thread_local std::vector<float> f32;
+  if (static_cast<int>(f32.size()) != vocab)
+    f32.resize(vocab);
+  for (int i = 0; i < vocab; ++i) {
+    const float v = to_float(logits[i]);
+    if (!std::isfinite(v))
+      throw std::runtime_error("nonfinite rollout logits");
+    f32[i] = v;
+    if (v > maximum)
+      maximum = v;
+  }
+  return sample(f32.data(), vocab, temperature, rng);
 }
 // Runs f(0..n-1) on up to hardware_concurrency threads; rethrows the first
 // exception after all threads finish. f must only touch its own index.
@@ -749,6 +785,7 @@ public:
     r["wkv_io_dtype"] = "bfloat16";
     r["wkv_state_dtype"] = "float32";
     r["gemm_mode"] = o_.gemm_mode;
+    r["max_grad_norm"] = o_.max_grad_norm;
 #ifdef RWKV_USE_HIP
     r["gemm_tile_rows"] = 32;
 #else
@@ -868,9 +905,13 @@ public:
     const int V = learner_.vocab, B = int(rows.size());
     // Prefill each prompt with the batch=1 executor (and its prefix cache),
     // then move its state into decoder row i.
-    if (max_new > 0 && (!decoder_ || decoder_->rows() != B)) {
-      decoder_.reset();
-      decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+    if (max_new > 0) {
+      if (!decoder_ || decoder_->capacity() < B) {
+        decoder_.reset();
+        decoder_ = std::make_unique<BatchDecoder>(actor_view_, B, stream_.value);
+      } else {
+        decoder_->reset_rows(B);
+      }
     }
     std::vector<float> logits(size_t(B) * V);
     for (int i = 0; i < B; ++i) {
@@ -915,40 +956,92 @@ public:
         decoder_->load(i, actor_exec_->state().p, actor_exec_->shifts().p);
     }
     sync();
+    std::vector<int> slot_to_row(B);
+    std::iota(slot_to_row.begin(), slot_to_row.end(), 0);
     std::vector<int> feed(B, 0);
+    std::vector<float> u01(B, 0.0f);
+    std::vector<int> next_tok(B, 0);
+    std::vector<float> next_lp(B, 0.0f);
+    std::vector<float> cache_logits_f32;
+    std::uniform_real_distribution<float> unif(0.0f, 1.0f);
+    parallel_for(slot_to_row.size(), [&](size_t s) {
+      const int i = slot_to_row[s];
+      auto &row = rows[i];
+      if (!row.active)
+        return;
+      std::tie(row.next, row.next_logprob) =
+          sample(logits.data() + size_t(i) * V, V, temperature, row.rng);
+    });
     for (int j = 0; j < max_new && active; ++j) {
-      parallel_for(rows.size(), [&](size_t i) {
-        auto &row = rows[i];
-        if (row.active)
-          std::tie(row.next, row.next_logprob) =
-              sample(logits.data() + i * V, V, temperature, row.rng);
-      });
-      for (int i = 0; i < B; ++i) {
-        auto &row = rows[i];
-        if (!row.active)
-          continue; // finished rows keep stepping on their last token
+      const int cur_slots = int(slot_to_row.size());
+      feed.resize(cur_slots);
+      u01.resize(cur_slots);
+      next_tok.resize(cur_slots);
+      next_lp.resize(cur_slots);
+      std::vector<int> finished_slots;
+      int next_active = active;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (!row.active) {
+          feed[s] = row.next;
+          u01[s] = 0.0f;
+          continue;
+        }
         row.generated.push_back(row.next);
         row.logprobs.push_back(row.next_logprob);
         row.prefix.push_back(row.next);
-        feed[i] = row.next;
-      }
-      // Advance through the FINAL generated token too: the cached state and
-      // next-token logits must describe the entire returned token history.
-      decoder_->forward(p->view, feed.data());
-      logits = decoder_->logits();
-      for (int i = 0; i < B; ++i) {
-        auto &row = rows[i];
-        if (!row.active)
-          continue;
+        feed[s] = row.next;
         const bool stop = stopped(rules, matcher, row);
         if (stop)
           row.finish = "stop";
         if (stop || int(row.generated.size()) == row.limit) {
           row.active = false;
-          --active;
+          --next_active;
           if (use_cache)
-            cache_put(*p, row.prefix, logits.data() + size_t(i) * V, i);
+            finished_slots.push_back(s);
+        } else if (j + 1 < max_new) {
+          u01[s] = unif(row.rng);
         }
+      }
+      active = next_active;
+      const bool need_sample = (j + 1 < max_new && active > 0);
+      // Advance through the FINAL generated token too when caching or still
+      // decoding so cached state & logits describe the entire returned history.
+      if (need_sample || !finished_slots.empty() || use_cache) {
+        decoder_->forward_and_sample(p->view, feed.data(), temperature,
+                                     u01.data(), next_tok.data(),
+                                     next_lp.data(), need_sample);
+        for (int s : finished_slots) {
+          auto &row = rows[slot_to_row[s]];
+          decoder_->row_logits_f32(s, cache_logits_f32);
+          cache_put(*p, row.prefix, cache_logits_f32.data(), s);
+        }
+      }
+      if (!need_sample)
+        break;
+      for (int s = 0; s < cur_slots; ++s) {
+        auto &row = rows[slot_to_row[s]];
+        if (row.active) {
+          row.next = next_tok[s];
+          row.next_logprob = next_lp[s];
+        }
+      }
+      // Compact finished rows out of BatchDecoder so short sequences stop
+      // wasting dense GEMM/WKV compute.
+      if (active > 0 && active < cur_slots &&
+          (cur_slots - active >= 2 || active <= 4)) {
+        std::vector<int> keep_slots;
+        std::vector<int> next_slot_to_row;
+        keep_slots.reserve(active);
+        next_slot_to_row.reserve(active);
+        for (int s = 0; s < cur_slots; ++s) {
+          if (rows[slot_to_row[s]].active) {
+            keep_slots.push_back(s);
+            next_slot_to_row.push_back(slot_to_row[s]);
+          }
+        }
+        decoder_->compact(keep_slots);
+        slot_to_row = std::move(next_slot_to_row);
       }
     }
     Json::Value out;
@@ -1056,117 +1149,151 @@ public:
         loss += learner_exec_->backward_packed(
             learner_, tokens, weights, initial_.p, global_kept, temperature);
       }
-      // Add samples in request order, one lane at a time, so packing
-      // reproduces per-sample accumulation bit for bit.
+      // In consistent mode add samples in request order, one lane at a time;
+      // in auto mode (LPT virtual-stream packing), state_gradient() already
+      // holds the exact reduced sum across all virtual streams.
       if (!miss_) {
         const size_t lane = size_t(learner_.heads) * 4096;
-        for (size_t b = 0; b < last - first; ++b)
+        if (lanes == 1 || !consistent_forward_enabled()) {
           for (int l = 0; l < learner_.layers; ++l)
             reduce_state_gradient_f32(
                 stream_.value, 1, learner_.heads, 64,
-                learner_exec_->lane_state_gradients() +
-                    (size_t(l) * lanes + b) * lane,
+                learner_exec_->state_gradient() + size_t(l) * lane,
                 gradient_.p + size_t(l) * lane, true);
+        } else {
+          for (size_t b = 0; b < last - first; ++b)
+            for (int l = 0; l < learner_.layers; ++l)
+              reduce_state_gradient_f32(
+                  stream_.value, 1, learner_.heads, 64,
+                  learner_exec_->lane_state_gradients() +
+                      (size_t(l) * lanes + b) * lane,
+                  gradient_.p + size_t(l) * lane, true);
+        }
       }
       first = last;
     }
     return loss;
   }
   Json::Value train(const Json::Value &r) {
-    require(r["policy_version"].isString(),
-            "train requires policy_version from rollout");
-    auto p = policy(r);
-    if (p != policies_.back() || p->step != step_)
-      throw HttpError(409, "stale rollout: publish the learner and collect a "
-                           "new on-policy batch");
-    const auto &rows = r["samples"];
 #ifdef RWKV_NCCL_DP
     const bool dp_active = dp_ != nullptr;
 #else
     const bool dp_active = false;
 #endif
-    require(rows.isArray() && (dp_active || !rows.empty()) &&
-                rows.size() <= unsigned(o_.batch),
-            "invalid training batch");
-    require(r.isMember("learning_rate"),
-            "train requires learning_rate for every step");
-    const float lr = real(r, "learning_rate", 0.0f, 1e-12f, 10.0f);
-    float temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
+    std::exception_ptr validation_error;
+    std::shared_ptr<Policy> p;
+    float lr = 0.0f;
+    float temperature = 1.0f;
+    float max_grad_norm = o_.max_grad_norm;
     std::vector<Sample> batch;
     size_t kept = 0, positions = 0;
+    size_t global_kept = 0;
     bool any_weight = false;
-    for (const auto &row : rows) {
-      require(row.isObject(), "sample must be an object");
-      Sample s;
-      s.temperature = real(row, "temperature", temperature, 0.01f, 100.0f);
-      auto append = [&](const Json::Value &turn, const Json::Value &fallback) {
-        require(turn.isObject(), "turn must be an object");
-        auto ids = tokens(turn["tokens"], o_.ctx);
-        const auto &mask = turn["loss_mask"];
-        require(mask.isArray() && mask.size() == ids.size(),
-                "loss_mask must align with tokens");
-        const auto &adv =
-            turn.isMember("advantages") ? turn["advantages"] : fallback;
-        require(adv.isNumeric() || (adv.isArray() && adv.size() == ids.size()),
-                "advantages must be a signed scalar or token-aligned array");
-        require(s.tokens.size() + ids.size() <= size_t(o_.ctx),
-                "training history of " +
-                    std::to_string(s.tokens.size() + ids.size()) +
-                    " tokens exceeds ctx " + std::to_string(o_.ctx) +
-                    "; no truncation is performed (raise --ctx)");
-        for (size_t i = 0; i < ids.size(); ++i) {
-          const auto &m = mask[Json::ArrayIndex(i)];
-          require(m.isBool() ||
-                      (m.isInt() && (m.asInt() == 0 || m.asInt() == 1)),
-                  "loss_mask entries must be boolean or 0/1");
-          const auto &a = adv.isArray() ? adv[Json::ArrayIndex(i)] : adv;
-          require(a.isNumeric() && std::isfinite(a.asFloat()) &&
-                      std::abs(a.asFloat()) <= 1e6f,
-                  "invalid signed advantage");
-          bool selected = m.asBool() && !s.tokens.empty();
-          if (selected)
-            ++kept;
-          float weight = selected ? a.asFloat() : 0.0f;
-          any_weight |= weight != 0;
-          s.tokens.push_back(ids[i]);
-          s.weights.push_back(weight);
-        }
-      };
-      if (row.isMember("turns")) {
-        require(!row.isMember("tokens") && row["turns"].isArray() &&
-                    !row["turns"].empty(),
-                "use tokens or nonempty turns");
-        require(!row["advantages"].isArray(),
-                "multi-turn sample-level advantages must be scalar; put arrays "
-                "inside each turn");
-        for (const auto &turn : row["turns"])
-          append(turn, row["advantages"]);
-      } else
-        append(row, Json::Value());
-      require(s.tokens.size() >= 2,
-              "training sample needs at least two tokens");
-      positions += s.tokens.size() - 1;
-      batch.push_back(std::move(s));
+    try {
+      require(r["policy_version"].isString(),
+              "train requires policy_version from rollout");
+      p = policy(r);
+      if (p != policies_.back() || p->step != step_)
+        throw HttpError(409, "stale rollout: publish the learner and collect a "
+                             "new on-policy batch");
+      const auto &rows = r["samples"];
+      require(rows.isArray() && (dp_active || !rows.empty()) &&
+                  rows.size() <= unsigned(o_.batch),
+              "invalid training batch");
+      require(r.isMember("learning_rate"),
+              "train requires learning_rate for every step");
+      lr = real(r, "learning_rate", 0.0f, 1e-12f, 10.0f);
+      temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
+      max_grad_norm = real(r, "max_grad_norm", o_.max_grad_norm, 0.0f, 1e6f);
+      for (const auto &row : rows) {
+        require(row.isObject(), "sample must be an object");
+        Sample s;
+        s.temperature = real(row, "temperature", temperature, 0.01f, 100.0f);
+        auto append = [&](const Json::Value &turn, const Json::Value &fallback) {
+          require(turn.isObject(), "turn must be an object");
+          auto ids = tokens(turn["tokens"], o_.ctx);
+          const auto &mask = turn["loss_mask"];
+          require(mask.isArray() && mask.size() == ids.size(),
+                  "loss_mask must align with tokens");
+          const auto &adv =
+              turn.isMember("advantages") ? turn["advantages"] : fallback;
+          require(adv.isNumeric() || (adv.isArray() && adv.size() == ids.size()),
+                  "advantages must be a signed scalar or token-aligned array");
+          require(s.tokens.size() + ids.size() <= size_t(o_.ctx),
+                  "training history of " +
+                      std::to_string(s.tokens.size() + ids.size()) +
+                      " tokens exceeds ctx " + std::to_string(o_.ctx) +
+                      "; no truncation is performed (raise --ctx)");
+          for (size_t i = 0; i < ids.size(); ++i) {
+            const auto &m = mask[Json::ArrayIndex(i)];
+            require(m.isBool() ||
+                        (m.isInt() && (m.asInt() == 0 || m.asInt() == 1)),
+                    "loss_mask entries must be boolean or 0/1");
+            const auto &a = adv.isArray() ? adv[Json::ArrayIndex(i)] : adv;
+            require(a.isNumeric() && std::isfinite(a.asFloat()) &&
+                        std::abs(a.asFloat()) <= 1e6f,
+                    "invalid signed advantage");
+            bool selected = m.asBool() && !s.tokens.empty();
+            if (selected)
+              ++kept;
+            float weight = selected ? a.asFloat() : 0.0f;
+            any_weight |= weight != 0;
+            s.tokens.push_back(ids[i]);
+            s.weights.push_back(weight);
+          }
+        };
+        if (row.isMember("turns")) {
+          require(!row.isMember("tokens") && row["turns"].isArray() &&
+                      !row["turns"].empty(),
+                  "use tokens or nonempty turns");
+          require(!row["advantages"].isArray(),
+                  "multi-turn sample-level advantages must be scalar; put arrays "
+                  "inside each turn");
+          for (const auto &turn : row["turns"])
+            append(turn, row["advantages"]);
+        } else
+          append(row, Json::Value());
+        require(s.tokens.size() >= 2,
+                "training sample needs at least two tokens");
+        positions += s.tokens.size() - 1;
+        batch.push_back(std::move(s));
+      }
+      global_kept = kept;
+      if (dp_active) {
+        require(r.isMember("global_trained_tokens") &&
+                    r["global_trained_tokens"].isUInt64(),
+                "DP train requires global_trained_tokens");
+        global_kept = r["global_trained_tokens"].asUInt64();
+        require(global_kept > 0, "global_trained_tokens must be > 0");
+      } else {
+        require(kept > 0, "batch has no selected prediction targets");
+      }
+    } catch (...) {
+      if (!dp_active)
+        throw;
+      validation_error = std::current_exception();
     }
-    size_t global_kept = kept;
 #ifdef RWKV_NCCL_DP
     if (dp_) {
-      require(r.isMember("global_trained_tokens") &&
-                  r["global_trained_tokens"].isUInt64(),
-              "DP train requires global_trained_tokens");
-      global_kept = r["global_trained_tokens"].asUInt64();
-      require(global_kept > 0, "global_trained_tokens must be > 0");
+      // Synchronize validation outcome across all DP ranks before entering
+      // backward/AllReduce so a single-rank 400/409 can never deadlock NCCL.
+      const float local_err = validation_error ? 1.0f : 0.0f;
+      const float global_err = dp_->sum_loss(local_err, stream_.value);
+      if (validation_error)
+        std::rethrow_exception(validation_error);
+      if (global_err > 0.0f)
+        throw HttpError(
+            400,
+            "peer DP rank rejected /v1/train request; aborted before backward");
       any_weight = dp_->sum_loss(any_weight ? 1.0f : 0.0f, stream_.value) > 0;
-    } else
-#endif
-    {
-      require(kept > 0, "batch has no selected prediction targets");
     }
+#endif
     Json::Value out;
     out["policy_version"] = p->version;
     out["trained_tokens"] = Json::UInt64(kept);
     out["total_tokens"] = Json::UInt64(positions);
     out["learning_rate"] = lr;
+    out["max_grad_norm"] = max_grad_norm;
     auto started = Clock::now();
     float loss = 0;
     double grad_norm = 0;
@@ -1199,7 +1326,7 @@ public:
           throw std::runtime_error("nonfinite batch loss; optimizer not executed");
       }
       if (trainer_)
-        grad_norm = trainer_->update(lr, step_ + 1);
+        grad_norm = trainer_->update(lr, step_ + 1, max_grad_norm);
       else {
         // Accumulate samples on GPU and transfer only once for validation.
         const auto accumulated = download(gradient_, stream_.value);
@@ -1212,6 +1339,8 @@ public:
         grad_norm = std::sqrt(grad_norm);
         AdamConfig adam;
         adam.learning_rate = lr;
+        if (max_grad_norm > 0.0f && grad_norm > double(max_grad_norm))
+          adam.grad_scale = float(double(max_grad_norm) / grad_norm);
         adam_update_state_f32(stream_.value, initial_.p, gradient_.p, adam_m_.p,
                               adam_v_.p, initial_.n, step_ + 1, adam, true);
       }
@@ -1223,6 +1352,8 @@ public:
     out["step"] = Json::UInt64(step_);
     out["loss"] = loss;
     out["grad_norm"] = grad_norm;
+    out["grad_norm_clipped"] =
+        (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
     out["seconds"] =
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
@@ -1239,6 +1370,8 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
+      if (decoder_)
+        decoder_->invalidate_graphs();
     } else
       next = policies_.back();
     Json::Value out;
@@ -1328,12 +1461,14 @@ class Worker {
   std::thread thread_;
 
 public:
-  explicit Worker(bool strict) {
+  explicit Worker(const std::string &gemm_mode) {
     int dev = 0;
     gpu_check(cudaGetDevice(&dev), "Worker query device");
-    thread_ = std::thread([this, strict, dev] {
+    const bool consistent = (gemm_mode != "auto");
+    const bool tensor_cores = (gemm_mode == "bf16");
+    thread_ = std::thread([this, consistent, tensor_cores, dev] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
-      set_consistent_forward(true, !strict);
+      set_consistent_forward(consistent, tensor_cores, 512);
       for (;;) {
         std::function<void()> job;
         {
@@ -1465,7 +1600,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
 #else
     Runtime runtime(o, miss, nora);
 #endif
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
 
     int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
@@ -1661,7 +1796,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
     return 0;
 #else
     Runtime runtime(o, miss, nora);
-    Worker worker(o.gemm_mode == "strict");
+    Worker worker(o.gemm_mode);
     auto route = [&](const std::string &path, drogon::HttpMethod method,
                      auto action) {
       drogon::app().registerHandler(

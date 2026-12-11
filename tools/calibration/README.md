@@ -41,7 +41,7 @@ W8 retains the original per-row grid and halfway-away FP16 rounding.
 
 SB6 searches endpoint candidates, fits scale/offset with weighted least squares,
 projects to shared 6-bit metadata and FP16, and scores the resulting codes.
-See [the exact layout and search](../../quant/SB6.md). W4 protects
+See [the exact layout and search](../../quant/SB6.en.md). W4 protects
 `blocks.0.att.output.weight` as BF16 by default; W6 quantizes all target projections.
 
 ## Payloads and explicit policies
@@ -95,5 +95,5 @@ not a measurement of CUDA inference. Native results are authoritative for runtim
 
 For the complete sequential three-round benchmark plus 4K/16K comparison, use
 `tools/validate_quantization.py`; configuration and final measured results are in
-[the unified report](../../quant/VALIDATION.zh-CN.md). Evaluation on two fixed
+[the unified report](../../quant/VALIDATION.md). Evaluation on two fixed
 texts is a regression check, not a general downstream-task accuracy benchmark.
