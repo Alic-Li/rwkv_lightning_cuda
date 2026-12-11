@@ -125,7 +125,6 @@ struct Options {
        continuous_batching = false;
   float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, tis_cap = 0.0f;
   float kl_beta = 0.0f, kl_exp_cap = 10.0f;
-  bool rank_set = false, alpha_set = false, targets_set = false;
 };
 Options parse(int argc, char **argv, bool miss, bool nora) {
   Options o;

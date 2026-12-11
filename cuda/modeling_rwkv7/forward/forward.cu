@@ -303,7 +303,6 @@ void run_backend_forward(
   DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
 
-
   const bool use_gpu_emb =
       embed_in == nullptr && weights.gpu_emb_ln0_f16.p != nullptr;
   if (embed_in == nullptr && !use_gpu_emb &&
@@ -313,7 +312,7 @@ void run_backend_forward(
 
   std::uint16_t* host_x_ptr = nullptr;
   std::size_t host_x_bytes = 0;
-  if (embed_in == nullptr && use_gpu_emb) {
+  if (use_gpu_emb) {
     const std::size_t tok_cap = std::max<std::size_t>(static_cast<std::size_t>(rows), 256);
     resources->d_tokens.resize(tok_cap, "alloc backend d_tokens");
     auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
@@ -333,22 +332,6 @@ void run_backend_forward(
                         cudaMemcpyHostToDevice, stream),
         "copy backend token ids");
   } else if (embed_in == nullptr) {
-    host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
-    resources->host_x.resize(host_x_bytes);
-    host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
-    for (int b = 0; b < B; ++b) {
-      for (int t = 0; t < T; ++t) {
-        const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
-        if (token_id < 0 || token_id >= V) {
-          throw std::runtime_error("token id out of range");
-        }
-        const std::size_t row = static_cast<std::size_t>(b) * T + t;
-        const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
-        std::copy(src, src + C, host_x_ptr + row * C);
-      }
-    }
-  }
-
     host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
     resources->host_x.resize(host_x_bytes);
     host_x_ptr = reinterpret_cast<std::uint16_t*>(resources->host_x.p);
@@ -432,10 +415,6 @@ void run_backend_forward(
           "copy backend input embeds");
     }
   } else if (!use_gpu_emb) {
-    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
-               "copy backend emb rows");
-  }
-
     check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
                "copy backend emb rows");
   }
