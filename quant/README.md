@@ -45,6 +45,33 @@ The Launcher exposes the three formats; SB6 export requires an already prepared
 `manifest.json`. Offline calibration is described in the
 [calibration guide](../tools/calibration/README.md).
 
+### One-step inline adapter merge and quantization
+
+`rwkv_quantize` can merge a trained MiSS or NoRA adapter directly in memory per
+tensor and quantize to W8A16 `.rwkvq` in one pass, without writing an
+intermediate merged `.pth` (bit-identical to running
+[`rwkv_peft_weight_merge`](../docs/peft-weight-merge.md) followed by
+`rwkv_quantize`):
+
+```bash
+# NoRA adapter (auto-detects method from embedded manifest):
+build/rwkv_quantize \
+  --adapter /path/to/nora/adapter-final.pth --method nora --threads 16 \
+  model.pth model.nora.w8a16.rwkvq
+
+# MiSS adapter with explicit scale override:
+build/rwkv_quantize \
+  --adapter /path/to/miss/adapter-final.pth --method miss --scale 1.0 --threads 16 \
+  model.pth model.miss.w8a16.rwkvq
+```
+
+- `--adapter ADAPTER.pth|DIR`: exported `adapter-final.pth`, legacy directory (`adapter.pth` + `adapter.json`), or embedded `training.pth` checkpoint. Verifies the exact unquantized base SHA-256 fingerprint before quantizing.
+- `--method auto|miss|nora`: adapter method (default `auto`, case-insensitive; requires `--adapter`).
+- `--scale FLOAT`: finite scale override (defaults to the adapter's embedded scale; requires `--adapter`).
+- `--threads N`: OpenMP worker threads in `[1, 1024]` (requires `1` if built without OpenMP).
+- `--adapter` cannot be combined with `--calibrated` (for SB6 W4/W6, merge first with `rwkv_peft_weight_merge`, then run offline calibration).
+- Inline-merged `.rwkvq` outputs omit `.rwkvq.source.json` (and remove any stale sidecar) so adapters trained on the unmodified base cannot attach to the merged weights.
+
 ## Format and compatibility
 
 The native container magic remains `RWKVQ\0\1\0`. Dtypes 0/1 are BF16/FP16,

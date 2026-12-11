@@ -1,24 +1,52 @@
 #include <algorithm>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <stdexcept>
-#include <json/json.h>
 #include <iostream>
+#include <json/json.h>
 #include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "rwkv/io/fingerprint.hpp"
+#include "rwkv/io/peft_merge.hpp"
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
-#include "rwkv_quantized.hpp"
 #include "rwkv/version.hpp"
+#include "rwkv_quantized.hpp"
 
 namespace {
+
+namespace fs = std::filesystem;
+
+void protect_input(const fs::path& input, const fs::path& output) {
+  if (fs::weakly_canonical(input) == fs::weakly_canonical(output) ||
+      (fs::exists(input) && fs::exists(output) && fs::equivalent(input, output)))
+    throw std::runtime_error("output conflicts with input: " + input.string());
+}
+
+void publish_merged(const fs::path& temporary, const fs::path& output, const fs::path& sidecar) {
+  // Stage stale identity metadata so a failed archive replacement can restore it.
+  const bool had_sidecar = fs::exists(fs::symlink_status(sidecar));
+  const fs::path backup = temporary.string() + ".prior-source.json";
+  if (had_sidecar)
+    fs::rename(sidecar, backup);
+  try {
+    fs::rename(temporary, output);
+  } catch (...) {
+    if (had_sidecar)
+      fs::rename(backup, sidecar);
+    throw;
+  }
+  if (had_sidecar)
+    fs::remove(backup);
+}
 
 bool quantize_weight_name(const std::string& name) {
   const auto ends_with = [&](const char* suffix) {
@@ -115,8 +143,30 @@ std::uint16_t f16_nearest_even(float value) {
 enum class QuantMode { W8A16, W4Asym, W6Asym };
 
 struct Options {
-  std::string policy, calibrated;
+  std::string policy;
+  std::string calibrated;
+  std::string adapter;
+  std::string method = "auto";
+  bool has_method = false;
+  bool has_scale = false;
+  float scale = 1.0f;
+  bool has_threads = false;
+  int threads = 0;
 };
+
+void print_usage() {
+  std::cerr << "usage: rwkv_quantize [--format w8a16|w4a16_asym|w6a16_asym] "
+               "[--policy policy.json] [--calibrated manifest.json] "
+               "[--adapter ADAPTER.pth|DIR] [--method auto|miss|nora] "
+               "[--scale FLOAT] [--threads N] "
+               "<input.pth> <output.rwkvq>\n"
+               "       rwkv_quantize --version\n"
+               "Optional inline PEFT merge (--adapter) applies a MiSS or NoRA adapter\n"
+               "per tensor in memory (matching rwkv_peft_weight_merge + rwkv_quantize\n"
+               "bit-for-bit) without writing an intermediate merged .pth.\n"
+               "Requires exact base SHA256; cannot be combined with --calibrated.\n"
+               "Inline-merged outputs omit .source.json so base adapters cannot attach.\n";
+}
 
 Json::Value read_json(const std::string& path) {
   if (path.empty()) return Json::Value(Json::objectValue);
@@ -151,6 +201,21 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     std::cerr << "error: input and output paths must differ\n";
     return 1;
   }
+
+  std::optional<llm_infer::peft::Adapter> adapter;
+  float merge_scale = 1.0f;
+  std::map<std::string, llm_infer::peft::Target*> adapter_targets;
+  if (!options.adapter.empty()) {
+    llm_infer::peft::require_little_endian();
+    adapter = llm_infer::peft::load_adapter(options.adapter, options.method);
+    merge_scale = options.has_scale ? options.scale : adapter->scale;
+    std::cout << "Checking base SHA256..." << std::endl;
+    if (rwkv7_miss::fingerprint_file(input) != adapter->base) {
+      throw std::runtime_error(
+          "base fingerprint mismatch: use the exact unquantized training base");
+    }
+  }
+
   auto archive = llm_infer::PthArchive::open(input, true);
   if (!archive.ok()) {
     std::cerr << "error: " << archive.status().message() << "\n";
@@ -161,6 +226,20 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     std::cerr << "error: " << records.status().message() << "\n";
     return 1;
   }
+
+  if (adapter) {
+    const std::string root = llm_infer::peft::pth_prefix(archive.value());
+    const auto weights_map = llm_infer::peft::pth_records_map(archive.value());
+    llm_infer::peft::validate_base_targets(archive.value(), root, weights_map, *adapter);
+    for (auto& target : adapter->targets) {
+      adapter_targets.emplace(target.name, &target);
+    }
+    std::cout << "Merging " << adapter->method
+              << ", rank=" << adapter->rank
+              << ", scale=" << merge_scale
+              << ", targets=" << adapter->targets.size() << std::endl;
+  }
+
   const auto policy = read_json(options.policy);
   const auto calibrated = read_json(options.calibrated);
   std::map<std::string, const llm_infer::TensorRecord*> by_name;
@@ -175,6 +254,7 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     if (!by_name.count(name) || !quantize_weight_name(name) || !calibrated[name].isObject())
       throw std::runtime_error("invalid calibrated tensor: " + name);
   }
+
   llm_infer::QuantizedWriter writer(output, static_cast<std::uint32_t>(records.value().size()));
   for (const auto& record : records.value()) {
     auto loaded = load_values(archive.value(), record);
@@ -182,7 +262,7 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
       std::cerr << "error loading " << record.name << ": " << loaded.status().message() << "\n";
       return 1;
     }
-    const auto& values = loaded.value();
+    auto& values = loaded.value();
     const std::uint64_t numel = tensor_numel(record.shape);
     if (numel != values.size()) {
       std::cerr << "error: element count mismatch for " << record.name << "\n";
@@ -192,6 +272,16 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
       std::cerr << "error: non-finite value in " << record.name << "\n";
       return 1;
     }
+
+    bool merged = false;
+    if (const auto it = adapter_targets.find(record.name); it != adapter_targets.end()) {
+      llm_infer::peft::merge_into_float(values, record.dtype, *it->second, merge_scale);
+      // Release factor buffers immediately once applied to minimize peak RAM.
+      std::vector<float>().swap(it->second->b);
+      std::vector<float>().swap(it->second->a);
+      merged = true;
+    }
+
     std::vector<std::uint8_t> data;
     std::vector<std::uint16_t> scales;
     llm_infer::QuantizedDType dtype = llm_infer::QuantizedDType::kBFloat16;
@@ -232,28 +322,40 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     } else if (asym) {
       throw std::runtime_error("SB6 requires --calibrated payloads; use tools/calibration/export_calibrated.py: " + record.name);
     } else if (type == "w8a16") {
-      const std::size_t rows = static_cast<std::size_t>(record.shape[0]);
+      const std::int64_t rows = record.shape[0];
       const std::size_t cols = static_cast<std::size_t>(record.shape[1]);
       data.resize(values.size());
-      scales.resize(rows);
-      for (std::size_t row = 0; row < rows; ++row) {
+      scales.resize(static_cast<std::size_t>(rows));
+      int scale_overflow = 0;
+      std::int64_t overflow_row = -1;
+#pragma omp parallel for reduction(| : scale_overflow) schedule(static)
+      for (std::int64_t row = 0; row < rows; ++row) {
+        const std::size_t row_idx = static_cast<std::size_t>(row);
         float max_abs = 0.0f;
         for (std::size_t col = 0; col < cols; ++col) {
-          max_abs = std::max(max_abs, std::fabs(values[row * cols + col]));
+          max_abs = std::max(max_abs, std::fabs(values[row_idx * cols + col]));
         }
         const float scale = std::max(max_abs / 127.0f, std::numeric_limits<float>::min());
         const float rounded_scale = llm_infer::f16_bits_to_float(llm_infer::float_to_f16_bits(scale));
         const float scale_f16 = std::max(rounded_scale, 5.9604644775390625e-8f);
         if (!std::isfinite(scale_f16)) {
-          std::cerr << "error: FP16 scale overflow in " << record.name << " row=" << row << "\n";
-          return 1;
+          scale_overflow = 1;
+#pragma omp critical
+          {
+            if (overflow_row < 0 || row < overflow_row) overflow_row = row;
+          }
+          continue;
         }
-        scales[row] = llm_infer::float_to_f16_bits(scale_f16);
+        scales[row_idx] = llm_infer::float_to_f16_bits(scale_f16);
         for (std::size_t col = 0; col < cols; ++col) {
-          const long rounded = static_cast<long>(std::nearbyint(values[row * cols + col] / scale_f16));
+          const long rounded = static_cast<long>(std::nearbyint(values[row_idx * cols + col] / scale_f16));
           const long clamped = std::max(-127L, std::min(127L, rounded));
-          data[row * cols + col] = static_cast<std::uint8_t>(static_cast<std::int8_t>(clamped));
+          data[row_idx * cols + col] = static_cast<std::uint8_t>(static_cast<std::int8_t>(clamped));
         }
+      }
+      if (scale_overflow) {
+        std::cerr << "error: FP16 scale overflow in " << record.name << " row=" << overflow_row << "\n";
+        return 1;
       }
       dtype = llm_infer::QuantizedDType::kInt8;
     } else {
@@ -272,7 +374,8 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
       std::cerr << "error writing " << record.name << ": " << status.message() << "\n";
       return 1;
     }
-    std::cout << record.name << " " << type << " numel=" << numel << "\n";
+    std::cout << record.name << " " << type << " numel=" << numel
+              << (merged ? " [merged]" : "") << "\n";
   }
   auto status = writer.close();
   if (!status.ok_status()) {
@@ -287,10 +390,7 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
 int main(int argc, char** argv) {
   const bool help_requested = argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h");
   if (help_requested) {
-    std::cerr << "usage: rwkv_quantize [--format w8a16|w4a16_asym|w6a16_asym] "
-                 "[--policy policy.json] [--calibrated manifest.json] "
-                 "<input.pth> <output.rwkvq>\n"
-                 "       rwkv_quantize --version\n";
+    print_usage();
     return 0;
   }
   if (argc >= 2 && rwkv::is_version_flag(argv[1])) {
@@ -299,20 +399,68 @@ int main(int argc, char** argv) {
   Options options;
   QuantMode mode = QuantMode::W8A16;
   std::vector<std::string> positional;
+  std::set<std::string> seen_options;
+  const std::set<std::string> value_options{
+      "--format", "--policy", "--calibrated",
+      "--adapter", "--method", "--scale", "--threads"};
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if ((arg == "--policy" || arg == "--calibrated") && i + 1 < argc) {
-      const std::string value = argv[++i];
-      if (arg == "--policy") options.policy = value;
-      else options.calibrated = value;
-    } else if (arg == "--format" && i + 1 < argc) {
-      const std::string value = argv[++i];
-      if (value == "w8a16") mode = QuantMode::W8A16;
-      else if (value == "w4a16_asym") mode = QuantMode::W4Asym;
-      else if (value == "w6a16_asym") mode = QuantMode::W6Asym;
-      else {
-        std::cerr << "error: --format must be w8a16, w4a16_asym or w6a16_asym\n";
+    if (arg == "--help" || arg == "-h") {
+      print_usage();
+      return 0;
+    }
+    if (value_options.count(arg)) {
+      if (i + 1 >= argc) {
+        std::cerr << "error: missing value for option: " << arg << "\n";
         return 2;
+      }
+      if (!seen_options.insert(arg).second) {
+        std::cerr << "error: duplicate option: " << arg << "\n";
+        return 2;
+      }
+      const std::string value = argv[++i];
+      if (arg == "--policy") {
+        options.policy = value;
+      } else if (arg == "--calibrated") {
+        options.calibrated = value;
+      } else if (arg == "--format") {
+        if (value == "w8a16") mode = QuantMode::W8A16;
+        else if (value == "w4a16_asym") mode = QuantMode::W4Asym;
+        else if (value == "w6a16_asym") mode = QuantMode::W6Asym;
+        else {
+          std::cerr << "error: --format must be w8a16, w4a16_asym or w6a16_asym\n";
+          return 2;
+        }
+      } else if (arg == "--adapter") {
+        if (value.empty()) {
+          std::cerr << "error: --adapter path cannot be empty\n";
+          return 2;
+        }
+        options.adapter = value;
+      } else if (arg == "--method") {
+        const std::string norm = llm_infer::peft::normalize_method(value);
+        if (norm != "auto" && norm != "miss" && norm != "nora") {
+          std::cerr << "error: --method must be auto, miss or nora\n";
+          return 2;
+        }
+        options.method = norm;
+        options.has_method = true;
+      } else if (arg == "--scale") {
+        try {
+          options.scale = llm_infer::peft::parse_scale(value);
+        } catch (const std::exception& e) {
+          std::cerr << "error: " << e.what() << "\n";
+          return 2;
+        }
+        options.has_scale = true;
+      } else if (arg == "--threads") {
+        try {
+          options.threads = llm_infer::peft::parse_threads(value);
+        } catch (const std::exception& e) {
+          std::cerr << "error: " << e.what() << "\n";
+          return 2;
+        }
+        options.has_threads = true;
       }
     } else if (!arg.empty() && arg[0] == '-') {
       std::cerr << "error: unknown option: " << arg << "\n";
@@ -321,10 +469,20 @@ int main(int argc, char** argv) {
       positional.push_back(arg);
     }
   }
+  if (options.has_method && options.adapter.empty()) {
+    std::cerr << "error: --method requires --adapter\n";
+    return 2;
+  }
+  if (options.has_scale && options.adapter.empty()) {
+    std::cerr << "error: --scale requires --adapter\n";
+    return 2;
+  }
+  if (!options.adapter.empty() && !options.calibrated.empty()) {
+    std::cerr << "error: --adapter cannot be combined with --calibrated; merge before offline calibration\n";
+    return 2;
+  }
   if (positional.size() != 2) {
-    std::cerr << "usage: rwkv_quantize [--format w8a16|w4a16_asym|w6a16_asym] "
-                 "[--policy policy.json] [--calibrated manifest.json] "
-                 "<input.pth> <output.rwkvq>\n";
+    print_usage();
     return 2;
   }
 
@@ -332,15 +490,34 @@ int main(int argc, char** argv) {
       std::chrono::steady_clock::now().time_since_epoch().count());
   int result = 1;
   try {
-    if (std::filesystem::weakly_canonical(positional[0]) ==
-        std::filesystem::weakly_canonical(positional[1]) ||
-        (std::filesystem::exists(positional[1]) && std::filesystem::equivalent(positional[0], positional[1])))
-      throw std::runtime_error("input and output paths must differ");
+    if (options.has_threads)
+      llm_infer::peft::configure_threads(options.threads);
+    const fs::path output = positional[1];
+    const fs::path sidecar = positional[1] + ".source.json";
+    std::vector<fs::path> inputs{positional[0]};
+    if (!options.policy.empty()) inputs.emplace_back(options.policy);
+    if (!options.calibrated.empty()) inputs.emplace_back(options.calibrated);
+    if (!options.adapter.empty()) {
+      const auto archive = llm_infer::peft::adapter_archive_path(options.adapter);
+      inputs.push_back(archive);
+      const auto manifest = archive.parent_path() / "adapter.json";
+      if (fs::exists(manifest)) inputs.push_back(manifest);
+    }
+    for (const auto& dest : {output, sidecar}) {
+      if (fs::exists(dest) && !fs::is_regular_file(dest))
+        throw std::runtime_error("output is not a regular file: " + dest.string());
+      for (const auto& input : inputs)
+        protect_input(input, dest);
+    }
     result = run(positional[0], temporary, mode, options);
     if (!result) {
-      rwkv7_miss::write_source_fingerprint(positional[0], temporary);
-      std::filesystem::rename(temporary, positional[1]);
-      std::filesystem::rename(temporary + ".source.json", positional[1] + ".source.json");
+      if (options.adapter.empty()) {
+        rwkv7_miss::write_source_fingerprint(positional[0], temporary);
+        std::filesystem::rename(temporary, positional[1]);
+        std::filesystem::rename(temporary + ".source.json", positional[1] + ".source.json");
+      } else {
+        publish_merged(temporary, output, sidecar);
+      }
     }
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
