@@ -5,6 +5,9 @@
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
 #include "rwkv/bf16_training/trainer.hpp"
 #endif
+#ifdef RWKV_NORA_TUNE
+#include "rwkv/bf16_training/nora.hpp"
+#endif
 #include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/ops.hpp"
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -75,6 +79,7 @@ struct Options {
   std::string optimizer = "adam";
   std::string gemm_mode = "bf16";
   bool chunk_load = false;
+  bool nora_fast_bf16 = false;
   int ctx = 128;
   int chunk = 64;
   int epochs = 1;
@@ -150,6 +155,10 @@ struct Options {
       << "  --optimizer adam|muon optimizer (default adam)\n"
       << "  --lr FLOAT            initial learning rate (default 1.0)\n"
       << "  --lr-final FLOAT      final learning rate (default 0.01)\n"
+#endif
+#ifdef RWKV_NORA_TUNE
+      << "  --nora-fast-bf16      opt-in single-BF16 NoRA latent path (2x faster\n"
+         "                        NoRA GEMMs & lower VRAM; or RWKV_NORA_FAST_BF16=1)\n"
 #endif
       << "  --gemm-mode MODE      bf16 (default): one pinned GEMM kernel per "
          "shape,\n"
@@ -266,6 +275,10 @@ Options parse(int argc, char **argv) {
       out.optimizer = value(i, argc, argv);
     else if (arg == "--gemm-mode")
       out.gemm_mode = value(i, argc, argv);
+#ifdef RWKV_NORA_TUNE
+    else if (arg == "--nora-fast-bf16")
+      out.nora_fast_bf16 = true;
+#endif
     else if (arg == "--lr")
       out.lr = real(value(i, argc, argv), "lr");
     else if (arg == "--lr-final")
@@ -443,6 +456,12 @@ int main(int argc, char **argv) {
 #ifdef RWKV_NORA_TUNE
     config["method"] = "nora";
     config["initialization"] = "nora_init";
+    bool fast_nora = options.nora_fast_bf16;
+    if (!fast_nora) {
+      if (const char *env = std::getenv("RWKV_NORA_FAST_BF16"); env && *env)
+        fast_nora = std::string(env) != "0";
+    }
+    rwkv_bf16_nora::set_fast_bf16(fast_nora);
 #endif
     // Adapter latent tapes hold one packed micro-batch chunk.
     rwkv_bf16_miss::Trainer miss(frozen, options.rank, options.alpha,
@@ -475,6 +494,10 @@ int main(int argc, char **argv) {
     if (primary)
       std::cout << "Optimizer: " << options.optimizer << '\n'
                 << "GEMM mode: " << options.gemm_mode << '\n'
+#ifdef RWKV_NORA_TUNE
+                << "NoRA fast BF16: "
+                << (rwkv_bf16_nora::fast_bf16_enabled() ? "on" : "off") << '\n'
+#endif
                 << "Micro-bsz: " << micro_bsz << " packed lanes (no padding)\n"
                 << "WKV tape: shared across layers (recompute)\n";
     if (primary)
@@ -519,6 +542,27 @@ int main(int argc, char **argv) {
         rwkv_dp::rank(), (total_bytes - free_bytes) / (1024 * 1024),
         free_bytes / (1024 * 1024));
 #endif
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+    struct GradBucket {
+      int trigger_layer = 0;
+      std::size_t offset = 0;
+      std::size_t count = 0;
+    };
+    std::vector<GradBucket> grad_buckets;
+    if (dp.async_allreduce() && miss.num_layers() > 0) {
+      constexpr int kLayersPerBucket = 4;
+      for (int l_hi = miss.num_layers() - 1; l_hi >= 0;
+           l_hi -= kLayersPerBucket) {
+        const int l_lo = std::max(0, l_hi - kLayersPerBucket + 1);
+        const auto r_lo = miss.layer_grad_range(l_lo);
+        const auto r_hi = miss.layer_grad_range(l_hi);
+        const std::size_t off = r_lo.first;
+        const std::size_t end = r_hi.first + r_hi.second;
+        if (end > off)
+          grad_buckets.push_back({l_lo, off, end - off});
+      }
+    }
+#endif
     const auto started = std::chrono::steady_clock::now();
     for (int epoch = resume_epoch; epoch <= options.epochs && !stop; ++epoch) {
       rwkv7_state_tuning::JsonlTextReader dataset(options.data);
@@ -533,20 +577,26 @@ int main(int argc, char **argv) {
         }
       }
 #endif
-      bool exhausted = false;
-      while (!exhausted) {
+      struct PrefetchedBatch {
         std::vector<Sample> batch;
         // batch_tokens counts loss targets and normalises the gradient;
         // batch_positions counts every position run through the model.
         std::size_t batch_tokens = 0;
         std::size_t batch_positions = 0;
-        while (batch.size() < static_cast<std::size_t>(options.batch_size)) {
+        std::uint64_t end_row = 0;
+        std::size_t skipped_rows = 0;
+        bool exhausted = false;
+      };
+      std::uint64_t reader_row = data_row;
+      auto read_next_batch = [&]() -> PrefetchedBatch {
+        PrefetchedBatch out;
+        while (out.batch.size() < static_cast<std::size_t>(options.batch_size)) {
           std::vector<rwkv7_state_tuning::TextSegment> segments;
           if (!dataset.next(segments)) {
-            exhausted = true;
+            out.exhausted = true;
             break;
           }
-          ++data_row;
+          ++reader_row;
           // Segments are tokenized independently so the mask and byte-span
           // Reverse-KL boundaries align exactly.
           Sample sample;
@@ -586,7 +636,7 @@ int main(int argc, char **argv) {
           while (count >= 2 && sample.weights[count - 1] == 0.0f)
             --count;
           if (count < 2) {
-            ++skipped;
+            ++out.skipped_rows;
             continue;
           }
           sample.tokens.resize(count);
@@ -596,14 +646,33 @@ int main(int argc, char **argv) {
             sample.rkl.resize(count);
           else
             sample.rkl.clear();
-          batch_tokens += static_cast<std::size_t>(
+          out.batch_tokens += static_cast<std::size_t>(
               std::count_if(sample.weights.begin() + 1, sample.weights.end(),
                             [](float w) { return w != 0.0f; }));
-          batch_positions += count - 1;
-          batch.push_back(std::move(sample));
+          out.batch_positions += count - 1;
+          out.batch.push_back(std::move(sample));
         }
+        out.end_row = reader_row;
+        return out;
+      };
+      std::future<PrefetchedBatch> next_batch_fut =
+          std::async(std::launch::async, read_next_batch);
+      bool exhausted = false;
+      while (!exhausted && next_batch_fut.valid()) {
+        PrefetchedBatch cur = next_batch_fut.get();
+        exhausted = cur.exhausted;
+        data_row = cur.end_row;
+        skipped += cur.skipped_rows;
+        std::vector<Sample> batch = std::move(cur.batch);
+        const std::size_t batch_tokens = cur.batch_tokens;
+        const std::size_t batch_positions = cur.batch_positions;
         if (batch.empty())
           break;
+        const bool will_continue =
+            !exhausted &&
+            (!options.max_steps || global_step + 1 < options.max_steps);
+        if (will_continue)
+          next_batch_fut = std::async(std::launch::async, read_next_batch);
         const size_t global_batch_size = batch.size();
 #ifdef RWKV_NCCL_DP
         std::vector<size_t> lengths;
@@ -641,23 +710,133 @@ int main(int argc, char **argv) {
 #endif
 #endif
         float batch_loss = 0.0f;
-        const std::size_t step_bsz =
+        std::vector<std::vector<std::size_t>> micro_groups;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-            (!rwkv_bf16_training::consistent_forward_enabled() && micro_bsz > 1)
-                ? std::max<std::size_t>(
-                      1, std::min<std::size_t>(
-                             batch.size(),
-                             static_cast<std::size_t>(micro_bsz) * 2))
-                : static_cast<std::size_t>(micro_bsz);
+        const std::size_t cap_s1 = executor.stride1_row_capacity();
+        if (micro_bsz == 1) {
+          micro_groups.reserve(batch.size());
+          for (std::size_t i = 0; i < batch.size(); ++i)
+            micro_groups.push_back({i});
+        } else if (!rwkv_bf16_training::consistent_forward_enabled()) {
+          // Partition local samples into balanced LPT micro-batches that try to
+          // stay within the executor's stride=1 layer-input cache, WITHOUT ever
+          // shrinking average group size below --micro-bsz (on VRAM-tight 24GB
+          // GPUs, splitting micro-bsz=4 down to 1 quadruples weight sweeps and
+          // costs far more than stride=2 recomputation).
+          const std::size_t max_per_group = std::max<std::size_t>(
+              1, static_cast<std::size_t>(micro_bsz) * 2);
+          const std::size_t max_s1_groups =
+              (batch.size() + static_cast<std::size_t>(micro_bsz) - 1) /
+              static_cast<std::size_t>(micro_bsz);
+          std::vector<std::size_t> order(batch.size());
+          std::size_t total_rows = 0;
+          for (std::size_t i = 0; i < batch.size(); ++i) {
+            order[i] = i;
+            total_rows += batch[i].tokens.size() - 1;
+          }
+          std::stable_sort(order.begin(), order.end(),
+                           [&](std::size_t a, std::size_t b) {
+                             return batch[a].tokens.size() >
+                                    batch[b].tokens.size();
+                           });
+          std::size_t num_groups =
+              (batch.size() + max_per_group - 1) / max_per_group;
+          if (cap_s1 > 0 && total_rows > cap_s1) {
+            num_groups = std::max(
+                num_groups, (total_rows + cap_s1 - 1) / cap_s1);
+          }
+          num_groups = std::min(num_groups, max_s1_groups);
+          for (; num_groups <= max_s1_groups; ++num_groups) {
+            std::vector<std::vector<std::size_t>> cand(num_groups);
+            std::vector<std::size_t> cand_rows(num_groups, 0);
+            for (const std::size_t idx : order) {
+              std::size_t best = num_groups;
+              for (std::size_t g = 0; g < num_groups; ++g) {
+                if (cand[g].size() >= max_per_group)
+                  continue;
+                if (best == num_groups || cand_rows[g] < cand_rows[best])
+                  best = g;
+              }
+              if (best == num_groups) {
+                best = 0;
+                for (std::size_t g = 1; g < num_groups; ++g)
+                  if (cand_rows[g] < cand_rows[best])
+                    best = g;
+              }
+              cand[best].push_back(idx);
+              cand_rows[best] += batch[idx].tokens.size() - 1;
+            }
+            bool overflow = false;
+            if (cap_s1 > 0 && num_groups < max_s1_groups) {
+              for (std::size_t g = 0; g < num_groups; ++g) {
+                if (cand[g].size() > 1 && cand_rows[g] > cap_s1) {
+                  overflow = true;
+                  break;
+                }
+              }
+            }
+            if (!overflow) {
+              for (auto &g : cand)
+                if (!g.empty())
+                  micro_groups.push_back(std::move(g));
+              break;
+            }
+          }
+        } else {
+          // Consistent mode preserves sequential sample order while still
+          // staying inside stride=1 capacity whenever possible.
+          const std::size_t max_per_group = static_cast<std::size_t>(micro_bsz);
+          for (std::size_t i = 0; i < batch.size();) {
+            std::vector<std::size_t> grp;
+            std::size_t rows_acc = 0;
+            while (i < batch.size() && grp.size() < max_per_group) {
+              const std::size_t r = batch[i].tokens.size() - 1;
+              if (!grp.empty() && cap_s1 > 0 && rows_acc + r > cap_s1)
+                break;
+              grp.push_back(i++);
+              rows_acc += r;
+            }
+            micro_groups.push_back(std::move(grp));
+          }
+        }
 #else
-            static_cast<std::size_t>(micro_bsz);
+        const std::size_t step_bsz = static_cast<std::size_t>(micro_bsz);
+        for (std::size_t first = 0; first < batch.size(); first += step_bsz) {
+          const std::size_t last = std::min(batch.size(), first + step_bsz);
+          std::vector<std::size_t> grp;
+          grp.reserve(last - first);
+          for (std::size_t i = first; i < last; ++i)
+            grp.push_back(i);
+          micro_groups.push_back(std::move(grp));
+        }
 #endif
         rwkv_bf16_training::BackwardOptions bwd_opts;
         bwd_opts.soft_unlikelihood = true;
         bwd_opts.rkl_clip = options.rkl_clip;
-        for (std::size_t first = 0; first < batch.size(); first += step_bsz) {
-          const std::size_t last =
-              std::min(batch.size(), first + step_bsz);
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+        std::size_t next_bucket = 0;
+        const bool use_async_ar = dp.async_allreduce() && !grad_buckets.empty();
+#endif
+        for (std::size_t mg_idx = 0; mg_idx < micro_groups.size(); ++mg_idx) {
+          const auto &grp = micro_groups[mg_idx];
+#if defined(RWKV_NCCL_DP) && (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+          if (use_async_ar && mg_idx + 1 == micro_groups.size()) {
+            executor.set_layer_backward_hook([&](int l) {
+              while (next_bucket < grad_buckets.size() &&
+                     l <= grad_buckets[next_bucket].trigger_layer) {
+                const auto &b = grad_buckets[next_bucket];
+                dp.sum_grads_async(miss.gradient_data() + b.offset, b.count,
+                                   stream.value, static_cast<int>(next_bucket));
+                ++next_bucket;
+              }
+            });
+          } else {
+            executor.set_layer_backward_hook({});
+          }
+#endif
+          const std::size_t first = grp.front();
+          const std::size_t last = first + grp.size();
+          (void)last;
           if (micro_bsz == 1) {
             const auto &sample = batch[first];
             batch_loss += executor.backward(
@@ -667,8 +846,11 @@ int main(int argc, char **argv) {
           } else {
             std::vector<std::vector<int>> tokens, labels;
             std::vector<std::vector<float>> weights;
+            tokens.reserve(grp.size());
+            labels.reserve(grp.size());
+            weights.reserve(grp.size());
             bool any_rkl = false;
-            for (std::size_t i = first; i < last; ++i) {
+            for (const std::size_t i : grp) {
               tokens.push_back(batch[i].tokens);
               labels.push_back(batch[i].labels);
               weights.push_back(batch[i].weights);
@@ -676,8 +858,8 @@ int main(int argc, char **argv) {
             }
             std::vector<std::vector<rwkv_bf16_training::TokenRklMeta>> rkl_batch;
             if (any_rkl) {
-              rkl_batch.reserve(last - first);
-              for (std::size_t i = first; i < last; ++i) {
+              rkl_batch.reserve(grp.size());
+              for (const std::size_t i : grp) {
                 if (batch[i].has_rkl)
                   rkl_batch.push_back(batch[i].rkl);
                 else
@@ -773,12 +955,27 @@ int main(int argc, char **argv) {
         const std::uint64_t next_step = global_step + 1;
         const float lr = learning_rate(options, next_step, planned);
 #ifdef RWKV_NCCL_DP
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+        executor.set_layer_backward_hook({});
+        if (use_async_ar) {
+          // Ensure empty/zero-active ranks enqueue the identical bucket sequence.
+          while (next_bucket < grad_buckets.size()) {
+            const auto &b = grad_buckets[next_bucket];
+            dp.sum_grads_async(miss.gradient_data() + b.offset, b.count,
+                               stream.value, static_cast<int>(next_bucket));
+            ++next_bucket;
+          }
+        }
+#endif
         check(cudaStreamSynchronize(stream.value), "DP local gradient ready");
         const auto reduce_started = std::chrono::steady_clock::now();
         // Backward already divides by GLOBAL trained tokens. Sum, never
         // average again by world size (also correct for unequal/empty ranks).
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-        dp.sum(miss.gradient_data(), miss.gradient_size(), stream.value);
+        if (use_async_ar)
+          dp.wait_async_grads(stream.value);
+        else
+          dp.sum_grads(miss.gradient_data(), miss.gradient_size(), stream.value);
 #else
         dp.sum(state_gradient.p, state_count, stream.value);
         check(cudaMemcpyAsync(accumulated.data(), state_gradient.p,

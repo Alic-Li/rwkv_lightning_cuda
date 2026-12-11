@@ -460,4 +460,40 @@ void add_inplace_bf16(cudaStream_t stream, bf16 *destination,
                                                       destination, elements);
 }
 
+namespace {
+__global__ void cast_f32_to_bf16_kernel(const float *__restrict__ src,
+                                        bf16 *__restrict__ dst,
+                                        std::size_t elements) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elements)
+    dst[i] = to_bf16(src[i]);
+}
+
+__global__ void cast_bf16_to_f32_kernel(const bf16 *__restrict__ src,
+                                        float *__restrict__ dst,
+                                        std::size_t elements) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elements)
+    dst[i] = to_float(src[i]);
+}
+} // namespace
+
+void cast_f32_to_bf16(cudaStream_t stream, const float *src, bf16 *dst,
+                      std::size_t elements) {
+  if (!elements)
+    return;
+  cast_f32_to_bf16_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
+      src, dst, elements);
+}
+
+void cast_bf16_to_f32(cudaStream_t stream, const bf16 *src, float *dst,
+                      std::size_t elements) {
+  if (!elements)
+    return;
+  cast_bf16_to_f32_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
+      src, dst, elements);
+}
+
 } // namespace rwkv_bf16_training

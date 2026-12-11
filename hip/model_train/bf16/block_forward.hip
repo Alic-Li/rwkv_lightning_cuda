@@ -14,6 +14,56 @@ constexpr int kN = 64;
 constexpr int kThreads = 256;
 constexpr float kLnEps = 1.0e-5f;
 
+struct Bf16x8Fwd {
+  bf16 v[8];
+};
+__device__ __forceinline__ Bf16x8Fwd ld8_f(const bf16 *p) {
+  union {
+    uint4 u;
+    Bf16x8Fwd b;
+  } r;
+  r.u = *reinterpret_cast<const uint4 *>(p);
+  return r.b;
+}
+__device__ __forceinline__ void st8_f(bf16 *p, Bf16x8Fwd b) {
+  union {
+    uint4 u;
+    Bf16x8Fwd b;
+  } r;
+  r.b = b;
+  *reinterpret_cast<uint4 *>(p) = r.u;
+}
+static inline bool aligned16_f(const void *p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+__global__ void
+vres_forward_kernel_v8(int C8, const bf16 *__restrict__ base,
+                       const bf16 *__restrict__ first,
+                       const bf16 *__restrict__ v0,
+                       const bf16 *__restrict__ v12, bf16 *__restrict__ gate,
+                       bf16 *__restrict__ out, std::size_t n8) {
+  const std::size_t i8 =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i8 >= n8)
+    return;
+  const int c8 = static_cast<int>(i8 % C8);
+  const Bf16x8Fwd bv = ld8_f(base + i8 * 8);
+  const Bf16x8Fwd fv = ld8_f(first + i8 * 8);
+  const Bf16x8Fwd v0v = ld8_f(v0 + c8 * 8);
+  const Bf16x8Fwd v12v = ld8_f(v12 + i8 * 8);
+  Bf16x8Fwd gv, ov;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float x = to_float(v0v.v[k]) + to_float(v12v.v[k]);
+    const float g = 1.0f / (1.0f + expf(-x));
+    const float b = to_float(bv.v[k]);
+    gv.v[k] = to_bf16(g);
+    ov.v[k] = to_bf16(b + (to_float(fv.v[k]) - b) * g);
+  }
+  st8_f(gate + i8 * 8, gv);
+  st8_f(out + i8 * 8, ov);
+}
+
 __global__ void
 vres_forward_kernel(int C, const bf16 *__restrict__ base,
                     const bf16 *__restrict__ first, const bf16 *__restrict__ v0,
@@ -102,6 +152,7 @@ void block_forward_state_tuning_bf16(
   tape.time = T;
   tape.offsets = offsets;
   tape.doc_start = doc_start;
+  tape.ffn_act = nullptr;
   for (void *pointer :
        {static_cast<void *>(tape.x), static_cast<void *>(tape.ln1),
         static_cast<void *>(tape.r), static_cast<void *>(tape.raw_w),
@@ -225,8 +276,15 @@ void block_forward_state_tuning_bf16(
     bf16 *v1 = arena.take(static_cast<std::size_t>(rows) * w.rank_v);
     rwkv7_v3a_linear_bf16_launch(stream, rows, C, w.rank_v, xv, w.v1, v1);
     rwkv7_v3a_linear_bf16_launch(stream, rows, w.rank_v, C, v1, w.v2, v12);
-    vres_forward_kernel<<<blocks(R), kThreads, 0, stream>>>(
-        C, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v, R);
+    if ((C & 7) == 0 && (R & 7) == 0 && aligned16_f(tape.v_base) &&
+        aligned16_f(v_first) && aligned16_f(w.v0) && aligned16_f(v12) &&
+        aligned16_f(tape.v_gate) && aligned16_f(tape.v)) {
+      vres_forward_kernel_v8<<<blocks(R >> 3), kThreads, 0, stream>>>(
+          C >> 3, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v, R >> 3);
+    } else {
+      vres_forward_kernel<<<blocks(R), kThreads, 0, stream>>>(
+          C, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v, R);
+    }
   }
   tape.v_first = v_first;
 
@@ -279,15 +337,40 @@ void block_forward_state_tuning_bf16(
       rwkv7_v3a_add_bf16_launch(stream, tape.x_after_att, ffn_out, output, R);
     } else if ((w.miss[5].gradient || w.miss[5].gradient_a) &&
                tape.miss_reduced[5]) {
-      rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
-      rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, nullptr,
+      bf16 *act_dst =
+          (tape.nora_input && w.miss[5].a && w.miss[5].gradient_a)
+              ? tape.nora_input
+              : ffn_act;
+      rwkv7_relu_square_launch(stream, tape.ffn_hid, act_dst, F);
+      rwkv_bf16_miss::forward(stream, rows, w.miss[5], act_dst, nullptr,
                               tape.miss_reduced[5]);
+      if (act_dst == tape.nora_input)
+        tape.ffn_act = act_dst;
     }
   } else {
-    rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
-    rwkv7_v3a_linear_bf16_launch(stream, rows, w.ffn, C, ffn_act, w.ffn_value,
-                                 ffn_out);
-    rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out, nullptr);
+    const int sparse_max = rl_cmix_sparse_max_rows();
+    const bool use_sparse_ffn =
+        !consistent_forward_enabled() && !offsets && T == 1 && sparse_max > 0 &&
+        rows <= sparse_max && (C % 4 == 0);
+    if (use_sparse_ffn) {
+      // xr..xg at workspace[0..6*R) are dead here; reuse the leading R floats
+      // (2*R bf16s) as an FP32 accumulator for zero-precision-loss sparse SpMV.
+      float *fp32_scratch = reinterpret_cast<float *>(workspace);
+      rwkv7_cmix_sparse_down_relu_bf16_launch(
+          stream, rows, C, w.ffn, tape.ffn_hid, w.ffn_value, ffn_out,
+          fp32_scratch);
+      if (w.miss[5].d) {
+        rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
+        rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out,
+                                nullptr);
+      }
+    } else {
+      rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
+      rwkv7_v3a_linear_bf16_launch(stream, rows, w.ffn, C, ffn_act, w.ffn_value,
+                                   ffn_out);
+      rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, ffn_out,
+                              nullptr);
+    }
     rwkv7_v3a_add_bf16_launch(stream, sum_after_att, ffn_out, output, R);
   }
 }

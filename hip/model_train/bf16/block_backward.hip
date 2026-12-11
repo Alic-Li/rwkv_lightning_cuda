@@ -25,6 +25,100 @@ __device__ __forceinline__ float warp_sum(float x) {
   return x;
 }
 
+__device__ __forceinline__ float wave64_sum(float v) {
+#if defined(__GFX8__) || defined(__GFX9__)
+  v += __shfl_xor(v, 32, 64);
+  v += __shfl_xor(v, 16, 64);
+  v += __shfl_xor(v, 8, 64);
+  v += __shfl_xor(v, 4, 64);
+  v += __shfl_xor(v, 2, 64);
+  v += __shfl_xor(v, 1, 64);
+#endif
+  return v;
+}
+
+// Fused 4-Wave64 (256-thread = 4 heads/WG, 0 LDS, 0 barriers) post-WKV +
+// GroupNorm(64) backward kernel for CDNA (gfx90a/gfx942). Eliminates the
+// intermediate d_group_norm [rows, C] HBM round-trip while preserving exact
+// BF16 rounding between post_backward and group_norm_64_backward.
+__global__ __launch_bounds__(256) void post_gn_backward_kernel_w64(
+    int H, int total_heads, const bf16 *__restrict__ group_norm,
+    const bf16 *__restrict__ wkv_y, const bf16 *__restrict__ gn_weight,
+    const bf16 *__restrict__ r, const bf16 *__restrict__ k,
+    const bf16 *__restrict__ v, const bf16 *__restrict__ r_k,
+    const bf16 *__restrict__ gate, const bf16 *__restrict__ dz,
+    bf16 *__restrict__ d_wkv_y, bf16 *__restrict__ dr,
+    bf16 *__restrict__ dk, bf16 *__restrict__ dv, bf16 *__restrict__ d_gate) {
+#if defined(__GFX8__) || defined(__GFX9__)
+  const int bth = blockIdx.x * 4 + (threadIdx.x >> 6);
+  if (bth >= total_heads)
+    return;
+  const int head = bth % H;
+  const int lane = threadIdx.x & 63;
+  const long long idx = static_cast<long long>(bth) * kN + lane;
+  const int c = head * kN + lane;
+  const float rv = to_float(r[idx]);
+  const float kv = to_float(k[idx]);
+  const float vv = to_float(v[idx]);
+  const float gv = to_float(gate[idx]);
+  const float upstream = to_float(dz[idx]);
+  const float rk = to_float(r_k[c]);
+  const float q = wave64_sum(rv * kv * rk);
+  const float dq = wave64_sum(upstream * gv * vv);
+  dr[idx] = to_bf16(dq * kv * rk);
+  dk[idx] = to_bf16(dq * rv * rk);
+  dv[idx] = to_bf16(upstream * gv * q);
+  d_gate[idx] = to_bf16(upstream * (to_float(group_norm[idx]) + q * vv));
+
+  // Fused GroupNorm(64) backward using exact BF16-rounded d_group_norm in reg.
+  const float dgn = to_float(to_bf16(upstream * gv));
+  const float xval = to_float(wkv_y[idx]);
+  const float mean = wave64_sum(xval) * (1.0f / 64.0f);
+  const float centered = xval - mean;
+  const float rstd =
+      rsqrtf(wave64_sum(centered * centered) * (1.0f / 64.0f) + kGnEps);
+  const float xhat = centered * rstd;
+  const float sdy = dgn * to_float(gn_weight[c]);
+  const float mean_d = wave64_sum(sdy) * (1.0f / 64.0f);
+  const float mean_dxh = wave64_sum(sdy * xhat) * (1.0f / 64.0f);
+  d_wkv_y[idx] = to_bf16(rstd * (sdy - mean_d - xhat * mean_dxh));
+#endif
+}
+
+__global__ __launch_bounds__(256) void kk_backward_kernel_w64(
+    int H, int total_heads, const bf16 *__restrict__ original_k,
+    const bf16 *__restrict__ alpha, const bf16 *__restrict__ neg_kk,
+    const bf16 *__restrict__ k_k, const bf16 *__restrict__ k_a,
+    const bf16 *__restrict__ dk_direct, const bf16 *__restrict__ d_new_k,
+    const bf16 *__restrict__ d_neg_kk, const bf16 *__restrict__ d_kka,
+    bf16 *__restrict__ dk, bf16 *__restrict__ d_a12) {
+#if defined(__GFX8__) || defined(__GFX9__)
+  const int bth = blockIdx.x * 4 + (threadIdx.x >> 6);
+  if (bth >= total_heads)
+    return;
+  const int head = bth % H;
+  const int lane = threadIdx.x & 63;
+  const long long idx = static_cast<long long>(bth) * kN + lane;
+  const int c = head * kN + lane;
+  const float kval = to_float(original_k[idx]);
+  const float scale_k = to_float(k_k[c]);
+  const float u = kval * scale_k;
+  const float kk = -to_float(neg_kk[idx]);
+  const float av = to_float(alpha[idx]);
+  const float ka = to_float(k_a[c]);
+  const float dnew = to_float(dk_direct[idx]) + to_float(d_new_k[idx]);
+  const float dkk = -to_float(d_neg_kk[idx]) + to_float(d_kka[idx]) * av;
+  const float norm = sqrtf(wave64_sum(u * u));
+  const float inv = 1.0f / fmaxf(norm, 1.0e-12f);
+  const float dot = wave64_sum(dkk * kk);
+  const float du = norm > 1.0e-12f ? (dkk - kk * dot) * inv : dkk * inv;
+  const float mix_scale = 1.0f - ka + av * ka;
+  const float da = to_float(d_kka[idx]) * kk + dnew * kval * ka;
+  dk[idx] = to_bf16(dnew * mix_scale + du * scale_k);
+  d_a12[idx] = to_bf16(da * av * (1.0f - av));
+#endif
+}
+
 __global__ __launch_bounds__(kN) void post_backward_kernel(
     int H, const bf16 *__restrict__ group_norm, const bf16 *__restrict__ r,
     const bf16 *__restrict__ k, const bf16 *__restrict__ v,
@@ -103,6 +197,78 @@ __global__ __launch_bounds__(kN) void kk_backward_kernel(
   const float da = to_float(d_kka[idx]) * kk + dnew * kval * ka;
   dk[idx] = to_bf16(dnew * mix_scale + du * scale_k);
   d_a12[idx] = to_bf16(da * av * (1.0f - av));
+}
+
+struct Bf16x8BlkBwd {
+  bf16 v[8];
+};
+__device__ __forceinline__ Bf16x8BlkBwd ld8_bb(const bf16 *p) {
+  union {
+    uint4 u;
+    Bf16x8BlkBwd b;
+  } r;
+  r.u = *reinterpret_cast<const uint4 *>(p);
+  return r.b;
+}
+__device__ __forceinline__ void st8_bb(bf16 *p, Bf16x8BlkBwd b) {
+  union {
+    uint4 u;
+    Bf16x8BlkBwd b;
+  } r;
+  r.b = b;
+  *reinterpret_cast<uint4 *>(p) = r.u;
+}
+static inline bool aligned16_bb(const void *p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+__global__ __launch_bounds__(256) void
+vres_backward_kernel_v8(const bf16 *__restrict__ v_base,
+                        const bf16 *__restrict__ v_first,
+                        const bf16 *__restrict__ gate,
+                        const bf16 *__restrict__ dv,
+                        const bf16 *__restrict__ post_dv,
+                        bf16 *__restrict__ dv_base, bf16 *__restrict__ dv12,
+                        bf16 *__restrict__ dv_first, std::size_t n8) {
+  const std::size_t i8 =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i8 >= n8)
+    return;
+  const Bf16x8BlkBwd gv = ld8_bb(gate + i8 * 8);
+  const Bf16x8BlkBwd dvv = ld8_bb(dv + i8 * 8);
+  const Bf16x8BlkBwd pdv = post_dv ? ld8_bb(post_dv + i8 * 8) : Bf16x8BlkBwd{};
+  const Bf16x8BlkBwd bv = ld8_bb(v_base + i8 * 8);
+  const Bf16x8BlkBwd fv = ld8_bb(v_first + i8 * 8);
+  Bf16x8BlkBwd dvb, dv12v;
+  if (dv_first) {
+    Bf16x8BlkBwd dvf = ld8_bb(dv_first + i8 * 8);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float g = to_float(gv.v[k]);
+      const float u =
+          post_dv ? to_float(to_bf16(to_float(dvv.v[k]) + to_float(pdv.v[k])))
+                  : to_float(dvv.v[k]);
+      const float b = to_float(bv.v[k]);
+      const float f = to_float(fv.v[k]);
+      dvb.v[k] = to_bf16(u * (1.0f - g));
+      dv12v.v[k] = to_bf16(u * (f - b) * g * (1.0f - g));
+      dvf.v[k] = to_bf16(to_float(dvf.v[k]) + u * g);
+    }
+    st8_bb(dv_first + i8 * 8, dvf);
+  } else {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float g = to_float(gv.v[k]);
+      const float u =
+          post_dv ? to_float(to_bf16(to_float(dvv.v[k]) + to_float(pdv.v[k])))
+                  : to_float(dvv.v[k]);
+      const float b = to_float(bv.v[k]);
+      const float f = to_float(fv.v[k]);
+      dvb.v[k] = to_bf16(u * (1.0f - g));
+      dv12v.v[k] = to_bf16(u * (f - b) * g * (1.0f - g));
+    }
+  }
+  st8_bb(dv_base + i8 * 8, dvb);
+  st8_bb(dv12 + i8 * 8, dv12v);
 }
 
 __global__ void
@@ -312,7 +478,8 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   const bf16 *ffn_mixes[] = {w.ffn_mix};
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 1, ffn_grads,
                                ffn_mixes, d_ln2, state_grad.ffn_shift_grad,
-                               tape.offsets, tape.doc_start);
+                               tape.offsets, tape.doc_start,
+                               state_grad.final_ffn_shift_grad);
   add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln2,
                           state_grad.final_ffn_shift_grad, tape.offsets);
   layer_norm_backward_input_bf16(stream, rows, C, tape.x_after_att,
@@ -323,12 +490,19 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   linear_orig_backward_input_bf16(stream, rows, C, C, grad_x_after, w.output,
                                   d_post);
   rwkv_bf16_nora::backward_target(stream, w, tape, 3, grad_x_after, d_post);
-  post_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-      w.heads, tape.att_group_norm, tape.r, tape.wkv_k, tape.v, w.r_k,
-      tape.att_gate, d_post, d_gn, post_dr, post_dk, post_dv, d_gate);
-  group_norm_backward_input_bf16(stream, rows, C, w.heads, tape.wkv_y,
-                                 w.att_group_norm_weight, d_gn, d_wkv_y,
-                                 kGnEps);
+  if (is_wave64_device() && C == w.heads * kN) {
+    post_gn_backward_kernel_w64<<<(rows * w.heads + 3) / 4, 256, 0, stream>>>(
+        w.heads, rows * w.heads, tape.att_group_norm, tape.wkv_y,
+        w.att_group_norm_weight, tape.r, tape.wkv_k, tape.v, w.r_k,
+        tape.att_gate, d_post, d_wkv_y, post_dr, post_dk, post_dv, d_gate);
+  } else {
+    post_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
+        w.heads, tape.att_group_norm, tape.r, tape.wkv_k, tape.v, w.r_k,
+        tape.att_gate, d_post, d_gn, post_dr, post_dk, post_dv, d_gate);
+    group_norm_backward_input_bf16(stream, rows, C, w.heads, tape.wkv_y,
+                                   w.att_group_norm_weight, d_gn, d_wkv_y,
+                                   kGnEps);
+  }
 
   // Exact WKV reverse recurrence. The only persistent result is ds_initial.
   wkv_backward_input(stream, IoType::BF16,
@@ -350,37 +524,58 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
       rwkv_bf16_nora::backward_target(stream, w, tape, 0, wkv_dr, nullptr);
     }
     if (need_k) {
-      kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-          w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk,
-          d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+      if (is_wave64_device()) {
+        kk_backward_kernel_w64<<<(rows * w.heads + 3) / 4, 256, 0, stream>>>(
+            w.heads, rows * w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k,
+            w.k_a, post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+      } else {
+        kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
+            w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk,
+            d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+      }
       rwkv_bf16_nora::backward_target(stream, w, tape, 1, d_k, nullptr);
     }
     if (need_v) {
       add_inplace_bf16(stream, d_v, post_dv, R);
-      copy(stream, d_v, d_v_base, R);
       if (state_grad.v_first_grad) {
-        add_inplace_bf16(stream, d_v_base, state_grad.v_first_grad, R);
+        add_inplace_bf16(stream, d_v, state_grad.v_first_grad, R);
       }
-      rwkv_bf16_nora::backward_target(stream, w, tape, 2, d_v_base, nullptr);
+      rwkv_bf16_nora::backward_target(stream, w, tape, 2, d_v, nullptr);
     }
     return;
   }
   add_inplace_bf16(stream, wkv_dr, post_dr, R);
-  add_inplace_bf16(stream, d_v, post_dv, R);
 
-  kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-      w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk, d_wkv_k,
-      d_neg_kk, d_kka, d_k, d_a12);
+  if (is_wave64_device()) {
+    kk_backward_kernel_w64<<<(rows * w.heads + 3) / 4, 256, 0, stream>>>(
+        w.heads, rows * w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a,
+        post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+  } else {
+    kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
+        w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk,
+        d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+  }
 
   // v_first is a cross-layer edge. Reverse layers accumulate it until layer 0.
   if (layer_zero) {
-    copy(stream, d_v, d_v_base, R);
+    add_bf16(stream, d_v, post_dv, d_v_base, R);
     if (state_grad.v_first_grad)
       add_inplace_bf16(stream, d_v_base, state_grad.v_first_grad, R);
   } else {
-    vres_backward_kernel<<<blocks(R), kThreads, 0, stream>>>(
-        tape.v_base, tape.v_first, tape.v_gate, d_v, d_v_base, d_v12,
-        state_grad.v_first_grad, R);
+    if ((R & 7) == 0 && aligned16_bb(tape.v_base) &&
+        aligned16_bb(tape.v_first) && aligned16_bb(tape.v_gate) &&
+        aligned16_bb(d_v) && aligned16_bb(post_dv) && aligned16_bb(d_v_base) &&
+        aligned16_bb(d_v12) &&
+        (!state_grad.v_first_grad || aligned16_bb(state_grad.v_first_grad))) {
+      vres_backward_kernel_v8<<<blocks(R >> 3), kThreads, 0, stream>>>(
+          tape.v_base, tape.v_first, tape.v_gate, d_v, post_dv, d_v_base, d_v12,
+          state_grad.v_first_grad, R >> 3);
+    } else {
+      add_inplace_bf16(stream, d_v, post_dv, R);
+      vres_backward_kernel<<<blocks(R), kThreads, 0, stream>>>(
+          tape.v_base, tape.v_first, tape.v_gate, d_v, d_v_base, d_v12,
+          state_grad.v_first_grad, R);
+    }
   }
 
   // Frozen low-rank branches: only their inputs receive gradients.
@@ -432,7 +627,8 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   }
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 6, tmix_grads,
                                tmix_weights, d_ln1, state_grad.att_shift_grad,
-                               tape.offsets, tape.doc_start);
+                               tape.offsets, tape.doc_start,
+                               state_grad.final_att_shift_grad);
   if (grad_in) {
     add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln1,
                             state_grad.final_att_shift_grad, tape.offsets);

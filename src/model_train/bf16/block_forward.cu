@@ -102,6 +102,7 @@ void block_forward_state_tuning_bf16(
   tape.time = T;
   tape.offsets = offsets;
   tape.doc_start = doc_start;
+  tape.ffn_act = nullptr;
   for (void *pointer :
        {static_cast<void *>(tape.x), static_cast<void *>(tape.ln1),
         static_cast<void *>(tape.r), static_cast<void *>(tape.raw_w),
@@ -279,9 +280,15 @@ void block_forward_state_tuning_bf16(
       rwkv7_v3a_add_bf16_launch(stream, tape.x_after_att, ffn_out, output, R);
     } else if ((w.miss[5].gradient || w.miss[5].gradient_a) &&
                tape.miss_reduced[5]) {
-      rwkv7_relu_square_launch(stream, tape.ffn_hid, ffn_act, F);
-      rwkv_bf16_miss::forward(stream, rows, w.miss[5], ffn_act, nullptr,
+      bf16 *act_dst =
+          (tape.nora_input && w.miss[5].a && w.miss[5].gradient_a)
+              ? tape.nora_input
+              : ffn_act;
+      rwkv7_relu_square_launch(stream, tape.ffn_hid, act_dst, F);
+      rwkv_bf16_miss::forward(stream, rows, w.miss[5], act_dst, nullptr,
                               tape.miss_reduced[5]);
+      if (act_dst == tape.nora_input)
+        tape.ffn_act = act_dst;
     }
   } else {
     const int sparse_max = rl_cmix_sparse_max_rows();

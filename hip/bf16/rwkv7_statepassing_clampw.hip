@@ -103,7 +103,8 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
       for (int j = 0; j < kSlice; ++j)
         chk_ptr[j * kN] = state[j];
     }
-    __syncthreads();
+    // No barrier needed here: prior token's final __syncthreads() already
+    // completed all reads of r/w/k/a/b, and red[1] is disjoint.
     if (wy == 0) {
       r[value] = as_float(r_ptr[token + value]);
       w[value] = effective_w(as_float(w_ptr[token + value]));
@@ -153,8 +154,9 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
 }
 
 // 4-Wave64 (256-thread) software-pipelined WKV7 backward kernel for MI250 (gfx90a).
-// Prefetches before[t-1] from HBM while computing token t so HBM latency overlaps
-// with the transpose FMA pass; parallelizes scalar loads across all 4 waves.
+// Uses single-pass 64x65 bank-conflict-free LDS transpose with early pref[t-1]
+// HBM prefetch, dual-accumulator FMA ILP, double-buffered recompute (33% fewer
+// barriers), in-place dstate update, and 4-wave parallel gradient reductions.
 template <typename IO, bool HasDocAccum>
 __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
@@ -184,9 +186,11 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       ds_final ? ds_final + state_base + lane_off : nullptr;
   const float *doc_ptr =
       doc_initial_state ? doc_initial_state + doc_base + lane_off : nullptr;
+  float *ds_doc_ptr = (HasDocAccum && ds_doc_accum)
+                          ? ds_doc_accum + state_base + lane_off
+                          : nullptr;
 
   float dstate[kSlice];
-  float doc_accum[HasDocAccum ? kSlice : 1] = {};
 #pragma unroll
   for (int j = 0; j < kSlice; ++j) {
     dstate[j] = ds_final_ptr ? ds_final_ptr[j * kN] : 0.0f;
@@ -214,15 +218,14 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
         lane_off;
     float pref[kSlice];
     if (stop > first) {
-      float state[kSlice];
 #pragma unroll
       for (int j = 0; j < kSlice; ++j)
-        state[j] = chk_ptr[j * kN];
+        pref[j] = chk_ptr[j * kN];
       for (int t = first; t < stop; ++t) {
         if (t > first && doc_start && doc_start[t]) {
 #pragma unroll
           for (int j = 0; j < kSlice; ++j) {
-            state[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+            pref[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
           }
         }
         // Skip writing t==first (already stored in checkpoints[slot]) and
@@ -231,24 +234,30 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
           float *before = history + (t - first) * kN * kN;
 #pragma unroll
           for (int j = 0; j < kSlice; ++j)
-            before[j * kN] = state[j];
+            before[j * kN] = pref[j];
         }
         const long long token = (static_cast<long long>(t) * H + head) * kN;
-        __syncthreads();
+        // Double-buffer w/k/a/b across existing unused LDS slots (w_sig/r/v/dy)
+        // so consecutive recompute steps avoid a leading __syncthreads().
+        const bool alt = ((t - first) & 1) != 0;
+        float *wt = alt ? w_sig : w;
+        float *kt = alt ? r : k;
+        float *at = alt ? v : a;
+        float *bt = alt ? dy : b;
         if (wy == 0) {
-          w[value] = effective_w(as_float(w_ptr[token + value]));
-          k[value] = as_float(k_ptr[token + value]);
+          wt[value] = effective_w(as_float(w_ptr[token + value]));
+          kt[value] = as_float(k_ptr[token + value]);
         } else if (wy == 1) {
-          a[value] = as_float(a_ptr[token + value]);
-          b[value] = as_float(b_ptr[token + value]);
+          at[value] = as_float(a_ptr[token + value]);
+          bt[value] = as_float(b_ptr[token + value]);
         }
         const float vv = as_float(v_ptr[token + value]);
         __syncthreads();
         float sa0 = 0.0f, sa1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < kSlice; j += 2) {
-          sa0 += state[j] * a[k0 + j];
-          sa1 += state[j + 1] * a[k0 + j + 1];
+          sa0 += pref[j] * at[k0 + j];
+          sa1 += pref[j + 1] * at[k0 + j + 1];
         }
         red[0][wy][value] = sa0 + sa1;
         __syncthreads();
@@ -257,15 +266,12 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
         if (wy == 0)
           sa_history[(t - first) * kN + value] = state_sa;
         if (t + 1 == stop) {
-#pragma unroll
-          for (int j = 0; j < kSlice; ++j)
-            pref[j] = state[j];
           break;
         }
 #pragma unroll
         for (int j = 0; j < kSlice; ++j)
-          state[j] = next_state(state[j], w[k0 + j], state_sa, b[k0 + j],
-                                k[k0 + j], vv);
+          pref[j] = next_state(pref[j], wt[k0 + j], state_sa, bt[k0 + j],
+                               kt[k0 + j], vv);
       }
     }
 
@@ -301,6 +307,8 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
         const int key1 = k0 + j + 1;
         const float d0 = dstate[j] + r[key0] * dy_val;
         const float d1 = dstate[j + 1] + r[key1] * dy_val;
+        dstate[j] = d0;
+        dstate[j + 1] = d1;
         dnew[key0 * kPad + value] = d0;
         dnew[key1 * kPad + value] = d1;
         local_dsa0 += d0 * b[key0];
@@ -310,7 +318,7 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       }
       red[0][wy][value] = local_dsa0 + local_dsa1;
       red[1][wy][value] = local_dv0 + local_dv1;
-      // Prefetch t-1 now so L2/HBM latency overlaps with reduction + transpose.
+      // Early prefetch t-1 so L2/HBM latency overlaps with reductions + full transpose FMA.
       if (t > first) {
         const float *before_prev =
             (t - 1 == first) ? chk_ptr : (history + (t - 1 - first) * kN * kN);
@@ -322,6 +330,7 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       if (wy == 0) {
         dsa[value] = red[0][0][value] + red[0][1][value] +
                      red[0][2][value] + red[0][3][value];
+      } else if (wy == 1) {
         const float dv_tot = red[1][0][value] + red[1][1][value] +
                              red[1][2][value] + red[1][3][value];
         dv_ptr[token + value] = from_float<IO>(dv_tot);
@@ -363,32 +372,35 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
       __syncthreads();
 
       if (wy == 0) {
-        const float dr = red[0][0][value] + red[0][1][value] + red[0][2][value] + red[0][3][value];
+        const float dr_tot = red[0][0][value] + red[0][1][value] + red[0][2][value] + red[0][3][value];
         const float dw_eff = red[1][0][value] + red[1][1][value] + red[1][2][value] + red[1][3][value];
-        const float dk = red[2][0][value] + red[2][1][value] + red[2][2][value] + red[2][3][value];
-        const float db = red[3][0][value] + red[3][1][value] + red[3][2][value] + red[3][3][value];
-        const float da = red[4][0][value] + red[4][1][value] + red[4][2][value] + red[4][3][value];
         const float sig = w_sig[value];
-        dr_ptr[token + value] = from_float<IO>(dr);
+        dr_ptr[token + value] = from_float<IO>(dr_tot);
         dw_ptr[token + value] =
             from_float<IO>(kWScale * dw_eff * wv * sig * (1.0f - sig));
-        dk_ptr[token + value] = from_float<IO>(dk);
-        da_ptr[token + value] = from_float<IO>(da);
-        db_ptr[token + value] = from_float<IO>(db);
+      } else if (wy == 1) {
+        const float dk_tot = red[2][0][value] + red[2][1][value] + red[2][2][value] + red[2][3][value];
+        dk_ptr[token + value] = from_float<IO>(dk_tot);
+      } else if (wy == 2) {
+        const float db_tot = red[3][0][value] + red[3][1][value] + red[3][2][value] + red[3][3][value];
+        db_ptr[token + value] = from_float<IO>(db_tot);
+      } else {
+        const float da_tot = red[4][0][value] + red[4][1][value] + red[4][2][value] + red[4][3][value];
+        da_ptr[token + value] = from_float<IO>(da_tot);
       }
 
       const float dsa_v = dsa[value];
 #pragma unroll
       for (int j = 0; j < kSlice; ++j) {
         const int key = k0 + j;
-        dstate[j] = dnew[key * kPad + value] * w[key] + a[key] * dsa_v;
+        dstate[j] = dstate[j] * w[key] + a[key] * dsa_v;
       }
       if (doc_start && doc_start[t]) {
         if constexpr (HasDocAccum) {
-          if (ds_doc_accum) {
+          if (ds_doc_ptr) {
 #pragma unroll
             for (int j = 0; j < kSlice; ++j)
-              doc_accum[j] += dstate[j];
+              ds_doc_ptr[j * kN] += dstate[j];
           }
         }
 #pragma unroll
@@ -398,15 +410,9 @@ __global__ __launch_bounds__(256, 1) void exact_backward_kernel_w4(
     }
   }
   float *ds_init_ptr = ds_initial + state_base + lane_off;
-  float *ds_doc_ptr =
-      (HasDocAccum && ds_doc_accum) ? ds_doc_accum + state_base + lane_off : nullptr;
 #pragma unroll
   for (int j = 0; j < kSlice; ++j) {
     ds_init_ptr[j * kN] = dstate[j];
-    if constexpr (HasDocAccum) {
-      if (ds_doc_ptr)
-        ds_doc_ptr[j * kN] += doc_accum[j];
-    }
   }
 }
 

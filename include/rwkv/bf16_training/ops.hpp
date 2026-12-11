@@ -83,4 +83,8 @@ void rwkv7_gather_rows_bf16_launch(cudaStream_t stream, int active_rows, int C,
 void rwkv7_scatter_rows_bf16_launch(cudaStream_t stream, int total_rows,
                                     int active_rows, int C, const bf16 *src,
                                     const int *row_indices, bf16 *dst);
+void cast_f32_to_bf16(cudaStream_t stream, const float *src, bf16 *dst,
+                      std::size_t elements);
+void cast_bf16_to_f32(cudaStream_t stream, const bf16 *src, float *dst,
+                      std::size_t elements);
 } // namespace rwkv_bf16_training

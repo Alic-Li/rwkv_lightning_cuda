@@ -1,6 +1,7 @@
 #pragma once
 #include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/bf16_training/training.hpp"
+#include <functional>
 #include <memory>
 
 namespace rwkv_bf16_training {
@@ -32,6 +33,11 @@ public:
   // Reserve the maximum sequence's boundary checkpoints once. Backward keeps
   // this high-water allocation, including across shorter micro-batches.
   void reserve_sequence(int tokens);
+  // Maximum total rows that fit in the stride=1 layer-input cache (0 if unallocated).
+  size_t stride1_row_capacity() const;
+  // Optional callback invoked on the final backward chunk right after layer `l`
+  // finishes backward (layers L-1 down to 0), enabling async AllReduce overlap.
+  void set_layer_backward_hook(std::function<void(int)> hook);
   void reset(const float *initial);
   // Last computes only the final token's output head; None advances states
   // without an output head. last_logits() is unavailable after None.
