@@ -1,6 +1,7 @@
 #include "dataset.hpp"
 #ifdef RWKV_NCCL_DP
 #include "nccl_dp.hpp"
+#include "token_partition.hpp"
 #endif
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
 #include "rwkv/bf16_training/trainer.hpp"
@@ -65,6 +66,7 @@ struct Sample {
 struct Options {
 #ifdef RWKV_NCCL_DP
   std::string devices = "0";
+  std::string dp_partition = "packed_cost_v1";
   bool dp_profile = false;
 #endif
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
@@ -146,6 +148,9 @@ struct Options {
       << "  --micro-bsz N         samples run together, packed without padding "
          "(default 1;\n"
       << "                        activation memory scales with N * chunk)\n"
+#ifdef RWKV_NCCL_DP
+      << "  --dp-partition MODE   packed_cost_v1 (default), balanced_tokens_v1, or balanced_count_v1\n"
+#endif
       << "  --max-steps N         stop after N optimizer updates\n"
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
       << "  --optimizer adam      adapter optimizer\n"
@@ -269,6 +274,14 @@ Options parse(int argc, char **argv) {
       out.batch_size = integer<int>(value(i, argc, argv), "batch-size");
     else if (arg == "--micro-bsz")
       out.micro_bsz = integer<int>(value(i, argc, argv), "micro-bsz");
+#ifdef RWKV_NCCL_DP
+    else if (arg == "--dp-partition") {
+      out.dp_partition = value(i, argc, argv);
+      if (out.dp_partition != "packed_cost_v1" &&
+          out.dp_partition != "balanced_tokens_v1" && out.dp_partition != "balanced_count_v1")
+        usage(argv[0], "invalid --dp-partition");
+    }
+#endif
     else if (arg == "--max-steps")
       out.max_steps = integer<std::uint64_t>(value(i, argc, argv), "max-steps");
     else if (arg == "--optimizer")
@@ -450,7 +463,7 @@ int main(int argc, char **argv) {
 #ifdef RWKV_NCCL_DP
     config["dp_world_size"] = rwkv_dp::size();
     config["dp_micro_bsz"] = micro_bsz;
-    config["dp_partition"] = "packed_cost_v1";
+    config["dp_partition"] = options.dp_partition;
     config["gemm_mode"] = options.gemm_mode;
 #endif
 #ifdef RWKV_NORA_TUNE
@@ -497,6 +510,9 @@ int main(int argc, char **argv) {
 #ifdef RWKV_NORA_TUNE
                 << "NoRA fast BF16: "
                 << (rwkv_bf16_nora::fast_bf16_enabled() ? "on" : "off") << '\n'
+#endif
+#ifdef RWKV_NCCL_DP
+                << "DP partition: " << options.dp_partition << '\n'
 #endif
                 << "Micro-bsz: " << micro_bsz << " packed lanes (no padding)\n"
                 << "WKV tape: shared across layers (recompute)\n";
@@ -679,9 +695,12 @@ int main(int argc, char **argv) {
         for (const auto &sample : batch)
           lengths.push_back(sample.tokens.size() - 1);
         std::vector<size_t> rank_loads;
-        const auto owners = rwkv_dp::assign(
-            lengths, rwkv_dp::size(), micro_bsz,
-            dp_ema_ready ? &dp_inv_speeds : nullptr, &rank_loads);
+        const bool balance_tokens = options.dp_partition != "packed_cost_v1";
+        const auto owners = balance_tokens
+            ? rwkv_dp::assign_by_tokens(lengths, rwkv_dp::size(),
+                                        options.dp_partition == "balanced_count_v1")
+            : rwkv_dp::assign(lengths, rwkv_dp::size(), micro_bsz,
+                              dp_ema_ready ? &dp_inv_speeds : nullptr, &rank_loads);
         std::vector<Sample> local;
         for (size_t i = 0; i < batch.size(); ++i)
           if (owners[i] == rwkv_dp::rank())
@@ -998,8 +1017,9 @@ int main(int argc, char **argv) {
         if (!std::isfinite(batch_loss))
           throw std::runtime_error(
               "nonfinite global loss; optimizer not executed");
-        rwkv_dp::update_speed_model(rank_loads, rank_compute_s, dp_inv_speeds,
-                                    dp_ema_ready);
+        if (!balance_tokens)
+          rwkv_dp::update_speed_model(rank_loads, rank_compute_s, dp_inv_speeds,
+                                      dp_ema_ready);
         if (options.dp_profile) {
           const auto reduced = std::chrono::steady_clock::now();
           check(cudaMemGetInfo(&free_bytes, &total_bytes), "DP profile memory");

@@ -31,6 +31,16 @@ Set the CUDA architecture for the deployment GPU. Install the matching NCCL or R
 
 `--devices` lists distinct visible logical devices and defaults to `0`. `--batch-size` is the global sample count per update. `--micro-bsz` controls packed work per device. The default is one epoch. Use the MiSS executable with the corresponding adapter settings. The State executable accepts State optimization settings in place of adapter rank, alpha and target options.
 
+Use `--dp-partition` to select how each global batch is assigned to ranks.
+
+| Mode | Assignment |
+| --- | --- |
+| `packed_cost_v1` (default) | Estimate packed chunk cost and adapt to observed rank speeds. |
+| `balanced_tokens_v1` | Balance the sum of input lengths, including masked prompt tokens. Each rank can receive a different number of samples. |
+| `balanced_count_v1` | Balance input lengths with each rank receiving either floor or ceil of the global batch size divided by the number of ranks. |
+
+The token-based modes target homogeneous devices. They preserve the global samples and supervision mask. Grouping different samples changes micro-batch shapes, peak memory and floating-point accumulation order. Use `--dp-profile` to compare wait time and peak usage on your dataset.
+
 ## Multi-node DP (TCP rendezvous)
 
 The same `_dp` executables scale across nodes (CUDA/NCCL and HIP/RCCL) by setting `RWKV_DP_NUM_NODES`, `RWKV_DP_NODE_RANK` (`0` on master, `1..N-1` on workers), and `RWKV_DP_MASTER_ADDR=<master_ip>:<port>`. Optional tuning flags: `RWKV_DP_BF16_ALLREDUCE=1` (default `0`, FP32 reduction; opt-in 32 MiB chunked BF16 AllReduce for bandwidth-limited Ethernet) and `RWKV_DP_ASYNC_ALLREDUCE=1` (default `0`; opt-in 4-layer async AllReduce overlap). See [HIP backend docs](../../hip/doc/backend/README.md) for MI250/CDNA2 examples.

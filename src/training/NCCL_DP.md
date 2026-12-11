@@ -66,6 +66,16 @@ cmake --build build-hip --target \
 
 MiSS 使用对应 `_dp` 程序和相同 adapter 参数。State 使用 `rwkv_state_tune_dp`，不接受 `--rank/--alpha/--targets`；学习率沿用 State 训练自己的设置。追求最高 SFT 吞吐时建议使用 `--gemm-mode auto`。
 
+可用 `--dp-partition` 选择全局 batch 内的分配方式。
+
+| 模式 | 分配方式 |
+| --- | --- |
+| `packed_cost_v1`（默认） | 估算 packed chunk 开销，按实测各 rank 的速度调整。 |
+| `balanced_tokens_v1` | 均衡输入 token 总数，包含无监督的提示词。每个 rank 可以获得不同数量的样本。 |
+| `balanced_count_v1` | 均衡输入 token 总数，同时限制各 rank 所得样本数相差至多一条。 |
+
+两种按 token 分配的模式适用于同型设备，保留全局样本及监督掩码。样本分组会影响微批形状、显存峰值和浮点累加顺序。可用 `--dp-profile` 对比实际数据上的等待时间和显存。
+
 ## 多机多卡 DP（TCP Rendezvous + BF16 梯度 AllReduce）
 
 通过以下环境变量即可把单机 `_dp` 扩展为多机多卡数据并行（CUDA/NCCL 与 HIP/RCCL 通用）：
