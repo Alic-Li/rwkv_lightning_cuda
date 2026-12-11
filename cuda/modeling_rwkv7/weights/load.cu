@@ -588,6 +588,36 @@ void build_cpu_emb_ln0_f16_quantized(
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
+void maybe_upload_gpu_emb_ln0(CudaWeights& weights) {
+  if (weights.cpu_emb_ln0_f16.empty()) return;
+  int mode = -1;  // -1 = auto, 0 = off, 1 = force on
+  if (const char* env = std::getenv("RWKV_GPU_EMBEDDING"); env && *env) {
+    if (env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+      mode = 0;
+    } else if (env[0] == '1' || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) {
+      mode = 1;
+    }
+  }
+  if (mode == 0) return;
+  const std::size_t emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
+  if (mode < 0) {
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    // Keep >= 3 GiB free VRAM for concurrent decode states + varlen arena.
+    constexpr std::size_t kMinHeadroomBytes = static_cast<std::size_t>(3) << 30;
+    if (free_bytes < emb_bytes + kMinHeadroomBytes) return;
+  }
+  weights.gpu_emb_ln0_f16.resize(weights.cpu_emb_ln0_f16.size(), "alloc gpu emb+ln0");
+  check_cuda(
+      cudaMemcpy(weights.gpu_emb_ln0_f16.p, weights.cpu_emb_ln0_f16.data(),
+                 emb_bytes, cudaMemcpyHostToDevice),
+      "upload gpu emb+ln0");
+  std::cout << "load_model gpu_emb+ln0 enabled gpu_emb_mib=" << mib(emb_bytes) << std::endl;
+}
+
 template <typename Fn>
 void for_each_layer_source_tensor(int layer, Fn&& fn) {
   const char* required[] = {
@@ -714,6 +744,7 @@ CudaWeights load_model_weights(
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
   std::cout << "load_model emb+ln0 done cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
             << " entries=" << weights.cpu_emb_ln0_f16.size() << std::endl;
+  maybe_upload_gpu_emb_ln0(weights);
   if (std::getenv("RWKV_CMIX_STATS") != nullptr) weights.cmix_stats.initialize(dims.layers);
   return weights;
 }
@@ -891,6 +922,7 @@ CudaWeights load_quantized_model_weights(
   }
   weights.build_global_view();
   build_cpu_emb_ln0_f16_quantized(weights, dims, archive);
+  maybe_upload_gpu_emb_ln0(weights);
   std::cout << "load_model quantized done tensors=" << weights.tensors.size()
             << " gpu_mib=" << mib(weights.bytes()) << " cpu_emb_mib=" << mib(weights.cpu_emb_bytes) << "\n";
   if (std::getenv("RWKV_CMIX_STATS") != nullptr) weights.cmix_stats.initialize(dims.layers);

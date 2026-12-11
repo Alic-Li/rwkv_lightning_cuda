@@ -87,6 +87,31 @@ cudaStream_t ModelBackend::decode_stream(const DeviceLogits&) const {
   return nullptr;
 }
 
+bool ModelBackend::supports_varlen_forward() const {
+  return false;
+}
+
+void ModelBackend::forward_decode_indexed_async(
+    const std::vector<int64_t>& token_batch,
+    const std::vector<int32_t>& slot_indices,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  IModelBackend::forward_decode_indexed_async(token_batch, slot_indices, state, logits);
+}
+
+void ModelBackend::forward_varlen_async(
+    const VarlenForwardBatch& batch,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  IModelBackend::forward_varlen_async(batch, state, logits);
+}
+
+void ModelBackend::append_state_row_zero(
+    GenerationState& dst, int dst_row,
+    std::vector<DeviceCopy>& out) const {
+  IModelBackend::append_state_row_zero(dst, dst_row, out);
+}
+
 int ModelBackend::vocab_size() const {
   return impl_->weights.dims.vocab;
 }

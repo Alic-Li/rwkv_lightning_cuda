@@ -79,7 +79,8 @@ __global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_kv_tile_kernel(
     const io_t* __restrict__ v_ptr,
     const io_t* __restrict__ a_ptr,
     const io_t* __restrict__ b_ptr,
-    io_t* __restrict__ y_ptr) {
+    io_t* __restrict__ y_ptr,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int h = static_cast<int>(blockIdx.x);
   const int b_id = static_cast<int>(blockIdx.y);
   const int lane = static_cast<int>(threadIdx.x);
@@ -87,8 +88,13 @@ __global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_kv_tile_kernel(
   const int key_lane = lane / VALUE_TILE;
   const int value_index = static_cast<int>(blockIdx.z) * VALUE_TILE + value_lane;
   const int64_t token_base = static_cast<int64_t>(b_id) * C + h * N;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (slot < 0) {
+    if (lane < VALUE_TILE) y_ptr[token_base + value_index] = float_to_io(0.0f);
+    return;
+  }
   float* state_base = state_ptr +
-      (static_cast<int64_t>(b_id) * H + h) * N * N;
+      (static_cast<int64_t>(slot) * H + h) * N * N;
 
   float a_state = 0.0f;
 #pragma unroll
@@ -138,7 +144,7 @@ __global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_kv_tile_kernel(
 template <int HeadSize>
 __launch_bounds__(HeadSize, 2)
 __global__ void wkv_fp32_v2_kernel(
-    int T,
+    int T_in,
     int C,
     int H,
     float* __restrict__ state_ptr,
@@ -148,17 +154,29 @@ __global__ void wkv_fp32_v2_kernel(
     const io_t* __restrict__ v_ptr,
     const io_t* __restrict__ a_ptr,
     const io_t* __restrict__ b_ptr,
-    io_t* __restrict__ y_ptr) {
+    io_t* __restrict__ y_ptr,
+    const int32_t* __restrict__ cu_seqlens = nullptr,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
   const int c_base = h * HeadSize;
-  const int64_t bt_base = static_cast<int64_t>(b_id) * T * C + c_base;
+  const int start = cu_seqlens ? cu_seqlens[b_id] : (b_id * T_in);
+  const int T = cu_seqlens ? (cu_seqlens[b_id + 1] - start) : T_in;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (T <= 0) return;
+  const int64_t bt_base = static_cast<int64_t>(start) * C + c_base;
+  if (slot < 0) {
+    for (int t = 0; t < T; ++t) {
+      y_ptr[bt_base + static_cast<int64_t>(t) * C + i] = float_to_io(0.0f);
+    }
+    return;
+  }
   // Physical state ABI is [B,H,K,V]. Thread i owns one V column so the
   // per-key loads/stores are coalesced across adjacent threads.
   float* state_base = state_ptr +
-      (static_cast<int64_t>(b_id) * H + h) * HeadSize * HeadSize;
+      (static_cast<int64_t>(slot) * H + h) * HeadSize * HeadSize;
 
   float state[HeadSize];
 #pragma unroll
@@ -371,4 +389,64 @@ void rwkv7_wkv_fp32io16_launch(
         reinterpret_cast<const io_t*>(b),
         reinterpret_cast<io_t*>(y));
   }
+}
+
+void rwkv7_wkv_fp32io16_indexed_launch(
+    cudaStream_t stream,
+    int B,
+    int C,
+    int H,
+    float* state,
+    const int32_t* slot_indices,
+    const half* r,
+    const half* w,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y) {
+  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
+    throw std::invalid_argument("invalid indexed FP32 WKV dimensions");
+  if (B == 1) {
+    wkv_fp32_kv_tile_kernel<<<dim3(H, B, N / VALUE_TILE), dim3(WARP_THREADS), 0, stream>>>(
+        C, H, state,
+        reinterpret_cast<const io_t*>(r), reinterpret_cast<const io_t*>(w),
+        reinterpret_cast<const io_t*>(k), reinterpret_cast<const io_t*>(v),
+        reinterpret_cast<const io_t*>(a), reinterpret_cast<const io_t*>(b),
+        reinterpret_cast<io_t*>(y), slot_indices);
+  } else {
+    wkv_fp32_v2_kernel<N><<<dim3(B * H), dim3(N), 0, stream>>>(
+        1, C, H, state,
+        reinterpret_cast<const io_t*>(r), reinterpret_cast<const io_t*>(w),
+        reinterpret_cast<const io_t*>(k), reinterpret_cast<const io_t*>(v),
+        reinterpret_cast<const io_t*>(a), reinterpret_cast<const io_t*>(b),
+        reinterpret_cast<io_t*>(y), nullptr, slot_indices);
+  }
+}
+
+void rwkv7_wkv_fp32io16_varlen_launch(
+    cudaStream_t stream,
+    int num_seqs,
+    int num_decode_seqs,
+    int C,
+    int H,
+    float* state,
+    const int32_t* cu_seqlens,
+    const int32_t* slot_indices,
+    const half* r,
+    const half* w,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y) {
+  if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N)
+    throw std::invalid_argument("invalid varlen FP32 WKV dimensions");
+  (void)num_decode_seqs;
+  wkv_fp32_v2_kernel<N><<<dim3(num_seqs * H), dim3(N), 0, stream>>>(
+      1, C, H, state,
+      reinterpret_cast<const io_t*>(r), reinterpret_cast<const io_t*>(w),
+      reinterpret_cast<const io_t*>(k), reinterpret_cast<const io_t*>(v),
+      reinterpret_cast<const io_t*>(a), reinterpret_cast<const io_t*>(b),
+      reinterpret_cast<io_t*>(y), cu_seqlens, slot_indices);
 }

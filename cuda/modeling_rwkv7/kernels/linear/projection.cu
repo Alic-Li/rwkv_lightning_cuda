@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -41,12 +42,29 @@ struct LtPlanKey {
   }
 };
 
+struct LtBestKey {
+  int M;
+  int K;
+  int N;
+  std::size_t workspace_bytes;
+  bool trans_a;
+  bool operator<(const LtBestKey& o) const {
+    if (M != o.M) return M < o.M;
+    if (K != o.K) return K < o.K;
+    if (N != o.N) return N < o.N;
+    if (workspace_bytes != o.workspace_bytes) return workspace_bytes < o.workspace_bytes;
+    return trans_a < o.trans_a;
+  }
+};
+
 struct LtPlan {
   cublasLtMatmulDesc_t op_desc = nullptr;
   cublasLtMatrixLayout_t a_desc = nullptr;
   cublasLtMatrixLayout_t b_desc = nullptr;
   cublasLtMatrixLayout_t c_desc = nullptr;
   cublasLtMatmulAlgo_t algo{};
+  std::size_t required_workspace = 0;
+  bool use_gemm_ex = false;
 };
 
 // BLAS stream selection is mutable state: one handle per host thread/device.
@@ -54,17 +72,20 @@ struct ThreadBlasHandles {
   cublasHandle_t blas = nullptr;
   cublasLtHandle_t lt = nullptr;
   std::map<LtPlanKey, LtPlan> lt_plans;
+  std::map<LtBestKey, LtPlan> lt_best_plans;
   ThreadBlasHandles() {
     check_cublas(cublasCreate(&blas), "cublasCreate");
     check_cublas(cublasLtCreate(&lt), "cublasLtCreate");
   }
+  static void destroy_plan(LtPlan& p) {
+    if (p.c_desc) cublasLtMatrixLayoutDestroy(p.c_desc);
+    if (p.b_desc) cublasLtMatrixLayoutDestroy(p.b_desc);
+    if (p.a_desc) cublasLtMatrixLayoutDestroy(p.a_desc);
+    if (p.op_desc) cublasLtMatmulDescDestroy(p.op_desc);
+  }
   ~ThreadBlasHandles() {
-    for (auto& kv : lt_plans) {
-      if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
-      if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
-      if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
-      if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
-    }
+    for (auto& kv : lt_plans) destroy_plan(kv.second);
+    for (auto& kv : lt_best_plans) destroy_plan(kv.second);
     cublasLtDestroy(lt);
     cublasDestroy(blas);
   }
@@ -2593,6 +2614,217 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
       workspace_bytes,
       stream),
       "linear_f16_orig_lt matmul");
+}
+
+bool rwkv7_v3a_lt_autotune_enabled() {
+  static const bool enabled = []() {
+    if (const char* env = std::getenv("RWKV_LT_AUTOTUNE")) {
+      if (env[0] == '0' && env[1] == '\0') return false;
+      if (std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+namespace {
+
+inline bool is_lt_autotune_bucket(int M) {
+  switch (M) {
+    case 12:
+    case 16:
+    case 24:
+    case 32:
+    case 48:
+    case 64:
+    case 96:
+    case 128:
+    case 192:
+    case 256:
+    case 512:
+    case 1024:
+    case 2048:
+    case 4096:
+    case 8192:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void linear_f16_lt_best_impl(
+    cudaStream_t stream, int M, int K, int N, bool trans_a,
+    const half* x, const half* weight,
+    void* workspace, std::size_t workspace_bytes, half* y) {
+  if (M == 0 || N == 0 || K == 0) return;
+
+  const std::size_t cap_ws = std::min<std::size_t>(workspace_bytes, static_cast<std::size_t>(128) << 20);
+  ThreadBlasHandles& handles = thread_blas_handles();
+  const LtBestKey key{M, K, N, cap_ws, trans_a};
+  auto it = handles.lt_best_plans.find(key);
+
+  if (it == handles.lt_best_plans.end()) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+         cap_status != cudaStreamCaptureStatusNone);
+    // Only run the one-time micro-benchmark on fixed decode/prefill bucket sizes;
+    // arbitrary variable-length hybrid token counts must NEVER synchronize the GPU!
+    const bool allow_bench = !capturing && is_lt_autotune_bucket(M);
+
+    LtPlan plan{};
+    cublasLtMatmulPreference_t pref = nullptr;
+    check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "lt_best desc");
+    const cublasOperation_t transa = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t transb = CUBLAS_OP_N;
+    check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)), "lt_best transa");
+    check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)), "lt_best transb");
+    if (trans_a) {
+      check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16F, K, N, K), "lt_best a layout");
+    } else {
+      check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16F, N, K, N), "lt_best a layout");
+    }
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16F, K, M, K), "lt_best b layout");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16F, N, M, N), "lt_best c layout");
+    check_cublas(cublasLtMatmulPreferenceCreate(&pref), "lt_best pref");
+    check_cublas(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cap_ws, sizeof(cap_ws)), "lt_best ws");
+
+    constexpr int kMaxHeuristics = 16;
+    cublasLtMatmulHeuristicResult_t heuristics[kMaxHeuristics];
+    int returned = 0;
+    const cublasStatus_t hstat = cublasLtMatmulAlgoGetHeuristic(
+        handles.lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+        pref, kMaxHeuristics, heuristics, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+
+    if (hstat != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+      ThreadBlasHandles::destroy_plan(plan);
+      plan = LtPlan{};
+      plan.use_gemm_ex = true;
+      it = handles.lt_best_plans.emplace(key, plan).first;
+    } else if (!allow_bench) {
+      // Never synchronize during CUDA Graph capture or arbitrary varlen M; pick top heuristic directly.
+      plan.algo = heuristics[0].algo;
+      plan.required_workspace = heuristics[0].workspaceSize;
+      it = handles.lt_best_plans.emplace(key, plan).first;
+    } else {
+      // One-time micro-benchmark across top cuBLASLt heuristics and cublasGemmEx.
+      // Safe because beta=0 overwrites y unconditionally and happens once per (M,K,N).
+      const float alpha = 1.0f;
+      const float beta = 0.0f;
+      cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+      cudaEventCreate(&ev_start);
+      cudaEventCreate(&ev_stop);
+      auto time_gemm_ex = [&]() -> float {
+        auto run_once = [&]() {
+          if (trans_a) {
+            rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight, y);
+          } else {
+            rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight, y);
+          }
+        };
+        run_once();
+        cudaEventRecord(ev_start, stream);
+        run_once();
+        run_once();
+        run_once();
+        cudaEventRecord(ev_stop, stream);
+        if (cudaEventSynchronize(ev_stop) != cudaSuccess) return 1e30f;
+        float ms = 1e30f;
+        cudaEventElapsedTime(&ms, ev_start, ev_stop);
+        return ms;
+      };
+
+      float best_ms = time_gemm_ex();
+      int best_idx = -1;  // -1 => cublasGemmEx
+      const int n_eval = std::min(returned, 12);
+      for (int i = 0; i < n_eval; ++i) {
+        if (heuristics[i].state != CUBLAS_STATUS_SUCCESS) continue;
+        if (heuristics[i].workspaceSize > cap_ws) continue;
+        auto run_lt = [&]() -> cublasStatus_t {
+          return cublasLtMatmul(
+              handles.lt, plan.op_desc, &alpha, weight, plan.a_desc,
+              x, plan.b_desc, &beta, y, plan.c_desc, y, plan.c_desc,
+              &heuristics[i].algo, workspace, cap_ws, stream);
+        };
+        if (run_lt() != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(ev_start, stream);
+        cublasStatus_t st = run_lt();
+        if (st == CUBLAS_STATUS_SUCCESS) st = run_lt();
+        if (st == CUBLAS_STATUS_SUCCESS) st = run_lt();
+        cudaEventRecord(ev_stop, stream);
+        if (st != CUBLAS_STATUS_SUCCESS || cudaEventSynchronize(ev_stop) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
+        float ms = 1e30f;
+        cudaEventElapsedTime(&ms, ev_start, ev_stop);
+        if (ms < best_ms) {
+          best_ms = ms;
+          best_idx = i;
+        }
+      }
+      cudaEventDestroy(ev_start);
+      cudaEventDestroy(ev_stop);
+
+      if (best_idx < 0) {
+        ThreadBlasHandles::destroy_plan(plan);
+        plan = LtPlan{};
+        plan.use_gemm_ex = true;
+      } else {
+        plan.algo = heuristics[best_idx].algo;
+        plan.required_workspace = heuristics[best_idx].workspaceSize;
+        plan.use_gemm_ex = false;
+      }
+      it = handles.lt_best_plans.emplace(key, plan).first;
+    }
+  }
+
+  const LtPlan& plan = it->second;
+  if (plan.use_gemm_ex) {
+    if (trans_a) {
+      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight, y);
+    } else {
+      rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight, y);
+    }
+    return;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  check_cublas(cublasLtMatmul(
+      handles.lt,
+      plan.op_desc,
+      &alpha,
+      weight,
+      plan.a_desc,
+      x,
+      plan.b_desc,
+      &beta,
+      y,
+      plan.c_desc,
+      y,
+      plan.c_desc,
+      &plan.algo,
+      workspace,
+      cap_ws,
+      stream),
+      "linear_f16_lt_best matmul");
+}
+
+}  // namespace
+
+void rwkv7_v3a_linear_f16_orig_lt_best_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig,
+    void* workspace, std::size_t workspace_bytes, half* y) {
+  linear_f16_lt_best_impl(stream, M, K, N, true, x, weight_orig, workspace, workspace_bytes, y);
+}
+
+void rwkv7_v3a_linear_f16_lt_best_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const half* weight,
+    void* workspace, std::size_t workspace_bytes, half* y) {
+  linear_f16_lt_best_impl(stream, M, K, N, false, x, weight, workspace, workspace_bytes, y);
 }
 
 template <int RowTile, int OutTile>

@@ -64,6 +64,8 @@ endif()
 if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_kernel_safety_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/kernel_safety_test.cpp)
   set_tests_properties(rwkv_kernel_safety_test PROPERTIES SKIP_RETURN_CODE 77)
+  rwkv_add_unit_test(rwkv_varlen_parity_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/varlen_parity_test.cpp)
+  set_tests_properties(rwkv_varlen_parity_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 rwkv_add_unit_test(rwkv_miss_test ${CMAKE_CURRENT_SOURCE_DIR}/training/miss_test.cpp)
