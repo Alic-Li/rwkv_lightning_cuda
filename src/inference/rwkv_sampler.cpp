@@ -6,6 +6,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 
 #include "utils/sampling.h"
@@ -102,13 +103,16 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
   }
 
   std::vector<int> tokens(static_cast<std::size_t>(logits.rows));
-  rwkv7_fast_v4::check_cuda(
-      cudaMemcpy(
-          tokens.data(),
-          penalties.outputs.p,
-          static_cast<std::size_t>(logits.rows) * sizeof(int),
-          cudaMemcpyDeviceToHost),
-      "copy sampled tokens to host");
+  {
+    [[maybe_unused]] HipCaptureGuard capture_guard;
+    rwkv7_fast_v4::check_cuda(
+        cudaMemcpy(
+            tokens.data(),
+            penalties.outputs.p,
+            static_cast<std::size_t>(logits.rows) * sizeof(int),
+            cudaMemcpyDeviceToHost),
+        "copy sampled tokens to host");
+  }
   return tokens;
 }
 
@@ -216,6 +220,7 @@ void copy_sampler_row(const SamplerPenaltyState& src, int src_row,
   if (src.vocab_size != dst.vocab_size || src_row < 0 || src_row >= src.batch_size ||
       dst_row < 0 || dst_row >= dst.batch_size)
     throw std::invalid_argument("invalid sampler row copy");
+  [[maybe_unused]] HipCaptureGuard capture_guard;
   rwkv7_fast_v4::check_cuda(cudaMemcpy(dst.penalties.p + size_t(dst_row) * dst.vocab_size,
       src.penalties.p + size_t(src_row) * src.vocab_size,
       src.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice), "move row penalties");

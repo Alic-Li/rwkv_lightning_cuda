@@ -1055,7 +1055,10 @@ __global__ void expand_rows_kernel(MergePlan plan, int max_rank, int rows, const
 
   extern __shared__ float smem[];
   float *ls = smem;
-  half *bs = reinterpret_cast<half *>(smem + max_rank);
+  // Pad to a 16-byte boundary so uint4 vector writes into bs stay aligned even
+  // when a mixed-rank batch has max_rank % 4 != 0.
+  const int ls_stride = (max_rank + 3) & ~3;
+  half *bs = reinterpret_cast<half *>(smem + ls_stride);
   __shared__ int row_slots[rows_per_block];
   if (tid < rows_per_block) {
     const int row = row0 + tid;
@@ -1381,8 +1384,9 @@ void forward_rows_merged(cudaStream_t stream, int rows, const MergeJob *jobs, in
         tiles_rows += (jobs[j2].out + et_rows - 1) / et_rows;
       }
       row_plan.tile_off[njobs] = tiles_rows;
+      const int ls_stride = (max_rank + 3) & ~3;
       const std::size_t shmem =
-          size_t(max_rank) * sizeof(float) + size_t(et_rows) * size_t(max_rank) * sizeof(half);
+          size_t(ls_stride) * sizeof(float) + size_t(et_rows) * size_t(max_rank) * sizeof(half);
       expand_rows_kernel<<<dim3(tiles_rows, row_blocks), et_rows, shmem, stream>>>(row_plan, max_rank,
                                                                                    n, slots, lat);
     } else {

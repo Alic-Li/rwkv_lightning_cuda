@@ -1,5 +1,6 @@
 #pragma once
 #include "rwkv/inference/prefix_cache_capacity.hpp"
+#include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ inline void copy_cache_bytes(void *dst, bool dst_gpu, const void *src,
     std::memcpy(dst, src, bytes);
     return;
   }
+  [[maybe_unused]] HipCaptureGuard capture_guard;
   check_cache_copy(cudaMemcpy(
       dst, src, bytes,
       src_gpu ? (dst_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
@@ -45,6 +47,7 @@ class PrefixCachePool {
   };
   struct DeviceFree {
     void operator()(unsigned char *p) const {
+      [[maybe_unused]] HipCaptureGuard capture_guard;
       rwkv_gpu::check_cleanup(cudaFree(p), "free prefix cache VRAM");
     }
   };
@@ -101,7 +104,10 @@ public:
       throw std::invalid_argument("combined prefix cache capacity overflow");
     if (c.vram) {
       unsigned char *p = nullptr;
-      check_cache_copy(cudaMalloc(reinterpret_cast<void **>(&p), c.vram));
+      {
+        [[maybe_unused]] HipCaptureGuard capture_guard;
+        check_cache_copy(cudaMalloc(reinterpret_cast<void **>(&p), c.vram));
+      }
       vram_.reset(p);
     }
     if (c.ram) {

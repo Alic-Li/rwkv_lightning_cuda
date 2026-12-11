@@ -41,17 +41,16 @@ void launch_device_copies(hipStream_t stream, const DeviceCopy* copies, int coun
   check_hip(hipGetLastError(), "launch device copies");
 }
 
-// State initialization and uploads own their destination until return.
-struct StateStream {
-  hipStream_t stream{};
-  StateStream() {
-    check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create state stream");
+// Reuses one persistent non-blocking stream per backend for state zeroing and
+// initial-state uploads, avoiding per-call KFD queue creation/destruction cost.
+hipStream_t ensure_state_stream(int device, hipStream_t& state_stream) {
+  check_hip(hipSetDevice(device), "select state device");
+  if (state_stream == nullptr) {
+    check_hip(hipStreamCreateWithFlags(&state_stream, hipStreamNonBlocking),
+              "create state stream");
   }
-  ~StateStream() { rwkv_gpu::check_cleanup(hipStreamDestroy(stream), "destroy state stream"); }
-  StateStream(const StateStream&) = delete;
-  StateStream& operator=(const StateStream&) = delete;
-  void finish() const { check_hip(hipStreamSynchronize(stream), "sync state stream"); }
-};
+  return state_stream;
+}
 
 }  // namespace
 
@@ -76,16 +75,19 @@ GenerationState ModelBackend::create_state(int batch_size) const {
     }
     state.elapsed.resize(batch_size, "alloc backend elapsed");
   }
-  StateStream init;
-  auto zero = [&](auto &buffer) {
-    check_hip(hipMemsetAsync(buffer.p, 0, buffer.n * sizeof(*buffer.p), init.stream),
-              "zero new state");
-  };
-  zero(state.shift);
-  if (impl_->use_wkv32) zero(state.wkv_state32);
-  else zero(state.wkv_state);
-  zero(state.elapsed);
-  init.finish();
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_stream_mutex);
+    hipStream_t stream = ensure_state_stream(impl_->device, impl_->state_stream);
+    auto zero = [&](auto &buffer) {
+      check_hip(hipMemsetAsync(buffer.p, 0, buffer.n * sizeof(*buffer.p), stream),
+                "zero new state");
+    };
+    zero(state.shift);
+    if (impl_->use_wkv32) zero(state.wkv_state32);
+    else zero(state.wkv_state);
+    zero(state.elapsed);
+    check_hip(hipStreamSynchronize(stream), "sync state stream");
+  }
   return state;
 }
 
@@ -94,7 +96,6 @@ GenerationState ModelBackend::load_state_from_pth(const std::string& path, int b
     throw std::runtime_error("batch_size must be positive");
   }
   auto state = create_state(batch_size);
-  StateStream upload;
   state.initial_state_identity = rwkv7_miss::fingerprint_file(path);
   auto archive = llm_infer::PthArchive::open(path);
   if (!archive.ok()) {
@@ -139,31 +140,35 @@ GenerationState ModelBackend::load_state_from_pth(const std::string& path, int b
     if (impl_->use_wkv32) {
       const auto runtime_values = transpose_time_state_for_runtime(
           values.values, dims.heads, dims.head_size);
+      std::lock_guard<std::mutex> lock(impl_->state_stream_mutex);
+      hipStream_t stream = ensure_state_stream(impl_->device, impl_->state_stream);
       for (int batch = 0; batch < batch_size; ++batch) {
         const std::size_t offset =
             (static_cast<std::size_t>(layer) * batch_size + static_cast<std::size_t>(batch)) * lane_elems;
         const auto err = hipMemcpyAsync(
             state.wkv_state32.p + offset, runtime_values.data(),
-            lane_elems * sizeof(float), hipMemcpyHostToDevice, upload.stream);
+            lane_elems * sizeof(float), hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {
           throw std::runtime_error("failed to copy state tensor " + record.name + " to device: " + hipGetErrorString(err));
         }
       }
-      upload.finish();
+      check_hip(hipStreamSynchronize(stream), "sync state stream");
     } else {
       const auto runtime_values = transpose_time_state_for_runtime(
           values.values_f16, dims.heads, dims.head_size);
+      std::lock_guard<std::mutex> lock(impl_->state_stream_mutex);
+      hipStream_t stream = ensure_state_stream(impl_->device, impl_->state_stream);
       for (int batch = 0; batch < batch_size; ++batch) {
         const std::size_t offset =
             (static_cast<std::size_t>(layer) * batch_size + static_cast<std::size_t>(batch)) * lane_elems;
         const auto err = hipMemcpyAsync(
             state.wkv_state.p + offset, runtime_values.data(),
-            lane_elems * sizeof(std::uint16_t), hipMemcpyHostToDevice, upload.stream);
+            lane_elems * sizeof(std::uint16_t), hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {
           throw std::runtime_error("failed to copy state tensor " + record.name + " to device: " + hipGetErrorString(err));
         }
       }
-      upload.finish();
+      check_hip(hipStreamSynchronize(stream), "sync state stream");
     }
     loaded[static_cast<std::size_t>(layer)] = true;
   }
