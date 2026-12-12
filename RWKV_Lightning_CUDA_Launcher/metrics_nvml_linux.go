@@ -32,8 +32,9 @@ static nvmlReturn_t (*p_nvmlDeviceGetMemoryInfo)(void *, nvmlMemory_t *);
 static nvmlReturn_t (*p_nvmlDeviceGetUtilizationRates)(void *, nvmlUtilization_t *);
 static nvmlReturn_t (*p_nvmlDeviceGetTemperature)(void *, unsigned int, unsigned int *);
 static nvmlReturn_t (*p_nvmlDeviceGetPowerUsage)(void *, unsigned int *);
-static nvmlReturn_t (*p_nvmlDeviceGetComputeRunningProcesses)(void *, nvmlProcV1_t *, unsigned int *);
-static nvmlReturn_t (*p_nvmlDeviceGetComputeRunningProcesses_v2)(void *, nvmlProcV2_t *, unsigned int *);
+static nvmlReturn_t (*p_nvmlDeviceGetComputeRunningProcesses)(void *, unsigned int *, nvmlProcV1_t *);
+static nvmlReturn_t (*p_nvmlDeviceGetComputeRunningProcesses_v2)(void *, unsigned int *, nvmlProcV2_t *);
+static nvmlReturn_t (*p_nvmlDeviceGetComputeRunningProcesses_v3)(void *, unsigned int *, nvmlProcV2_t *);
 
 static int nvml_load(void) {
 	if (nvml_lib) return 0;
@@ -58,8 +59,9 @@ static int nvml_load(void) {
 	if (!p_nvmlDeviceGetPowerUsage) return -2;
 	// Optional: with neither symbol the sample still answers, it just cannot
 	// say whose memory is whose.
-	p_nvmlDeviceGetComputeRunningProcesses = (nvmlReturn_t (*)(void *, nvmlProcV1_t *, unsigned int *))dlsym(nvml_lib, "nvmlDeviceGetComputeRunningProcesses");
-	p_nvmlDeviceGetComputeRunningProcesses_v2 = (nvmlReturn_t (*)(void *, nvmlProcV2_t *, unsigned int *))dlsym(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v2");
+	p_nvmlDeviceGetComputeRunningProcesses = (nvmlReturn_t (*)(void *, unsigned int *, nvmlProcV1_t *))dlsym(nvml_lib, "nvmlDeviceGetComputeRunningProcesses");
+	p_nvmlDeviceGetComputeRunningProcesses_v2 = (nvmlReturn_t (*)(void *, unsigned int *, nvmlProcV2_t *))dlsym(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v2");
+	p_nvmlDeviceGetComputeRunningProcesses_v3 = (nvmlReturn_t (*)(void *, unsigned int *, nvmlProcV2_t *))dlsym(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v3");
 	return 0;
 }
 
@@ -88,10 +90,13 @@ static nvmlReturn_t c_nvml_power(void *dev, unsigned int *mw) { return p_nvmlDev
 static int c_nvml_procs(void *dev, unsigned int *pids, unsigned long long *used, int max) {
 	unsigned int count = (unsigned int)max;
 	nvmlReturn_t rc;
-	if (p_nvmlDeviceGetComputeRunningProcesses_v2) {
+	nvmlReturn_t (*fn_v2)(void *, unsigned int *, nvmlProcV2_t *) =
+		p_nvmlDeviceGetComputeRunningProcesses_v3 ? p_nvmlDeviceGetComputeRunningProcesses_v3
+		                                          : p_nvmlDeviceGetComputeRunningProcesses_v2;
+	if (fn_v2) {
 		nvmlProcV2_t *buf = (nvmlProcV2_t *)calloc((size_t)max, sizeof(nvmlProcV2_t));
 		if (!buf) return -1;
-		rc = p_nvmlDeviceGetComputeRunningProcesses_v2(dev, buf, &count);
+		rc = fn_v2(dev, &count, buf);
 		if (rc == 0 || rc == 7) { // 7 = INSUFFICIENT_SIZE: what fit is valid
 			unsigned int n = count > (unsigned int)max ? (unsigned int)max : count;
 			for (unsigned int i = 0; i < n; i++) { pids[i] = buf[i].pid; used[i] = buf[i].used; }
@@ -104,7 +109,7 @@ static int c_nvml_procs(void *dev, unsigned int *pids, unsigned long long *used,
 	if (p_nvmlDeviceGetComputeRunningProcesses) {
 		nvmlProcV1_t *buf = (nvmlProcV1_t *)calloc((size_t)max, sizeof(nvmlProcV1_t));
 		if (!buf) return -1;
-		rc = p_nvmlDeviceGetComputeRunningProcesses(dev, buf, &count);
+		rc = p_nvmlDeviceGetComputeRunningProcesses(dev, &count, buf);
 		if (rc == 0 || rc == 7) {
 			unsigned int n = count > (unsigned int)max ? (unsigned int)max : count;
 			for (unsigned int i = 0; i < n; i++) { pids[i] = buf[i].pid; used[i] = buf[i].used; }
@@ -223,18 +228,11 @@ func ownMemoryOn(dev unsafe.Pointer, ours map[int]bool) (uint64, bool) {
 	if n < 0 {
 		return 0, false
 	}
-	var sum uint64
+	procs := make([]nvmlProcSample, int(n))
 	for i := 0; i < int(n); i++ {
-		if !ours[int(pids[i])] {
-			continue
-		}
-		held := uint64(used[i])
-		if held == ^uint64(0) { // NVML_VALUE_NOT_AVAILABLE
-			continue
-		}
-		sum += held
+		procs[i] = nvmlProcSample{PID: int(pids[i]), UsedBytes: uint64(used[i])}
 	}
-	return sum, true
+	return sumOwnMemory(procs, ours)
 }
 
 // runtimePIDs lists rootPID and everything descended from it: the runtime
@@ -245,10 +243,9 @@ func runtimePIDs(root int) map[int]bool {
 	if root <= 0 {
 		return nil
 	}
-	out := map[int]bool{root: true}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return out
+		return map[int]bool{root: true}
 	}
 	parents := make(map[int]int, len(entries))
 	for _, entry := range entries {
@@ -274,52 +271,5 @@ func runtimePIDs(root int) map[int]bool {
 			parents[pid] = ppid
 		}
 	}
-	for pid := range parents {
-		p := pid
-		for hops := 0; hops < 128 && p > 1; hops++ {
-			p = parents[p]
-			if p == root {
-				out[pid] = true
-				break
-			}
-		}
-	}
-	return out
-}
-
-func nvmlErrorString(rc int) string {
-	switch rc {
-	case 0:
-		return "success"
-	case 1:
-		return "uninitialized"
-	case 2:
-		return "invalid argument"
-	case 3:
-		return "not supported"
-	case 4:
-		return "no permission"
-	case 5:
-		return "already initialized"
-	case 6:
-		return "not found"
-	case 7:
-		return "insufficient size"
-	case 8:
-		return "insufficient power"
-	case 9:
-		return "driver not loaded"
-	case 10:
-		return "timeout"
-	case 12:
-		return "library not found"
-	case 13:
-		return "function not found"
-	case 14:
-		return "corrupted inforom"
-	case 15:
-		return "gpu lost"
-	default:
-		return fmt.Sprintf("error %d", rc)
-	}
+	return descendantPIDs(root, parents)
 }
