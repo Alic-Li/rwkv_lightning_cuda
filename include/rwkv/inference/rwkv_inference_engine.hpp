@@ -30,6 +30,7 @@ class InferenceEngine {
     double decode_seconds = 0.0;
     bool stopped = false;
     bool stop_token = false;
+    std::shared_ptr<TokenScores> scores;
     // In original prompt order; each choice may terminate independently.
     std::vector<std::string> finish_reasons;
     std::vector<std::string> matched_stops;

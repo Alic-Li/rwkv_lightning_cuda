@@ -52,6 +52,12 @@ enum class ThinkType {
   EnLong,
 };
 
+// Single-request trace. Token IDs include sampled terminators before text filtering.
+struct TokenScores {
+  std::vector<int> prompt, targets, ids;
+  std::vector<float> logprobs;
+};
+
 struct GenerateOptions {
   std::string adapter_id;
   std::shared_ptr<const rwkv7_miss::AdapterHandle> adapter;
@@ -67,6 +73,7 @@ struct GenerateOptions {
   double alpha_decay = 0.996;
   bool force_reasoning = false;
   int force_reasoning_token_offset = 0;
+  std::shared_ptr<TokenScores> scores;
 };
 
 // Adapter selection for a packed continuous-decode batch. Rows are independent

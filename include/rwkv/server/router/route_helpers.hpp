@@ -20,6 +20,8 @@ namespace rwkv7_server::router {
 
 using namespace drogon;
 
+Json::Value token_scores_json(const TokenScores& scores);
+
 using GenerationHttpHandler = std::function<void(
     const HttpRequestPtr&, std::function<void(const HttpResponsePtr&)>&&)>;
 // Synchronous generation must not occupy Drogon's small I/O thread pool.

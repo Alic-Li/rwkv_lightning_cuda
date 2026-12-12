@@ -167,6 +167,17 @@ bool has_explicit_think_type(const Json::Value& body) {
          body.isMember("enable_think");
 }
 
+Json::Value token_scores_json(const TokenScores& scores) {
+  Json::Value out;
+  out["prompt_token_ids"] = Json::arrayValue;
+  out["token_ids"] = Json::arrayValue;
+  out["token_logprobs"] = Json::arrayValue;
+  for (int id : scores.prompt) out["prompt_token_ids"].append(id);
+  for (int id : scores.ids) out["token_ids"].append(id);
+  for (float lp : scores.logprobs) out["token_logprobs"].append(lp);
+  return out;
+}
+
 GenerateOptions parse_options(const Json::Value& body, GenerateOptions options) {
   if (body.isMember("stop") && body.isMember("stop_tokens"))
     throw std::invalid_argument("stop and stop_tokens are mutually exclusive");
@@ -394,6 +405,7 @@ bool send_finish_chunk(
     choice["index"] = static_cast<int>(i);
     choice["delta"] = Json::objectValue;
     choice["finish_reason"] = stats.finish_reasons[i];
+    if (stats.scores) choice["logprobs"] = token_scores_json(*stats.scores);
     if (i < stats.matched_stops.size() && !stats.matched_stops[i].empty())
       choice["matched_stop"] = stats.matched_stops[i];
     payload["choices"].append(choice);

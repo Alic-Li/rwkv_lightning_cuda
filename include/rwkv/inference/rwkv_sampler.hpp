@@ -16,6 +16,7 @@ struct SamplerPenaltyState {
   int vocab_size = 0;
   rwkv7_fast_v4::DeviceBuffer<float> penalties;
   rwkv7_fast_v4::DeviceBuffer<float> probs;
+  rwkv7_fast_v4::DeviceBuffer<float> scores;
   rwkv7_fast_v4::DeviceBuffer<int> outputs;
   rwkv7_fast_v4::DeviceBuffer<std::uint8_t> rand_states;
 };
