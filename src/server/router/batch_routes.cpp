@@ -7,9 +7,10 @@ using namespace drogon;
 void register_batch_routes(
     HttpAppFramework& app, ModelRouter& models,
     const std::optional<std::string>& password) {
-  app.registerHandler(
-      "/v1/batch/completions",
-      asynchronous_generation([&models, password](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
+  auto register_route = [&](const char* path, bool scoring) {
+    app.registerHandler(
+      path,
+      asynchronous_generation([&models, password, scoring](const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb) {
         auto json = req->getJsonObject();
         if (!json) {
           cb(json_response(make_error("Invalid JSON"), k400BadRequest));
@@ -38,14 +39,69 @@ void register_batch_routes(
           return;
         }
 
-        const auto prompts = parse_contents(*json);
+        std::vector<std::string> prompts;
+        try {
+          if (scoring) {
+            if (!(*json)["prompt"].isString() || (*json)["prompt"].asString().empty() ||
+                (*json).get("stream", false).asBool())
+              throw std::invalid_argument("score requires nonempty prompt and stream=false");
+            prompts.push_back((*json)["prompt"].asString());
+          } else {
+            prompts = parse_contents(*json);
+          }
+        } catch (const std::exception& e) {
+          cb(json_response(make_error(e.what()), k400BadRequest));
+          return;
+        }
         if (prompts.empty()) {
           cb(json_response(make_error("Empty prompts list"), k400BadRequest));
           return;
         }
         GenerateOptions options;
         try {
-          options = parse_options(*json);
+          if (scoring) {
+            options.top_k = 0;
+            options.top_p = 1;
+            options.alpha_presence = options.alpha_frequency = 0;
+          }
+          options = parse_options(*json, options);
+          if (!scoring && json->isMember("logprobs") && !(*json)["logprobs"].isBool())
+            throw std::invalid_argument("logprobs must be a boolean");
+          if (scoring || (*json).get("logprobs", false).asBool()) {
+            const int vocab = engine.model()->vocab_size();
+            if (prompts.size() != 1 || prompts[0].empty() || !state_id.empty() ||
+                options.temperature != 1 || options.top_p != 1 ||
+                (options.top_k > 0 && options.top_k < vocab) ||
+                options.alpha_presence != 0 || options.alpha_frequency != 0 ||
+                options.force_reasoning)
+              throw std::invalid_argument("scoring requires one stateless prompt, T=1, top_p=1, full top_k, no penalties or forcing");
+            auto& trace = options.scores;
+            trace = std::make_shared<TokenScores>();
+            trace->prompt = engine.tokenizer()->encode(prompts[0]);
+            if (scoring) {
+              if (json->isMember("token_ids") == json->isMember("completion"))
+                throw std::invalid_argument("provide exactly one of token_ids or completion");
+              if (json->isMember("token_ids")) {
+                const auto& ids = (*json)["token_ids"];
+                if (!ids.isArray() || ids.empty() || ids.size() > 65536)
+                  throw std::invalid_argument("expected 1..65536 token IDs");
+                for (auto& id : ids) {
+                  if ((id.type() != Json::intValue && id.type() != Json::uintValue) ||
+                      !id.isInt() || id.asInt() < 0 || id.asInt() >= vocab)
+                    throw std::invalid_argument("invalid token id");
+                  trace->targets.push_back(id.asInt());
+                }
+              } else {
+                if (!(*json)["completion"].isString()) throw std::invalid_argument("expected completion text");
+                trace->targets = engine.tokenizer()->encode((*json)["completion"].asString());
+              }
+              if (trace->targets.empty() || trace->targets.size() > 65536)
+                throw std::invalid_argument("expected 1..65536 target tokens");
+              options.max_tokens = static_cast<int>(trace->targets.size());
+              options.stop.reset();
+              options.stop_tokens.clear();
+            }
+          }
         } catch (const std::exception& e) {
           cb(json_response(make_error(e.what()), k400BadRequest));
           return;
@@ -101,7 +157,7 @@ void register_batch_routes(
                   };
                   auto state = create_request_state(
                       engine, state_id, static_cast<int>(prompts.size()));
-                  const auto stats = engine.batch_generate_stream_with_state(
+                  auto stats = engine.batch_generate_stream_with_state(
                       prompts,
                       state,
                       options,
@@ -110,6 +166,7 @@ void register_batch_routes(
                         if (metrics_requested) {
                           active->generated_tokens.fetch_add(engine.count_tokens(chunk));
                         }
+                        if (options.scores && chunk.empty()) return true;
                         return emit(index, chunk);
                       },
                       [active]() {
@@ -122,6 +179,7 @@ void register_batch_routes(
                   if (metrics_requested) {
                     record_generation_stats(active, stats);
                   }
+                  stats.scores = options.scores;
                   return stats;
                 },
                 [active, finish_guard]() {
@@ -189,10 +247,17 @@ void register_batch_routes(
           record_generation_stats(active, stats);
         }
         resp["choices"] = build_choices(results, stats);
+        if (options.scores) {
+          resp["choices"][0]["logprobs"] = token_scores_json(*options.scores);
+          if (scoring) resp["object"] = "score";
+        }
         RequestRegistry::instance().finish(active);
         cb(json_response(std::move(resp)));
       }),
       {Post});
+  };
+  register_route("/v1/batch/completions", false);
+  register_route("/v1/score", true);
 }
 
 }  // namespace rwkv7_server::router

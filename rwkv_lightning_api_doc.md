@@ -99,6 +99,7 @@ Authorization: Bearer your-password
 | `DELETE` | `/v1/adapters` | 删除 adapter 注册 | 否 |
 | `POST` | `/v1/chat/completions` | OpenAI 风格单请求聊天补全 | 是 |
 | `POST` | `/v1/batch/completions` | 多 prompt 批量补全 | 是 |
+| `POST` | `/v1/score` | 给指定续写逐词元打分 | 否 |
 | `POST` | `/translate/v1/batch-translate` | 批量翻译 | 否 |
 | `POST` | `/state/chat/completions` | 带 RWKV state cache 的单会话补全 | 是 |
 | `POST` | `/state/status` | 查询会话缓存 | 否 |
@@ -326,6 +327,36 @@ data: [DONE]
 `metrics`、`report_metrics` 或 `include_metrics` 任一为 `true` 时，服务会记录该请求的
 prefill/decode 指标，供 `/v1/server/status` 查询；这些字段不会把 metrics 或 usage 直接
 加入补全响应。
+
+#### 逐词元打分
+
+向 `POST /v1/score` 提交非空 `prompt`，并在 `completion` 和 `token_ids` 中二选一。
+服务器依次计算 1 至 65,536 个续写词元的概率，遇到停止词元也会继续打分。
+前缀与续写文本分别分词。精确重放请传词元 ID。此接口仅返回非流式 JSON。
+
+```json
+{"prompt":"English: Hello\nChinese:","completion":"你好"}
+```
+
+```json
+{"prompt":"Hello","token_ids":[1,2,3]}
+```
+
+生成时如需同时取得打分，向 `POST /v1/batch/completions` 提交单条提示，
+设置 `logprobs: true` 并显式指定以下采样参数。
+
+```json
+{"contents":["Hello"],"logprobs":true,"temperature":1,"top_p":1,"top_k":65536,"alpha_presence":0,"alpha_frequency":0,"max_tokens":8}
+```
+
+两种打分方式均要求无外部状态，温度和 top-p 均为 1，保留完整词表，
+存在惩罚和频率惩罚为 0，关闭强制推理。`/v1/score` 默认使用这些设置。
+不兼容的参数返回 HTTP 400。
+
+在 JSON 响应或 `[DONE]` 前最后一个 SSE 事件中读取 `choices[0].logprobs`。
+其中 `prompt_token_ids` 为前缀 ID，`token_ids` 为续写 ID，
+`token_logprobs` 为给定前缀和前面全部词元时对应续写词元概率的自然对数。
+采样到的停止词元即使在可见文本中被隐藏，也会保留在打分结果中。
 
 ### 8. `POST /translate/v1/batch-translate`
 
