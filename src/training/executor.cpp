@@ -193,18 +193,15 @@ DeviceHwInfo query_device_hw(int heads) {
         l2 <= 0)
       l2 = 40 * 1024 * 1024;
 #ifdef RWKV_USE_HIP
-    // HIP exact_backward_kernel_w4 skips history traffic on block endpoints.
-    const size_t active_hist_steps =
-        size_t(std::max(1, rwkv7_state_tuning::kWkvCheckpointInterval - 2));
-    const size_t per_lane =
-        size_t(heads) * active_hist_steps * 64 * 64 * 4;
+    // HIP exact_backward_kernel_w4 keeps all K=4 replay states in VGPRs (0 HBM history).
+    const int max_lanes = 16;
 #else
     const size_t per_lane =
         size_t(heads) * rwkv7_state_tuning::kWkvCheckpointInterval * 64 * 64 * 4;
-#endif
     const size_t budget = (size_t(l2) * 7) / 8;
     const int max_lanes =
         std::clamp(int(budget / (per_lane ? per_lane : 1)), 2, 16);
+#endif
     cached_dev = dev;
     cached = {sms, max_lanes};
   }
@@ -560,9 +557,14 @@ struct Executor::Impl {
 
     const int max_afford_chunks = std::max(
         1, int((budget_b * 2 / 5) / (bytes_per_chunk ? bytes_per_chunk : 1)));
+#ifdef RWKV_USE_HIP
+    constexpr int chunk_limit = 128;
+#else
+    constexpr int chunk_limit = 56;
+#endif
     const int target_chunks =
         std::max(1, std::min(std::max(old_chunk_cap, needed_chunks),
-                             std::min(max_afford_chunks, 56)));
+                             std::min(max_afford_chunks, chunk_limit)));
     const size_t chunk_bytes = size_t(target_chunks) * bytes_per_chunk;
     const size_t rem_after_chunks =
         budget_b > chunk_bytes ? (budget_b - chunk_bytes) : 0;

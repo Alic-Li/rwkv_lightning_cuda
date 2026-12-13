@@ -4,6 +4,7 @@
 
 #include "rwkv/bf16_training/runtime.hpp"
 
+#include <algorithm>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -292,21 +293,6 @@ vres_backward_kernel(const bf16 *__restrict__ v_base,
   }
 }
 
-struct Arena {
-  bf16 *data;
-  std::size_t size;
-  std::size_t offset = 0;
-
-  bf16 *take(std::size_t count) {
-    if (offset + count > size) {
-      throw std::invalid_argument("block backward workspace is too small");
-    }
-    bf16 *result = data + offset;
-    offset += count;
-    return result;
-  }
-};
-
 void copy(hipStream_t stream, const bf16 *source, bf16 *destination,
           std::size_t n) {
   if (source == destination)
@@ -333,8 +319,14 @@ int blocks(std::size_t n) {
 std::size_t
 block_backward_workspace_elements_impl(int rows, const FrozenBlockWeights &w) {
   const std::size_t row = static_cast<std::size_t>(rows);
-  return row * w.channels * 32 + row * w.ffn * 2 +
-         row * (2 * w.rank_w + w.rank_a + 2 * w.rank_g + 2 * w.rank_v);
+  const std::size_t R = row * w.channels;
+  const std::size_t F = row * w.ffn;
+  const std::size_t main_pool =
+      std::max(R * 12, R * 3 + F * 2);
+  const std::size_t low_rank =
+      row * static_cast<std::size_t>(std::max(
+                {2 * w.rank_w, w.rank_a, 2 * w.rank_g, w.rank_v}));
+  return main_pool + low_rank;
 }
 
 std::size_t
@@ -433,38 +425,43 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   const int C = w.channels;
   const std::size_t R = static_cast<std::size_t>(rows) * C;
   const std::size_t F = static_cast<std::size_t>(rows) * w.ffn;
-  Arena arena{workspace, workspace_elements};
-  bf16 *grad_x_after = arena.take(R);
-  bf16 *d_act = arena.take(F);
-  bf16 *d_hid = arena.take(F);
-  bf16 *d_mixed = arena.take(R);
-  bf16 *d_ln2 = arena.take(R);
-  bf16 *d_post = arena.take(R);
-  bf16 *d_gn = arena.take(R);
-  bf16 *d_wkv_y = arena.take(R);
-  bf16 *post_dr = arena.take(R);
-  bf16 *post_dk = arena.take(R);
-  bf16 *post_dv = arena.take(R);
-  bf16 *d_gate = arena.take(R);
-  bf16 *wkv_dr = arena.take(R);
-  bf16 *d_w = arena.take(R);
-  bf16 *d_wkv_k = arena.take(R);
-  bf16 *d_v = arena.take(R);
-  bf16 *d_neg_kk = arena.take(R);
-  bf16 *d_kka = arena.take(R);
-  bf16 *d_k = arena.take(R);
-  bf16 *d_a12 = arena.take(R);
-  bf16 *d_v_base = arena.take(R);
-  bf16 *d_v12 = arena.take(R);
-  bf16 *dx_r = arena.take(R);
-  bf16 *dx_w = arena.take(R);
-  bf16 *dx_k = arena.take(R);
-  bf16 *dx_v = arena.take(R);
-  bf16 *dx_a = arena.take(R);
-  bf16 *dx_g = arena.take(R);
-  bf16 *d_ln1 = arena.take(R);
-  bf16 *temp0 = arena.take(R);
-  bf16 *temp1 = arena.take(R);
+  const std::size_t main_pool = std::max(R * 12, R * 3 + F * 2);
+  // Lifetime-colored workspace: Stage 1 (FFN) and Stage 2 (Attention) are
+  // disjoint after grad_x_after (slot 0), reducing peak scratch from 39R -> 12R.
+  bf16 *const grad_x_after = workspace;
+  bf16 *const d_act = workspace + R;
+  bf16 *const d_hid = workspace + R + F;
+  bf16 *const d_mixed = workspace + R + 2 * F;
+  bf16 *const d_ln2 = workspace + 2 * R + 2 * F;
+
+  auto slot = [&](int idx) -> bf16 * {
+    return workspace + static_cast<std::size_t>(idx) * R;
+  };
+  bf16 *const d_post = slot(1);
+  bf16 *const d_gn = slot(2);
+  bf16 *const d_wkv_y = slot(3);
+  bf16 *const post_dr = slot(4);
+  bf16 *const post_dk = slot(5);
+  bf16 *const post_dv = slot(6);
+  bf16 *const d_gate = slot(7);
+  bf16 *const wkv_dr = slot(1);
+  bf16 *const d_w = slot(2);
+  bf16 *const d_wkv_k = slot(8);
+  bf16 *const d_v = slot(9);
+  bf16 *const d_neg_kk = slot(10);
+  bf16 *const d_kka = slot(11);
+  bf16 *const d_k = slot(3);
+  bf16 *const d_a12 = slot(4);
+  bf16 *const d_v_base = slot(5);
+  bf16 *const d_v12 = slot(8);
+  bf16 *const dx_w = slot(6);
+  bf16 *const dx_a = slot(9);
+  bf16 *const dx_g = slot(10);
+  bf16 *const dx_r = slot(11);
+  bf16 *const dx_k = slot(2);
+  bf16 *const dx_v = slot(4);
+  bf16 *const d_ln1 = slot(1);
+  bf16 *const lr_buf = workspace + main_pool;
 
   // ChannelMix/FFN, followed by the residual into x_after_att.
   linear_runtime_backward_input_bf16(stream, rows, w.ffn, C, grad_out,
@@ -579,8 +576,8 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   }
 
   // Frozen low-rank branches: only their inputs receive gradients.
-  bf16 *d_w_tanh = arena.take(static_cast<std::size_t>(rows) * w.rank_w);
-  bf16 *d_w1 = arena.take(static_cast<std::size_t>(rows) * w.rank_w);
+  bf16 *d_w_tanh = lr_buf;
+  bf16 *d_w1 = lr_buf + static_cast<std::size_t>(rows) * w.rank_w;
   linear_runtime_backward_input_bf16(stream, rows, w.rank_w, C, d_w, w.w2,
                                      d_w_tanh);
   tanh_backward_input_bf16(stream, tape.w1_tanh, d_w_tanh, d_w1,
@@ -588,14 +585,14 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   linear_runtime_backward_input_bf16(stream, rows, C, w.rank_w, d_w1, w.w1,
                                      dx_w);
 
-  bf16 *d_a1 = arena.take(static_cast<std::size_t>(rows) * w.rank_a);
+  bf16 *d_a1 = lr_buf;
   linear_runtime_backward_input_bf16(stream, rows, w.rank_a, C, d_a12, w.a2,
                                      d_a1);
   linear_runtime_backward_input_bf16(stream, rows, C, w.rank_a, d_a1, w.a1,
                                      dx_a);
 
-  bf16 *d_g_sigmoid = arena.take(static_cast<std::size_t>(rows) * w.rank_g);
-  bf16 *d_g1 = arena.take(static_cast<std::size_t>(rows) * w.rank_g);
+  bf16 *d_g_sigmoid = lr_buf;
+  bf16 *d_g1 = lr_buf + static_cast<std::size_t>(rows) * w.rank_g;
   linear_runtime_backward_input_bf16(stream, rows, w.rank_g, C, d_gate, w.g2,
                                      d_g_sigmoid);
   sigmoid_backward_input_bf16(stream, tape.g1_sigmoid, d_g_sigmoid, d_g1,
@@ -612,7 +609,7 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
   linear_orig_backward_input_bf16(stream, rows, C, C, d_v_base, w.value, dx_v);
   rwkv_bf16_nora::backward_target(stream, w, tape, 2, d_v_base, dx_v);
   if (!layer_zero) {
-    bf16 *d_v1 = arena.take(static_cast<std::size_t>(rows) * w.rank_v);
+    bf16 *d_v1 = lr_buf;
     linear_runtime_backward_input_bf16(stream, rows, w.rank_v, C, d_v12, w.v2,
                                        d_v1);
     linear_runtime_backward_input_accumulate_bf16(stream, rows, C, w.rank_v,
