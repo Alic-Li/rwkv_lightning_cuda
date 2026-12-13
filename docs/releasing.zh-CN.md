@@ -38,6 +38,12 @@ PR 只编译 SM 86，以缩小评审构建。主分支和手动构建编译 SM 7
 
 ```text
 bundle/
+├── README.md
+├── README_zh.md
+├── assets/
+├── .agents/skills/rwkv-lightning-cuda/
+│   ├── SKILL.md
+│   └── references/
 ├── dist/
 │   ├── assets/
 │   └── index.html
@@ -61,6 +67,8 @@ bundle/
 ├── docs/online-rl.zh-CN.md
 └── rwkv_vocab_v20230424.txt
 ```
+
+两份 README 的配图位于 `assets/`。项目技能及其参考页位于隐藏目录 `.agents/skills/rwkv-lightning-cuda/`。查看指向包外源码、测试和其他文档的链接时，请使用对应版本的仓库。
 
 CI 根据 `bun.lock` 安装前端依赖，执行 lint/测试，并在编译启动器之前重新构建 `dist/`。
 同一份前端既嵌入 Go 可执行文件，也复制到压缩包中。资源哈希和库名称随构建及 CUDA 版本

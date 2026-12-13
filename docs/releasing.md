@@ -45,6 +45,12 @@ Each archive contains a single `bundle/` directory, staged at
 
 ```text
 bundle/
+├── README.md
+├── README_zh.md
+├── assets/
+├── .agents/skills/rwkv-lightning-cuda/
+│   ├── SKILL.md
+│   └── references/
 ├── dist/
 │   ├── assets/
 │   └── index.html
@@ -68,6 +74,8 @@ bundle/
 ├── docs/online-rl.zh-CN.md
 └── rwkv_vocab_v20230424.txt
 ```
+
+The two READMEs use the images in `assets/`. The project skill and its reference guides are in the hidden `.agents/skills/rwkv-lightning-cuda/` directory. Links to source files, tests and other guides outside the archive require the matching repository checkout.
 
 CI installs frontend dependencies from `bun.lock`, runs lint/tests, and rebuilds
 `dist/` before compiling the launcher. The same frontend is embedded in the Go

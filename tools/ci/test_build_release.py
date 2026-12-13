@@ -1,8 +1,40 @@
 import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from build_release import BINARIES, PEFT_BINARY, peft_merge_enabled, release_binaries
+from build_release import (BINARIES, PEFT_BINARY, ROOT, peft_merge_enabled,
+                           release_binaries, stage_release_resources)
+
+
+class ReleaseResourceTests(unittest.TestCase):
+    def test_extracted_readmes_images_skill_and_vocab(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            stage_release_resources(bundle)
+            skill = Path(".agents/skills/rwkv-lightning-cuda")
+            for fmt in ("zip", "gztar"):
+                with self.subTest(fmt=fmt):
+                    archive = shutil.make_archive(str(root / "release"), fmt,
+                                                  root_dir=root, base_dir="bundle")
+                    shutil.unpack_archive(archive, root / fmt)
+                    out = root / fmt / "bundle"
+                    for name in ("README.md", "README_zh.md"):
+                        text = (out / name).read_bytes()
+                        self.assertEqual(text, (ROOT / name).read_bytes())
+                        for image in re.findall(r'[("](assets/[^)"]+)', text.decode("utf-8")):
+                            self.assertTrue((out / image).is_file(), image)
+                    self.assertTrue((out / skill / "SKILL.md").is_file())
+                    for ref in (ROOT / skill / "references").glob("*.md"):
+                        self.assertEqual((out / ref.relative_to(ROOT)).read_bytes(), ref.read_bytes())
+                    for image in (ROOT / "assets").glob("*.png"):
+                        self.assertTrue((out / "assets" / image.name).is_file())
+                    self.assertTrue((out / "rwkv_vocab_v20230424.txt").is_file())
 
 
 class MergeBuildOptionTests(unittest.TestCase):

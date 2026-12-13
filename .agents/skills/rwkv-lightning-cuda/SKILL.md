@@ -1,6 +1,6 @@
 ---
 name: rwkv-lightning-cuda
-description: Help agents operate and develop the RWKV Lightning CUDA repository. Use for CUDA/HIP builds, serving and integrating inference, State/MiSS/NoRA or online RL, quantization, Launcher and Router, GPU debugging, text/accuracy alignment, benchmarks, testing, packaging and releases.
+description: Help agents operate and develop the RWKV Lightning CUDA repository. Use for CUDA/HIP backend PR review, numerical parity, builds, serving and integrating inference, State/MiSS/NoRA or online RL, quantization, Launcher and Router, GPU debugging, text/accuracy alignment, benchmarks, testing, packaging and releases.
 ---
 
 # RWKV Lightning CUDA
@@ -14,6 +14,7 @@ description: Help agents operate and develop the RWKV Lightning CUDA repository.
 | JSONL、State/MiSS/NoRA、BF16 前后向、续训、分布式训练、在线 RL | [训练与在线 RL](references/training.md) |
 | W8A16、SB6 W4/W6、校准、合模、量化格式或算子 | [量化与合模](references/quantization.md) |
 | Launcher、远程 Agent/Client、Web UI、Router、模型与资源分发 | [Launcher 与 Router](references/deployment.md) |
+| CUDA/HIP PR 审查、冲突合并、远程 A/B、Graph 重放、GEMM 缓存和精度排查 | [后端开发与回归排查](references/backend-review.md) |
 | 修改后选测试、查失败、7.2B 字符串对齐、吞吐和显存压测 | [验证、回归与基准](references/validation.md) |
 
 ## 先确认这些设置

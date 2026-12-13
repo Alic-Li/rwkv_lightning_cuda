@@ -21,6 +21,8 @@ ctest --test-dir "$BUILD_DIR" -C Release -R '^rwkv_prefill_admission_test$' --ou
 
 脚本启动方式、参数和前置资源以脚本的 `--help` 与对应文档为准。有些 HTTP 验收需要已启动的测试实例，有些自行启动。先跑最小可独立复现的失败，必要时在相同环境复跑未修改的基线，比较改动前后的结果并报告现有故障。遇到数值断言时保留原阈值和实际误差，先定位首个偏差。
 
+后端 PR 涉及混批槽位、Graph、GEMM 或训练归约时，按[后端开发与回归排查](backend-review.md)选择对照组，核实实际执行路径。
+
 ## 7.2B 端到端验收
 
 详见 [验收 README](../../../../test/e2e_final_exam/README.md) 和 [续写基线](../../../../test/e2e_final_exam/continuations.json)。该验收绑定模型 `rwkv7-g1m-7.2b-20261130-ctx65536.pth` 和词表 SHA-256。通过 `--build` 指向候选二进制，从仓库根目录运行，并使用新的 `--output` 目录。

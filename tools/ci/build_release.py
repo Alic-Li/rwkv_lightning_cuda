@@ -45,6 +45,19 @@ def release_binaries(include_peft):
     return BINARIES + ((PEFT_BINARY,) if include_peft else ())
 
 
+def stage_release_resources(bundle):
+    for readme in ("README.md", "README_zh.md"):
+        shutil.copy2(ROOT / readme, bundle)
+    skill = Path(".agents/skills/rwkv-lightning-cuda")
+    shutil.copytree(ROOT / skill, bundle / skill,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # Keep README image paths separate from the launcher's dist/assets.
+    (bundle / "assets").mkdir()
+    for image in (ROOT / "assets").glob("*.png"):
+        shutil.copy2(image, bundle / "assets")
+    shutil.copy2(ROOT / "assets/rwkv_vocab_v20230424.txt", bundle)
+
+
 def run(*args, cwd=ROOT, env=None):
     command = [str(arg) for arg in args]
     print("+", subprocess.list2cmdline(command), flush=True)
@@ -169,7 +182,7 @@ def main():
     shutil.copy2(ROOT / "RWKV_Lightning_CUDA_router/config.example.toml",
                  bundle / "router.config.example.toml")
     shutil.copytree(ROOT / "RWKV_Lightning_CUDA_Launcher/dist", bundle / "dist")
-    shutil.copy2(ROOT / "assets/rwkv_vocab_v20230424.txt", bundle)
+    stage_release_resources(bundle)
     shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     (bundle / "tools").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "tools/online_rl.py", bundle / "tools")
