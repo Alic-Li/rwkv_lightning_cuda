@@ -118,7 +118,8 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     const F* __restrict__ a_ptr,
     const F* __restrict__ b_ptr,
     F* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   if constexpr (Tis1) {
     __builtin_assume(T == 1);
   }
@@ -126,10 +127,17 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
   const int h = blockIdx.x % H;
   const int i = threadIdx.x;
   const int lane = i % 32;
+  const int slot = slot_indices ? slot_indices[b] : b;
+  if (slot < 0) {
+    for (int tt = 0; tt < T; tt++) {
+      y_ptr[(static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N + i] = __float2half_rn(0.0f);
+    }
+    return;
+  }
 
   RWKV_ASYNC_PIPE_INIT
 
-  state_ptr += static_cast<int64_t>(b) * C * CLONE_N + h * CLONE_N * CLONE_N;
+  state_ptr += static_cast<int64_t>(slot) * C * CLONE_N + h * CLONE_N * CLONE_N;
 
   half2 state[CLONE_N / 2];
 #pragma unroll
@@ -162,7 +170,7 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     }
     half sa = sa2.x + sa2.y;
     sa2 = __halves2half2(sa, sa);
-    ((F*)w)[i] = w_delta(((F*)w)[i], w0_ptr, h * CLONE_N + i, elapsed_t[b] + h * CLONE_N + i + tt);
+    ((F*)w)[i] = w_delta(((F*)w)[i], w0_ptr, h * CLONE_N + i, elapsed_t[slot] + h * CLONE_N + i + tt);
 
     clone_cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
     __syncthreads();
@@ -314,7 +322,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
 }
 
 __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
-    int T,
+    int T_in,
     int C,
     int H,
     half* __restrict__ state_ptr,
@@ -326,13 +334,19 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     const half* __restrict__ a_ptr,
     const half* __restrict__ b_ptr,
     half* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ cu_seqlens = nullptr,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
+  const int start = cu_seqlens ? cu_seqlens[b_id] : (b_id * T_in);
+  const int T = cu_seqlens ? (cu_seqlens[b_id + 1] - start) : T_in;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (T <= 0 || slot < 0) return;
 
-  state_ptr += static_cast<int64_t>(b_id) * C * N + h * N * N;
+  state_ptr += static_cast<int64_t>(slot) * C * N + h * N * N;
 
   half2 state[HALF2_N];
 #pragma unroll
@@ -348,8 +362,8 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
   //   uniform broadcasts with zero s_barrier stalls (compiler fence only).
   __shared__ __align__(128) half s_r[N], s_w[N], s_k[N], s_a[N], s_b[N];
 
-  int64_t token = static_cast<int64_t>(b_id) * T * C + h * N;
-  const int el_base = elapsed_t[b_id] + h * N + i;
+  int64_t token = static_cast<int64_t>(start) * C + h * N;
+  const int el_base = elapsed_t[slot] + h * N + i;
   const half w0_val = w0_ptr ? w0_ptr[h * N + i] : __float2half_rn(0.0f);
 
   // Prefetch token 0 into registers (128B coalesced per vector across 64 lanes)
@@ -445,7 +459,7 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
   const int lane = i & 31;
   RWKV_ASYNC_PIPE_INIT
   __shared__ __align__(128) half2 r[2][HALF2_N], w[2][HALF2_N], k[2][HALF2_N], a[2][HALF2_N], bvec[2][HALF2_N], bvec_dummy[HALF2_N];
-  int64_t token = static_cast<int64_t>(b_id) * T * C + h * N;
+  int64_t token = static_cast<int64_t>(start) * C + h * N;
   prefetch_token(i, lane, token, r[0], w[0], k[0], a[0], bvec[0], bvec_dummy, r_ptr, w_ptr, k_ptr, a_ptr, b_ptr RWKV_ASYNC_PIPE_TAIL_PASS);
 
   for (int tt = 0; tt < T; ++tt) {
@@ -460,7 +474,7 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     }
     half sa = sa2.x + sa2.y;
     sa2 = __halves2half2(sa, sa);
-    ((half*)w[cur])[i] = w_delta(((half*)w[cur])[i], w0_ptr, h * N + i, elapsed_t[b_id] + h * N + i + tt);
+    ((half*)w[cur])[i] = w_delta(((half*)w[cur])[i], w0_ptr, h * N + i, elapsed_t[slot] + h * N + i + tt);
     __syncthreads();
 
     if (tt + 1 < T) {
@@ -501,14 +515,21 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_direct_kernel(
     const half* __restrict__ a_ptr,
     const half* __restrict__ b_ptr,
     half* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
+  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (slot < 0) {
+    y_ptr[token + i] = __float2half_rn(0.0f);
+    return;
+  }
 
   RWKV_ASYNC_PIPE_INIT
-  half* state_base = state_ptr + static_cast<int64_t>(b_id) * C * N + h * N * N;
+  half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
 
   half2 state[HALF2_N];
 #pragma unroll
@@ -517,7 +538,6 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_direct_kernel(
   }
 
   __shared__ __align__(128) half2 r[HALF2_N], w[HALF2_N], k[HALF2_N], a[HALF2_N], bvec[HALF2_N];
-  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
   if (i < HALF2_N) {
     const int64_t idx2 = (token >> 1) + i;
     r[i] = __ldg(reinterpret_cast<const half2*>(r_ptr) + idx2);
@@ -535,7 +555,7 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_direct_kernel(
   }
   half sa = sa2.x + sa2.y;
   sa2 = __halves2half2(sa, sa);
-  ((half*)w)[i] = w_delta(((half*)w)[i], w0_ptr, h * N + i, elapsed_t[b_id] + h * N + i);
+  ((half*)w)[i] = w_delta(((half*)w)[i], w0_ptr, h * N + i, elapsed_t[slot] + h * N + i);
   __syncthreads();
 
   half vv = __ldg(v_ptr + token + i);
@@ -568,15 +588,22 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_cp_kernel(
     const half* __restrict__ a_ptr,
     const half* __restrict__ b_ptr,
     half* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
   const int lane = i & 31;
+  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (slot < 0) {
+    y_ptr[token + i] = __float2half_rn(0.0f);
+    return;
+  }
 
   RWKV_ASYNC_PIPE_INIT
-  half* state_base = state_ptr + static_cast<int64_t>(b_id) * C * N + h * N * N;
+  half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
 
   half2 state[HALF2_N];
 #pragma unroll
@@ -585,7 +612,6 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_cp_kernel(
   }
 
   __shared__ __align__(128) half2 r[HALF2_N], w[HALF2_N], k[HALF2_N], a[HALF2_N], bvec[HALF2_N], bvec_dummy[HALF2_N];
-  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
   cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + token) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
   cp_commit(RWKV_ASYNC_PIPE_PASS);
   cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + token) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
@@ -603,7 +629,7 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_cp_kernel(
   }
   half sa = sa2.x + sa2.y;
   sa2 = __halves2half2(sa, sa);
-  ((half*)w)[i] = w_delta(((half*)w)[i], w0_ptr, h * N + i, elapsed_t[b_id] + h * N + i);
+  ((half*)w)[i] = w_delta(((half*)w)[i], w0_ptr, h * N + i, elapsed_t[slot] + h * N + i);
 
   cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
   __syncthreads();
@@ -803,4 +829,72 @@ void rwkv7_wkv_fp16_one_w0_launch(
     wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
   }
+}
+
+void rwkv7_wkv_fp16_one_w0_indexed_launch(
+    hipStream_t stream,
+    int B,
+    int C,
+    int H,
+    half* state,
+    const int32_t* slot_indices,
+    const half* r,
+    const half* w,
+    const half* w0,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y,
+    const int* elapsed_t) {
+  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
+    throw std::invalid_argument("invalid indexed WKV dimensions or grid size");
+  if (B <= 2) {
+    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  } else if (B <= 64) {
+    wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+        C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  } else if (B <= 128) {
+    wkv_fp16_one_direct_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+        C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  } else {
+    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  }
+}
+
+void rwkv7_wkv_fp16_varlen_w0_launch(
+    hipStream_t stream,
+    int num_seqs,
+    int num_decode_seqs,
+    int max_prefill_len,
+    int C,
+    int H,
+    half* state,
+    const int32_t* cu_seqlens,
+    const int32_t* slot_indices,
+    const half* r,
+    const half* w,
+    const half* w0,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y,
+    const int* elapsed_t) {
+  if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N ||
+      num_decode_seqs < 0 || num_decode_seqs > num_seqs)
+    throw std::invalid_argument("invalid varlen WKV dimensions");
+  if (num_decode_seqs > 0) {
+    rwkv7_wkv_fp16_one_w0_indexed_launch(
+        stream, num_decode_seqs, C, H, state, slot_indices,
+        r, w, w0, k, v, a, b, y, elapsed_t);
+  }
+  const int num_prefill = num_seqs - num_decode_seqs;
+  if (num_prefill <= 0) return;
+  const int32_t* prefill_cu = cu_seqlens + num_decode_seqs;
+  const int32_t* prefill_slots = slot_indices + num_decode_seqs;
+  wkv_fp16_seq_v2_kernel<<<dim3(num_prefill * H), dim3(N), 0, stream>>>(
+      max_prefill_len, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, prefill_cu, prefill_slots);
 }

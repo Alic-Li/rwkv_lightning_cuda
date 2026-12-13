@@ -20,6 +20,7 @@ struct HipWeights {
   int t_copy_count = 0;
   std::size_t cpu_emb_bytes = 0;
   std::vector<std::uint16_t> cpu_emb_ln0_f16;
+  DeviceBuffer<std::uint16_t> gpu_emb_ln0_f16;
 
   const GpuTensor* optional(const std::string& key) const;
 

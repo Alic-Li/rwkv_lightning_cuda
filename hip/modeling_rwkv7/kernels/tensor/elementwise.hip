@@ -87,6 +87,24 @@ __global__ void f16_to_f32_kernel(const dtype* __restrict__ src, float* __restri
   dst[idx] = load_h1(src + idx);
 }
 
+__global__ void f16_to_f32_indexed_kernel(
+    int V,
+    const dtype* __restrict__ src,
+    float* __restrict__ dst_pool,
+    const int32_t* __restrict__ output_slots) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int slot = output_slots[row];
+  if (slot < 0) return;
+  const int v2 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int v = v2 << 1;
+  if (v + 1 < V) {
+    const float2 fv = __half22float2(load_h2(src + static_cast<int64_t>(row) * V + v));
+    *reinterpret_cast<float2*>(dst_pool + static_cast<int64_t>(slot) * V + v) = fv;
+  } else if (v < V) {
+    dst_pool[static_cast<int64_t>(slot) * V + v] = load_h1(src + static_cast<int64_t>(row) * V + v);
+  }
+}
+
 }  // namespace
 
 void rwkv7_relu_square_launch(hipStream_t stream, const half* x, half* out, long long elems) {
@@ -145,7 +163,19 @@ void rwkv7_add_vec_launch(
 
 void rwkv7_v4_f16_to_f32_launch(
     hipStream_t stream, const half* src_f16, float* dst_f32, long long elems) {
+  if (elems <= 0) return;
   constexpr int threads = 256;
   f16_to_f32_kernel<<<static_cast<int>(ceil_div(elems, static_cast<int64_t>(threads))), threads, 0, stream>>>(
       src_f16, dst_f32, elems);
+}
+
+void rwkv7_v4_f16_to_f32_indexed_launch(
+    hipStream_t stream, int num_outputs, int V,
+    const half* src_f16, float* dst_f32_pool, const int32_t* output_slots) {
+  if (num_outputs <= 0 || V <= 0) return;
+  constexpr int threads = 256;
+  const int pairs = (V + 1) >> 1;
+  const dim3 grid(static_cast<unsigned>(ceil_div(pairs, threads)),
+                  static_cast<unsigned>(num_outputs), 1);
+  f16_to_f32_indexed_kernel<<<grid, threads, 0, stream>>>(V, src_f16, dst_f32_pool, output_slots);
 }

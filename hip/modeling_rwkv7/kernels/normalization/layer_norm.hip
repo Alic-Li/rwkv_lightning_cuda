@@ -632,12 +632,16 @@ __global__ __launch_bounds__(Threads, 1) void add_last_layer_norm_f16_generic_ke
     int64_t B,
     int64_t T,
     int C,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ output_tok_indices = nullptr) {
   const int64_t bidx = blockIdx.x;
   if (bidx >= B) {
     return;
   }
-  const int64_t src = (bidx * T + (T - 1)) * static_cast<int64_t>(C);
+  const int64_t src_tok = output_tok_indices
+      ? static_cast<int64_t>(output_tok_indices[bidx])
+      : (bidx * T + (T - 1));
+  const int64_t src = src_tok * static_cast<int64_t>(C);
   const int64_t dst = bidx * static_cast<int64_t>(C);
   float sum = 0.0f;
   for (int c = threadIdx.x; c < C; c += Threads) {
@@ -681,11 +685,13 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_cmix_mix_f16_generi
     dtype* __restrict__ mixed,
     int64_t rows,
     int C,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int64_t row = blockIdx.x;
   if (row >= rows) {
     return;
   }
+  const int64_t slot = slot_indices ? static_cast<int64_t>(slot_indices[row]) : row;
   const int64_t base = row * static_cast<int64_t>(C);
   float sum = 0.0f;
   for (int c = threadIdx.x; c < C; c += Threads) {
@@ -705,21 +711,24 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_cmix_mix_f16_generi
   const float rstd = rsqrtf(sum_var / static_cast<float>(C) + eps);
   const int pairs = C >> 1;
   const int64_t base2 = base >> 1;
+  const int64_t slot2 = slot * static_cast<int64_t>(pairs);
   for (int p = threadIdx.x; p < pairs; p += Threads) {
     const float2 xv = __half22float2(reinterpret_cast<const __half2*>(x)[base2 + p]);
     const float2 rv = __half22float2(reinterpret_cast<const __half2*>(residual)[base2 + p]);
     const float2 w = __half22float2(reinterpret_cast<const __half2*>(weight)[p]);
     const float2 b = __half22float2(reinterpret_cast<const __half2*>(bias)[p]);
-    const float2 prev = __half22float2(reinterpret_cast<const __half2*>(shift_state)[base2 + p]);
     const float2 mix = __half22float2(reinterpret_cast<const __half2*>(x_k)[p]);
     const float x0 = xv.x + rv.x;
     const float x1 = xv.y + rv.y;
     const __half2 y2 = __floats2half2_rn((x0 - mean) * rstd * w.x + b.x, (x1 - mean) * rstd * w.y + b.y);
     const float2 yv = __half22float2(y2);
+    const float2 prev = (slot >= 0) ? __half22float2(reinterpret_cast<const __half2*>(shift_state)[slot2 + p]) : yv;
     reinterpret_cast<__half2*>(x_out)[base2 + p] = __floats2half2_rn(x0, x1);
     reinterpret_cast<__half2*>(mixed)[base2 + p] =
         __floats2half2_rn(yv.x + (prev.x - yv.x) * mix.x, yv.y + (prev.y - yv.y) * mix.y);
-    reinterpret_cast<__half2*>(shift_state)[base2 + p] = y2;
+    if (slot >= 0) {
+      reinterpret_cast<__half2*>(shift_state)[slot2 + p] = y2;
+    }
   }
 }
 
@@ -745,11 +754,13 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_tmix_mix6_f16_gener
     dtype* __restrict__ out_g,
     int64_t rows,
     int C,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int64_t row = blockIdx.x;
   if (row >= rows) {
     return;
   }
+  const int64_t slot = slot_indices ? static_cast<int64_t>(slot_indices[row]) : row;
   const int64_t base = row * static_cast<int64_t>(C);
   float sum = 0.0f;
   for (int c = threadIdx.x; c < C; c += Threads) {
@@ -769,16 +780,17 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_tmix_mix6_f16_gener
   const float rstd = rsqrtf(sum_var / static_cast<float>(C) + eps);
   const int pairs = C >> 1;
   const int64_t base2 = base >> 1;
+  const int64_t slot2 = slot * static_cast<int64_t>(pairs);
   for (int p = threadIdx.x; p < pairs; p += Threads) {
     const float2 xv = __half22float2(reinterpret_cast<const __half2*>(x)[base2 + p]);
     const float2 rv = __half22float2(reinterpret_cast<const __half2*>(residual)[base2 + p]);
     const float2 w = __half22float2(reinterpret_cast<const __half2*>(weight)[p]);
     const float2 b = __half22float2(reinterpret_cast<const __half2*>(bias)[p]);
-    const float2 prev = __half22float2(reinterpret_cast<const __half2*>(shift_state)[base2 + p]);
     const float x0 = xv.x + rv.x;
     const float x1 = xv.y + rv.y;
     const __half2 y2 = __floats2half2_rn((x0 - mean) * rstd * w.x + b.x, (x1 - mean) * rstd * w.y + b.y);
     const float2 yv = __half22float2(y2);
+    const float2 prev = (slot >= 0) ? __half22float2(reinterpret_cast<const __half2*>(shift_state)[slot2 + p]) : yv;
     const float dx0 = prev.x - yv.x;
     const float dx1 = prev.y - yv.y;
     const float2 mr = __half22float2(reinterpret_cast<const __half2*>(x_r)[p]);
@@ -794,7 +806,9 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_tmix_mix6_f16_gener
     reinterpret_cast<__half2*>(out_v)[base2 + p] = __floats2half2_rn(yv.x + dx0 * mv.x, yv.y + dx1 * mv.y);
     reinterpret_cast<__half2*>(out_a)[base2 + p] = __floats2half2_rn(yv.x + dx0 * ma.x, yv.y + dx1 * ma.y);
     reinterpret_cast<__half2*>(out_g)[base2 + p] = __floats2half2_rn(yv.x + dx0 * mg.x, yv.y + dx1 * mg.y);
-    reinterpret_cast<__half2*>(shift_state)[base2 + p] = y2;
+    if (slot >= 0) {
+      reinterpret_cast<__half2*>(shift_state)[slot2 + p] = y2;
+    }
   }
 }
 
@@ -895,4 +909,40 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
         x, residual, shift_state, weight, bias, x_r, x_w, x_k, x_v, x_a, x_g,
         x_out, out_r, out_w, out_k, out_v, out_a, out_g, rows, C, eps);
   }
+}
+
+void rwkv7_v3a_add_last_layer_norm_varlen_f16_launch(
+    hipStream_t stream, int num_outputs, int C,
+    const half* x, const half* residual, const int32_t* output_tok_indices,
+    const half* weight, const half* bias, half* y, float eps) {
+  if (num_outputs <= 0) return;
+  if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
+  add_last_layer_norm_f16_generic_kernel<LN_THREADS><<<num_outputs, LN_THREADS, 0, stream>>>(
+      x, residual, weight, bias, y, num_outputs, 1, C, eps, output_tok_indices);
+}
+
+void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
+    hipStream_t stream, int rows, int C,
+    const half* x, const half* residual, half* shift_state, const int32_t* slot_indices,
+    const half* weight, const half* bias, const half* x_k,
+    half* x_out, half* mixed, float eps) {
+  if (rows <= 0) return;
+  if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
+  add_layer_norm_cmix_mix_f16_generic_kernel<LN_THREADS><<<rows, LN_THREADS, 0, stream>>>(
+      x, residual, shift_state, weight, bias, x_k, x_out, mixed, rows, C, eps, slot_indices);
+}
+
+void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
+    hipStream_t stream, int rows, int C,
+    const half* x, const half* residual, half* shift_state, const int32_t* slot_indices,
+    const half* weight, const half* bias,
+    const half* x_r, const half* x_w, const half* x_k,
+    const half* x_v, const half* x_a, const half* x_g,
+    half* x_out, half* out_r, half* out_w, half* out_k,
+    half* out_v, half* out_a, half* out_g, float eps) {
+  if (rows <= 0) return;
+  if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
+  add_layer_norm_tmix_mix6_f16_generic_kernel<LN_THREADS><<<rows, LN_THREADS, 0, stream>>>(
+      x, residual, shift_state, weight, bias, x_r, x_w, x_k, x_v, x_a, x_g,
+      x_out, out_r, out_w, out_k, out_v, out_a, out_g, rows, C, eps, slot_indices);
 }

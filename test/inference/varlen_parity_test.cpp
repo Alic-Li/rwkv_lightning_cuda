@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -8,12 +9,19 @@
 #include <string>
 #include <vector>
 
+#ifdef RWKV_USE_HIP
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/rwkv_server_backend.hpp"
+#include "rwkv7_fast_v4_kernels.hip.hpp"
+#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
+#endif
 #include "test_common.hpp"
 
 namespace {
@@ -178,10 +186,15 @@ void test_varlen_wkv_and_mix_kernels() {
   }
 
   // Verify untouched slots (1, 4, 6) are bit-identical to initial pool.
+  auto half_bits = [](half h) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  };
   for (int unused : {1, 4, 6}) {
     for (std::size_t i = 0; i < state_elems; ++i) {
       const std::size_t idx = static_cast<std::size_t>(unused) * state_elems + i;
-      if (__half_as_ushort(pool_after[idx]) != __half_as_ushort(init_pool_h[idx])) {
+      if (half_bits(pool_after[idx]) != half_bits(init_pool_h[idx])) {
         throw std::runtime_error("untouched slot " + std::to_string(unused) + " was modified!");
       }
     }

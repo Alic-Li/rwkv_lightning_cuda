@@ -382,6 +382,7 @@ std::size_t HipWeights::bytes() const {
   for (const auto& kv : tensors) {
     total += kv.second->bytes();
   }
+  total += gpu_emb_ln0_f16.n * sizeof(std::uint16_t);
   return total;
 }
 
@@ -436,6 +437,37 @@ void HipWeights::build_global_view() {
 }
 
 namespace {
+
+void maybe_upload_gpu_emb_ln0_f16(HipWeights& weights) {
+  const std::size_t elems = weights.cpu_emb_ln0_f16.size();
+  if (elems == 0) return;
+  const std::size_t bytes = elems * sizeof(std::uint16_t);
+  int mode = -1;
+  if (const char* env = std::getenv("RWKV_HIP_GPU_EMB")) {
+    if (env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+      mode = 0;
+    } else if (env[0] == '1' || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) {
+      mode = 1;
+    }
+  }
+  if (mode == 0) return;
+  std::size_t free_vram = 0;
+  std::size_t total_vram = 0;
+  const bool have_mem = (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess);
+  constexpr std::size_t kHeadroomBytes = static_cast<std::size_t>(4) << 30;
+  const bool want_gpu =
+      (mode == 1) || (have_mem && free_vram > bytes + kHeadroomBytes);
+  if (!want_gpu) return;
+  try {
+    weights.gpu_emb_ln0_f16.resize(elems, "alloc gpu emb+ln0 table");
+    copy_guarded(weights.gpu_emb_ln0_f16.p, weights.cpu_emb_ln0_f16.data(), bytes,
+                 hipMemcpyHostToDevice, "upload gpu emb+ln0 table");
+    std::cout << "load_model emb+ln0 gpu resident mib=" << (bytes >> 20) << std::endl;
+  } catch (const std::exception&) {
+    weights.gpu_emb_ln0_f16 = DeviceBuffer<std::uint16_t>{};
+    (void)hipGetLastError();
+  }
+}
 
 void build_cpu_emb_ln0_f16(
     HipWeights& weights,
@@ -685,6 +717,7 @@ HipWeights load_model_weights(
   sync_device_guarded("sync model weight load");
   weights.build_global_view();
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
+  maybe_upload_gpu_emb_ln0_f16(weights);
   std::cout << "load_model emb+ln0 done cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
             << " entries=" << weights.cpu_emb_ln0_f16.size() << std::endl;
   return weights;
@@ -888,6 +921,7 @@ HipWeights load_quantized_model_weights(
   }
   weights.build_global_view();
   build_cpu_emb_ln0_f16_quantized(weights, dims, archive);
+  maybe_upload_gpu_emb_ln0_f16(weights);
   std::cout << "load_model quantized done tensors=" << weights.tensors.size()
             << " gpu_mib=" << mib(weights.bytes()) << " cpu_emb_mib=" << mib(weights.cpu_emb_bytes) << "\n";
   return weights;
