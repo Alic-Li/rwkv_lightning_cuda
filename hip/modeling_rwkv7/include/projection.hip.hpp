@@ -27,6 +27,11 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     const half* x, const half* weight_orig,
     void* workspace, std::size_t workspace_bytes, int algo_index, half* y, bool transpose_weight = true);
 
+void rwkv7_v3a_linear_f16_orig_tuned_launch(
+    hipStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig,
+    void* workspace, std::size_t workspace_bytes, half* y);
+
 void rwkv7_v3a_linear_orig_rows_f16_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig,

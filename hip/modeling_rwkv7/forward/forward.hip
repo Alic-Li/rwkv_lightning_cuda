@@ -14,6 +14,27 @@ namespace rwkv7_server::modeling {
 
 namespace {
 
+__global__ void gather_emb_f16_kernel(
+    int rows, int C, const std::int32_t* __restrict__ token_ids,
+    const half* __restrict__ table, half* __restrict__ out) {
+  const int row = blockIdx.x;
+  const int tid = blockIdx.y * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  const std::int32_t tok = token_ids[row];
+  const std::size_t src_base = static_cast<std::size_t>(tok) * C;
+  const std::size_t dst_base = static_cast<std::size_t>(row) * C;
+  if ((C & 7) == 0) {
+    const int c8 = C >> 3;
+    if (tid < c8) {
+      const auto* src = reinterpret_cast<const uint4*>(table + src_base);
+      auto* dst = reinterpret_cast<uint4*>(out + dst_base);
+      dst[tid] = src[tid];
+    }
+  } else if (tid < C) {
+    out[dst_base + tid] = table[src_base + tid];
+  }
+}
+
 // Preserve eager decoding unless graph capture is explicitly enabled.
 bool hip_decode_graphs_enabled() {
   static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_DECODE_GRAPH");
@@ -197,30 +218,50 @@ void run_backend_forward(
                           ? embed_in->stream
                           : workspace->stream;
 
+  const bool use_gpu_emb = (embed_in == nullptr) &&
+                           (weights.gpu_emb_ln0_f16.p != nullptr) &&
+                           (weights.gpu_emb_ln0_f16.n == static_cast<std::size_t>(V) * C);
   const auto host_x_bytes = static_cast<std::size_t>(rows) * C * sizeof(std::uint16_t);
   std::uint16_t* host_x_ptr = nullptr;
   std::vector<std::uint16_t> host_x;
+  std::int32_t* host_ids_ptr = nullptr;
   if (embed_in == nullptr) {
-    if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
-      throw std::runtime_error("cpu emb+ln0 table is not ready");
-    }
-
-    if (T == 1 && !sync_stream) {
-      workspace->host_x.resize(host_x_bytes);
-      host_x_ptr = reinterpret_cast<std::uint16_t*>(workspace->host_x.p);
-    } else {
-      host_x.resize(static_cast<std::size_t>(rows) * C);
-      host_x_ptr = host_x.data();
-    }
-    for (int b = 0; b < B; ++b) {
-      for (int t = 0; t < T; ++t) {
-        const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
-        if (token_id < 0 || token_id >= V) {
-          throw std::runtime_error("token id out of range");
+    if (use_gpu_emb) {
+      const std::size_t id_bytes = static_cast<std::size_t>(rows) * sizeof(std::int32_t);
+      workspace->host_token_ids.resize(id_bytes);
+      workspace->dev_token_ids.resize(static_cast<std::size_t>(rows), "alloc backend token ids");
+      host_ids_ptr = reinterpret_cast<std::int32_t*>(workspace->host_token_ids.p);
+      for (int b = 0; b < B; ++b) {
+        for (int t = 0; t < T; ++t) {
+          const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
+          if (token_id < 0 || token_id >= V) {
+            throw std::runtime_error("token id out of range");
+          }
+          host_ids_ptr[static_cast<std::size_t>(b) * T + t] = token_id;
         }
-        const std::size_t row = static_cast<std::size_t>(b) * T + t;
-        const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
-        std::copy(src, src + C, host_x_ptr + row * C);
+      }
+    } else {
+      if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
+        throw std::runtime_error("cpu emb+ln0 table is not ready");
+      }
+
+      if (T == 1 && !sync_stream) {
+        workspace->host_x.resize(host_x_bytes);
+        host_x_ptr = reinterpret_cast<std::uint16_t*>(workspace->host_x.p);
+      } else {
+        host_x.resize(static_cast<std::size_t>(rows) * C);
+        host_x_ptr = host_x.data();
+      }
+      for (int b = 0; b < B; ++b) {
+        for (int t = 0; t < T; ++t) {
+          const int token_id = static_cast<int>(token_batches[static_cast<size_t>(b)][static_cast<size_t>(t)]);
+          if (token_id < 0 || token_id >= V) {
+            throw std::runtime_error("token id out of range");
+          }
+          const std::size_t row = static_cast<std::size_t>(b) * T + t;
+          const std::uint16_t* src = weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(token_id) * C;
+          std::copy(src, src + C, host_x_ptr + row * C);
+        }
       }
     }
   }
@@ -338,6 +379,17 @@ void run_backend_forward(
           hipMemcpyAsync(x0, embed_in->d_embeds, row_elems * sizeof(half), hipMemcpyDeviceToDevice, stream),
           "copy backend input embeds");
     }
+  } else if (use_gpu_emb) {
+    check_hip(hipMemcpyAsync(workspace->dev_token_ids.p, host_ids_ptr,
+                             static_cast<std::size_t>(rows) * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream),
+              "copy backend token ids");
+    const int threads = 256;
+    const int work = ((C & 7) == 0) ? (C >> 3) : C;
+    const dim3 grid(rows, (work + threads - 1) / threads);
+    gather_emb_f16_kernel<<<grid, threads, 0, stream>>>(
+        rows, C, workspace->dev_token_ids.p, weights.gpu_emb_ln0_f16.p, x0);
+    check_hip(hipGetLastError(), "gather backend emb rows");
   } else {
     check_hip(hipMemcpyAsync(x0, host_x_ptr, host_x_bytes, hipMemcpyHostToDevice, stream),
               "copy backend emb rows");

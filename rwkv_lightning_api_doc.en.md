@@ -38,6 +38,7 @@ Send JSON with `Content-Type: application/json`. With a server password, use `Au
 | GET / POST / DELETE | `/v1/adapters` | List, register or remove MiSS and NoRA packages and versions. |
 | POST | `/v1/chat/completions` | Single chat completion with optional SSE. |
 | POST | `/v1/batch/completions` | Batch of prompts with optional SSE. |
+| POST | `/v1/score` | Score a continuation given a prompt. |
 | POST | `/translate/v1/batch-translate` | Translate a list of strings. |
 | POST | `/state/chat/completions` | Generate and update a saved session, with optional SSE. |
 | POST | `/state/status` | List generated session states in the cache. |
@@ -94,6 +95,39 @@ Batch completion takes a nonempty `contents` array. Streaming choices carry the 
 Translation requires `target_lang` and a nonempty `text_list`. `source_lang` defaults to `auto`. The response contains `translations` with `text` and `detected_source_lang`. The latter echoes the source setting. Defaults are 2048 tokens, temperature 1, top-k 1, top-p 0, no repetition penalty and token ID 0 as the stop. Each result carries its finish reason and matched string when applicable.
 
 Stateful chat takes one prompt in `contents` and a `session_id` in JSON or the `X-RWKV-Session-Id` header. Conflicting value sources return HTTP 400. An explicit `state_id` overrides cached initial state for that request. Generated state is saved under the session identity. `/state/status` reports session IDs and cache levels; `/state/delete` accepts the session ID. See [upload and model compatibility](docs/state-upload-compatibility.md) and [stateful examples](docs/http-api.md#stateful-completions).
+
+### Token log probabilities
+
+Send a nonempty `prompt` and exactly one of `completion` or `token_ids` to
+`POST /v1/score`. The server scores 1–65,536 target tokens in order, including
+stop tokens. It tokenizes prompt and completion separately. Use token IDs
+for exact replay. The response is non-streaming.
+
+```json
+{"prompt":"English: Hello\nChinese:","completion":"你好"}
+```
+
+```json
+{"prompt":"Hello","token_ids":[1,2,3]}
+```
+
+To capture scores while generating, send `logprobs: true` to
+`POST /v1/batch/completions` with a single prompt and neutral sampling.
+
+```json
+{"contents":["Hello"],"logprobs":true,"temperature":1,"top_p":1,"top_k":65536,"alpha_presence":0,"alpha_frequency":0,"max_tokens":8}
+```
+
+Both routes require a stateless prompt, temperature and top-p of 1, full
+vocabulary, zero presence and frequency penalties, and no forced reasoning.
+These settings are the defaults on `/v1/score`. The batch route requires
+explicit neutral settings. Incompatible options return HTTP 400.
+
+Read `choices[0].logprobs` in the JSON response or the final SSE choice
+before `[DONE]`. It contains `prompt_token_ids`, `token_ids` and
+`token_logprobs`. Each natural log probability corresponds to one continuation
+ID given the prompt and all previous IDs. The arrays include sampled stop
+tokens even if they are hidden from the visible text.
 
 ### Model control
 

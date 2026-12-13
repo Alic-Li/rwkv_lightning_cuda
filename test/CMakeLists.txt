@@ -42,6 +42,12 @@ if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_wkv_dplr_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv_dplr_test.cpp)
   set_tests_properties(rwkv_wkv_dplr_test PROPERTIES SKIP_RETURN_CODE 77)
 else()
+  rwkv_add_unit_test(rwkv_hip_fp16_autotune_test kernels/hip_fp16_autotune_test.cpp)
+  add_test(NAME rwkv_hip_fp16_autotune_off_test COMMAND rwkv_hip_fp16_autotune_test --off)
+  set_tests_properties(rwkv_hip_fp16_autotune_test PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "RWKV_HIP_FP16_AUTOTUNE=1;RWKV_HIP_GEMM_CACHE=0")
+  set_tests_properties(rwkv_hip_fp16_autotune_off_test PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "RWKV_HIP_FP16_AUTOTUNE=0;RWKV_HIP_GEMM_CACHE=0")
   rwkv_add_unit_test(rwkv_hip_wave64_sparse_ffn_test kernels/hip_wave64_sparse_ffn_test.cpp)
   set_tests_properties(rwkv_hip_wave64_sparse_ffn_test PROPERTIES SKIP_RETURN_CODE 77)
   rwkv_add_unit_test(rwkv_w8a16_hip_test ${PROJECT_SOURCE_DIR}/hip/quant/w8a16_hip_test.cpp)

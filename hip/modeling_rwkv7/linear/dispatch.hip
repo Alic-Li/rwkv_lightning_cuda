@@ -1,10 +1,95 @@
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "rwkv/hip/w8a16.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <vector>
+#include <algorithm>
 
 namespace rwkv7_server::modeling {
 
 namespace {
+
+bool fp16_autotune_enabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("RWKV_HIP_FP16_AUTOTUNE");
+    if (v == nullptr || v[0] == '\0') return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "off") != 0;
+  }();
+  return enabled;
+}
+
+bool profile_summary_enabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("RWKV_PROFILE_SUMMARY");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+  }();
+  return enabled;
+}
+
+int w8a16_dequant_min_m(int K, int N) {
+  static const int env_override = []() {
+    const char* v = std::getenv("RWKV_W8A16_DEQUANT_MIN_M");
+    if (v == nullptr || v[0] == '\0') return 0;
+    const int parsed = std::atoi(v);
+    return parsed > 0 ? parsed : 0;
+  }();
+  if (env_override > 0) return env_override;
+  // On MI250 (gfx90a), full INT8->FP16 dequantization of 64 MiB FFN weights
+  // costs ~320 MiB of logical weight traffic; fused W8A16 MFMA stays faster
+  // up to M=384 on (16384,4096) and up to M=1024 on (4096,16384).
+  const std::size_t elems = static_cast<std::size_t>(K) * static_cast<std::size_t>(N);
+  if (elems >= (32ULL << 20)) {
+    return (N > K) ? 1536 : 512;
+  }
+  return 192;
+}
+
+struct DispatchProfileCollector {
+  std::mutex mu;
+  // Key: (path_tag, M, K, N) -> call count
+  std::map<std::tuple<const char*, int, int, int>, std::uint64_t> counts;
+
+  void record(const char* path, int M, int K, int N) {
+    std::lock_guard<std::mutex> lock(mu);
+    counts[std::make_tuple(path, M, K, N)] += 1;
+  }
+
+  ~DispatchProfileCollector() {
+    if (counts.empty()) return;
+    std::vector<std::pair<std::uint64_t, std::tuple<const char*, int, int, int>>> rows;
+    rows.reserve(counts.size());
+    std::uint64_t total = 0;
+    for (const auto& kv : counts) {
+      rows.emplace_back(kv.second, kv.first);
+      total += kv.second;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a.first > b.first;
+    });
+    std::fprintf(stderr,
+                 "\n[RWKV_PROFILE_SUMMARY] HIP linear_weight_launch (total=%llu):\n"
+                 "  %-18s %6s %6s %6s %10s\n",
+                 static_cast<unsigned long long>(total), "path", "M", "K", "N", "calls");
+    const std::size_t limit = std::min<std::size_t>(rows.size(), 32);
+    for (std::size_t i = 0; i < limit; ++i) {
+      const auto& [path, m, k, n] = rows[i].second;
+      std::fprintf(stderr, "  %-18s %6d %6d %6d %10llu\n",
+                   path, m, k, n, static_cast<unsigned long long>(rows[i].first));
+    }
+  }
+};
+
+void record_dispatch_profile(const char* path, int M, int K, int N) {
+  static DispatchProfileCollector collector;
+  collector.record(path, M, K, N);
+}
 
 void linear_orig_layout_launch(
     hipStream_t stream,
@@ -28,12 +113,31 @@ void linear_orig_layout_launch(
       throw std::invalid_argument(
           "adapter latent producer requires the fp16 wave64 decode path");
   }
+  auto ensure_workspace = [&](std::size_t bytes) {
+    if (workspace.n >= bytes) return true;
+    hipStreamCaptureStatus status;
+    if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+        status != hipStreamCaptureStatusNone) return false;
+    workspace.resize(bytes, "alloc backend hipblasLt workspace");
+    return true;
+  };
   auto lt = [&](int workspace_mb, int algo) {
     const std::size_t bytes = static_cast<std::size_t>(workspace_mb) << 20;
-    workspace.resize(bytes, "alloc backend hipblasLt workspace");
+    if (!ensure_workspace(bytes))
+      return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
     rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x, weight_orig,
                                             workspace.p, bytes, algo, y);
   };
+  if (gfx90a && adapter == nullptr && fp16_autotune_enabled() &&
+      M >= 4 && (M <= 64 || M % 64 == 0) &&
+      K >= 2048 && N >= 2048 && (K & 7) == 0 && (N & 7) == 0) {
+    const std::size_t ws_bytes = static_cast<std::size_t>(32) << 20;
+    if (!ensure_workspace(ws_bytes))
+      return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+    rwkv7_v3a_linear_f16_orig_tuned_launch(stream, M, K, N, x, weight_orig,
+                                          workspace.p, ws_bytes, y);
+    return;
+  }
   if (gfx90a && K == 4096) {
     // Each wave reads aligned vectors of eight FP16 values from an NK weight.
     const bool wave_shape = (M == 1 && (N == 4096 || N == 16384 || N == 65536)) ||
@@ -46,6 +150,7 @@ void linear_orig_layout_launch(
     if (adapter != nullptr)
       throw std::invalid_argument(
           "adapter latent producer requires the fp16 wave64 decode path");
+
     if (N == 4096) {
       switch (M) {
         case 24:
@@ -304,16 +409,22 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
           "adapter latent producer is not implemented for W8A16 weights");
     workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
     const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
-    if (gfx90a && M >= 192 && (K & 15) == 0 && fp16_bytes <= workspace.n) {
+    if (gfx90a && M >= w8a16_dequant_min_m(K, N) && (K & 15) == 0 && fp16_bytes <= workspace.n) {
+      if (profile_summary_enabled())
+        record_dispatch_profile("w8_dequant_fp16", M, K, N);
       auto* deq_w = reinterpret_cast<half*>(workspace.p);
       rwkv7_w8a16_dequant_nk_launch(stream, K, N, w->i8.p,
           reinterpret_cast<const half*>(w->scale.p), deq_w);
       rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, deq_w, y);
     } else {
+      if (profile_summary_enabled())
+        record_dispatch_profile("w8_fused_linear", M, K, N);
       rwkv7_w8a16_linear_launch(stream, M, K, N, x, w->i8.p,
           reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK, y, workspace.p, workspace.n);
     }
   } else {
+    if (profile_summary_enabled())
+      record_dispatch_profile("fp16_orig", M, K, N);
     linear_orig_layout_launch(stream, gfx90a, group, M, K, N, x, hp(w), workspace, y, adapter);
   }
 }

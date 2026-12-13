@@ -13,6 +13,7 @@
 #include <string>
 
 #include "sampling.h"
+#include "score_rows.cuh"
 typedef hiprandStatePhilox4_32_10_t RAND;
 constexpr double kLog2E = 1.44269504088896340736;
 

@@ -118,6 +118,8 @@ struct ForwardWorkspace {
   PinnedHostBuffer host_x;
   PinnedHostBuffer host_meta[2];
   std::size_t meta_slot = 0;
+  PinnedHostBuffer host_token_ids;
+  DeviceBuffer<std::int32_t> dev_token_ids;
   DeviceBuffer<unsigned char> lt;
   hipStream_t stream = nullptr;
   // Persistent metadata buffers for indexed decode & varlen hybrid forward.

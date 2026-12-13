@@ -22,6 +22,7 @@ void register_legacy_routes(
 
   for (const auto& path : {
            "/v1/batch/completions",
+           "/v1/score",
            "/translate/v1/batch-translate",
            "/state/chat/completions",
            "/state/status",

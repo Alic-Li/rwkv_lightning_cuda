@@ -281,6 +281,7 @@ int run_server(int argc, char* argv[]) {
   const std::string url_host = format_url_host(host);
   for (const std::string& endpoint : std::vector<std::string>{
            "/v1/batch/completions",
+           "/v1/score",
            "/translate/v1/batch-translate",
            "/state/chat/completions",
            "/state/status",
