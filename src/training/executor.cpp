@@ -503,9 +503,14 @@ struct Executor::Impl {
 
     const int max_afford_chunks = std::max(
         1, int((budget_b * 2 / 5) / (bytes_per_chunk ? bytes_per_chunk : 1)));
+#ifdef RWKV_USE_HIP
+    constexpr int chunk_limit = 128;
+#else
+    constexpr int chunk_limit = 56;
+#endif
     const int target_chunks =
         std::max(1, std::min(std::max(old_chunk_cap, needed_chunks),
-                             std::min(max_afford_chunks, 128)));
+                             std::min(max_afford_chunks, chunk_limit)));
     const size_t chunk_bytes = size_t(target_chunks) * bytes_per_chunk;
     const size_t rem_after_chunks =
         budget_b > chunk_bytes ? (budget_b - chunk_bytes) : 0;

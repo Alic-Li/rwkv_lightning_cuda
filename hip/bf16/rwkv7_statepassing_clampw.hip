@@ -340,6 +340,11 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
       }
       __syncthreads();
 
+      // Each wave must sum the same contiguous 16 values as the full-tile
+      // kernel. Pack the first eight of each group into LDS, then the last
+      // eight. Splitting at value 32 changes FP32 cancellation before BF16.
+      constexpr int half_slice = kSlice / 2;
+      const int vh = (value / kSlice) * half_slice + value % half_slice;
       const float dy_val = dy[value];
       float local_dsa0 = 0.0f, local_dsa1 = 0.0f;
       float local_dv0 = 0.0f, local_dv1 = 0.0f;
@@ -351,11 +356,11 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
         const float d1 = dstate[j + 1] + r[key1] * dy_val;
         dstate[j] = d0;
         dstate[j + 1] = d1;
-        if (value < kHalf) {
-          prev_h[key0 * kHalfPad + value] = pref[j];
-          prev_h[key1 * kHalfPad + value] = pref[j + 1];
-          dnew_h[key0 * kHalfPad + value] = d0;
-          dnew_h[key1 * kHalfPad + value] = d1;
+        if (value % kSlice < half_slice) {
+          prev_h[key0 * kHalfPad + vh] = pref[j];
+          prev_h[key1 * kHalfPad + vh] = pref[j + 1];
+          dnew_h[key0 * kHalfPad + vh] = d0;
+          dnew_h[key1 * kHalfPad + vh] = d1;
         }
         local_dsa0 += d0 * b[key0];
         local_dsa1 += d1 * b[key1];
@@ -381,18 +386,19 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
       float da0 = 0.0f, da1 = 0.0f;
       const float *prev_row = prev_h + value * kHalfPad;
       const float *dnew_row = dnew_h + value * kHalfPad;
-      const int h0_base = wy * 8;
-      // Half 0: q in [0, 32)
+      const int h0_base = wy * half_slice;
 #pragma unroll
-      for (int j = 0; j < 8; j += 2) {
-        const int q0 = h0_base + j;
-        const int q1 = h0_base + j + 1;
-        const float pr0 = prev_row[q0];
-        const float pr1 = prev_row[q1];
+      for (int j = 0; j < half_slice; j += 2) {
+        const int l0 = h0_base + j;
+        const int l1 = l0 + 1;
+        const int q0 = k0 + j;
+        const int q1 = q0 + 1;
+        const float pr0 = prev_row[l0];
+        const float pr1 = prev_row[l1];
         const float ur0 = next_state(pr0, wv, sa[q0], bv, kv, v[q0]);
         const float ur1 = next_state(pr1, wv, sa[q1], bv, kv, v[q1]);
-        const float rg0 = dnew_row[q0];
-        const float rg1 = dnew_row[q1];
+        const float rg0 = dnew_row[l0];
+        const float rg1 = dnew_row[l1];
         dr0 += ur0 * dy[q0];
         dr1 += ur1 * dy[q1];
         dw0 += rg0 * pr0;
@@ -405,8 +411,7 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
         da1 += pr1 * dsa[q1];
       }
       __syncthreads();
-      if (value >= kHalf) {
-        const int vh = value - kHalf;
+      if (value % kSlice >= half_slice) {
 #pragma unroll
         for (int j = 0; j < kSlice; ++j) {
           prev_h[(k0 + j) * kHalfPad + vh] = pref[j];
@@ -414,13 +419,12 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
         }
       }
       __syncthreads();
-      // Half 1: q in [32, 64)
 #pragma unroll
-      for (int j = 0; j < 8; j += 2) {
+      for (int j = 0; j < half_slice; j += 2) {
         const int l0 = h0_base + j;
         const int l1 = h0_base + j + 1;
-        const int q0 = kHalf + l0;
-        const int q1 = kHalf + l1;
+        const int q0 = k0 + half_slice + j;
+        const int q1 = q0 + 1;
         const float pr0 = prev_row[l0];
         const float pr1 = prev_row[l1];
         const float ur0 = next_state(pr0, wv, sa[q0], bv, kv, v[q0]);

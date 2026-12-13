@@ -290,6 +290,54 @@ int main() {
              "multi-interval WKV state finite difference");
       }
 
+      // Resets within a four-token replay block and exactly at a checkpoint.
+      // Compare against independent documents, including a one-token tail.
+      {
+        const std::vector<int> starts{0, 3, 4, 10, 36};
+        std::vector<std::uint8_t> mask(LT, 0);
+        std::vector<float> expected_ds = terminal;
+        std::vector<float> last_state;
+        for (int j = int(starts.size()) - 1; j >= 0; --j) {
+          const int start = starts[j];
+          const int end = j + 1 == int(starts.size()) ? LT : starts[j + 1];
+          mask[start] = 1;
+          run_dense(end - start, start * N, s0.p, end == LT ? dst.p : nullptr,
+                    lst.p, lds.p);
+          if (end == LT)
+            last_state = download(lst);
+          const auto ds = download(lds);
+          for (int i = 0; i < S; ++i)
+            expected_ds[i] += ds[i];
+        }
+        const auto expected_y = download(ly);
+        std::array<std::vector<bf16>, 6> expected_grad;
+        for (int p = 0; p < 6; ++p)
+          expected_grad[p] = download(lgrad[p]);
+        DeviceBuffer<std::uint8_t> starts_gpu;
+        DeviceBuffer<float> accum;
+        upload(starts_gpu, mask);
+        upload(accum, terminal);
+        const WkvShape docs{1, LT, 1, N, nullptr, starts_gpu.p, s0.p};
+        const WkvTapeView view{ltape.p, ltape.n};
+        wkv_forward(nullptr, IoType::BF16, docs, dst.p, lgpu[0].p, lgpu[1].p,
+                    lgpu[2].p, lgpu[3].p, lgpu[4].p, lgpu[5].p, ly.p, lst.p, view);
+        if (!same_bits(download(ly), expected_y) || !same_bits(download(lst), last_state))
+          throw std::runtime_error("WKV document reset changed output or state");
+        for (bool collect : {false, true}) {
+          wkv_backward_input(nullptr, IoType::BF16, docs, lgpu[0].p, lgpu[1].p,
+                             lgpu[2].p, lgpu[3].p, lgpu[4].p, lgpu[5].p, ldy.p,
+                             dst.p, view, lds.p, lgrad[0].p, lgrad[1].p, lgrad[2].p,
+                             lgrad[3].p, lgrad[4].p, lgrad[5].p, collect ? accum.p : nullptr);
+          for (int p = 0; p < 6; ++p)
+            if (!same_bits(download(lgrad[p]), expected_grad[p]))
+              throw std::runtime_error("WKV document gradient mismatch " + std::to_string(p));
+          for (float v : download(lds))
+            near(v, 0, 0, "WKV gradient crossed document boundary");
+        }
+        if (!same_bits(download(accum), expected_ds))
+          throw std::runtime_error("WKV document gradient accumulation mismatch");
+      }
+
       // Packed lanes [0,5), [5,5) and [5,37) keep per-lane checkpoints:
       // each lane matches its own dense run bit for bit, and repeating the
       // packed pass is deterministic.
@@ -369,6 +417,35 @@ int main() {
                                        dense_y.begin() + 5 * N)))
         throw std::runtime_error("packed lane output differs from dense");
     }
+#ifdef RWKV_USE_HIP
+    // Each wave reduces a contiguous group of 16 values in the original HIP
+    // backward kernel. With sa=1, db[0] sums the first row of ds_final.
+    // Grouping value 32 with 0 instead of 8 loses the unit term in FP32.
+    {
+      std::vector<float> state(S, 0), adjoint(S, 0);
+      std::fill_n(state.begin(), N, 1.0f);
+      adjoint[0] = 1e8f;
+      adjoint[8] = -1e8f;
+      adjoint[32] = 1.0f;
+      upload(s0, state);
+      upload(dst, adjoint);
+      std::vector<bf16> token(N, to_bf16(0));
+      for (auto &input : gpu)
+        upload(input, token);
+      upload(dy, token);
+      token[0] = to_bf16(1);
+      upload(gpu[4], token);
+      const WkvShape one{1, 1, 1, N};
+      const WkvTapeView view{tape.p, tape.n};
+      wkv_forward(nullptr, IoType::BF16, one, s0.p, gpu[0].p, gpu[1].p,
+                  gpu[2].p, gpu[3].p, gpu[4].p, gpu[5].p, y.p, st.p, view);
+      wkv_backward_input(nullptr, IoType::BF16, one, gpu[0].p, gpu[1].p,
+                         gpu[2].p, gpu[3].p, gpu[4].p, gpu[5].p, dy.p, dst.p,
+                         view, ds0.p, grad[0].p, grad[1].p, grad[2].p,
+                         grad[3].p, grad[4].p, grad[5].p);
+      near(to_float(download(grad[5])[0]), 1, 0, "HIP WKV reduction order");
+    }
+#endif
     // Determinism at a training-sized shape: 32 heads over four packed lanes
     // keeps both warps of many blocks racing, so a missing barrier shows up.
     {
@@ -872,7 +949,7 @@ int main() {
     // Regression test for BF16 linear GEMMs with unaligned row counts (M > 64,
     // M % 8 != 0) across orig/transposed weights and overwrite/accumulate modes.
     {
-      constexpr int K = 256, N = 512;
+      constexpr int K = 256, N = 2048;
       std::mt19937 rng(20261211);
       std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
       std::vector<bf16> h_w(K * N);
@@ -880,7 +957,7 @@ int main() {
         v = to_bf16(dist(rng));
       DeviceBuffer<bf16> d_w;
       upload(d_w, h_w);
-      for (int M : {65, 71, 133, 517}) {
+      for (int M : {63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 133, 517}) {
         std::vector<bf16> h_x(size_t(M) * K), h_init(size_t(M) * N);
         for (auto &v : h_x)
           v = to_bf16(dist(rng));

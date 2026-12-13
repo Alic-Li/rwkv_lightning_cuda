@@ -12,6 +12,7 @@ p = argparse.ArgumentParser()
 p.add_argument('--build', type=pathlib.Path, required=True)
 p.add_argument('--work', type=pathlib.Path, required=True)
 p.add_argument('--method', choices=['miss','nora'], default='miss')
+p.add_argument('--gemm-mode', choices=['auto', 'bf16', 'strict'], default='bf16')
 a = p.parse_args()
 nora = a.method == 'nora'
 a.work.mkdir(parents=True, exist_ok=True)
@@ -54,12 +55,15 @@ torch.save(w,a.work/'tiny.pth')
 # ASCII-only fixture: first 127 vocabulary entries preserve byte token IDs.
 repo=pathlib.Path(__file__).resolve().parents[1]
 (a.work/'vocab.txt').write_text(''.join((repo/'assets/rwkv_vocab_v20230424.txt').read_text().splitlines(True)[:127]))
-(a.work/'train.jsonl').write_text((json.dumps({'text':'abcabcabcabcabcabcabcabcabcabcabc'})+'\n')*4)
+ctx = 30
+text = ('abc' * (ctx // 3 + 1))[:ctx + 1]
+(a.work/'train.jsonl').write_text((json.dumps({'text':text})+'\n')*4)
 def run(out, chunk, steps, resume=None, batch=1, extra=(), model=None):
     cmd=[str(a.build/f'rwkv_{a.method}_tune'),'--model',str(model or a.work/'tiny.pth'),'--data',str(a.work/'train.jsonl'),
-         '--vocab',str(a.work/'vocab.txt'),'--output',str(a.work/out),'--rank','8','--ctx','30','--chunk',str(chunk),
+         '--vocab',str(a.work/'vocab.txt'),'--output',str(a.work/out),'--rank','8','--ctx',str(ctx),'--chunk',str(chunk),
          '--epochs','4','--lr','.003','--lr-final','.003','--warmup-steps','0','--max-steps',str(steps),'--save-every','1']
-    cmd+=['--batch-size',str(batch),*extra]
+    # Compare raw PyTorch gradients with Adam moments before any clipping.
+    cmd+=['--batch-size',str(batch),'--max-grad-norm','0','--gemm-mode',a.gemm_mode,*extra]
     if resume:cmd+=['--resume',str(a.work/resume)]
     result=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     (a.work/(out+'.log')).write_text(result.stdout)
@@ -76,7 +80,7 @@ from miss_reference import forward
 checkpoint=torch.load(a.work/'full/checkpoint-1/training.pth',weights_only=True)
 adapters={k.removesuffix('.master'):(v.clone() if nora and k.endswith('.A.master') else torch.zeros_like(v)).requires_grad_()
           for k,v in checkpoint.items() if k.endswith('.master')}
-tokens=torch.tensor([ord(c)+1 for c in 'abcabcabcabcabcabcabcabcabcabcabc'][:31])
+tokens=torch.tensor([ord(c)+1 for c in text])
 logits=forward(w,adapters,tokens[:-1],8,dtype=torch.bfloat16)
 loss=torch.nn.functional.cross_entropy(logits,tokens[1:]);loss.backward()
 for name,d in adapters.items():
@@ -149,7 +153,13 @@ assert losses[-1]<losses[0],losses
 print(a.method+' acceptance passed; loss',losses[0],'->',losses[-1])
 
 # Dynamic runtime must reuse the same adapter semantics for all base formats.
-for fmt in ['fp16','w8a16','w4a16_asym','w6a16_asym']:
+formats = ['fp16', 'w8a16']
+cache = a.build / 'CMakeCache.txt'
+if cache.exists() and 'RWKV_GPU_BACKEND:STRING=HIP' in cache.read_text().splitlines():
+    print('Skipping CUDA-only SB6 W4/W6 inference on HIP')
+else:
+    formats.extend(['w4a16_asym', 'w6a16_asym'])
+for fmt in formats:
     model=a.work/'tiny.pth'
     if fmt!='fp16':
         model=a.work/('tiny.'+fmt)
@@ -178,7 +188,7 @@ run('initial-state',7,1,extra=['--state',str(a.work/'initial.pth')])
 state_checkpoint=torch.load(a.work/'initial-state/checkpoint-1/training.pth',weights_only=True)
 expected_state=torch.cat([initial[k].transpose(-1,-2).reshape(-1) for k in sorted(initial)])
 torch.testing.assert_close(state_checkpoint['initial_state'],expected_state,atol=0,rtol=0)
-print('Dynamic FP16/W8A16/SB6 W4/W6 model acceptance passed')
+print('Dynamic model acceptance passed:', ', '.join(formats))
 
 # Loader conversion must be bitwise identical to an explicitly converted BF16
 # archive. No whole-model FP32 host copy is made by the native loader.

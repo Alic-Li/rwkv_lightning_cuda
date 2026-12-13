@@ -234,6 +234,7 @@ void tensor_core_backward_check(int rows, int rank, int in, int out) {
   };
   check_rel_bf16(read(y0), read(y1), 5e-3, "tensor_core y");
   check_rel_bf16(read(dx0), read(dx1), 5e-3, "tensor_core dx");
+  check_rel(read(s0), read(s1), 2e-4, "tensor_core s");
   check_rel(read(db0), read(db1), 2e-4, "tensor_core dB");
   check_rel(read(da0), read(da1), 2e-4, "tensor_core dA");
   check_rel(read(ds0), read(ds1), 2e-4, "tensor_core ds");
@@ -268,19 +269,17 @@ void tensor_core_fast_bf16_unaligned_check(int rows, int rank, int in,
             "cda");
   rwkv_bf16_miss::Linear w0{in, out, rank, 1.0f, d.p, db0.p, a.p, da0.p};
   rwkv_bf16_miss::Linear w1{in, out, rank, 1.0f, d.p, db1.p, a.p, da1.p};
-  // Compare full unaligned fast_bf16 call against manual chunked reference
-  // (split at rows & ~7) to validate both M-split and K-split with beta=1.
+  // Keep the reference below the hipBLASLt threshold for both M and K.
+  // Nonzero initial gradients expose repeated beta=1 writes during tuning.
   rwkv_bf16_nora::set_fast_bf16(true);
-  const int r0 = rows & ~7, r1 = rows - r0;
-  rwkv_bf16_nora::forward(nullptr, r0, w0, x.p, y0.p, s0.p);
-  rwkv_bf16_nora::backward(nullptr, r0, w0, x.p, s0.p, g.p, dx0.p, ds0.p);
-  if (r1 > 0) {
-    rwkv_bf16_nora::forward(nullptr, r1, w0, x.p + size_t(r0) * in,
-                            y0.p + size_t(r0) * out, s0.p + size_t(r0) * rank);
-    rwkv_bf16_nora::backward(nullptr, r1, w0, x.p + size_t(r0) * in,
-                             s0.p + size_t(r0) * rank, g.p + size_t(r0) * out,
-                             dx0.p + size_t(r0) * in,
-                             ds0.p + size_t(r0) * rank);
+  for (int row = 0; row < rows; row += 8) {
+    const int count = std::min(rows - row, 8);
+    const auto offset = size_t(row);
+    rwkv_bf16_nora::forward(nullptr, count, w0, x.p + offset * in,
+                            y0.p + offset * out, s0.p + offset * rank);
+    rwkv_bf16_nora::backward(nullptr, count, w0, x.p + offset * in,
+                             s0.p + offset * rank, g.p + offset * out,
+                             dx0.p + offset * in, ds0.p + offset * rank);
   }
   rwkv_bf16_nora::forward(nullptr, rows, w1, x.p, y1.p, s1.p);
   rwkv_bf16_nora::backward(nullptr, rows, w1, x.p, s1.p, g.p, dx1.p, ds1.p);
@@ -314,6 +313,7 @@ void tensor_core_fast_bf16_unaligned_check(int rows, int rank, int in,
   };
   check_rel_bf16(read(y0), read(y1), 2e-3, "fast_bf16 y");
   check_rel_bf16(read(dx0), read(dx1), 2e-3, "fast_bf16 dx");
+  check_rel_f32(read(s0), read(s1), 2e-4, "fast_bf16 s");
   check_rel_f32(read(db0), read(db1), 2e-4, "fast_bf16 dB");
   check_rel_f32(read(da0), read(da1), 2e-4, "fast_bf16 dA");
 }

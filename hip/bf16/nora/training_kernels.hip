@@ -337,9 +337,18 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
                 free_b > out_bytes + (256ULL << 20)) {
-              temp_c.resize(out_bytes, "NoRA auto-tune scratch");
-              (void)hipMemsetAsync(temp_c.p, 0, out_bytes, stream);
-              c_tune = static_cast<void *>(temp_c.p);
+              // Free memory can change between the query and allocation.
+              const auto status = hipMalloc(&temp_c.p, out_bytes);
+              if (status == hipErrorOutOfMemory) {
+                (void)hipGetLastError();
+              } else {
+                rwkv_bf16_training::gpu_check(status, "NoRA auto-tune scratch");
+                temp_c.n = out_bytes;
+                rwkv_bf16_training::gpu_check(
+                    hipMemsetAsync(temp_c.p, 0, out_bytes, stream),
+                    "zero NoRA auto-tune scratch");
+                c_tune = temp_c.p;
+              }
             }
           }
           if (c_tune) {
