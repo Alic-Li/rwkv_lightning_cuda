@@ -5,6 +5,7 @@ import { LogConsole } from "@/components/log-console";
 import { StatusDot, type StatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { jobsApi } from "@/lib/api/jobs";
+import { onlineRLApi } from "@/lib/api/online-rl";
 import { useI18n, type MessageKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { selectLogStream, useLogs, type LogKind } from "@/stores/logs";
@@ -13,11 +14,16 @@ import { MAX_DOCK_HEIGHT, MIN_DOCK_HEIGHT, useLogDock } from "@/stores/ui";
 const STREAMS: { kind: LogKind; label: MessageKey }[] = [
   { kind: "runtime", label: "logs.streamRuntime" },
   { kind: "tuning", label: "logs.streamTuning" },
+  { kind: "online_rl", label: "logs.streamOnlineRL" },
   { kind: "quantization", label: "logs.streamQuantization" },
 ];
 
 const endpointFor = (kind: LogKind) =>
-  kind === "runtime" ? "/api/v1/runtime/logs" : jobsApi.logsPath(kind);
+  kind === "runtime"
+    ? "/api/v1/runtime/logs"
+    : kind === "online_rl"
+      ? onlineRLApi.logsPath
+      : jobsApi.logsPath(kind);
 
 /**
  * Workspace-wide log console. One SSE connection at a time — the selected
@@ -26,7 +32,7 @@ const endpointFor = (kind: LogKind) =>
  */
 export function LogDock() {
   const { t } = useI18n();
-  const { backendId, hasAgent, jobs, runtime } = useCurrent();
+  const { backendId, hasAgent, jobs, onlineRL, runtime } = useCurrent();
   const open = useLogDock((s) => s.open);
   const kind = useLogDock((s) => s.kind);
   const height = useLogDock((s) => s.height);
@@ -83,6 +89,12 @@ export function LogDock() {
             ? { tone: "ok", pulse: false }
             : null,
       tuning: jobs?.tuning?.running ? { tone: "ok", pulse: false } : null,
+      online_rl:
+        onlineRL?.status === "starting" || onlineRL?.status === "stopping"
+          ? { tone: "warn", pulse: true }
+          : onlineRL?.running
+            ? { tone: "ok", pulse: false }
+            : null,
       quantization: jobs?.quantization?.running
         ? { tone: "ok", pulse: false }
         : null,

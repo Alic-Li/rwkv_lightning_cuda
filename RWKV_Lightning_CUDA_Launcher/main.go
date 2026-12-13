@@ -293,18 +293,21 @@ type launcher struct {
 	runtime            *process
 	tuning             *process
 	quantization       *process
+	onlineRL           *process
 	config             startRequest
 	quantizationOutput string
 
 	// Last accepted job configs (fs whitelist + dashboard display only).
 	tuningConfig       tuneRequest
 	quantizationConfig quantizeRequest
+	onlineRLConfig     onlineRLRequest
 
 	// §5.8 device state of the managed GPU processes (guarded by mu).
 	// Quantization is absent on purpose — it never touches a GPU, see
 	// handleQuantizationStart.
-	runtimeDevices resolvedDevices
-	tuningDevices  resolvedDevices
+	runtimeDevices  resolvedDevices
+	tuningDevices   resolvedDevices
+	onlineRLDevices resolvedDevices
 
 	// Startup form (§1): one binary, roles chosen at startup time.
 	listen     string
@@ -319,11 +322,13 @@ type launcher struct {
 
 func newLauncher() *launcher {
 	l := &launcher{
-		runtime:      newProcess(),
-		tuning:       newProcess(),
-		quantization: newProcess(),
-		config:       startRequest{Port: defaultPort, VocabPath: defaultVocabPath, ChunkSize: 128, StateDBPath: "rwkv_sessions.db"},
-		listen:       defaultListen,
+		runtime:        newProcess(),
+		tuning:         newProcess(),
+		quantization:   newProcess(),
+		onlineRL:       newProcess(),
+		config:         startRequest{Port: defaultPort, VocabPath: defaultVocabPath, ChunkSize: 128, StateDBPath: "rwkv_sessions.db"},
+		onlineRLConfig: defaultOnlineRLRequest(),
+		listen:         defaultListen,
 	}
 	l.backends = openRegistry(defaultConfigPath())
 	l.fs = openFSWhitelist(filepath.Join(appDir(), fsRootsFile))
@@ -398,6 +403,15 @@ func (l *launcher) capabilities() []string {
 	}
 	if binaryPresent(toolBinary("rwkv_quantize")) {
 		caps = append(caps, "quantization")
+	}
+	if binaryPresent(toolBinary("rwkv_miss_tune_server")) {
+		caps = append(caps, "online_rl_miss")
+	}
+	if binaryPresent(toolBinary("rwkv_state_tune_server")) {
+		caps = append(caps, "online_rl_state")
+	}
+	if binaryPresent(toolBinary("rwkv_nora_tune_server")) {
+		caps = append(caps, "online_rl_nora")
 	}
 	// state_import: this Agent can hand a node-local .pth to the runtime's
 	// multipart upload, which the native API offers no path form of. The
@@ -566,6 +580,9 @@ func (l *launcher) start(req startRequest) error {
 	// processes whose resolved devices overlap are blocked.
 	if l.tuning.active() && devicesOverlap(devices, l.tuningDevices) {
 		return fmt.Errorf("state tuning is using the GPU; stop tuning first")
+	}
+	if l.onlineRL.active() && devicesOverlap(devices, l.onlineRLDevices) {
+		return fmt.Errorf("online RL server is using the GPU; stop online RL first")
 	}
 	if l.runtime.active() {
 		return fmt.Errorf("backend is already running")
@@ -1075,6 +1092,7 @@ func main() {
 		_ = l.runtime.stop()
 		_ = l.tuning.stop()
 		_ = l.quantization.stop()
+		_ = l.onlineRL.stop()
 		l.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

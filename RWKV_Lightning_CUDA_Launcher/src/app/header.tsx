@@ -10,6 +10,7 @@ const TITLES: Record<Route, MessageKey> = {
   translate: "translate.title",
   runtime: "runtime.title",
   training: "training.title",
+  "online-rl": "onlineRL.title",
   quant: "quant.title",
   settings: "settings.title",
 };

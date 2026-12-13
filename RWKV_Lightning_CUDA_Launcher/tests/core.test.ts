@@ -921,3 +921,128 @@ describe("runtime control gating", () => {
     expect(noPath.stopDisabled).toBe(false);
   });
 });
+
+describe("online RL helpers and page", () => {
+  it("routes #/online-rl and its #/rl alias", async () => {
+    const { parseRoute } = await import("../src/lib/router");
+    expect(parseRoute("#/online-rl")).toBe("online-rl");
+    expect(parseRoute("#/rl")).toBe("online-rl");
+  });
+
+  it("normalizes /health payloads and computes cache & publish telemetry", async () => {
+    const {
+      parseOnlineRLHealth,
+      compactPolicyVersion,
+      onlineRLCacheHitRate,
+      onlineRLPendingSteps,
+      onlineRLPublishPending,
+      onlineRLButtonState,
+      buildOnlineRLCliCommand,
+      summarizeLogprobs,
+    } = await import("../src/lib/online-rl");
+
+    expect(parseOnlineRLHealth(null)).toBeNull();
+    expect(parseOnlineRLHealth({ status: "error" })).toBeNull();
+
+    const health = parseOnlineRLHealth({
+      status: "ok",
+      mode: "miss",
+      role: "colocated",
+      continuous_batching: true,
+      max_policy_lag: 2,
+      dtype: "bfloat16",
+      gemm_mode: "auto",
+      step: 15,
+      policy_version: "p3",
+      published_step: 12,
+      reference_version: "p0",
+      reference_step: 0,
+      chunk: 64,
+      ctx: 4096,
+      max_batch: 8,
+      micro_bsz: 1,
+      default_stop: ["</answer>", "\n\nUser:"],
+      cache: {
+        capacity: 64,
+        effective_capacity: 64,
+        ram_bytes: 2 * 1024 ** 3,
+        vram_bytes: 0,
+        memory_limit_bytes: 2 * 1024 ** 3,
+        cached_prefixes: 12,
+        used_bytes: 512 * 1024 ** 2,
+        hits: 30,
+        misses: 10,
+        evictions: 1,
+        retired_prefixes: 2,
+      },
+      policies: [
+        {
+          version: "p3",
+          step: 12,
+          cache_enabled: true,
+          cached_prefixes: 12,
+          cache_bytes: 512 * 1024 ** 2,
+        },
+      ],
+    });
+
+    expect(health).not.toBeNull();
+    expect(health!.policy_version).toBe("p3");
+    expect(health!.reference_version).toBe("p0");
+    expect(health!.continuous_batching).toBe(true);
+    expect(onlineRLPendingSteps(health)).toBe(3);
+    expect(onlineRLPublishPending(health)).toBe(true);
+    expect(onlineRLCacheHitRate(health!.cache)).toBeCloseTo(75, 4);
+    expect(onlineRLCacheHitRate(undefined)).toBeNull();
+
+    // Managed starting keeps Stop enabled; external disables both Start & Stop.
+    expect(
+      onlineRLButtonState({
+        reachableAgent: true,
+        busy: false,
+        managed: true,
+        running: false,
+        canStart: true,
+      }),
+    ).toEqual({ startDisabled: true, stopDisabled: false });
+    expect(
+      onlineRLButtonState({
+        reachableAgent: true,
+        busy: false,
+        managed: false,
+        running: true,
+        canStart: true,
+      }),
+    ).toEqual({ startDisabled: true, stopDisabled: true });
+
+    expect(compactPolicyVersion("607adabd1d91bb4735a7fa180037d132:1:5")).toBe(
+      "607adabd…:1:5",
+    );
+    expect(compactPolicyVersion("p3")).toBe("p3");
+    expect(compactPolicyVersion("")).toBe("—");
+
+    expect(buildOnlineRLCliCommand("http://127.0.0.1:8850/", "nora")).toContain(
+      "Client('http://127.0.0.1:8850')",
+    );
+    const lp = summarizeLogprobs([-0.5, -1.5, -1.0]);
+    expect(lp).toEqual({ count: 3, sum: -3, mean: -1, min: -1.5 });
+    expect(summarizeLogprobs([])).toBeNull();
+  });
+
+  it("renders OnlineRLPage with method tabs, roles, GEMM modes, and rollout controls", async () => {
+    const { createElement } = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { OnlineRLPage } = await import("../src/pages/online-rl-page");
+    const html = renderToStaticMarkup(createElement(OnlineRLPage));
+    expect(html).toContain("MiSS · 8848");
+    expect(html).toContain("State · 8849");
+    expect(html).toContain("NoRA · 8850");
+    expect(html).toContain('value="colocated"');
+    expect(html).toContain('value="actor"');
+    expect(html).toContain('value="learner"');
+    expect(html).toContain('value="bf16"');
+    expect(html).toContain('value="auto"');
+    expect(html).toContain('value="strict"');
+    expect(html).toContain("Rollout");
+  });
+});

@@ -8,6 +8,9 @@ export const CAPABILITIES = [
   "runtime",
   "tuning_state",
   "tuning_miss",
+  "online_rl_miss",
+  "online_rl_state",
+  "online_rl_nora",
   "quantization",
   "metrics",
   "fs",
@@ -302,4 +305,148 @@ export interface RuntimeLoadResponse {
   ok: boolean;
   visible_devices?: string;
   model?: string;
+}
+
+export type OnlineRLMethod = "miss" | "state" | "nora";
+export type OnlineRLRole = "colocated" | "actor" | "learner";
+export type OnlineRLGemmMode = "bf16" | "auto" | "strict";
+
+export interface OnlineRLConfig {
+  method: OnlineRLMethod;
+  model: string;
+  vocab: string;
+  output: string;
+  adapter: string;
+  state: string;
+  resume: string;
+  port: string;
+  role: OnlineRLRole;
+  gemm_mode: OnlineRLGemmMode;
+  continuous_batching: boolean;
+  max_policy_lag: number;
+  ctx: number;
+  chunk: number;
+  max_batch: number;
+  micro_bsz: number;
+  max_tokens: number;
+  keep_versions: number;
+  prefix_cache_capacity: string;
+  rank: number;
+  alpha: number;
+  targets: string;
+  visible_devices?: string;
+}
+
+export interface OnlineRLCacheStats {
+  capacity: number;
+  effective_capacity: number;
+  ram_bytes: number;
+  vram_bytes: number;
+  memory_limit_bytes: number;
+  entry_bytes: number;
+  cached_prefixes: number;
+  used_bytes: number;
+  free_slots: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+  retired_prefixes: number;
+}
+
+export interface OnlineRLPolicyInfo {
+  version: string;
+  step: number;
+  cache_enabled: boolean;
+  cached_prefixes: number;
+  cache_bytes: number;
+}
+
+export interface OnlineRLHealth {
+  status: string;
+  mode: string;
+  role: string;
+  continuous_batching: boolean;
+  max_policy_lag: number;
+  dtype: string;
+  gemm_mode: string;
+  max_grad_norm: number;
+  step: number;
+  policy_version: string;
+  published_step: number;
+  reference_version: string;
+  reference_step: number;
+  reference_cache_enabled: boolean;
+  reference_cached_prefixes: number;
+  reference_cache_bytes: number;
+  chunk: number;
+  ctx: number;
+  vocab_size: number;
+  max_batch: number;
+  micro_bsz: number;
+  default_max_tokens: number;
+  default_stop: string[];
+  cache?: OnlineRLCacheStats;
+  policies: OnlineRLPolicyInfo[];
+}
+
+export interface OnlineRLStatus extends ProcessStatus {
+  config: OnlineRLConfig;
+  base_url: string;
+  visible_devices: string;
+  card?: string;
+  available: boolean;
+  miss_available: boolean;
+  state_available: boolean;
+  nora_available: boolean;
+  managed?: boolean;
+  health?: Record<string, unknown>;
+}
+
+export interface OnlineRLPublishRequest {
+  expected_step?: number;
+  save?: boolean;
+  checkpoint?: boolean;
+}
+
+export interface OnlineRLPublishResponse {
+  policy_version: string;
+  step: number;
+  directory?: string;
+  checkpoint?: string;
+}
+
+export interface OnlineRLTokenizeResponse {
+  tokens: number[];
+}
+
+export interface OnlineRLCompletionItem {
+  tokens: number[];
+  logprobs: number[];
+  text: string;
+  finish_reason: string;
+  truncated?: boolean;
+  matched_stop?: string | number | number[] | null;
+  cached_prompt_tokens?: number;
+  prefill_tokens?: number;
+}
+
+export interface OnlineRLCompletionsRequest {
+  policy_version?: string;
+  prompts: number[][];
+  max_tokens: number;
+  temperature: number;
+  seed?: number;
+  stop?: string[];
+  use_cache?: boolean;
+}
+
+export interface OnlineRLCompletionsResponse {
+  policy_version: string;
+  step: number;
+  temperature: number;
+  seconds: number;
+  cached_prompt_tokens?: number;
+  prefill_tokens?: number;
+  generated_tokens?: number;
+  completions: OnlineRLCompletionItem[];
 }
