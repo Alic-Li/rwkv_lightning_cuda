@@ -43,11 +43,11 @@ const {
   useRuntimeForm,
   useQuantizationForm,
   useTuningForm,
+  useOnlineRLForm,
   EMPTY_RUNTIME_FORM,
 } = await import("../src/stores/forms");
-const { applyDevice, deviceSelection, defaultRuntime } = await import(
-  "../src/lib/api/launcher"
-);
+const { applyDevice, deviceSelection, defaultRuntime, defaultOnlineRL } =
+  await import("../src/lib/api/launcher");
 
 const fetchTarget = globalThis as unknown as {
   fetch: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>;
@@ -115,6 +115,7 @@ afterEach(() => {
   useRuntimeForm.getState().resetAll();
   useQuantizationForm.getState().resetAll();
   useTuningForm.getState().resetAll();
+  useOnlineRLForm.getState().resetAll();
   useBackends.setState({ list: [], currentId: "", error: "", loaded: false });
   useNodes.setState({ snapshots: {}, busy: {} });
   values.clear();
@@ -221,6 +222,25 @@ describe("node snapshots", () => {
             },
           },
         });
+      if (url.endsWith("/api/v1/online-rl"))
+        return json({
+          status: "offline",
+          running: false,
+          error: "",
+          logs: [],
+          elapsed: 0,
+          checkpoint: "",
+          progress: null,
+          losses: [],
+          config: defaultOnlineRL,
+          base_url: "http://127.0.0.1:8848",
+          visible_devices: "",
+          available: true,
+          miss_available: true,
+          state_available: true,
+          nora_available: true,
+          managed: false,
+        });
       return json({});
     });
 
@@ -229,11 +249,13 @@ describe("node snapshots", () => {
     expect(urls).toEqual([
       "/api/v1/backends/a1b2c3/api/v1/node",
       "/api/v1/backends/a1b2c3/api/v1/jobs",
+      "/api/v1/backends/a1b2c3/api/v1/online-rl",
     ]);
     const snapshot = useNodes.getState().snapshots[backend.id];
     expect(snapshot.runtime?.status).toBe("ready");
     expect(snapshot.runtime?.visible_devices).toBe("0,1");
     expect(snapshot.jobs?.tuning.running).toBe(true);
+    expect(snapshot.onlineRL?.status).toBe("offline");
     expect(snapshot.error).toBe("");
   });
 
