@@ -1,5 +1,6 @@
 #include "adapter_producer.hip.hpp"
 #include "projection.hip.hpp"
+#include "rwkv/hip/gemm_tune_cache.hpp"
 #include <assert.h>
 #include <hipblaslt/hipblaslt.h>
 #include <hipblas/hipblas.h>
@@ -47,13 +48,21 @@ struct LtDescriptors {
   }
 };
 
+struct TunedFp16Plan : LtDescriptors {
+  bool valid = false;
+  bool use_rocblas = false;
+};
+
 // Create each handle on first use so the ordinary GEMM also works if Lt initialization fails.
 struct ThreadBlasHandles {
   hipblasHandle_t blas = nullptr;
   hipblasLtHandle_t lt = nullptr;
   using PlanKey = std::tuple<int, int, int, std::size_t, int, bool>;
   std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
+  using TunedKey = std::tuple<int, int, int, std::size_t>;
+  std::map<TunedKey, std::unique_ptr<TunedFp16Plan>> tuned;
   ~ThreadBlasHandles() {
+    tuned.clear();
     plans.clear();
     if (lt) hipblasLtDestroy(lt);
     if (blas) hipblasDestroy(blas);
@@ -1323,11 +1332,19 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
 
   try {
     auto& handles = thread_blas_handles();
-    if (!handles.lt) check_hipblas(hipblasLtCreate(&handles.lt), "hipblasLtCreate");
-    const auto handle = handles.lt;
     const auto key = std::make_tuple(M, K, N, workspace_bytes, algo_index, transpose_weight);
     auto plan = handles.plans.find(key);
     if (plan == handles.plans.end()) {
+      // Lt initialization can allocate GPU memory. A cold capture, including
+      // the autotune-disabled path, must use the ordinary BLAS fallback.
+      hipStreamCaptureStatus status;
+      if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+          status != hipStreamCaptureStatusNone) {
+        if (transpose_weight)
+          return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+        return rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight_orig, y);
+      }
+      if (!handles.lt) check_hipblas(hipblasLtCreate(&handles.lt), "hipblasLtCreate");
       auto descriptor = std::make_unique<LtDescriptors>();
       auto& desc = *descriptor;
       check_hipblas(hipblasLtMatmulDescCreate(&desc.op, HIPBLAS_COMPUTE_32F, HIP_R_32F), "linear_f16_orig_lt desc");
@@ -1346,7 +1363,7 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
       hipblasLtMatmulHeuristicResult_t heuristics[64];
       int returned = 0;
       check_hipblas(hipblasLtMatmulAlgoGetHeuristic(
-          handle, desc.op, desc.a, desc.b, desc.c, desc.c, desc.pref,
+          handles.lt, desc.op, desc.a, desc.b, desc.c, desc.c, desc.pref,
           64, heuristics, &returned), "linear_f16_orig_lt heuristic");
       if (returned <= 0) {
         throw BlasError("linear_f16_orig_lt found no algorithm", HIPBLAS_STATUS_NOT_SUPPORTED);
@@ -1366,7 +1383,7 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
     const float alpha = 1.0f;
     const float beta = 0.0f;
     check_hipblas(hipblasLtMatmul(
-        handle,
+        handles.lt,
         desc.op,
         &alpha,
         weight_orig,
@@ -1402,6 +1419,135 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
                                " N=" + std::to_string(N) + ")");
     }
   }
+}
+
+void rwkv7_v3a_linear_f16_orig_tuned_launch(
+    hipStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig,
+    void* workspace, std::size_t workspace_bytes, half* y) {
+  if (M == 0 || N == 0 || K == 0) {
+    return;
+  }
+  auto& handles = thread_blas_handles();
+  const std::size_t ws_cap = workspace ? workspace_bytes : 0;
+  const auto key = std::make_tuple(M, K, N, ws_cap);
+  auto it = handles.tuned.find(key);
+  if (it == handles.tuned.end()) {
+    // Capture can replay an existing plan, but a cold miss must not time
+    // kernels, initialize Lt or read the disk cache on the capturing stream.
+    hipStreamCaptureStatus status;
+    if ((M > 64 && M % 64 != 0) ||
+        hipStreamIsCapturing(stream, &status) != hipSuccess ||
+        status != hipStreamCaptureStatusNone ||
+        (!handles.lt && hipblasLtCreate(&handles.lt) != HIPBLAS_STATUS_SUCCESS)) {
+      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+      return;
+    }
+    const auto lt = handles.lt;
+    auto plan_ptr = std::make_unique<TunedFp16Plan>();
+    auto& plan = *plan_ptr;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const hipblasOperation_t transa = HIPBLAS_OP_T;
+    const hipblasOperation_t transb = HIPBLAS_OP_N;
+
+    bool desc_ok =
+        hipblasLtMatmulDescCreate(&plan.op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&plan.a, HIP_R_16F, K, N, K) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&plan.b, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&plan.c, HIP_R_16F, N, M, N) == HIPBLAS_STATUS_SUCCESS;
+
+    const rwkv_hip_gemm_cache::Key cache_key{2u, M, N, K, K, K, 1u};
+    bool restored = false;
+    if (desc_ok) {
+      restored = rwkv_hip_gemm_cache::lookup_and_restore(
+          lt, cache_key, plan.op, &alpha, plan.a, plan.b, &beta, plan.c,
+          ws_cap, plan.algo, plan.use_rocblas);
+      if (restored) {
+        plan.valid = true;
+      }
+    }
+
+    if (desc_ok && !restored) {
+      hipblasLtMatmulPreference_t pref = nullptr;
+      hipblasLtMatmulHeuristicResult_t res[16]{};
+      int found = 0;
+      if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulPreferenceSetAttribute(
+              pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap)) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulAlgoGetHeuristic(
+              lt, plan.op, plan.a, plan.b, plan.c, plan.c, pref, 16, res, &found) == HIPBLAS_STATUS_SUCCESS &&
+          found > 0) {
+        float best_ms = 1e30f;
+        int best_cand = -1;
+        bool pick_rocblas = false;
+        hipEvent_t e0 = nullptr, e1 = nullptr;
+        if (hipEventCreate(&e0) == hipSuccess && hipEventCreate(&e1) == hipSuccess) {
+          // Never persist a candidate if a launch or timing operation failed.
+          auto measure = [&](auto launch, int index) {
+            if (launch() != HIPBLAS_STATUS_SUCCESS ||
+                hipEventRecord(e0, stream) != hipSuccess) return;
+            for (int repeat = 0; repeat < 5; ++repeat) {
+              if (launch() != HIPBLAS_STATUS_SUCCESS) return;
+            }
+            float ms = 0;
+            if (hipEventRecord(e1, stream) == hipSuccess &&
+                hipEventSynchronize(e1) == hipSuccess &&
+                hipEventElapsedTime(&ms, e0, e1) == hipSuccess && ms < best_ms) {
+              best_ms = ms;
+              best_cand = index;
+              pick_rocblas = index < 0;
+            }
+          };
+          hipblasHandle_t bh = blas_handle();
+          if (hipblasSetStream(bh, stream) == HIPBLAS_STATUS_SUCCESS) {
+            measure([&] {
+              return hipblasGemmEx(bh, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha,
+                                   weight_orig, HIP_R_16F, K, x, HIP_R_16F, K, &beta,
+                                   y, HIP_R_16F, N, HIPBLAS_COMPUTE_32F,
+                                   HIPBLAS_GEMM_DEFAULT);
+            }, -1);
+          }
+          for (int cand = 0; cand < found; ++cand) {
+            if (res[cand].state != HIPBLAS_STATUS_SUCCESS ||
+                res[cand].workspaceSize > ws_cap) continue;
+            measure([&] {
+              return hipblasLtMatmul(lt, plan.op, &alpha, weight_orig, plan.a, x,
+                                     plan.b, &beta, y, plan.c, y, plan.c,
+                                     &res[cand].algo, workspace, ws_cap, stream);
+            }, cand);
+          }
+        }
+        if (e0) (void)hipEventDestroy(e0);
+        if (e1) (void)hipEventDestroy(e1);
+        if (best_cand >= 0 || pick_rocblas) {
+          if (best_cand >= 0) plan.algo = res[best_cand].algo;
+          plan.use_rocblas = pick_rocblas;
+          plan.valid = true;
+          rwkv_hip_gemm_cache::insert(
+              lt, cache_key, plan.algo, plan.use_rocblas, best_ms / 5.0f);
+        }
+      }
+      if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+    }
+
+    if (handles.tuned.size() >= 512) handles.tuned.clear();
+    it = handles.tuned.emplace(key, std::move(plan_ptr)).first;
+  }
+
+  const auto& plan = *it->second;
+  if (plan.valid && !plan.use_rocblas) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    if (hipblasLtMatmul(handles.lt, plan.op, &alpha, weight_orig, plan.a, x, plan.b,
+                        &beta, y, plan.c, y, plan.c, &plan.algo,
+                        workspace, ws_cap, stream) == HIPBLAS_STATUS_SUCCESS) {
+      return;
+    }
+  }
+  rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
 }
 
 template <int RowTile, int OutTile>
