@@ -134,6 +134,7 @@ std::vector<int> sample_rows_indexed(
     throw std::invalid_argument("row sampler shape mismatch");
   std::vector<rwkv_sampling::RowSamplingOptions> rows;
   rows.reserve(options.size());
+  bool scoring = false;
   for (size_t i = 0; i < options.size(); ++i) {
     const int slot = indexed ? slot_indices[i] : static_cast<int>(i);
     if (slot < 0 || slot >= slot_cap || static_cast<std::size_t>(slot) >= logits_rows_cap)
@@ -150,6 +151,10 @@ std::vector<int> sample_rows_indexed(
                     float(1.44269504088896340736 / o.temperature), k, float(p),
                     o.force_reasoning && step >= 1 && step <= 2,
                     slot, skip_penalties});
+    if (o.scores) {
+      scoring = true;
+      rows.back().score_target = o.scores->targets.empty() ? -1 : o.scores->targets.at(steps[i]);
+    }
   }
   const std::size_t opt_bytes = rows.size() * sizeof(rows[0]);
   const bool options_changed =
@@ -176,6 +181,17 @@ std::vector<int> sample_rows_indexed(
       batch, logits.vocab_size,
       reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p), stream),
       "sample independent rows");
+  std::vector<float> scores;
+  if (scoring) {
+    scores.resize(batch);
+    penalties.scores.resize(batch, "allocate scores");
+    rwkv7_fast_v4::check_cuda(rwkv_sampling::score_rows_raw(
+        logits.values.p, penalties.outputs.p, penalties.scores.p, batch, logits.vocab_size,
+        reinterpret_cast<const rwkv_sampling::RowSamplingOptions*>(penalties.row_options.p),
+        stream), "score selected tokens");
+    rwkv7_fast_v4::check_cuda(cudaMemcpyAsync(scores.data(), penalties.scores.p,
+        batch * sizeof(float), cudaMemcpyDeviceToHost, stream), "download scores");
+  }
   std::vector<int> tokens(static_cast<std::size_t>(batch));
   if (penalties.pinned_outputs_cap < tokens.size()) {
     int* raw = nullptr;
@@ -204,6 +220,14 @@ std::vector<int> sample_rows_indexed(
                         tokens.size() * sizeof(int), cudaMemcpyDeviceToHost, stream),
         "download row samples");
     rwkv7_fast_v4::check_cuda(cudaStreamSynchronize(stream), "sync row samples");
+  }
+  if (scoring) {
+    for (int i = 0; i < batch; ++i) {
+      if (auto trace = options[i].scores) {
+        trace->ids.push_back(tokens[i]);
+        trace->logprobs.push_back(scores[i]);
+      }
+    }
   }
   return tokens;
 }
