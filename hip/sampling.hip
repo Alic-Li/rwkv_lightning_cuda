@@ -240,10 +240,12 @@ __global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetitio
     const int V4 = V / 4;
     float4 l4, p4;
 
-    logits    += (static_cast<int64_t>(b)*T+(T-1)) * V;  // B T V
-    penalties +=           b * V;  // B V
-    outputs   +=           b    ;  // B
-    states    +=           b    ;  // B
+    // Persistent buffers use physical slots. Outputs and scratch stay compact.
+    const int slot = (row_options && row_options[b].slot_index >= 0) ? row_options[b].slot_index : b;
+    logits    += (static_cast<int64_t>(slot)*T+(T-1)) * V;
+    penalties += static_cast<int64_t>(slot) * V;
+    outputs   += b;
+    states    += slot;
     probs     += static_cast<int64_t>(b) * V;  // Scratch is [B,V].
 
     float maxu = -INFINITY;

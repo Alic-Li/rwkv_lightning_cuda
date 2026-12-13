@@ -378,7 +378,7 @@ void HipWeights::launch_t_copy(const std::string& key) {
 }
 
 std::size_t HipWeights::bytes() const {
-  std::size_t total = 0;
+  std::size_t total = gpu_emb_ln0_f16.n * sizeof(half);
   for (const auto& kv : tensors) {
     total += kv.second->bytes();
   }
@@ -561,6 +561,16 @@ void build_cpu_emb_ln0_f16(
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
+// Both weight loaders decide embedding residency before the backend constructor
+// returns. Detect the architecture before making that decision.
+bool current_device_is_gfx90a() {
+  int device = 0;
+  hipDeviceProp_t props{};
+  check_hip(hipGetDevice(&device), "query backend device");
+  check_hip(hipGetDeviceProperties(&props, device), "query backend architecture");
+  return std::strncmp(props.gcnArchName, "gfx90a", 6) == 0;
+}
+
 void maybe_upload_gpu_emb_ln0_f16(HipWeights& weights) {
   if (weights.cpu_emb_ln0_f16.empty()) return;
   const char* env = std::getenv("RWKV_HIP_GPU_EMB");
@@ -643,6 +653,7 @@ HipWeights load_model_weights(
     const llm_infer::PthArchive& archive,
     const std::unordered_map<std::string, const llm_infer::TensorRecord*>& by_name) {
   HipWeights weights;
+  weights.gfx90a = current_device_is_gfx90a();
   weights.dims = dims;
   weights.layers.reserve(static_cast<std::size_t>(dims.layers));
   auto emb = by_name.find("emb.weight");
@@ -851,6 +862,7 @@ HipWeights load_quantized_model_weights(
     const ModelDims& dims,
     const llm_infer::QuantizedArchive& archive) {
   HipWeights weights;
+  weights.gfx90a = current_device_is_gfx90a();
   weights.dims = dims;
   std::unordered_map<std::string, const llm_infer::QuantizedTensorRecord*> by_name;
   for (const auto& rec : archive.records()) by_name.emplace(rec.name, &rec);

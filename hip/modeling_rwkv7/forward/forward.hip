@@ -14,27 +14,6 @@ namespace rwkv7_server::modeling {
 
 namespace {
 
-__global__ void gather_emb_f16_kernel(
-    int rows, int C, const std::int32_t* __restrict__ token_ids,
-    const half* __restrict__ table, half* __restrict__ out) {
-  const int row = blockIdx.x;
-  const int tid = blockIdx.y * blockDim.x + threadIdx.x;
-  if (row >= rows) return;
-  const std::int32_t tok = token_ids[row];
-  const std::size_t src_base = static_cast<std::size_t>(tok) * C;
-  const std::size_t dst_base = static_cast<std::size_t>(row) * C;
-  if ((C & 7) == 0) {
-    const int c8 = C >> 3;
-    if (tid < c8) {
-      const auto* src = reinterpret_cast<const uint4*>(table + src_base);
-      auto* dst = reinterpret_cast<uint4*>(out + dst_base);
-      dst[tid] = src[tid];
-    }
-  } else if (tid < C) {
-    out[dst_base + tid] = table[src_base + tid];
-  }
-}
-
 // Preserve eager decoding unless graph capture is explicitly enabled.
 bool hip_decode_graphs_enabled() {
   static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_DECODE_GRAPH");
@@ -48,6 +27,16 @@ bool hip_indexed_decode_graphs_enabled() {
   if (value == nullptr) return true;
   return !(value[0] == '0' || std::strcmp(value, "off") == 0 ||
            std::strcmp(value, "false") == 0);
+}
+
+// Two writers to one physical row would race in the shift, WKV or logits kernels.
+void validate_slots(const std::vector<int32_t>& slots, int capacity) {
+  std::vector<bool> used(static_cast<std::size_t>(capacity));
+  for (int slot : slots) {
+    if (slot < 0 || slot >= capacity) throw std::runtime_error("slot out of range");
+    if (used[slot]) throw std::runtime_error("duplicate destination slot");
+    used[slot] = true;
+  }
 }
 
 int select_decode_bucket(int active_B) {
@@ -384,11 +373,8 @@ void run_backend_forward(
                              static_cast<std::size_t>(rows) * sizeof(std::int32_t),
                              hipMemcpyHostToDevice, stream),
               "copy backend token ids");
-    const int threads = 256;
-    const int work = ((C & 7) == 0) ? (C >> 3) : C;
-    const dim3 grid(rows, (work + threads - 1) / threads);
-    gather_emb_f16_kernel<<<grid, threads, 0, stream>>>(
-        rows, C, workspace->dev_token_ids.p, weights.gpu_emb_ln0_f16.p, x0);
+    rwkv7_v4_gather_emb_f16_launch(
+        stream, rows, C, workspace->dev_token_ids.p, weights.gpu_emb_ln0_f16.p, x0);
     check_hip(hipGetLastError(), "gather backend emb rows");
   } else {
     check_hip(hipMemcpyAsync(x0, host_x_ptr, host_x_bytes, hipMemcpyHostToDevice, stream),
@@ -1014,11 +1000,8 @@ void run_backend_forward_indexed_decode(
         token_batch[static_cast<std::size_t>(i)] >= V) {
       throw std::runtime_error("token id out of range");
     }
-    if (slot_indices[static_cast<std::size_t>(i)] < 0 ||
-        slot_indices[static_cast<std::size_t>(i)] >= S) {
-      throw std::runtime_error("indexed decode slot out of range");
-    }
   }
+  validate_slots(slot_indices, S);
 
   if (!out.backend_workspace) {
     out.backend_workspace = std::make_shared<ForwardWorkspace>();
@@ -1163,7 +1146,7 @@ void run_backend_forward_indexed_decode(
     if (use_gpu_emb) {
       rwkv7_v4_gather_emb_f16_launch(
           stream, B, C, workspace->d_tokens.p,
-          reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), x0);
+          weights.gpu_emb_ln0_f16.p, x0);
       check_launch("launch indexed emb gather");
     }
     rwkv7_v3a_layer_norm_f16_launch(
@@ -1511,14 +1494,15 @@ void run_backend_forward_varlen(
       throw std::runtime_error("varlen token id out of range");
     }
   }
+  validate_slots(batch.slot_indices, S);
+  if (scattered_outputs) validate_slots(batch.output_slots, S);
   int max_prefill_len = 0;
   for (int s = 0; s < num_seqs; ++s) {
     const int start = batch.cu_seqlens[static_cast<std::size_t>(s)];
     const int end = batch.cu_seqlens[static_cast<std::size_t>(s + 1)];
+    if (end <= start || end > total_tokens)
+      throw std::runtime_error("invalid varlen sequence boundary");
     const int len = end - start;
-    if (len <= 0) throw std::runtime_error("varlen sequence length must be positive");
-    const int slot = batch.slot_indices[static_cast<std::size_t>(s)];
-    if (slot < 0 || slot >= S) throw std::runtime_error("varlen slot out of range");
     if (s < batch.num_decode_seqs) {
       if (len != 1 || start != s) throw std::runtime_error("varlen decode prefix must have length 1");
     } else if (len > max_prefill_len) {
@@ -1675,7 +1659,7 @@ void run_backend_forward_varlen(
   if (scattered_outputs) {
     out.rows = S;
     out.values.resize(static_cast<std::size_t>(S) * V, "alloc varlen scattered logits pool");
-  } else if (num_outputs > 0) {
+  } else {
     out.rows = num_outputs;
     out.values.resize(static_cast<std::size_t>(num_outputs) * V, "alloc varlen dense logits");
   }
@@ -1684,7 +1668,7 @@ void run_backend_forward_varlen(
   if (use_gpu_emb) {
     rwkv7_v4_gather_emb_f16_launch(
         stream, rows, C, workspace->v_tokens.p,
-        reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), x0);
+        weights.gpu_emb_ln0_f16.p, x0);
   } else {
     if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
       throw std::runtime_error("cpu emb+ln0 table is not ready");
@@ -1899,7 +1883,13 @@ WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& work
   const auto scratch = resources->adapter_latent.n * sizeof(float) +
                        resources->sparse_partials.n * sizeof(half) +
                        resources->uniform_adapter_table.n * sizeof(rwkv7_miss::Linear);
-  return {resources->arena.storage.n * sizeof(half) + scratch, resources->lt.n};
+  const auto metadata = resources->dev_token_ids.n + resources->d_tokens.n +
+      resources->d_slot_indices.n + resources->v_tokens.n + resources->d_cu_seqlens.n +
+      resources->v_slot_indices.n + resources->d_token_prev_slot.n +
+      resources->d_seq_last_tok.n + resources->d_output_tok_indices.n + resources->d_output_slots.n;
+  return {(resources->arena.storage.n + resources->varlen_arena.storage.n) * sizeof(half) +
+              metadata * sizeof(int32_t) + scratch,
+          resources->lt.n};
 }
 
 }  // namespace rwkv7_server::modeling
