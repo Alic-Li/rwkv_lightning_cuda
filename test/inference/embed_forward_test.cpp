@@ -156,6 +156,26 @@ int main() {
 
   rwkv7_server::ModelBackend backend(temp_path.string(), false, false, "off");
 
+#ifdef RWKV_USE_HIP
+  {
+    auto pool = backend.create_state(2);
+    rwkv7_server::DeviceLogits logits;
+    rwkv7_server::VarlenForwardBatch batch;
+    batch.tokens = {1, 2};
+    batch.cu_seqlens = {0, 1, 2};
+    batch.slot_indices = {0, 1};
+    batch.output_seqs = {0, 1};
+    batch.output_slots = {0, 2};
+    TEST_THROW(backend.forward_varlen_async(batch, pool, logits));
+    batch.output_slots = {1, 1};
+    TEST_THROW(backend.forward_varlen_async(batch, pool, logits));
+    batch.output_slots.clear();
+    batch.slot_indices = {0, 0};
+    TEST_THROW(backend.forward_varlen_async(batch, pool, logits));
+    TEST_THROW(backend.forward_decode_indexed_async({1, 2}, {0, 0}, pool, logits));
+  }
+#endif
+
   TEST_EQ(backend.vocab_size(), kVocab);
   TEST_EQ(backend.hidden_size(), kChannels);
   TEST_EQ(backend.num_layers(), kLayers);

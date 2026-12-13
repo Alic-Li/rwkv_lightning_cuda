@@ -88,15 +88,20 @@ void ModelBackend::forward_decode_async(
 }
 
 void ModelBackend::sync_decode(const DeviceLogits& logits) const {
-  if (backend_async_decode_enabled()) sync_backend_workspace(logits);
+  sync_backend_workspace(logits);
 }
 
 cudaStream_t ModelBackend::decode_stream(const DeviceLogits& logits) const {
-  return backend_async_decode_enabled() ? backend_workspace_stream(logits) : nullptr;
+  return backend_workspace_stream(logits);
 }
 
 bool ModelBackend::supports_varlen_forward() const {
-  return false;
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_HIP_VARLEN");
+    if (env == nullptr) return true;
+    return !(env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0);
+  }();
+  return enabled;
 }
 
 void ModelBackend::forward_decode_indexed_async(
@@ -104,20 +109,44 @@ void ModelBackend::forward_decode_indexed_async(
     const std::vector<int32_t>& slot_indices,
     GenerationState& state,
     DeviceLogits& logits) const {
-  IModelBackend::forward_decode_indexed_async(token_batch, slot_indices, state, logits);
+  if (state.request_started == std::chrono::steady_clock::time_point{})
+    state.request_started = std::chrono::steady_clock::now();
+  const auto key = rwkv7_miss::effective_model_key(
+      impl_->runtime_identity, state.adapter.get(),
+      state.initial_state_identity, state.wkv32);
+  if (state.advanced && state.effective_key != key)
+    throw std::runtime_error(
+        "incompatible model/adapter/initial-state cache identity");
+  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
+  state.effective_key = key;
+  state.advanced = true;
+  state.adapter_identity =
+      state.adapter ? state.adapter->identity : std::string{};
+  run_backend_forward_indexed_decode(
+      impl_->weights, token_batch, slot_indices,
+      impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
 }
 
 void ModelBackend::forward_varlen_async(
     const VarlenForwardBatch& batch,
     GenerationState& state,
     DeviceLogits& logits) const {
-  IModelBackend::forward_varlen_async(batch, state, logits);
-}
-
-void ModelBackend::append_state_row_zero(
-    GenerationState& dst, int dst_row,
-    std::vector<DeviceCopy>& out) const {
-  IModelBackend::append_state_row_zero(dst, dst_row, out);
+  if (state.request_started == std::chrono::steady_clock::time_point{})
+    state.request_started = std::chrono::steady_clock::now();
+  const auto key = rwkv7_miss::effective_model_key(
+      impl_->runtime_identity, state.adapter.get(),
+      state.initial_state_identity, state.wkv32);
+  if (state.advanced && state.effective_key != key)
+    throw std::runtime_error(
+        "incompatible model/adapter/initial-state cache identity");
+  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
+  state.effective_key = key;
+  state.advanced = true;
+  state.adapter_identity =
+      state.adapter ? state.adapter->identity : std::string{};
+  run_backend_forward_varlen(
+      impl_->weights, batch,
+      impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
 }
 
 int ModelBackend::vocab_size() const {

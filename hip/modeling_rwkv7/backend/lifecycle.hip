@@ -15,9 +15,6 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
       cmix_sparse(std::move(cmix_sparse_)),
       weights(load_backend_weights(model_path, chunk_load)) {
   check_hip(hipGetDevice(&device), "query backend device");
-  hipDeviceProp_t props{};
-  check_hip(hipGetDeviceProperties(&props, device), "query backend architecture");
-  weights.gfx90a = std::string(props.gcnArchName).substr(0, 6) == "gfx90a";
   // Hash the base model off the request path so the first adapter request
   // does not wait for it; failures surface again on first adapter use.
   fingerprint_job = std::async(std::launch::async, [this] {

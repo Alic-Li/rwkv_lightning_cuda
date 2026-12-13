@@ -39,6 +39,9 @@ struct DecodeGraphKey {
   const void* adapter_row_slot_p = nullptr;
   const void* adapter_latent_p = nullptr;
   std::uint64_t adapter_signature = 0;
+  const void* d_tokens_p = nullptr;
+  const void* d_slot_indices_p = nullptr;
+  const void* gpu_emb_p = nullptr;
   bool operator==(const DecodeGraphKey& o) const {
     return head_data_ptr == o.head_data_ptr &&
            B == o.B && S == o.S && use_wkv32 == o.use_wkv32 &&
@@ -49,7 +52,10 @@ struct DecodeGraphKey {
            adapter_table_p == o.adapter_table_p &&
            adapter_row_slot_p == o.adapter_row_slot_p &&
            adapter_latent_p == o.adapter_latent_p &&
-           adapter_signature == o.adapter_signature;
+           adapter_signature == o.adapter_signature &&
+           d_tokens_p == o.d_tokens_p &&
+           d_slot_indices_p == o.d_slot_indices_p &&
+           gpu_emb_p == o.gpu_emb_p;
   }
 };
 
@@ -73,6 +79,9 @@ struct DecodeGraphKeyHash {
     mix(reinterpret_cast<std::size_t>(k.adapter_row_slot_p));
     mix(reinterpret_cast<std::size_t>(k.adapter_latent_p));
     mix(static_cast<std::size_t>(k.adapter_signature));
+    mix(reinterpret_cast<std::size_t>(k.d_tokens_p));
+    mix(reinterpret_cast<std::size_t>(k.d_slot_indices_p));
+    mix(reinterpret_cast<std::size_t>(k.gpu_emb_p));
     return h;
   }
 };
@@ -105,11 +114,24 @@ struct PinnedHostBuffer {
 
 struct ForwardWorkspace {
   HalfArena arena;
+  HalfArena varlen_arena;
   PinnedHostBuffer host_x;
+  PinnedHostBuffer host_meta[2];
+  std::size_t meta_slot = 0;
   PinnedHostBuffer host_token_ids;
   DeviceBuffer<std::int32_t> dev_token_ids;
   DeviceBuffer<unsigned char> lt;
   hipStream_t stream = nullptr;
+  // Persistent metadata buffers for indexed decode & varlen hybrid forward.
+  DeviceBuffer<int32_t> d_tokens;
+  DeviceBuffer<int32_t> d_slot_indices;
+  DeviceBuffer<int32_t> v_tokens;
+  DeviceBuffer<int32_t> d_cu_seqlens;
+  DeviceBuffer<int32_t> v_slot_indices;
+  DeviceBuffer<int32_t> d_token_prev_slot;
+  DeviceBuffer<int32_t> d_seq_last_tok;
+  DeviceBuffer<int32_t> d_output_tok_indices;
+  DeviceBuffer<int32_t> d_output_slots;
   // Adapter scratch referenced by captured launches. A replayed graph keeps the
   // pointer it was recorded with, so this scratch lives in the workspace (not in
   // the forward call frame) and is only grown outside a capture.
@@ -123,10 +145,15 @@ struct ForwardWorkspace {
   std::uint64_t adapter_epoch = 0;
   // Decode graphs captured for this workspace; bounded like the CUDA backend.
   std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> decode_graphs;
+  std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> indexed_decode_graphs;
   DecodeGraphKey last_eager_key;
   std::thread::id last_eager_thread{};
   bool has_last_eager = false;
   bool graph_capture_failed = false;
+  DecodeGraphKey last_indexed_eager_key;
+  std::thread::id last_indexed_eager_thread{};
+  bool has_last_indexed_eager = false;
+  bool indexed_graph_capture_failed = false;
 
   ForwardWorkspace() {
     check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create backend stream");
@@ -138,6 +165,10 @@ struct ForwardWorkspace {
       if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
     }
     decode_graphs.clear();
+    for (auto& item : indexed_decode_graphs) {
+      if (item.second != nullptr) (void)hipGraphExecDestroy(item.second);
+    }
+    indexed_decode_graphs.clear();
     if (stream != nullptr) {
       rwkv_gpu::check_cleanup(hipStreamDestroy(stream), "destroy backend stream");
     }
@@ -186,6 +217,25 @@ void run_backend_forward(
     GenerationState& state,
     DeviceLogits& out,
     const ForwardEmbedInput* embed_in = nullptr, bool sync_stream = true);
+
+void run_backend_forward_indexed_decode(
+    const HipWeights& weights,
+    const std::vector<int64_t>& token_batch,
+    const std::vector<int32_t>& slot_indices,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    GenerationState& state,
+    DeviceLogits& out,
+    bool sync_stream = false);
+
+void run_backend_forward_varlen(
+    const HipWeights& weights,
+    const VarlenForwardBatch& batch,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    GenerationState& state,
+    DeviceLogits& out,
+    bool sync_stream = false);
 
 void sync_backend_workspace(const DeviceLogits& out);
 cudaStream_t backend_workspace_stream(const DeviceLogits& out);

@@ -1,6 +1,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -8,12 +10,19 @@
 #include <string>
 #include <vector>
 
+#ifdef RWKV_USE_HIP
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/rwkv_server_backend.hpp"
+#include "rwkv7_fast_v4_kernels.hip.hpp"
+#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
+#endif
 #include "test_common.hpp"
 
 namespace {
@@ -34,7 +43,7 @@ void check_err(const std::string& label, const std::vector<float>& got,
   double dot = 0.0, ng = 0.0, nr = 0.0;
   int got_argmax = 0, ref_argmax = 0;
   for (std::size_t i = 0; i < ref.size(); ++i) {
-    if (!std::isfinite(got[i])) {
+    if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
       throw std::runtime_error(label + ": non-finite output at " + std::to_string(i));
     }
     const float d = std::fabs(got[i] - ref[i]);
@@ -47,7 +56,7 @@ void check_err(const std::string& label, const std::vector<float>& got,
   }
   const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 1.0;
   if (got.size() > 1024) {
-    std::cout << "  " << label << ": max_abs=" << max_abs << " cos=" << cos_sim
+    std::cout << std::setprecision(8) << "  " << label << ": max_abs=" << max_abs << " cos=" << cos_sim
               << " argmax=" << got_argmax << "/" << ref_argmax << "\n";
   }
   if (max_abs > max_tol || cos_sim < 0.9999) {
@@ -178,10 +187,15 @@ void test_varlen_wkv_and_mix_kernels() {
   }
 
   // Verify untouched slots (1, 4, 6) are bit-identical to initial pool.
+  auto half_bits = [](half h) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  };
   for (int unused : {1, 4, 6}) {
     for (std::size_t i = 0; i < state_elems; ++i) {
       const std::size_t idx = static_cast<std::size_t>(unused) * state_elems + i;
-      if (__half_as_ushort(pool_after[idx]) != __half_as_ushort(init_pool_h[idx])) {
+      if (half_bits(pool_after[idx]) != half_bits(init_pool_h[idx])) {
         throw std::runtime_error("untouched slot " + std::to_string(unused) + " was modified!");
       }
     }
@@ -190,7 +204,7 @@ void test_varlen_wkv_and_mix_kernels() {
 }
 
 void test_model_varlen_and_indexed_parity(const std::string& model_path) {
-  auto model = std::make_shared<rwkv7_server::ModelBackend>(model_path, false, true, "no-fc");
+  auto model = std::make_shared<rwkv7_server::ModelBackend>(model_path, std::getenv("RWKV_TEST_WKV32") != nullptr, true, "no-fc");
   const int V = model->vocab_size();
 
   // 5 prompts with varying lengths (testing mixed decode + short/medium/long prefill).
@@ -206,8 +220,9 @@ void test_model_varlen_and_indexed_parity(const std::string& model_path) {
   const std::vector<int64_t> decode_toks = {777, 888, 999, 1111, 2222};
   const std::vector<int32_t> slots = {6, 1, 4, 0, 3};  // scrambled inside S=8 pool
 
-  // 1) Reference: independent sequential forward_prefill + 3 steps of forward_decode.
-  std::vector<std::vector<float>> ref_prefill_logits(5), ref_decode3_logits(5);
+  // 1) Reference: independent sequential forward_prefill + 4 steps of forward_decode.
+  std::vector<std::vector<float>> ref_prefill_logits(5), ref_decode1_logits(2),
+      ref_decode3_logits(5), ref_decode4_logits(5);
   for (int i = 0; i < 5; ++i) {
     auto st = model->create_state(1);
     rwkv7_server::DeviceLogits lg;
@@ -215,8 +230,11 @@ void test_model_varlen_and_indexed_parity(const std::string& model_path) {
     ref_prefill_logits[static_cast<std::size_t>(i)] = copy_device_buffer(lg.values, "ref prefill");
     for (int step = 0; step < 3; ++step) {
       model->forward_decode({decode_toks[static_cast<std::size_t>(i)] + step}, st, lg);
+      if (step == 0 && i < 2) ref_decode1_logits[i] = copy_device_buffer(lg.values, "ref decode1");
     }
     ref_decode3_logits[static_cast<std::size_t>(i)] = copy_device_buffer(lg.values, "ref decode3");
+    model->forward_decode({decode_toks[i] + 3}, st, lg);
+    ref_decode4_logits[i] = copy_device_buffer(lg.values, "ref decode4");
   }
 
   // 2) Hybrid varlen + bucketed indexed decode on persistent S=8 slot pool:
@@ -276,6 +294,10 @@ void test_model_varlen_and_indexed_parity(const std::string& model_path) {
     }
     model->forward_varlen_async(b, pool_state, pool_logits);
     model->sync_decode(pool_logits);
+    for (int i = 0; i < 2; ++i) {
+      check_err("model_hybrid_decode_seq" + std::to_string(i),
+                extract_slot_logits(slots[i]), ref_decode1_logits[i], 0.25f);
+    }
     for (int i = 2; i < 5; ++i) {
       check_err("model_varlen_hybrid_prefill_seq" + std::to_string(i),
                 extract_slot_logits(slots[static_cast<std::size_t>(i)]),
@@ -309,6 +331,42 @@ void test_model_varlen_and_indexed_parity(const std::string& model_path) {
               extract_slot_logits(slots[static_cast<std::size_t>(i)]),
               ref_decode3_logits[static_cast<std::size_t>(i)], 0.25f);
   }
+#ifdef RWKV_USE_HIP
+  // Intermediate prefill chunks advance state without producing any logits.
+  rwkv7_server::VarlenForwardBatch chunk;
+  chunk.tokens = prompts[1];
+  chunk.cu_seqlens = {0, static_cast<int32_t>(chunk.tokens.size())};
+  chunk.slot_indices = {7};
+  model->forward_varlen_async(chunk, pool_state, pool_logits);
+  model->sync_decode(pool_logits);
+  TEST_EQ(pool_logits.rows, 0);
+#endif
+
+  // Reuse the captured bucket with new tokens and a different slot order.
+  std::vector<int64_t> reversed_tokens;
+  for (auto it = decode_toks.rbegin(); it != decode_toks.rend(); ++it)
+    reversed_tokens.push_back(*it + 3);
+  const std::vector<int32_t> reversed_slots(slots.rbegin(), slots.rend());
+  model->forward_decode_indexed_async(reversed_tokens, reversed_slots, pool_state, pool_logits);
+  model->sync_decode(pool_logits);
+  auto elapsed = copy_device_buffer(pool_state.elapsed, "elapsed");
+  for (int i = 0; i < 5; ++i) {
+    check_err("model_indexed_replay_seq" + std::to_string(i),
+              extract_slot_logits(slots[i]), ref_decode4_logits[i], 0.25f);
+    TEST_EQ(elapsed[slots[i]], static_cast<int>(prompts[i].size()) + 4);
+  }
+  TEST_EQ(elapsed[2], 0);
+  TEST_EQ(elapsed[5], 0);
+#ifdef RWKV_USE_HIP
+  TEST_EQ(elapsed[7], static_cast<int>(chunk.tokens.size()));
+  chunk.tokens = {decode_toks[1]};
+  chunk.cu_seqlens = {0, 1};
+  chunk.output_seqs = {0};
+  model->forward_varlen_async(chunk, pool_state, pool_logits);
+  model->sync_decode(pool_logits);
+  TEST_EQ(pool_logits.rows, 1);
+  check_err("model_chunk_dense_output", extract_slot_logits(0), ref_decode1_logits[1], 0.25f);
+#endif
   std::cout << "model_varlen_and_indexed_parity passed!\n";
 }
 

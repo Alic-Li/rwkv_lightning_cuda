@@ -82,6 +82,22 @@ int main() {
       TEST_THROW(rwkv7_server::sample_repetition_temperature_topk_topp(logits, state, rwkv7_server::GenerateOptions{}));
     }
 
+    {
+      auto state = rwkv7_server::make_sampler_penalties(4, 3);
+      auto logits = make_logits({9, 0, 0, 0, 0, 9, 0, 0, 0, 0, 9, 0});
+      logits.rows = 3;
+      logits.vocab_size = 4;
+      rwkv7_server::GenerateOptions opt;
+      opt.top_k = 1;
+      opt.alpha_presence = 2.0;
+      auto tokens = rwkv7_server::sample_rows_indexed(logits, state, {2, 0}, {opt, opt}, {0, 0});
+      TEST_EQ(tokens[0], 2);
+      TEST_EQ(tokens[1], 0);
+      auto penalties = copy_penalties(state);
+      TEST_NEAR(penalties.at(10), 2.0, 1e-6);
+      TEST_NEAR(penalties.at(5), 0.0, 1e-6);
+    }
+
     // Independent parameters must agree with isolated samplers using identical
     // RNG histories, including after a slot moves during compaction.
     {
@@ -109,9 +125,18 @@ int main() {
           TEST_EQ(tokens[i], rwkv7_server::sample_repetition_temperature_topk_topp(
               single, isolated[i], options[i]));
       }
+      // A sparse, reordered subset must keep each slot's RNG and penalty history.
+      for (int step = 32; step < 48; ++step) {
+        auto tokens = rwkv7_server::sample_rows_indexed(
+            logits, batch, {2, 0}, {options[2], options[0]}, {step, step});
+        TEST_EQ(tokens[0], rwkv7_server::sample_repetition_temperature_topk_topp(
+            single, isolated[2], options[2]));
+        TEST_EQ(tokens[1], rwkv7_server::sample_repetition_temperature_topk_topp(
+            single, isolated[0], options[0]));
+      }
       auto moved = rwkv7_server::make_sampler_penalties(4, 1);
       rwkv7_server::copy_sampler_row(batch, 2, moved, 0);
-      TEST_EQ(rwkv7_server::sample_rows(single, moved, {options[2]}, {32})[0],
+      TEST_EQ(rwkv7_server::sample_rows(single, moved, {options[2]}, {48})[0],
               rwkv7_server::sample_repetition_temperature_topk_topp(single, isolated[2], options[2]));
       TEST_THROW(rwkv7_server::sample_rows(logits, batch, {options[0]}, {0}));
     }
