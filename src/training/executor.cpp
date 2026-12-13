@@ -2,6 +2,7 @@
 #include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,59 @@
 #include <unordered_map>
 namespace rwkv_bf16_training {
 namespace {
+bool train_profile_summary_enabled() {
+  static const bool enabled = []() {
+    const char *v = std::getenv("RWKV_PROFILE_SUMMARY");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+  }();
+  return enabled;
+}
+struct TrainProfileSummary {
+  std::atomic<std::uint64_t> windowed_calls{0};
+  std::atomic<std::uint64_t> stride1_calls{0};
+  std::atomic<std::uint64_t> stride2_calls{0};
+  std::atomic<std::uint64_t> total_chunks{0};
+  std::atomic<std::uint64_t> total_rows{0};
+  std::atomic<std::uint64_t> rkl_complete_spans{0};
+  std::atomic<std::uint64_t> rkl_fallback_spans{0};
+  std::atomic<std::uint64_t> rkl_multi_positions{0};
+  std::atomic<std::uint64_t> rkl_fallback_positions{0};
+
+  ~TrainProfileSummary() {
+    const auto wc = windowed_calls.load();
+    const auto mp = rkl_multi_positions.load();
+    if (wc == 0 && mp == 0)
+      return;
+    const auto fp = rkl_fallback_positions.load();
+    std::fprintf(
+        stderr,
+        "\n[RWKV_PROFILE_SUMMARY] Training executor:\n"
+        "  windowed_backward=%llu (x_stride=1: %llu, x_stride=2: %llu) "
+        "chunks=%llu rows=%llu\n",
+        static_cast<unsigned long long>(wc),
+        static_cast<unsigned long long>(stride1_calls.load()),
+        static_cast<unsigned long long>(stride2_calls.load()),
+        static_cast<unsigned long long>(total_chunks.load()),
+        static_cast<unsigned long long>(total_rows.load()));
+    if (mp > 0) {
+      const double ratio = static_cast<double>(fp) / static_cast<double>(mp);
+      std::fprintf(
+          stderr,
+          "  rkl_complete_spans=%llu rkl_fallback_spans=%llu "
+          "rkl_multi_positions=%llu rkl_fallback_positions=%llu "
+          "rkl_fallback_token_ratio=%.4f\n",
+          static_cast<unsigned long long>(rkl_complete_spans.load()),
+          static_cast<unsigned long long>(rkl_fallback_spans.load()),
+          static_cast<unsigned long long>(mp),
+          static_cast<unsigned long long>(fp), ratio);
+    }
+  }
+};
+TrainProfileSummary &train_profile_summary() {
+  static TrainProfileSummary summary;
+  return summary;
+}
 struct OwnedTape {
   DeviceBuffer<bf16> x, ln1, r, raw_w, k, v_base, v, alpha, neg_kk, wkv_k, kka,
       w1_tanh, g1_sigmoid, v_gate, wkv_y, att_group_norm, att_gate, x_after_att,
@@ -139,18 +193,15 @@ DeviceHwInfo query_device_hw(int heads) {
         l2 <= 0)
       l2 = 40 * 1024 * 1024;
 #ifdef RWKV_USE_HIP
-    // HIP exact_backward_kernel_w4 skips history traffic on block endpoints.
-    const size_t active_hist_steps =
-        size_t(std::max(1, rwkv7_state_tuning::kWkvCheckpointInterval - 2));
-    const size_t per_lane =
-        size_t(heads) * active_hist_steps * 64 * 64 * 4;
+    // HIP exact_backward_kernel_w4 keeps all K=4 replay states in VGPRs (0 HBM history).
+    const int max_lanes = 16;
 #else
     const size_t per_lane =
         size_t(heads) * rwkv7_state_tuning::kWkvCheckpointInterval * 64 * 64 * 4;
-#endif
     const size_t budget = (size_t(l2) * 7) / 8;
     const int max_lanes =
         std::clamp(int(budget / (per_lane ? per_lane : 1)), 2, 16);
+#endif
     cached_dev = dev;
     cached = {sms, max_lanes};
   }
@@ -506,9 +557,14 @@ struct Executor::Impl {
 
     const int max_afford_chunks = std::max(
         1, int((budget_b * 2 / 5) / (bytes_per_chunk ? bytes_per_chunk : 1)));
+#ifdef RWKV_USE_HIP
+    constexpr int chunk_limit = 128;
+#else
+    constexpr int chunk_limit = 56;
+#endif
     const int target_chunks =
         std::max(1, std::min(std::max(old_chunk_cap, needed_chunks),
-                             std::min(max_afford_chunks, 56)));
+                             std::min(max_afford_chunks, chunk_limit)));
     const size_t chunk_bytes = size_t(target_chunks) * bytes_per_chunk;
     const size_t rem_after_chunks =
         budget_b > chunk_bytes ? (budget_b - chunk_bytes) : 0;
@@ -828,6 +884,22 @@ struct Executor::Impl {
             slot.span_start + off, slot.span_len + off);
         any_tile_rkl |= tile_summaries[t].has_rkl;
         any_tile_multi_rkl |= tile_summaries[t].has_multi_token_spans;
+        if (train_profile_summary_enabled() &&
+            tile_summaries[t].multi_token_positions > 0) {
+          auto &ps = train_profile_summary();
+          ps.rkl_complete_spans.fetch_add(
+              static_cast<std::uint64_t>(tile_summaries[t].complete_spans),
+              std::memory_order_relaxed);
+          ps.rkl_fallback_spans.fetch_add(
+              static_cast<std::uint64_t>(tile_summaries[t].fallback_spans),
+              std::memory_order_relaxed);
+          ps.rkl_multi_positions.fetch_add(
+              static_cast<std::uint64_t>(tile_summaries[t].multi_token_positions),
+              std::memory_order_relaxed);
+          ps.rkl_fallback_positions.fetch_add(
+              static_cast<std::uint64_t>(tile_summaries[t].fallback_positions),
+              std::memory_order_relaxed);
+        }
       }
       if (any_tile_rkl) {
         gpu_check(cudaMemcpyAsync(teacher_lp_dev.p, slot.teacher_lp,
@@ -994,6 +1066,18 @@ struct Executor::Impl {
         (L <= 2) ? win_dout_cap
                  : std::min(win_dout_cap, win_slot_rows / size_t((L - 1) / 2));
     const size_t eff_row_cap = (x_stride == 1) ? cap_s1 : cap_s2;
+    if (train_profile_summary_enabled()) {
+      auto &ps = train_profile_summary();
+      ps.windowed_calls.fetch_add(1, std::memory_order_relaxed);
+      if (x_stride == 1)
+        ps.stride1_calls.fetch_add(1, std::memory_order_relaxed);
+      else
+        ps.stride2_calls.fetch_add(1, std::memory_order_relaxed);
+      ps.total_chunks.fetch_add(static_cast<std::uint64_t>(steps),
+                                std::memory_order_relaxed);
+      ps.total_rows.fetch_add(static_cast<std::uint64_t>(total_rows),
+                              std::memory_order_relaxed);
+    }
 
     struct Window {
       int begin = 0, end = 0;

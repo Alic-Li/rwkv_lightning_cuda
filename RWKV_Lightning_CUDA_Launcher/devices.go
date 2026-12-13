@@ -99,9 +99,9 @@ func sameDeviceSet(a, b map[int]bool) bool {
 	return true
 }
 
-// sampleFreestDevice asks NVML for per-card free VRAM and returns the index
-// of the emptiest card. Windows builds have no NVML binding, so fall back to
-// one nvidia-smi query (drivers ship it on every platform).
+// sampleFreestDevice asks NVML (or rocm-smi on AMD) for per-card free VRAM and
+// returns the index of the emptiest card, falling back to one nvidia-smi query
+// when native NVML sampling is unavailable.
 func sampleFreestDevice() string {
 	// Placement only needs what is free: no runtime to attribute to.
 	if resp := sampleMetrics(0); resp.Available && len(resp.GPUs) > 0 {

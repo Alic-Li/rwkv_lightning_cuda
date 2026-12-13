@@ -17,7 +17,11 @@ struct RowSamplingOptions {
   int slot_index;
   // Non-zero when presence == 0 && frequency == 0 and penalties are clean (skips HBM read/write).
   int skip_penalties;
+  int score_target = -2;  // -2 disabled, -1 sampled, >=0 specified token
 };
+
+cudaError_t score_rows_raw(const float* logits, int* tokens, float* result,
+    int rows, int vocab, const RowSamplingOptions* opts, cudaStream_t stream);
 
 cudaError_t sample_rows_raw(
     const float* logits, float* penalties, int* outputs, void* states,
