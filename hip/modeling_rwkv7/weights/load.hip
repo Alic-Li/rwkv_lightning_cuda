@@ -561,6 +561,27 @@ void build_cpu_emb_ln0_f16(
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
 
+void maybe_upload_gpu_emb_ln0_f16(HipWeights& weights) {
+  if (weights.cpu_emb_ln0_f16.empty()) return;
+  const char* env = std::getenv("RWKV_HIP_GPU_EMB");
+  bool want = weights.gfx90a;
+  if (env != nullptr && env[0] != '\0') {
+    want = std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "off") != 0;
+  }
+  if (!want) return;
+  const std::size_t elems = weights.cpu_emb_ln0_f16.size();
+  const std::size_t bytes = elems * sizeof(half);
+  std::size_t free_b = 0, total_b = 0;
+  if (hipMemGetInfo(&free_b, &total_b) != hipSuccess ||
+      free_b <= bytes + (static_cast<std::size_t>(4) << 30)) {
+    return;
+  }
+  weights.gpu_emb_ln0_f16.resize(elems, "alloc gpu emb+ln0 table");
+  copy_guarded(weights.gpu_emb_ln0_f16.p, weights.cpu_emb_ln0_f16.data(), bytes,
+               hipMemcpyHostToDevice, "upload gpu emb+ln0 table");
+}
+
 template <typename Fn>
 void for_each_layer_source_tensor(int layer, Fn&& fn) {
   const char* required[] = {
@@ -685,7 +706,9 @@ HipWeights load_model_weights(
   sync_device_guarded("sync model weight load");
   weights.build_global_view();
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
+  maybe_upload_gpu_emb_ln0_f16(weights);
   std::cout << "load_model emb+ln0 done cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
+            << " gpu_emb_mib=" << mib(weights.gpu_emb_ln0_f16.n * sizeof(half))
             << " entries=" << weights.cpu_emb_ln0_f16.size() << std::endl;
   return weights;
 }
@@ -753,7 +776,6 @@ void build_cpu_emb_ln0_f16_quantized(
   sync_device_guarded("sync quantized emb+ln0 preprocess");
   weights.cpu_emb_bytes = weights.cpu_emb_ln0_f16.size() * sizeof(std::uint16_t);
 }
-
 
 ModelDims infer_quantized_model_dims(const llm_infer::QuantizedArchive& archive) {
   ModelDims dimensions;
@@ -888,8 +910,10 @@ HipWeights load_quantized_model_weights(
   }
   weights.build_global_view();
   build_cpu_emb_ln0_f16_quantized(weights, dims, archive);
+  maybe_upload_gpu_emb_ln0_f16(weights);
   std::cout << "load_model quantized done tensors=" << weights.tensors.size()
-            << " gpu_mib=" << mib(weights.bytes()) << " cpu_emb_mib=" << mib(weights.cpu_emb_bytes) << "\n";
+            << " gpu_mib=" << mib(weights.bytes()) << " cpu_emb_mib=" << mib(weights.cpu_emb_bytes)
+            << " gpu_emb_mib=" << mib(weights.gpu_emb_ln0_f16.n * sizeof(half)) << "\n";
   return weights;
 }
 

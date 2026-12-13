@@ -106,6 +106,8 @@ struct PinnedHostBuffer {
 struct ForwardWorkspace {
   HalfArena arena;
   PinnedHostBuffer host_x;
+  PinnedHostBuffer host_token_ids;
+  DeviceBuffer<std::int32_t> dev_token_ids;
   DeviceBuffer<unsigned char> lt;
   hipStream_t stream = nullptr;
   // Adapter scratch referenced by captured launches. A replayed graph keeps the
