@@ -4,11 +4,92 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace {
 int ceil_div(int x, int y) { return x / y + (x % y != 0); }
+
+bool quant_profile_summary_enabled() {
+  static const bool enabled = []() {
+    const char *v = std::getenv("RWKV_PROFILE_SUMMARY");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+  }();
+  return enabled;
+}
+
+int w8a16_gemv_max_m_override() {
+  static const int val = []() {
+    const char *v = std::getenv("RWKV_W8A16_GEMV_MAX_M");
+    if (v == nullptr || v[0] == '\0')
+      return 0;
+    const int parsed = std::atoi(v);
+    return parsed >= 1 ? parsed : 0;
+  }();
+  return val;
+}
+
+int w8a16_env_force_splits() {
+  static const int val = []() {
+    const char *v = std::getenv("RWKV_W8A16_FORCE_SPLITS");
+    if (v == nullptr || v[0] == '\0')
+      return 0;
+    const int parsed = std::atoi(v);
+    return parsed > 0 ? parsed : 0;
+  }();
+  return val;
+}
+
+struct QuantProfileCollector {
+  std::mutex mu;
+  // Key: (variant, M, K, N, splits) -> call count
+  std::map<std::tuple<const char *, int, int, int, int>, std::uint64_t> counts;
+
+  void record(const char *variant, int M, int K, int N, int splits) {
+    std::lock_guard<std::mutex> lock(mu);
+    counts[std::make_tuple(variant, M, K, N, splits)] += 1;
+  }
+
+  ~QuantProfileCollector() {
+    if (counts.empty())
+      return;
+    std::vector<
+        std::pair<std::uint64_t, std::tuple<const char *, int, int, int, int>>>
+        rows;
+    rows.reserve(counts.size());
+    std::uint64_t total = 0;
+    for (const auto &kv : counts) {
+      rows.emplace_back(kv.second, kv.first);
+      total += kv.second;
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::fprintf(
+        stderr,
+        "\n[RWKV_PROFILE_SUMMARY] HIP rwkv7_w8a16_linear_launch (total=%llu):\n"
+        "  %-24s %6s %6s %6s %6s %10s\n",
+        static_cast<unsigned long long>(total), "variant", "M", "K", "N",
+        "splits", "calls");
+    const std::size_t limit = std::min<std::size_t>(rows.size(), 32);
+    for (std::size_t i = 0; i < limit; ++i) {
+      const auto &[variant, m, k, n, sp] = rows[i].second;
+      std::fprintf(stderr, "  %-24s %6d %6d %6d %6d %10llu\n", variant, m, k, n,
+                   sp, static_cast<unsigned long long>(rows[i].first));
+    }
+  }
+};
+
+void record_quant_profile(const char *variant, int M, int K, int N, int splits) {
+  static QuantProfileCollector collector;
+  collector.record(variant, M, K, N, splits);
+}
 
 // Explicit 32-lane subgroups also keep the scalar paths valid on wave64.
 __device__ float weight_at(const unsigned char *q, const half *s, int n, int k,
@@ -94,6 +175,22 @@ static bool is_gfx90a_device() {
       cache[dev] = -1;
   }
   return cache[dev] == 1;
+}
+
+static int device_cu_count() {
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64)
+    return 104;
+  static int cache[64] = {};
+  if (cache[dev] == 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        prop.multiProcessorCount > 0)
+      cache[dev] = prop.multiProcessorCount;
+    else
+      cache[dev] = 104;
+  }
+  return cache[dev];
 }
 
 using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -687,7 +784,13 @@ void linear(hipStream_t stream, int M, int K, int N, const half *x,
       (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(q) % 16 == 0);
   const bool fast_nk_128 = fast_nk_16 && (K % 128 == 0);
-  const bool use_wave64_gemv = fast_nk_16 && (M == 1);
+  const int gemv_override = w8a16_gemv_max_m_override();
+  // On MI250 (gfx90a), wave64 GEMV<2> beats 16x64 MFMA at M=2 when N>=16384
+  // (large N already saturates all CUs without Split-K, avoiding 12.5% M-tile fill).
+  const bool use_wave64_gemv =
+      fast_nk_16 &&
+      (gemv_override > 0 ? (M <= gemv_override)
+                         : (M == 1 || (M == 2 && N >= 16384)));
   const bool use_mfma_gfx90a = gfx90a && !use_wave64_gemv && (M >= 2);
 
   int bm = 16, bn = 64, bk = 64;
@@ -721,21 +824,22 @@ void linear(hipStream_t stream, int M, int K, int N, const half *x,
 
   const int tile_k = use_mfma_gfx90a ? bk : (M <= 4 ? 128 : 64);
   const int tiles = ceil_div(K, tile_k);
-  int splits = force_split ? force_split : 1;
-  if (!force_split && (use_mfma_gfx90a || (!gfx90a && M > 4))) {
+  const int effective_force_split =
+      force_split ? force_split : w8a16_env_force_splits();
+  int splits = effective_force_split ? effective_force_split : 1;
+  if (!effective_force_split && (use_mfma_gfx90a || (!gfx90a && M > 4))) {
     const std::size_t blocks = std::size_t(ceil_div(N, bn)) * ceil_div(M, bm);
     if (use_mfma_gfx90a) {
-      // MI250 has 104 CUs per GCD: pick split-K to land near a multiple of 104 CUs
-      // (e.g., 32*3=96, 64*3=192) instead of power-of-2 128 (which wastes 77% of wave 2).
-      if (blocks < 104 && tiles >= 12) {
+      // Query actual CU count per GCD (MI250: 104, MI250X: 110) and pick
+      // split-K near 1x or 2x CU count instead of power-of-2 over-subscription.
+      const std::size_t cus = static_cast<std::size_t>(device_cu_count());
+      if (blocks < cus && tiles >= 12) {
         int best_s = 1;
-        // Aim for ~104-208 blocks (1-2 waves/CU) when K has enough tiles
-        const std::size_t target = (M <= 64) ? 208 : 104;
+        const std::size_t target = (M <= 64) ? (2 * cus) : cus;
         best_s = static_cast<int>(ceil_div(static_cast<int>(target), static_cast<int>(blocks)));
-        // If 1 wave (<=104) is nearly full (e.g. 32*3=96), prefer exact 3 over 4 (128)
-        if (M > 64 && blocks * 3 <= 104 && blocks * 3 >= 84)
+        if (M > 64 && blocks * 3 <= cus && blocks * 3 * 10 >= cus * 8)
           best_s = 3;
-        else if (M <= 64 && blocks * 3 <= 208 && blocks * 3 >= 168)
+        else if (M <= 64 && blocks * 3 <= 2 * cus && blocks * 3 * 10 >= 2 * cus * 8)
           best_s = 3;
         best_s = std::min(best_s, std::min(8, tiles / 4));
         splits = std::max(1, best_s);
@@ -751,6 +855,8 @@ void linear(hipStream_t stream, int M, int K, int N, const half *x,
         splits /= 2;
     }
   }
+  if (!force_split && effective_force_split > 0 && splits > tiles)
+    splits = std::max(1, tiles);
   if (splits > tiles || splits > 65535)
     throw std::invalid_argument(
         "quantized split exceeds K tiles or grid limit");
@@ -763,60 +869,91 @@ void linear(hipStream_t stream, int M, int K, int N, const half *x,
         "split-K requires a sufficiently large float-aligned workspace");
 
   auto *p = static_cast<float *>(workspace);
+  const char *profile_variant = "scalar_fallback";
 #if !defined(RWKV_QUANT_SCALAR_ONLY)
   if (use_wave64_gemv) {
-    quant_gemv_wave64_gfx90a<1>
-        <<<dim3(ceil_div(N, 4), 1, splits), 256, 0, stream>>>(
-            M, K, N, x, q, s, y, p, splits);
+    if (M == 1) {
+      profile_variant = "gemv_w64_r1";
+      quant_gemv_wave64_gfx90a<1>
+          <<<dim3(ceil_div(N, 4), 1, splits), 256, 0, stream>>>(
+              M, K, N, x, q, s, y, p, splits);
+    } else if (M == 2) {
+      profile_variant = "gemv_w64_r2";
+      quant_gemv_wave64_gfx90a<2>
+          <<<dim3(ceil_div(N, 4), 1, splits), 256, 0, stream>>>(
+              M, K, N, x, q, s, y, p, splits);
+    } else {
+      profile_variant = "gemv_w64_r4";
+      quant_gemv_wave64_gfx90a<4>
+          <<<dim3(ceil_div(N, 4), ceil_div(M, 4), splits), 256, 0, stream>>>(
+              M, K, N, x, q, s, y, p, splits);
+    }
   } else if (use_mfma_gfx90a) {
     const dim3 grid(ceil_div(N, bn), ceil_div(M, bm), splits);
     const bool fast_nk_64 = fast_nk_16 && (K % 64 == 0);
     if (fast_nk_128 && bk == 128) {
-      if (bm == 16 && bn == 64)
+      if (bm == 16 && bn == 64) {
+        profile_variant = "mfma_fast_16x64x128_db";
         quant_gemm_mfma_gfx90a<16, 64, 128, 1, 4, true, true, true>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else if (bm == 32 && bn == 64)
+      } else if (bm == 32 && bn == 64) {
+        profile_variant = "mfma_fast_32x64x128";
         quant_gemm_mfma_gfx90a<32, 64, 128, 2, 2, true, false, true>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else
+      } else {
+        profile_variant = "mfma_fast_32x128x128";
         quant_gemm_mfma_gfx90a<32, 128, 128, 2, 2, true, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
+      }
     } else if (fast_nk_64 && bm == 64 && bn == 128) {
+      profile_variant = "mfma_fast_64x128x64";
       quant_gemm_mfma_gfx90a<64, 128, 64, 2, 2, true, false, true>
           <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
     } else if (fast_nk_64 && bm == 128 && bn == 128) {
+      profile_variant = "mfma_fast_128x128x64";
       quant_gemm_mfma_gfx90a<128, 128, 64, 2, 2, true, false, false>
           <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
     } else {
-      if (bm == 16 && bn == 64)
+      if (bm == 16 && bn == 64) {
+        profile_variant = "mfma_gen_16x64x64";
         quant_gemm_mfma_gfx90a<16, 64, 64, 1, 4, false, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else if (bm == 32 && bn == 64)
+      } else if (bm == 32 && bn == 64) {
+        profile_variant = "mfma_gen_32x64x64";
         quant_gemm_mfma_gfx90a<32, 64, 64, 2, 2, false, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else if (bm == 32 && bn == 128)
+      } else if (bm == 32 && bn == 128) {
+        profile_variant = "mfma_gen_32x128x64";
         quant_gemm_mfma_gfx90a<32, 128, 64, 2, 2, false, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else if (bm == 64 && bn == 128)
+      } else if (bm == 64 && bn == 128) {
+        profile_variant = "mfma_gen_64x128x64";
         quant_gemm_mfma_gfx90a<64, 128, 64, 2, 2, false, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
-      else
+      } else {
+        profile_variant = "mfma_gen_128x128x64";
         quant_gemm_mfma_gfx90a<128, 128, 64, 2, 2, false, false, false>
             <<<grid, 256, 0, stream>>>(M, K, N, x, q, s, y, kn, p, splits);
+      }
     }
   } else
 #endif
   if (M == 1) {
+    profile_variant = "scalar_gemv_r1";
     quant_gemv<1><<<dim3(ceil_div(N, 4), 1, splits), 128, 0, stream>>>(
         M, K, N, x, q, s, y, kn, p, splits);
   } else if (M <= 4) {
+    profile_variant = "scalar_gemv_r4";
     quant_gemv<4>
         <<<dim3(ceil_div(N, 4), ceil_div(M, 4), splits), 128, 0, stream>>>(
             M, K, N, x, q, s, y, kn, p, splits);
   } else {
+    profile_variant = "scalar_gemm";
     quant_gemm<<<dim3(ceil_div(N, 64), ceil_div(M, 16), splits), 128, 0,
                  stream>>>(M, K, N, x, q, s, y, kn, p, splits);
   }
+  if (quant_profile_summary_enabled())
+    record_quant_profile(profile_variant, M, K, N, splits);
   if (splits > 1) {
     const std::size_t count = std::size_t(M) * N;
     reduce<<<(count + 255) / 256, 256, 0, stream>>>(y, p, count, splits);
