@@ -921,3 +921,91 @@ describe("runtime control gating", () => {
     expect(noPath.stopDisabled).toBe(false);
   });
 });
+
+describe("observability helpers and cache route", () => {
+  it("parses cache route and adapters alias", async () => {
+    const { parseRoute } = await import("../src/lib/router");
+    expect(parseRoute("#/cache")).toBe("cache");
+    expect(parseRoute("#/adapters")).toBe("cache");
+  });
+
+  it("normalizes /v1/server/status snapshots and computes ratios safely", async () => {
+    const {
+      parseServerStatus,
+      prefixCacheHitRate,
+      prefixCacheSlotUsage,
+      cachedPromptRate,
+      averageTokensPerSecond,
+      adapterGpuHitRate,
+      adapterMethodLabel,
+    } = await import("../src/lib/observability");
+
+    expect(parseServerStatus(null)).toBeNull();
+    const parsed = parseServerStatus({
+      status: "running",
+      prefill_chunk_size: 128,
+      max_decode_batch_size: 64,
+      model: { id: "rwkv7-2.9b", name: "rwkv7-2.9b", loaded: true },
+      prefix_cache: {
+        hits: 30,
+        misses: 10,
+        evictions: 2,
+        used_slots: 12,
+        capacity_slots: 48,
+      },
+      throughput: {
+        prompt_tokens: 1000,
+        cached_prompt_tokens: 400,
+        generated_tokens: 500,
+        prefill_ms: 200,
+        decode_ms: 2500,
+      },
+      prefill_queue: {
+        hard_max_bsz: 64,
+        dynamic_max_bsz: 32,
+        reserved_bsz: 8,
+        available_bsz: 24,
+        queued_requests: 1,
+        free_vram_bytes: 4 << 30,
+        total_vram_bytes: 12 << 30,
+        reserve_vram_bytes: 1 << 30,
+        bytes_per_bsz: 64 << 20,
+        reserved_vram_bytes: 512 << 20,
+        resident_prefill_arena_bytes: 128 << 20,
+        resident_prefill_lt_bytes: 64 << 20,
+      },
+      active_requests: [
+        {
+          id: "req-1",
+          endpoint: "/v1/chat/completions",
+          model: "rwkv7-2.9b",
+          prompt_tokens: 200,
+          prefilled_tokens: 200,
+          generated_tokens: 40,
+          max_tokens: 256,
+          prefill_progress: 1,
+          prefill_speed: 4200,
+          decode_speed: 180,
+        },
+      ],
+    });
+    expect(parsed).not.toBeNull();
+    expect(prefixCacheHitRate(parsed?.prefix_cache)).toBeCloseTo(75, 4);
+    expect(prefixCacheSlotUsage(parsed?.prefix_cache)).toBeCloseTo(25, 4);
+    expect(cachedPromptRate(parsed?.throughput)).toBeCloseTo(40, 4);
+    expect(averageTokensPerSecond(500, 2500)).toBeCloseTo(200, 4);
+    expect(averageTokensPerSecond(0, 100)).toBeNull();
+    expect(
+      adapterGpuHitRate({
+        data: [],
+        ram_bytes: 0,
+        gpu_bytes: 0,
+        uploads: 2,
+        gpu_hits: 9,
+        gpu_misses: 1,
+      }),
+    ).toBeCloseTo(90, 4);
+    expect(adapterMethodLabel("nora")).toBe("NoRA");
+    expect(adapterMethodLabel(undefined)).toBe("MiSS");
+  });
+});

@@ -9,6 +9,7 @@ const TITLES: Record<Route, MessageKey> = {
   chat: "chat.title",
   translate: "translate.title",
   runtime: "runtime.title",
+  cache: "cache.title",
   training: "training.title",
   quant: "quant.title",
   settings: "settings.title",

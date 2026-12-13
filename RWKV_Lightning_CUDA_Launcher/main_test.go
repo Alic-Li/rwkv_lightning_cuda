@@ -73,6 +73,20 @@ func TestRuntimeArgs(t *testing.T) {
 	if _, e = l.runtimeArgs(req, resolvedDevices{}); e != nil {
 		t.Fatal(e)
 	}
+	req.DecodeBatchSize = 32
+	req.PrefixCacheCapacity = "vram:1G,ram:4G"
+	args, e = l.runtimeArgs(req, resolvedDevices{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--decode-batch-size 32") || !strings.Contains(joined, "--prefix-cache-capacity vram:1G,ram:4G") {
+		t.Fatalf("missing decode/prefix args: %v", args)
+	}
+	req.DecodeBatchSize = -1
+	if _, e = l.runtimeArgs(req, resolvedDevices{}); e == nil {
+		t.Fatal("accepted negative decode batch size")
+	}
 }
 func TestDatasetValidation(t *testing.T) {
 	good := testFile(t, "data.jsonl", "{\"text\":\"你好\\nworld\"}\n\n{\"text\":\"\"}\n{\"segments\":[{\"text\":\"User: hi\\n\\nAssistant:\",\"train\":false},{\"train\":true,\"text\":\" hello\"}]}\n")

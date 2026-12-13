@@ -532,7 +532,16 @@ func (l *launcher) runtimeArgs(req startRequest, devices resolvedDevices) ([]str
 	if req.ChunkSize < 1 {
 		return nil, fmt.Errorf("prefill chunk size must be positive")
 	}
+	if req.DecodeBatchSize < 0 {
+		return nil, fmt.Errorf("decode batch size must be non-negative")
+	}
 	args := []string{"--model-path", req.ModelPath, "--vocab-path", req.VocabPath, "--host", "127.0.0.1", "--port", req.Port, "--chunk-size", strconv.Itoa(req.ChunkSize)}
+	if req.DecodeBatchSize > 0 {
+		args = append(args, "--decode-batch-size", strconv.Itoa(req.DecodeBatchSize))
+	}
+	if capSpec := strings.TrimSpace(req.PrefixCacheCapacity); capSpec != "" {
+		args = append(args, "--prefix-cache-capacity", capSpec)
+	}
 	tuneCache := req.TuneCache
 	if tuneCache == "" {
 		// §5.8(c): with a pinned card the default tune cache is card-bound

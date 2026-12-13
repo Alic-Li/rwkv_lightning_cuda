@@ -3,6 +3,7 @@ import {
   ChartLine,
   Cpu,
   Languages,
+  Layers,
   MessageSquare,
   PanelLeft,
   Server,
@@ -42,6 +43,7 @@ const SECTIONS: { title: MessageKey; items: NavItem[] }[] = [
     title: "nav.operations",
     items: [
       { route: "runtime", label: "nav.runtime", icon: Cpu },
+      { route: "cache", label: "nav.cache", icon: Layers },
       { route: "training", label: "nav.training", icon: ChartLine },
       { route: "quant", label: "nav.quantization", icon: Archive },
     ],

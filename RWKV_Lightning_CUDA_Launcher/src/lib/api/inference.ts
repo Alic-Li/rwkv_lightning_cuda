@@ -5,6 +5,7 @@ import type {
   AdapterEntry,
   AdapterListResponse,
   ModelListResponse,
+  ServerStatus,
   UploadedState,
 } from "./types";
 
@@ -47,6 +48,16 @@ export const inferenceApi = {
 
   models: (backendId: string, signal?: AbortSignal) =>
     nodeRequest<ModelListResponse>(backendId, "/v1/models", { signal }),
+
+  serverStatus: (backendId: string, signal?: AbortSignal) =>
+    nodeRequest<ServerStatus>(backendId, "/v1/server/status", { signal }),
+
+  stopRequest: (backendId: string, requestId = "") =>
+    nodeRequest<{ ok: boolean; stopped: boolean }>(
+      backendId,
+      "/v1/server/stop",
+      { body: requestId ? { request_id: requestId } : {} },
+    ),
 
   /** Dynamic-loading mode only; inference requests never switch the model. */
   loadModel: (backendId: string, model: string) =>
