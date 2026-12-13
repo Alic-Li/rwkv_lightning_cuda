@@ -1,5 +1,6 @@
 #include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
+#include "rwkv/hip/gemm_tune_cache.hpp"
 #include "rwkv/hip/nora_gemm.hpp"
 #include "training_gemm.hpp"
 #include <hipblas/hipblas.h>
@@ -164,12 +165,14 @@ struct NoraHipLtPlan {
   hipblasLtMatmulAlgo_t algo{};
   bool valid = false;
   bool tuned = false;
+  bool tune_skipped = false;
   bool use_rocblas = false;
 };
 struct Blas {
   hipblasHandle_t h = nullptr;
   hipblasLtHandle_t lt = nullptr;
-  std::map<std::tuple<int, int, int, int, int, bool, bool, bool>, NoraHipLtPlan>
+  std::map<std::tuple<int, int, int, int, int, bool, bool, bool, bool>,
+           NoraHipLtPlan>
       lt_cache;
   rwkv_bf16_training::DeviceBuffer<uint8_t> ws;
   rwkv_bf16_training::DeviceBuffer<float> latent, grad_pair;
@@ -248,7 +251,8 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
         }
       }
     }
-    auto key = std::make_tuple(M, N, K, lda, ldb, ta, tb, out_f32);
+    const bool beta_nz = (beta != 0.0f);
+    auto key = std::make_tuple(M, N, K, lda, ldb, ta, tb, out_f32, beta_nz);
     auto [it, fresh] = bl.lt_cache.try_emplace(key);
     NoraHipLtPlan &plan = it->second;
     const size_t out_elems = size_t(M) * size_t(N);
@@ -263,7 +267,7 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
         ((beta == 0.0f) || can_scratch_tune) &&
         (var_dim >= 512 && (var_dim % 256 == 0)) &&
         (M >= 256 || N >= 256 || K >= 256);
-    if (fresh || (plan.valid && !plan.tuned && want_tune)) {
+    if (fresh || (plan.valid && !plan.tuned && !plan.tune_skipped && want_tune)) {
       hipblasLtMatmulPreference_t pref = nullptr;
       const hipblasOperation_t op_b = tb ? HIPBLAS_OP_T : HIPBLAS_OP_N;
       const hipblasOperation_t op_a = ta ? HIPBLAS_OP_T : HIPBLAS_OP_N;
@@ -294,7 +298,21 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
             hipblasLtMatrixLayoutCreate(&plan.lc, c_type, N, M, N) ==
                 HIPBLAS_STATUS_SUCCESS;
       }
-      if (desc_ok &&
+      bool loaded_from_cache = false;
+      const rwkv_hip_gemm_cache::Key cache_key{
+          1u, M, N, K, lda, ldb,
+          (ta ? 1u : 0u) | (tb ? 2u : 0u) | (out_f32 ? 4u : 0u) |
+              (beta_nz ? 8u : 0u)};
+      if (desc_ok && do_tune) {
+        if (rwkv_hip_gemm_cache::lookup_and_restore(
+                bl.lt, cache_key, plan.desc, &alpha, plan.la, plan.lb, &beta,
+                plan.lc, ws_bytes, plan.algo, plan.use_rocblas)) {
+          plan.valid = true;
+          plan.tuned = true;
+          loaded_from_cache = true;
+        }
+      }
+      if (!loaded_from_cache && desc_ok &&
           hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
           hipblasLtMatmulPreferenceSetAttribute(
               pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
@@ -305,13 +323,15 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
           found > 0) {
         int best = 0;
         bool tuned_ok = true;
+        bool ran_tune = false;
         bool pick_rocblas = false;
+        float best_ms_saved = 0.0f;
         if (do_tune && found >= 1) {
           // When beta != 0 (e.g. y += s*B^T, dx += ds*A, or FP32 grad accum),
           // benchmark into a temporary scratch buffer so `c` is untouched.
           rwkv_bf16_training::DeviceBuffer<uint8_t> temp_c;
           void *c_tune = nullptr;
-          if (beta == 0.0f) {
+          if (!beta_nz) {
             c_tune = static_cast<void *>(c);
           } else {
             size_t free_b = 0, total_b = 0;
@@ -323,7 +343,7 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
             }
           }
           if (c_tune) {
-            const float tune_beta = (beta == 0.0f) ? 0.0f : beta;
+            const float tune_beta = beta_nz ? beta : 0.0f;
             float best_ms = 1e30f;
             int best_cand = -1;
             const auto rb_type = out_f32 ? HIPBLAS_R_32F : HIPBLAS_R_16B;
@@ -356,8 +376,8 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
                   (void)hipEventRecord(e1, stream);
                   (void)hipEventSynchronize(e1);
                   float rb_ms = 1e30f;
-                  (void)hipEventElapsedTime(&rb_ms, e0, e1);
-                  if (rb_ms < best_ms) {
+                  if (hipEventElapsedTime(&rb_ms, e0, e1) == hipSuccess &&
+                      rb_ms < best_ms) {
                     best_ms = rb_ms;
                     pick_rocblas = true;
                   }
@@ -383,8 +403,8 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
                 (void)hipEventRecord(e1, stream);
                 (void)hipEventSynchronize(e1);
                 float ms = 1e30f;
-                (void)hipEventElapsedTime(&ms, e0, e1);
-                if (ms < best_ms) {
+                if (hipEventElapsedTime(&ms, e0, e1) == hipSuccess &&
+                    ms < best_ms) {
                   best_ms = ms;
                   best_cand = cand;
                   pick_rocblas = false;
@@ -395,21 +415,33 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
               (void)hipEventDestroy(e0);
             if (e1)
               (void)hipEventDestroy(e1);
-            if (best_cand >= 0)
+            if (best_cand >= 0) {
               best = best_cand;
-            else if (!pick_rocblas)
+              best_ms_saved = best_ms / 5.0f;
+              ran_tune = true;
+            } else if (pick_rocblas) {
+              best_ms_saved = best_ms / 5.0f;
+              ran_tune = true;
+            } else {
               tuned_ok = false;
+            }
           } else {
-            // Insufficient free VRAM for temporary scratch: fall back cleanly.
+            // Insufficient free VRAM for temporary scratch: fall back cleanly
+            // without marking the plan as tuned so future caches know, and
+            // avoid re-querying heuristics on every call.
             tuned_ok = true;
+            plan.tune_skipped = true;
           }
         }
         if (tuned_ok) {
           plan.algo = res[best].algo;
           plan.use_rocblas = pick_rocblas;
           plan.valid = true;
-          if (do_tune)
+          if (ran_tune) {
             plan.tuned = true;
+            rwkv_hip_gemm_cache::insert(bl.lt, cache_key, plan.algo,
+                                        plan.use_rocblas, best_ms_saved);
+          }
         }
       }
       if (pref)

@@ -1,5 +1,6 @@
 // Training-only BF16 copies of the inference linear/norm/mix semantics.
 #include "rwkv/bf16_training/ops.hpp"
+#include "rwkv/hip/gemm_tune_cache.hpp"
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 #include <algorithm>
@@ -532,7 +533,7 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
     hipblasHandle_t blas = nullptr;
     hipblasLtHandle_t lt = nullptr;
     DeviceBuffer<uint8_t> ws;
-    std::map<std::tuple<int, int, int, bool>, HipLtPlan> cache;
+    std::map<std::tuple<int, int, int, bool, bool>, HipLtPlan> cache;
     hipStream_t last_stream = reinterpret_cast<hipStream_t>(~uintptr_t(0));
     Handle() {
       if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
@@ -584,7 +585,7 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
         }
       }
     }
-    auto key = std::make_tuple(M, K, N, orig);
+    auto key = std::make_tuple(M, K, N, orig, accumulate);
     auto [it, fresh] = h.cache.try_emplace(key);
     HipLtPlan &plan = it->second;
     const bool want_tune = !accumulate && (K >= 2048 || N >= 2048) &&
@@ -617,7 +618,22 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
             hipblasLtMatrixLayoutCreate(&plan.lc, HIP_R_16BF, N, M, N) ==
                 HIPBLAS_STATUS_SUCCESS;
       }
-      if (desc_ok &&
+      bool loaded_from_cache = false;
+      const rwkv_hip_gemm_cache::Key cache_key{
+          0u, M, N, K, K, orig ? K : N,
+          (orig ? 1u : 0u) | (accumulate ? 8u : 0u)};
+      if (desc_ok && do_tune) {
+        bool cached_rb = false;
+        if (rwkv_hip_gemm_cache::lookup_and_restore(
+                h.lt, cache_key, plan.desc, &a, plan.la, plan.lb, &b, plan.lc,
+                ws_bytes, plan.algo, cached_rb) &&
+            !cached_rb) {
+          plan.valid = true;
+          plan.tuned = true;
+          loaded_from_cache = true;
+        }
+      }
+      if (!loaded_from_cache && desc_ok &&
           hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
           hipblasLtMatmulPreferenceSetAttribute(
               pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
@@ -628,6 +644,8 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
           found > 0) {
         int best = 0;
         bool tuned_ok = true;
+        bool ran_tune = false;
+        float best_ms_saved = 0.0f;
         if (do_tune && found > 1) {
           float best_ms = 1e30f;
           int best_cand = -1;
@@ -651,8 +669,8 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
               (void)hipEventRecord(e1, st);
               (void)hipEventSynchronize(e1);
               float ms = 1e30f;
-              (void)hipEventElapsedTime(&ms, e0, e1);
-              if (ms < best_ms) {
+              if (hipEventElapsedTime(&ms, e0, e1) == hipSuccess &&
+                  ms < best_ms) {
                 best_ms = ms;
                 best_cand = cand;
               }
@@ -662,16 +680,24 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
             (void)hipEventDestroy(e0);
           if (e1)
             (void)hipEventDestroy(e1);
-          if (best_cand >= 0)
+          if (best_cand >= 0) {
             best = best_cand;
-          else
+            best_ms_saved = best_ms / 5.0f;
+            ran_tune = true;
+          } else {
             tuned_ok = false;
+          }
+        } else if (do_tune && found == 1) {
+          ran_tune = true;
         }
         if (tuned_ok) {
           plan.algo = res[best].algo;
           plan.valid = true;
-          if (do_tune)
+          if (ran_tune) {
             plan.tuned = true;
+            rwkv_hip_gemm_cache::insert(h.lt, cache_key, plan.algo, false,
+                                        best_ms_saved);
+          }
         }
       }
       if (pref)
