@@ -61,6 +61,10 @@ struct BackwardOptions {
 struct RklTileSummary {
   bool has_rkl = false;
   bool has_multi_token_spans = false;
+  int complete_spans = 0;
+  int fallback_spans = 0;
+  int multi_token_positions = 0;
+  int fallback_positions = 0;
 };
 
 // Resolves per-token RKL span metadata for one contiguous output-head tile of
@@ -108,6 +112,8 @@ inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
     }
     if (complete) {
       summary.has_multi_token_spans = true;
+      summary.complete_spans += 1;
+      summary.multi_token_positions += m;
       const float span_t_lp =
           std::clamp(meta.teacher_logp, -50.0f * static_cast<float>(m), 0.0f);
       for (int j = 0; j < m; ++j) {
@@ -117,6 +123,12 @@ inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
       }
       r += m;
     } else {
+      summary.multi_token_positions += 1;
+      summary.fallback_positions += 1;
+      if (meta.span_offset == 0 || r == 0 ||
+          in[r - 1].span_len != m || in[r - 1].span_offset + 1 != meta.span_offset) {
+        summary.fallback_spans += 1;
+      }
       const float per_tok =
           std::clamp(meta.teacher_logp / static_cast<float>(m), -50.0f, 0.0f);
       out_teacher_lp[r] = per_tok;
