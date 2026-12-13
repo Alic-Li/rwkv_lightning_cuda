@@ -49,7 +49,7 @@ __device__ __forceinline__ long long checkpoint_slot(int t, int batch) {
 // 4-Wave64 (256-thread) 4-token-preloaded WKV7 forward kernel for MI250 (gfx90a).
 // Wave wy preloads token first+wy in parallel (4x MLP + 4x parallel IEEE expf),
 // cutting barriers per token from 3 -> 2 while keeping exact bitwise parity.
-template <typename IO>
+template <typename IO, bool HasDocStart>
 __global__ __launch_bounds__(256, 3) void exact_forward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start,
@@ -109,10 +109,12 @@ __global__ __launch_bounds__(256, 3) void exact_forward_kernel_w4(
 
     for (int step = 0; step < len; ++step) {
       const int t = first + step;
-      if (doc_start && doc_start[t]) {
+      if constexpr (HasDocStart) {
+        if (doc_start[t]) {
 #pragma unroll
-        for (int j = 0; j < kSlice; ++j) {
-          state[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+          for (int j = 0; j < kSlice; ++j) {
+            state[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+          }
         }
       }
       if (checkpoints && step == 0) {
@@ -174,7 +176,7 @@ __global__ __launch_bounds__(256, 3) void exact_forward_kernel_w4(
 // (31,488 B < 32 KB -> 2 independent WGs/CU), keeps intermediate replay states
 // h1/h2 in VGPRs (0 HBM history traffic, 0 scratch spill), eliminates redundant
 // backward expf() and HBM loads, and preserves bitwise-identical IEEE FP32 math.
-template <typename IO, bool HasDocAccum>
+template <typename IO, bool HasDocAccum, bool HasDocStart>
 __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start,
@@ -266,10 +268,12 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
 
     for (int step = 0; step < len; ++step) {
       const int t = first + step;
-      if (step > 0 && doc_start && doc_start[t]) {
+      if constexpr (HasDocStart) {
+        if (step > 0 && doc_start[t]) {
 #pragma unroll
-        for (int j = 0; j < kSlice; ++j) {
-          pref[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+          for (int j = 0; j < kSlice; ++j) {
+            pref[j] = doc_ptr ? doc_ptr[j * kN] : 0.0f;
+          }
         }
       }
       if (step == 1 && step + 1 < len) {
@@ -470,17 +474,19 @@ __global__ __launch_bounds__(256, 2) void exact_backward_kernel_w4(
         const int key = k0 + j;
         dstate[j] = dstate[j] * w[key] + a[key] * dsa_v;
       }
-      if (doc_start && doc_start[t]) {
-        if constexpr (HasDocAccum) {
-          if (ds_doc_ptr) {
+      if constexpr (HasDocStart) {
+        if (doc_start[t]) {
+          if constexpr (HasDocAccum) {
+            if (ds_doc_ptr) {
 #pragma unroll
-            for (int j = 0; j < kSlice; ++j)
-              ds_doc_ptr[j * kN] += dstate[j];
+              for (int j = 0; j < kSlice; ++j)
+                ds_doc_ptr[j * kN] += dstate[j];
+            }
           }
-        }
 #pragma unroll
-        for (int j = 0; j < kSlice; ++j)
-          dstate[j] = 0.0f;
+          for (int j = 0; j < kSlice; ++j)
+            dstate[j] = 0.0f;
+        }
       }
     }
   }
@@ -496,12 +502,23 @@ void launch_forward(hipStream_t stream, const WkvShape &s, const float *s0,
                     const void *r, const void *w, const void *k, const void *v,
                     const void *a, const void *b, void *y, float *sT,
                     WkvTapeView tape) {
-  exact_forward_kernel_w4<IO><<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
-      s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state, s0,
-      static_cast<const IO *>(r),
-      static_cast<const IO *>(w), static_cast<const IO *>(k),
-      static_cast<const IO *>(v), static_cast<const IO *>(a),
-      static_cast<const IO *>(b), static_cast<IO *>(y), sT, tape.data);
+  if (s.doc_start) {
+    exact_forward_kernel_w4<IO, true>
+        <<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
+            s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state, s0,
+            static_cast<const IO *>(r), static_cast<const IO *>(w),
+            static_cast<const IO *>(k), static_cast<const IO *>(v),
+            static_cast<const IO *>(a), static_cast<const IO *>(b),
+            static_cast<IO *>(y), sT, tape.data);
+  } else {
+    exact_forward_kernel_w4<IO, false>
+        <<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
+            s.time, s.heads, s.offsets, nullptr, nullptr, s0,
+            static_cast<const IO *>(r), static_cast<const IO *>(w),
+            static_cast<const IO *>(k), static_cast<const IO *>(v),
+            static_cast<const IO *>(a), static_cast<const IO *>(b),
+            static_cast<IO *>(y), sT, tape.data);
+  }
 }
 
 template <typename IO>
@@ -510,24 +527,39 @@ void launch_backward(hipStream_t stream, const WkvShape &s, const void *r,
                      const void *b, const void *dy, const float *dsT,
                      WkvTapeView tape, float *ds0, void *dr, void *dw, void *dk,
                      void *dv, void *da, void *db, float *ds_doc_accum) {
-  if (ds_doc_accum) {
-    exact_backward_kernel_w4<IO, true><<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
-        s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state,
-        static_cast<const IO *>(r), static_cast<const IO *>(w),
-        static_cast<const IO *>(k), static_cast<const IO *>(v),
-        static_cast<const IO *>(a), static_cast<const IO *>(b),
-        static_cast<const IO *>(dy), dsT, tape.data, ds0, ds_doc_accum,
-        static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
-        static_cast<IO *>(dv), static_cast<IO *>(da), static_cast<IO *>(db));
+  if (!s.doc_start) {
+    exact_backward_kernel_w4<IO, false, false>
+        <<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
+            s.time, s.heads, s.offsets, nullptr, nullptr,
+            static_cast<const IO *>(r), static_cast<const IO *>(w),
+            static_cast<const IO *>(k), static_cast<const IO *>(v),
+            static_cast<const IO *>(a), static_cast<const IO *>(b),
+            static_cast<const IO *>(dy), dsT, tape.data, ds0, nullptr,
+            static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
+            static_cast<IO *>(dv), static_cast<IO *>(da),
+            static_cast<IO *>(db));
+  } else if (ds_doc_accum) {
+    exact_backward_kernel_w4<IO, true, true>
+        <<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
+            s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state,
+            static_cast<const IO *>(r), static_cast<const IO *>(w),
+            static_cast<const IO *>(k), static_cast<const IO *>(v),
+            static_cast<const IO *>(a), static_cast<const IO *>(b),
+            static_cast<const IO *>(dy), dsT, tape.data, ds0, ds_doc_accum,
+            static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
+            static_cast<IO *>(dv), static_cast<IO *>(da),
+            static_cast<IO *>(db));
   } else {
-    exact_backward_kernel_w4<IO, false><<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
-        s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state,
-        static_cast<const IO *>(r), static_cast<const IO *>(w),
-        static_cast<const IO *>(k), static_cast<const IO *>(v),
-        static_cast<const IO *>(a), static_cast<const IO *>(b),
-        static_cast<const IO *>(dy), dsT, tape.data, ds0, ds_doc_accum,
-        static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
-        static_cast<IO *>(dv), static_cast<IO *>(da), static_cast<IO *>(db));
+    exact_backward_kernel_w4<IO, false, true>
+        <<<dim3(s.heads, s.batch), dim3(kN, 4), 0, stream>>>(
+            s.time, s.heads, s.offsets, s.doc_start, s.doc_initial_state,
+            static_cast<const IO *>(r), static_cast<const IO *>(w),
+            static_cast<const IO *>(k), static_cast<const IO *>(v),
+            static_cast<const IO *>(a), static_cast<const IO *>(b),
+            static_cast<const IO *>(dy), dsT, tape.data, ds0, nullptr,
+            static_cast<IO *>(dr), static_cast<IO *>(dw), static_cast<IO *>(dk),
+            static_cast<IO *>(dv), static_cast<IO *>(da),
+            static_cast<IO *>(db));
   }
 }
 
