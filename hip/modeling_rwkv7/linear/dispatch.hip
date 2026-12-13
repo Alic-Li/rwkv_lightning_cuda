@@ -1,10 +1,22 @@
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "rwkv/hip/w8a16.hpp"
+#include <cstdlib>
+#include <cstring>
 
 namespace rwkv7_server::modeling {
 
 namespace {
+
+bool fp16_autotune_enabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("RWKV_HIP_FP16_AUTOTUNE");
+    if (v == nullptr || v[0] == '\0') return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "off") != 0;
+  }();
+  return enabled;
+}
 
 void linear_orig_layout_launch(
     hipStream_t stream,
@@ -46,6 +58,22 @@ void linear_orig_layout_launch(
     if (adapter != nullptr)
       throw std::invalid_argument(
           "adapter latent producer requires the fp16 wave64 decode path");
+  }
+  if (gfx90a && adapter == nullptr && fp16_autotune_enabled() &&
+      M >= 4 && K >= 2048 && N >= 2048 && (K & 7) == 0 && (N & 7) == 0) {
+    const std::size_t ws_bytes = static_cast<std::size_t>(32) << 20;
+    if (workspace.n < ws_bytes) {
+      hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(stream, &cap_status) != hipSuccess ||
+          cap_status == hipStreamCaptureStatusNone) {
+        workspace.resize(ws_bytes, "alloc FP16 hipBLASLt workspace");
+      }
+    }
+    rwkv7_v3a_linear_f16_orig_tuned_launch(stream, M, K, N, x, weight_orig,
+                                           workspace.p, workspace.n, y);
+    return;
+  }
+  if (gfx90a && K == 4096) {
     if (N == 4096) {
       switch (M) {
         case 24:
