@@ -4,13 +4,15 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <string>
 
 using namespace rwkv7_server;
 
-int main() {
+int main(int argc, char** argv) {
   const char* model = std::getenv("RWKV_TEST_MODEL_PATH");
   if (!model || !std::getenv("RWKV_MTP_PATH")) return 77;
-  ModelBackend backend(model, false, false, "off");
+  const bool sparse = argc == 2 && std::string(argv[1]) == "--sparse";
+  ModelBackend backend(model, false, sparse, sparse ? "no-fc" : "off");
   auto spec = backend.speculative_decoder();
   if (!spec) throw std::runtime_error("MTP not active");
   auto ref = backend.create_state(1);

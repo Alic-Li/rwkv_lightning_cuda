@@ -40,6 +40,20 @@ void validate_slots(const std::vector<int32_t>& slots, int capacity) {
   }
 }
 
+// Use the shared FP16 row limits on physical rows, including graph padding.
+// Keep the adapter-specific multi-row path dense (it may already square hid).
+bool use_sparse_ffn(const std::string& mode, int rows, int C, int F, bool adapter) {
+  return mode != "off" && (rows == 1 || (!adapter && rows <= default_cmix_nofc_max_rows(C) &&
+                                        C % 256 == 0 && F % 128 == 0));
+}
+
+half* sparse_scratch(ForwardWorkspace& workspace, const HipWeights& weights, int rows, bool enabled) {
+  if (!enabled || !weights.gfx90a || weights.dims.channels != 4096 || weights.dims.ffn != 16384)
+    return nullptr;
+  workspace.sparse_partials.resize(64 * rows * 4096, "allocate sparse reduction partials");
+  return workspace.sparse_partials.p;
+}
+
 int select_decode_bucket(int active_B) {
   static constexpr int kBuckets[] = {
       1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512};
@@ -160,10 +174,11 @@ void run_backend_forward(
 
   const int C = dims.channels;
   const int rows = B * T;
-  const bool sparse_ffn = rows == 1 && cmix_sparse != "off";
   if (verify && (B != 1 || S != 1 || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
   const int output_rows = verify ? T : B;
+  const bool verify4 = verify && weights.gfx90a && T == 4 && C == mtp::C &&
+                       dims.ffn == 4 * mtp::C && dims.vocab == mtp::V && !weights.head_w->is_quantized();
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -385,11 +400,11 @@ void run_backend_forward(
               "copy backend emb rows");
   }
 
+  const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, adapter_present);
   static const bool ordered_enabled = rwkv_adapter::enabled("RWKV_HIP_ORDERED_FFN");
   const bool ordered = ordered_enabled && adapter_present && weights.gfx90a && rows == 1 &&
                        sparse_ffn && C == 4096 && F == 16384;
-  if (ordered)
-    workspace->sparse_partials.resize(64 * C, "allocate sparse reduction partials");
+  half* partials = sparse_scratch(*workspace, weights, rows, ordered || (sparse_ffn && rows > 1));
   // One forward body, shared by the eager path and by graph capture. Capturing
   // turns launch errors into deferred ones, so they are only checked eagerly.
   auto enqueue_forward_body = [&](bool capturing) {
@@ -420,10 +435,13 @@ void run_backend_forward(
       return adapter_latent.p;
     };
     ProjectionAdapter cells[rwkv7_miss::TargetCount]{};
+    // Multi-token verification publishes prefix rows, never the temporary
+    // work state. Write both normalized shifts straight into their final slots.
+    const bool save_prefixes = verify && T > 1;
+    half* xx_cur = save_prefixes ? verify->shifts : xx0;
     rwkv7_v3a_layer_norm_f16_launch(
-        stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
+        stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx_cur, kLnEps);
     half* x_cur = x0;
-    half* xx_cur = xx0;
     half* x_next = x1;
     half* xx_next = xx1;
     bool pre_mix_ready = false;
@@ -559,9 +577,6 @@ void run_backend_forward(
         layer_state16 = state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N;
       }
 
-      if (verify && T > 1)
-        check_hip(hipMemcpyAsync(verify->shifts + layer * 2 * T * C, xx_cur,
-                                 T * C * sizeof(half), hipMemcpyDeviceToDevice, stream), "save MTP shift0");
       if (!pre_mix_ready) {
         rwkv7_tmix_mix6_launch(
             stream,
@@ -581,7 +596,7 @@ void run_backend_forward(
             xk,
             xv,
             xa,
-            xg);
+            xg, !save_prefixes);
       } else {
         pre_mix_ready = false;
       }
@@ -643,7 +658,7 @@ void run_backend_forward(
           layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv, hp(w.att_w1_t), hp(w.att_a1_t),
-            hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, fuse_first ? &corrections : nullptr);
+            hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, fuse_first ? &corrections : nullptr, verify4);
       } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
                                                 hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1,
@@ -661,7 +676,7 @@ void run_backend_forward(
           rows <= kLowrankInRowsT) {
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1, hp(w.att_w2_t), hp(w.att_a2_t),
-            hp(w.att_g2_t), hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+            hp(w.att_g2_t), hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, verify4);
         v_use = v_out;
         v_done = true;
       } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
@@ -736,17 +751,18 @@ void run_backend_forward(
                                                      hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k),
                                                      x_after_att, mixed, kLnEps);
       } else {
+        half* norm = save_prefixes ? verify->shifts + (layer * 2 + 1) * row_elems : ln2_out;
         rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b),
-                                            x_after_att, ln2_out, kLnEps);
-        if (verify)
-          check_hip(hipMemcpyAsync(verify->shifts + (layer * 2 + 1) * T * C, ln2_out,
-                                   T * C * sizeof(half), hipMemcpyDeviceToDevice, stream), "save MTP shift1");
-        rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
+                                            x_after_att, norm, kLnEps);
+        rwkv7_cmix_mix_launch(stream, B, T, C, norm, shift1, hp(w.ffn_x_k), mixed, !save_prefixes);
       }
 
       mark_input_ready();
-      linear_weight_launch(stream, weights.gfx90a, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w,
-                           lt_workspace, hid, producer(4, w.ffn_key_w));
+      if (verify4 && !w.ffn_key_w->is_quantized())
+        rwkv7_mtp_linear4_launch(stream, F, mixed, hp(w.ffn_key_w), hid);
+      else
+        linear_weight_launch(stream, weights.gfx90a, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w,
+                             lt_workspace, hid, producer(4, w.ffn_key_w));
       miss_add(4, mixed, hid);
       // Point 3: ffn key correction, consumed by relu^2 + ffn value GEMV.
       flush_adapter();
@@ -757,6 +773,8 @@ void run_backend_forward(
         mark_input_ready();
         linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
                              w.ffn_value_w, lt_workspace, cmix_out);
+      } else if (sparse_ffn && rows > 1) {
+        rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
       } else if (sparse_ffn) {
         mark_input_ready();
         compact_chunks = F / 256;
@@ -764,7 +782,7 @@ void run_backend_forward(
         value_applied = ordered && value_cell && value_cell->latent;
         rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
                                                weights.gfx90a, value_cell,
-                                               ordered ? workspace->sparse_partials.p : nullptr);
+                                               partials);
       } else {
         if (!key_squared)
           rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
@@ -797,6 +815,7 @@ void run_backend_forward(
           xx_next = x_next;
           pre_mix_ready = true;
         } else {
+          if (save_prefixes) xx_next = verify->shifts + (layer + 1) * 2 * row_elems;
           rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w),
                                               hp(next.ln1_b), x_next, xx_next, kLnEps);
         }
@@ -829,17 +848,11 @@ void run_backend_forward(
               stream),
           "copy backend hidden out");
     }
-    linear_weight_launch(
-        stream,
-        weights.gfx90a,
-        LinearGroup::Head,
-        output_rows,
-        C,
-        V,
-        final_x,
-        weights.head_w,
-        lt_workspace,
-        logits_f16);
+    if (verify4)
+      rwkv7_mtp_linear4_launch(stream, V, final_x, hp(weights.head_w), logits_f16);
+    else
+      linear_weight_launch(stream, weights.gfx90a, LinearGroup::Head, output_rows, C, V, final_x,
+                           weights.head_w, lt_workspace, logits_f16);
     check_launch("launch backend head");
     rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out.values.p,
                                static_cast<std::size_t>(output_rows) * V);
@@ -851,8 +864,9 @@ void run_backend_forward(
   // buffers above make them capture-safe. A failed capture latches the workspace
   // back to eager so later steps never retry it.
   const bool graph_eligible =
-      !verify && embed_in == nullptr && T == 1 && (!adapter_present || hip_adapter_graphs_enabled()) &&
-      !workspace->graph_capture_failed && hip_decode_graphs_enabled();
+      embed_in == nullptr && ((!verify && T == 1) || verify4) && (!adapter_present || hip_adapter_graphs_enabled()) &&
+      !workspace->graph_capture_failed &&
+      (verify4 ? hip_indexed_decode_graphs_enabled() : hip_decode_graphs_enabled());
   bool graph_launched = false;
   if (graph_eligible) {
     evict_stale_adapter_graphs(*workspace);
@@ -881,7 +895,7 @@ void run_backend_forward(
         adapter_signature = uniform_adapter_signature(uniform_present, uniform_max_rank);
       }
     }
-    const DecodeGraphKey key{
+    DecodeGraphKey key{
         head_data,
         B,
         S,
@@ -899,6 +913,13 @@ void run_backend_forward(
         adapter_row_slot_p,
         adapter_latent.p,
         adapter_signature};
+    if (verify) {
+      key.verify_rows = T;
+      key.features = verify->features;
+      key.shifts = verify->shifts;
+      key.prefixes = verify->wkv;
+    }
+    key.partials = partials;
 
     auto fall_back_to_eager = [&](const char* reason) {
       (void)hipGetLastError();
@@ -949,8 +970,8 @@ void run_backend_forward(
               }
               workspace->decode_graphs.emplace(key, exec);
               if (hip_graph_log_enabled()) {
-                std::fprintf(stderr, "[hip] captured decode graph B=%d S=%d adapter=%d nodes=%zu\n",
-                             B, S, adapter_mode, graph_nodes);
+                std::fprintf(stderr, "[hip] captured decode graph B=%d S=%d adapter=%d nodes=%zu verify_rows=%d\n",
+                             B, S, adapter_mode, graph_nodes, key.verify_rows);
               }
               check_hip(hipGraphLaunch(exec, stream), "launch captured decode graph");
               graph_launched = true;
@@ -1064,7 +1085,8 @@ void run_backend_forward_indexed_decode(
   const int B = graph_eligible ? select_decode_bucket(active_B) : active_B;
   const int rows = B;
   const int output_rows = B;
-  const bool sparse_ffn = rows == 1 && cmix_sparse != "off";
+  const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, packed_adapters || uniform_adapter);
+  half* partials = sparse_scratch(*workspace, weights, rows, sparse_ffn && rows > 1);
 
   auto& arena = workspace->arena;
   arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
@@ -1313,6 +1335,8 @@ void run_backend_forward_indexed_decode(
         rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
         linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
                              w.ffn_value_w, lt_workspace, cmix_out);
+      } else if (sparse_ffn && rows > 1) {
+        rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
       } else if (sparse_ffn) {
         rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
                                                weights.gfx90a);
@@ -1384,6 +1408,7 @@ void run_backend_forward_indexed_decode(
     key.elapsed_p = state.elapsed.p;
     key.lt_ws_p = lt_workspace.p;
     key.out_p = out.values.p;
+    key.partials = partials;
     key.d_tokens_p = workspace->d_tokens.p;
     key.d_slot_indices_p = workspace->d_slot_indices.p;
     key.gpu_emb_p = use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr;
@@ -1565,7 +1590,8 @@ void run_backend_forward_varlen(
   const int align = 16;
   const int rows = (total_tokens <= 8) ? total_tokens : ((total_tokens + align - 1) & ~(align - 1));
   const int output_rows = std::max(1, num_outputs);
-  const bool sparse_ffn = rows == 1 && cmix_sparse != "off";
+  const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, uniform_adapter != nullptr);
+  half* partials = sparse_scratch(*workspace, weights, rows, sparse_ffn && rows > 1);
 
   workspace->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
                                    static_cast<std::size_t>(output_rows) * C +
@@ -1835,6 +1861,8 @@ void run_backend_forward_varlen(
       rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
       linear_weight_launch(stream, weights.gfx90a, LinearGroup::AttC2C, rows, F, C, hid,
                            w.ffn_value_w, lt_workspace, cmix_out);
+    } else if (sparse_ffn && rows > 1) {
+      rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
     } else if (sparse_ffn) {
       rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
                                              weights.gfx90a);

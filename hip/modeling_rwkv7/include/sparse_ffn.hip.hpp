@@ -18,6 +18,10 @@ void rwkv7_cmix_sparse_rows_launch(
     const half* key_fc, const half* value_fc,
     half* act_scratch, half* out);
 
+// gfx90a 4096 x 16384 uses 64 * rows * C FP16 partials. Pass nullptr for portable kernels.
+void rwkv7_cmix_sparse_multi_launch(hipStream_t stream, int rows, int C, int F,
+                                    const half* preact, const half* weight, half* out, half* partials);
+
 void rwkv7_cmix_sparse_down_relu_one_launch(
     hipStream_t stream, int C, int F, const half* preact, const half* value_fc, half* out, bool gfx90a, const rwkv7_server::modeling::ProjectionAdapter *producer=nullptr, half *partials=nullptr);
 

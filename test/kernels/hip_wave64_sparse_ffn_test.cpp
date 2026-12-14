@@ -40,4 +40,29 @@ int main() {
     for (int c = 0; c < channels; ++c)
       TEST_EQ(__half2float(actual[c]), expected[c]);
   }
+
+  // Independent masks and values catch row-stride mistakes. Exercise both
+  // wave64 scratch and the portable 128/512-tile paths at the dispatch boundary.
+  DeviceBuffer<half> partials;
+  for (int rows = 2; rows <= 12; ++rows) {
+    std::vector<half> preactivation(rows * features);
+    std::vector<float> expected(rows * channels, 0.f);
+    for (int r = 0; r < rows; ++r) {
+      for (int f = 0; f < features; ++f) {
+        const float x = (f + 7 * r) % 17 < r ? float(1 + r + f / channels) : -1.f;
+        preactivation[r * features + f] = __float2half(x);
+        if (x > 0) expected[r * channels + f % channels] += x * x;
+      }
+    }
+    rwkv_test::copy_host_to_device(preactivation, input, "allocate rows", "copy rows");
+    output.resize(rows * channels, "allocate row outputs");
+    partials.resize(64 * rows * channels, "allocate partials");
+    for (bool wave64 : {false, true}) {
+      rwkv7_cmix_sparse_multi_launch(nullptr, rows, channels, features, input.p, weight.p,
+                                    output.p, wave64 ? partials.p : nullptr);
+      const auto actual = rwkv_test::copy_device_buffer(output, "read sparse rows");
+      for (int i = 0; i < rows * channels; ++i)
+        TEST_EQ(__half2float(actual[i]), expected[i]);
+    }
+  }
 }

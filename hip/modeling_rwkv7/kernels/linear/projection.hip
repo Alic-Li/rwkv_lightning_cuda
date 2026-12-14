@@ -814,7 +814,7 @@ __global__ __launch_bounds__(Threads, 2) void linear_wag_rank_in_f16_kernel(
   }
 }
 
-template <int Threads>
+template <int Threads, bool Verify = false>
 __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_f16_kernel(
     int M,
     int K,
@@ -837,7 +837,7 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_f16_kernel(
     dtype* __restrict__ v1, PointCorrections point) {
   if (blockIdx.z >= 4) { apply_point_tile(point,blockIdx.z-4,K); return; }
   const int r = blockIdx.x;
-  const int m = blockIdx.y;
+  const int m = Verify ? threadIdx.x / 64 : blockIdx.y;
   const int group = blockIdx.z;
   int R = Rw;
   const dtype* x = xw;
@@ -860,6 +860,24 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_f16_kernel(
     y = v1;
   }
   if (m >= M || r >= R || r >= Rmax) {
+    return;
+  }
+  // One wave per input token, four waves per rank. Each wave reads
+  // one aligned 4096-wide FP16 row with eight coalesced vector loads.
+  if constexpr (Verify) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    const int lane = threadIdx.x % 64;
+    float sum = 0.f;
+#pragma unroll
+    for (int k = lane * 8; k < 4096; k += 512) {
+      const auto a = *reinterpret_cast<const Half8*>(x + m * 4096 + k);
+      const auto b = *reinterpret_cast<const Half8*>(wt + r * 4096 + k);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sum = fmaf(float(a[j]), float(b[j]), sum);
+    }
+#pragma unroll
+    for (int offset = 32; offset; offset >>= 1) sum += __shfl_down(sum, offset, 64);
+    if (!lane) y[m * R + r] = __float2half_rn(sum);
     return;
   }
   float acc = 0.0f;
@@ -1069,6 +1087,62 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_out_f16_kernel(
         } else {
           *reinterpret_cast<__half*>(y + static_cast<int64_t>(m) * C + n) = __float2half_rn(sum);
         }
+      }
+    }
+  }
+}
+
+// A block computes 32 channels of one low-rank projection for all four
+// verification tokens. Cache the activated inputs once per block in LDS.
+__global__ void verify_rank_out(
+    int Kw, int Ka, int Kg, int Kv,
+    const half* w1, const half* a1, const half* g1, const half* v1,
+    const half* w2, const half* a2, const half* g2, const half* v2,
+    const half* v, const half* first, const half* v0,
+    half* w, half* a, half* g, half* v_out) {
+  constexpr int C = 4096;
+  const int group = blockIdx.z;
+  const int K = group == 0 ? Kw : group == 1 ? Ka : group == 2 ? Kg : Kv;
+  const half* x = group == 0 ? w1 : group == 1 ? a1 : group == 2 ? g1 : v1;
+  const half* weight = group == 0 ? w2 : group == 1 ? a2 : group == 2 ? g2 : v2;
+  half* out = group == 0 ? w : group == 1 ? a : group == 2 ? g : v_out;
+  const int lane = threadIdx.x % 16;
+  const int n = (blockIdx.x * blockDim.x + threadIdx.x) / 16 * 2;
+  __shared__ float inputs[4][512];
+  for (int i = threadIdx.x; i < 4 * K; i += blockDim.x) {
+    float z = __half2float(x[i]);
+    if (group == 0) z = tanhf(z);
+    if (group == 2) z = 1.f / (1.f + expf(-z));
+    inputs[i / K][i % K] = z;
+  }
+  __syncthreads();
+  float acc[4][2]{};
+  for (int k = lane * 2; k < K; k += 32) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float2 pair = __half22float2(load_pair(weight + (n + j) * K + k));
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        acc[r][j] = fmaf(inputs[r][k], pair.x, acc[r][j]);
+        acc[r][j] = fmaf(inputs[r][k + 1], pair.y, acc[r][j]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float sum = acc[r][j];
+#pragma unroll
+      for (int delta = 8; delta; delta >>= 1) sum += __shfl_down(sum, delta, 16);
+      if (lane == 0) {
+        const int idx = r * C + n + j;
+        if (group == 3) {
+          const float value = __half2float(v[idx]);
+          const float gate = 1.f / (1.f + expf(-(__half2float(v0[n + j]) + sum)));
+          sum = value + (__half2float(first[idx]) - value) * gate;
+        }
+        out[idx] = __float2half_rn(sum);
       }
     }
   }
@@ -1693,8 +1767,13 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point) {
+    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point, bool verify4) {
   const int Rmax = std::max(std::max(Rw, Ra), std::max(Rg, Rv));
+  if (verify4 && M == 4 && K == 4096 && !point) {
+    linear_wagv_rank_in_f16_kernel<256, true><<<dim3(Rmax, 1, 4), 256, 0, stream>>>(
+        M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1, {});
+    return;
+  }
   linear_wagv_rank_in_f16_kernel<256><<<dim3(point ? std::max(Rmax,int(ceil_div(K,64))) : Rmax, M, point ? 7 : 4), 256, 0, stream>>>(
       M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1, point ? *point : PointCorrections{});
 }
@@ -1713,7 +1792,13 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w1, const half* a1, const half* g1, const half* v1,
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
-    half* w, half* a, half* g, half* v_out) {
+    half* w, half* a, half* g, half* v_out, bool wave64) {
+  if (wave64 && M == 4 && C == 4096 && (Kw | Ka | Kg | Kv) % 32 == 0 &&
+      std::max({Kw, Ka, Kg, Kv}) <= 512) {
+    verify_rank_out<<<dim3(128, 1, 4), 256, 0, stream>>>(
+        Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
+    return;
+  }
   linear_wagv_rank_out_f16_kernel<128, 4><<<dim3(ceil_div(C, 4), M, 4), 128, 0, stream>>>(
       M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
 }
@@ -1742,4 +1827,21 @@ void rwkv7_batched_linear_f16_launch(hipStream_t stream, int batches, int M, int
       x, HIP_R_16F, K, int64_t(M) * K,
       &beta, y, HIP_R_16F, N, int64_t(M) * N, batches,
       HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "batched linear");
+}
+
+// Split a four-token NK projection into independent column groups.
+// All groups read the same X and write disjoint slices of each output row.
+void rwkv7_mtp_linear4_launch(hipStream_t stream, int N, const half* x, const half* weight, half* y) {
+  constexpr int K = 4096;
+  const int groups = N == 16384 ? 8 : 16;
+  const int width = N / groups;
+  const float alpha = 1.f, beta = 0.f;
+  auto handle = blas_handle();
+  check_hipblas(hipblasSetStream(handle, stream), "MTP linear stream");
+  check_hipblas(hipblasGemmStridedBatchedEx(
+      handle, HIPBLAS_OP_T, HIPBLAS_OP_N, width, 4, K,
+      &alpha, weight, HIP_R_16F, K, int64_t(K) * width,
+      x, HIP_R_16F, K, 0,
+      &beta, y, HIP_R_16F, N, width, groups,
+      HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "MTP four-row projection");
 }

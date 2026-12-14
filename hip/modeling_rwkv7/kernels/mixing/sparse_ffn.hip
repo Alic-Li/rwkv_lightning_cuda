@@ -318,7 +318,7 @@ __global__ void cmix_sparse_wave64_kernel(
   unsafeAtomicAdd(reinterpret_cast<__half2*>(out + channel), sum);
 }
 
-template <bool WithAdapter = false, bool Ordered = false>
+template <bool WithAdapter = false, bool Ordered = false, bool MultiRow = false>
 __global__ void cmix_sparse_adapter_kernel(int channels, const half *__restrict__ preact,
                                            const half *__restrict__ weight, half *__restrict__ out,
                                            rwkv7_server::modeling::ProjectionAdapter cell = {}) {
@@ -354,10 +354,19 @@ __global__ void cmix_sparse_adapter_kernel(int channels, const half *__restrict_
       return;
     }
   }
+  // Use 16-byte weight loads when parallelizing over multiple rows.
+  // Keep the original channel pair per lane for single-row decode.
+  static_assert(!MultiRow || (Ordered && !WithAdapter));
+  constexpr int pairs = MultiRow ? 4 : 1;
+  struct alignas(4 * pairs) Pack { half2 v[pairs]; };
+  if constexpr (MultiRow) {
+    preact += blockIdx.z * 16384;
+    out += blockIdx.z * 64 * 4096;
+  }
   const int lane = threadIdx.x % 64;
-  const int channel = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+  const int channel = 2 * pairs * (blockIdx.y * blockDim.x + threadIdx.x);
   const int first = blockIdx.x * kWaveFfnTile;
-  __half2 sum = __float2half2_rn(0.0f);
+  Pack sum{};
 #pragma unroll
   for (int offset = 0; offset < kWaveFfnTile; offset += 64) {
     const float value = fmaxf(0.0f, __half2float(preact[first + offset + lane]));
@@ -367,15 +376,24 @@ __global__ void cmix_sparse_adapter_kernel(int channels, const half *__restrict_
       const int source = __builtin_ctzll(active);
       const half activation = __ushort_as_half(__shfl(bits, source, 64));
       const int row = first + offset + source;
-      sum = __hfma2(__half2half2(activation),
-                    load_h2(weight + static_cast<std::size_t>(row) * channels + channel), sum);
+      const half* w = weight + static_cast<std::size_t>(row) * channels + channel;
+      Pack values;
+      if constexpr (MultiRow)
+        values = *reinterpret_cast<const Pack*>(w);
+      else
+        values.v[0] = load_h2(w);
+#pragma unroll
+      for (int i = 0; i < pairs; ++i)
+        sum.v[i] = __hfma2(__half2half2(activation), values.v[i], sum.v[i]);
       active &= active - 1;
     }
   }
-  if constexpr (Ordered)
-    *reinterpret_cast<__half2 *>(out + size_t(blockIdx.x) * channels + channel) = sum;
+  if constexpr (MultiRow)
+    *reinterpret_cast<Pack*>(out + size_t(blockIdx.x) * channels + channel) = sum;
+  else if constexpr (Ordered)
+    *reinterpret_cast<__half2 *>(out + size_t(blockIdx.x) * channels + channel) = sum.v[0];
   else
-    unsafeAtomicAdd(reinterpret_cast<__half2 *>(out + channel), sum);
+    unsafeAtomicAdd(reinterpret_cast<__half2 *>(out + channel), sum.v[0]);
 }
 
 __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_one_kernel(
@@ -674,6 +692,43 @@ __global__ void ordered_sparse_correct(const half *partial, half *out,
     sum = __hadd(sum, partial[size_t(k) * 4096 + c]);
   out[c] = __float2half_rn(fmaf(scale, dot, __half2float(sum)));
 }
+// 64 partial tiles per row. Each wave reduces
+// eight pairs of channels with a fixed FP32 reduction tree.
+__global__ void sum_sparse_tiles(const half* partial, half* out) {
+  const int lane = threadIdx.x % 64;
+  const int pair = (blockIdx.x * blockDim.x + threadIdx.x) / 64 * 8 + lane % 8;
+  const auto* tiles = reinterpret_cast<const half2*>(partial) + blockIdx.y * 64 * 2048 + pair;
+  float2 sum = {0, 0};
+#pragma unroll
+  for (int tile = 0; tile < 64; tile += 8) {
+    const float2 v = __half22float2(tiles[(tile + lane / 8) * 2048]);
+    sum.x += v.x;
+    sum.y += v.y;
+  }
+#pragma unroll
+  for (int delta = 32; delta >= 8; delta >>= 1) {
+    sum.x += __shfl_down(sum.x, delta, 64);
+    sum.y += __shfl_down(sum.y, delta, 64);
+  }
+  if (lane < 8)
+    reinterpret_cast<half2*>(out)[blockIdx.y * 2048 + pair] = __floats2half2_rn(sum.x, sum.y);
+}
+
+void rwkv7_cmix_sparse_multi_launch(hipStream_t stream, int rows, int C, int F,
+                                    const half* preact, const half* weight, half* out, half* partials) {
+  if (!partials) {
+    auto launch = rows >= 8 ? rwkv7_cmix_sparse_down_relu_rows_t512_launch
+                            : rwkv7_cmix_sparse_down_relu_rows_launch;
+    launch(stream, rows, 1, C, F, preact, weight, out);
+    return;
+  }
+  if (C != 4096 || F != 16384 || rows <= 0 || rows > 65535)
+    throw std::invalid_argument("invalid wave64 sparse FFN shape");
+  cmix_sparse_adapter_kernel<false, true, true>
+      <<<dim3(64, 4, rows), 128, 0, stream>>>(C, preact, weight, partials);
+  sum_sparse_tiles<<<dim3(64, rows), 256, 0, stream>>>(partials, out);
+}
+
 void rwkv7_cmix_sparse_down_relu_one_launch(
     hipStream_t stream,
     int C,

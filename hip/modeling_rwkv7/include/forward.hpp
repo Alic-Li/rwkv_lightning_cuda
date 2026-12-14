@@ -42,6 +42,11 @@ struct DecodeGraphKey {
   const void* d_tokens_p = nullptr;
   const void* d_slot_indices_p = nullptr;
   const void* gpu_emb_p = nullptr;
+  int verify_rows = 0;
+  const void* features = nullptr;
+  const void* shifts = nullptr;
+  const void* prefixes = nullptr;
+  const void* partials = nullptr;
   bool operator==(const DecodeGraphKey& o) const {
     return head_data_ptr == o.head_data_ptr &&
            B == o.B && S == o.S && use_wkv32 == o.use_wkv32 &&
@@ -55,7 +60,9 @@ struct DecodeGraphKey {
            adapter_signature == o.adapter_signature &&
            d_tokens_p == o.d_tokens_p &&
            d_slot_indices_p == o.d_slot_indices_p &&
-           gpu_emb_p == o.gpu_emb_p;
+           gpu_emb_p == o.gpu_emb_p && verify_rows == o.verify_rows &&
+           features == o.features && shifts == o.shifts && prefixes == o.prefixes &&
+           partials == o.partials;
   }
 };
 
@@ -82,6 +89,13 @@ struct DecodeGraphKeyHash {
     mix(reinterpret_cast<std::size_t>(k.d_tokens_p));
     mix(reinterpret_cast<std::size_t>(k.d_slot_indices_p));
     mix(reinterpret_cast<std::size_t>(k.gpu_emb_p));
+    mix(reinterpret_cast<std::size_t>(k.partials));
+    if (k.verify_rows) {
+      mix(k.verify_rows);
+      mix(reinterpret_cast<std::size_t>(k.features));
+      mix(reinterpret_cast<std::size_t>(k.shifts));
+      mix(reinterpret_cast<std::size_t>(k.prefixes));
+    }
     return h;
   }
 };

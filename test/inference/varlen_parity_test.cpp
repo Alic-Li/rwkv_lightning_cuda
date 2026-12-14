@@ -203,8 +203,63 @@ void test_varlen_wkv_and_mix_kernels() {
   std::cout << "varlen_wkv_kernel_parity passed\n";
 }
 
+#ifdef RWKV_USE_HIP
+// Compare bucketed decode against eight independent single-row references.
+// Revisit a small bucket after the workspace grows to catch stale graph buffers.
+void test_sparse_decode_buckets(rwkv7_server::ModelBackend& model) {
+  constexpr int steps = 3, capacity = 8;
+  const int vocab = model.vocab_size();
+  auto token = [](int row, int step) { return 100 + 17 * row + step; };
+  std::vector<std::vector<float>> reference(capacity * steps);
+  for (int row = 0; row < capacity; ++row) {
+    auto state = model.create_state(1);
+    rwkv7_server::DeviceLogits logits;
+    for (int step = 0; step < steps; ++step) {
+      model.forward_decode({token(row, step)}, state, logits);
+      reference[row * steps + step] = copy_device_buffer(logits.values, "single decode");
+    }
+  }
+
+  rwkv7_server::DeviceLogits logits;
+  for (int batch : {1, 2, 3, 4, 5, 6, 7, 8, 2}) {
+    auto state = model.create_state(capacity);
+    double worst = 0;
+    for (int step = 0; step < steps; ++step) {
+      std::vector<int64_t> tokens;
+      std::vector<int32_t> slots;
+      for (int row = 0; row < batch; ++row) {
+        tokens.push_back(token(row, step));
+        slots.push_back(capacity - 1 - row);
+      }
+      model.forward_decode_indexed_async(tokens, slots, state, logits);
+      model.sync_decode(logits);
+      const auto got = copy_device_buffer(logits.values, "indexed decode");
+      for (int row = 0; row < batch; ++row) {
+        const auto& ref = reference[row * steps + step];
+        double err = 0, energy = 0;
+        for (int i = 0; i < vocab; ++i) {
+          const double delta = got[slots[row] * vocab + i] - ref[i];
+          err += delta * delta;
+          energy += double(ref[i]) * ref[i];
+        }
+        const double rel = std::sqrt(err / energy);
+        if (!(rel < 0.01)) throw std::runtime_error("indexed logits mismatch at B=" + std::to_string(batch));
+        worst = std::max(worst, rel);
+      }
+    }
+    const auto elapsed = copy_device_buffer(state.elapsed, "indexed elapsed");
+    for (int i = 0; i < capacity; ++i) TEST_EQ(elapsed[i], i < capacity - batch ? 0 : steps);
+    std::cout << "indexed B=" << batch << " worst relative logits error " << std::scientific
+              << std::setprecision(6) << worst << std::defaultfloat << '\n';
+  }
+}
+#endif
+
 void test_model_varlen_and_indexed_parity(const std::string& model_path) {
   auto model = std::make_shared<rwkv7_server::ModelBackend>(model_path, std::getenv("RWKV_TEST_WKV32") != nullptr, true, "no-fc");
+#ifdef RWKV_USE_HIP
+  test_sparse_decode_buckets(*model);
+#endif
   const int V = model->vocab_size();
 
   // 5 prompts with varying lengths (testing mixed decode + short/medium/long prefill).

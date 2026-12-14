@@ -76,10 +76,15 @@ d > 0     u = lhd(previous_draft_hidden)
 - [模型加载](../hip/modeling_rwkv7/backend/lifecycle.hip)要求 FP16 WKV 和 GPU embedding。使用 `RWKV_HIP_GPU_EMB=1`，检查实际的 `gpu_emb_mib`。显存不足时 embedding 可能无法驻留。
 - HIP 的 W8A16 输出头按 [N,K] 存储有符号 INT8 数据，提取候选行时乘对应的 FP16 缩放因子。验证器的 `copy_prefix` 内核在同一条 HIP 流上按 16 字节复制每层的两路 shift 与 WKV，单独更新当前槽的 elapsed。
 - MI250 使用 wave64。RoPE 用宽度 32 的 shuffle 在低半波内交换相距 16 的通道。hipCUB 负责 softmax 最大值与候选 argmax。[hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) 用两次 `hipblasGemmStridedBatchedEx` 分别计算 QKᵀ 和 PV，沿四个 KV 组批处理。
-- [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)在私有工作区和同一 HIP 流上验证。多位置验证走稠密 FFN 和 [FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 的 `SavePrefixes` 特化。验证使用普通内核派发，跳过仅针对单步解码的 HIP Graph。常规解码保留原图路径。
+- [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)使用独立工作区。多行验证将两次 LayerNorm 的输出直接写入每层对应的 shift 前缀，[FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 用 `SavePrefixes` 保存每个时间步。验证结束后只提交选定的前缀。
+- 在 gfx90a 上，单行草稿投影复用 wave64 内核。草稿 FFN 下投影每个输出通道由两个 wave 分摊 16384 项点积，FP32 累加后转回 FP16。
+- K=3 通常验证四行，即当前输入和三个草稿。gfx90a、C=4096、FFN=16384、FP16 输出头时，低秩投影按四行并行，复用共享内存里的激活。hipBLAS 将 FP16 FFN 上投影和输出头分别分成 8 和 16 组，共用输入并写入互不重叠的输出列。
+- FP16 基模的[多行 FFN 下投影](../hip/modeling_rwkv7/kernels/mixing/sparse_ffn.hip)使用[共享行数阈值](../include/rwkv/runtime/rwkv7_fast_v4_common.hpp)。G1l 在 1–12 个实际计算行时走稀疏，覆盖普通 BSZ 1–8 和单序列 MTP K=1–8（验证宽度 K+1）。普通前向按 B×T 判断，索引解码按图分桶后的行数判断，变长输入按填充后的行数判断。多行 adapter 和量化下投影保留原有路径。`--cmix-sparse off` 强制稠密。多序列同时解码时仍走普通批量推理。
+- gfx90a 上 C=4096、FFN=16384 的多行内核沿网格 z 轴区分行，每个线程读取 8 个连续 FP16 权重，跳过非正激活。每行 64 份 FP16 分块结果用固定的 FP32 归约树求和，临时空间为每行 512 KiB。其他兼容形状复用通用内核，8 行起优先使用 512 元素分块。上投影始终为稠密计算。
+- 四行特化默认尝试捕获 HIP Graph。缓存键包含验证宽度、特征、shift、WKV 前缀和稀疏临时缓冲区的地址。用 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，设置 `RWKV_HIP_DECODE_GRAPH=0` 可禁用图。
 
 ## 5. 验证与调优
 
-按[运行指南](run.zh-CN.md#mtp)运行三个测试。[注意力测试](../test/kernels/mtp_attention_test.cpp)与 CPU 参考比较，覆盖重复写入、环绕、9 行及位置 32768，要求绝对误差小于 0.002。[解码测试](../test/inference/mtp_test.cpp)在稠密模式下执行 96 步，周期性改变输入来触发拒绝，检查每步全词表 logits 相对 L2 误差小于 0.01、槽 1 的 elapsed 逐步递增、槽 0 不变且至少有一次命中。CTest 另用 K=6 运行同一测试。
+按[运行指南](run.zh-CN.md#mtp)运行 CUDA 测试。[注意力测试](../test/kernels/mtp_attention_test.cpp)与 CPU 参考比较，覆盖重复写入、环绕、9 行及位置 32768，要求绝对误差小于 0.002。[解码测试](../test/inference/mtp_test.cpp)在稠密模式下执行 96 步，周期性改变输入来触发拒绝，检查每步全词表 logits 相对 L2 误差小于 0.01、槽 1 的 elapsed 逐步递增、槽 0 不变且至少有一次命中。CTest 另用 K=6 运行同一测试。HIP 另对 K=1–8 逐一比较稀疏单步与稀疏验证的 logits。
 
 评估吞吐时固定基模、稀疏模式、提示、采样、缓存和输出长度。用相同二进制分别测试关闭、K=3、K=6，预热后重复测量并比较 tokens/s 中位数。每段应满足 `tokens = sweeps + accepted` 和 `accepted = sum(hits_by_depth)`。若第 4–6 个位置很少命中，额外的串行草稿、前缀写入与同步可能抵消收益。定长测试若反复生成结束符，应另测正常停止的真实请求。

@@ -11,7 +11,7 @@ void rwkv7_tmix_mix6_launch(
     const half* x_r, const half* x_w, const half* x_k,
     const half* x_v, const half* x_a, const half* x_g,
     half* out_r, half* out_w, half* out_k,
-    half* out_v, half* out_a, half* out_g);
+    half* out_v, half* out_a, half* out_g, bool update_state = true);
 
 void rwkv7_tmix_kk_a_gate_launch(
     hipStream_t stream, int B, int T, int C, int H,
@@ -32,7 +32,7 @@ void rwkv7_tmix_vres_gate_launch(
 
 void rwkv7_cmix_mix_launch(
     hipStream_t stream, int B, int T, int C,
-    const half* x, half* shift_state, const half* x_k, half* out);
+    const half* x, half* shift_state, const half* x_k, half* out, bool update_state = true);
 
 void rwkv7_tmix_mix6_indexed_launch(
     hipStream_t stream, int B, int C,

@@ -25,9 +25,15 @@ From the repository root, build the server and select a model, logical device an
 The launcher passes `--prefix-cache-capacity "vram:32G,ram:0G"` to each instance.
 Set `RWKV_HIP_BUILD_DIR` to use a custom build directory.
 
-With floating-point weights, the default `--cmix-sparse no-fc` uses the sparse FFN
-down projection for a single decode row (`B = T = 1`). Multiple decode rows and
-multi-token prefill use the dense projection. Use `--cmix-sparse off` for dense FFN at all sizes.
+FP16 G1l defaults to sparse FFN down projection for 1–12 physical rows, covering ordinary BSZ 1–8
+and single-sequence MTP K=1–8. Count rows after bucketing or padding. Multi-row adapters retain
+their existing path. Use `--cmix-sparse off` for dense FFN at all sizes.
+
+On a shared MI250, we took prefixes of actual FFN activations from a fixed 32-token input across all 32 G1l 7.2B layers.
+We alternated 80 pairs per layer and shape, then averaged the per-layer medians. At 12, 13 and 14 rows, sparse down projection
+took about 214, 226 and 236 µs versus 229, 232 and 230 µs for dense ReLU² plus down projection. The crossover varies with
+positive activation density, GEMM selection and contention. The 16-row dense path uses a separate hipBLASLt configuration.
+These timings cover activation and down projection only. Measure end-to-end throughput separately.
 
 ```sh
 cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \

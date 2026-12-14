@@ -6,6 +6,27 @@
 namespace rwkv7_server::modeling::mtp {
 namespace {
 constexpr float Eps = 1.e-5f;
+// Two wave64s share a row of the 16384 -> 4096 draft FFN down projection.
+// The two partials keep the long dot product in FP32 through the final sum.
+__global__ void draft_down(const half* x, const half* weight, half* out) {
+  using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+  const int row = blockIdx.x;
+  float sum = 0.f;
+#pragma unroll 4
+  for (int k = threadIdx.x * 8; k < 4 * C; k += 128 * 8) {
+    const auto a = *reinterpret_cast<const Half8*>(x + k);
+    const auto b = *reinterpret_cast<const Half8*>(weight + row * 4 * C + k);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sum = fmaf(float(a[j]), float(b[j]), sum);
+  }
+#pragma unroll
+  for (int d = 32; d; d >>= 1) sum += __shfl_down(sum, d, 64);
+  __shared__ float other;
+  if (threadIdx.x == 64) other = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) out[row] = __float2half(sum + other);
+}
+
 struct Best {
   float score;
   int index;
@@ -28,7 +49,7 @@ __global__ void pick(const half* logits, const int32_t* ids, int32_t* token) {
 }  // namespace
 
 Drafter::Drafter(const HipWeights& main, const MtpWeights& weights)
-    : m(weights), embedding(reinterpret_cast<const half*>(main.gpu_emb_ln0_f16.p)) {
+    : m(weights), embedding(reinterpret_cast<const half*>(main.gpu_emb_ln0_f16.p)), wave64(main.gfx90a) {
   keys.resize(CacheSize, "MTP keys");
   values.resize(CacheSize, "MTP values");
   shift.resize(2 * C, "MTP shift");
@@ -49,7 +70,10 @@ void Drafter::block(int n, int depth, int pos, const int32_t* input, int32_t* ne
     rwkv7_v3a_layer_norm_f16_launch(stream, rows, C, x, params.weight.p, params.bias.p, out, Eps);
   };
   auto linear = [&](const MtpWeights::Buffer& weight, int rows, int in, int out, const half* x, half* y) {
-    rwkv7_v3a_linear_f16_orig_launch(stream, rows, in, out, x, weight.p, y);
+    if (wave64 && rows == 1)
+      rwkv7_v3a_linear_wave64_f16_launch(stream, rows, in, out, x, weight.p, y);
+    else
+      rwkv7_v3a_linear_f16_orig_launch(stream, rows, in, out, x, weight.p, y);
   };
   scratch.off = 0;
   auto take = [&](int count) { return scratch.take(count, "MTP block"); };
@@ -99,10 +123,13 @@ void Drafter::block(int n, int depth, int pos, const int32_t* input, int32_t* ne
   half *ff = take(4 * C), *down = take(C), *logits = take(DraftVocab);
   linear(m.key, 1, C, 4 * C, mixed + (n - 1) * C, ff);
   rwkv7_relu_square_launch(stream, ff, ff, 4 * C);
-  linear(m.value, 1, 4 * C, C, ff, down);
+  if (wave64)
+    draft_down<<<C, 128, 0, stream>>>(ff, m.value.p, down);
+  else
+    linear(m.value, 1, 4 * C, C, ff, down);
   rwkv7_v3a_add_last_layer_norm_f16_launch(stream, 1, 1, C, res + (n - 1) * C, down, m.output.weight.p,
                                            m.output.bias.p, hidden.p, Eps);
-  rwkv7_v3a_linear_f16_orig_launch(stream, 1, C, DraftVocab, hidden.p, m.head.p, logits);
+  linear(m.head, 1, C, DraftVocab, hidden.p, logits);
   pick<<<1, 512, 0, stream>>>(logits, m.ids.p, next);
   check_hip(hipGetLastError(), "MTP draft block");
 }

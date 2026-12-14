@@ -109,14 +109,14 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
 cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test -j 8
 RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 \
-  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+  ctest --test-dir build-hip -R '^rwkv_mtp.*_test$' --no-tests=error --output-on-failure
 RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 \
   ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse on \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
   --state-db-path build-hip/mtp.db
 ```
 
-Reuse the [single-row request and statistics above](#mtp). Restart to change K. For this model, `gpu_emb_mib=512` confirms GPU embedding residency. On HIP, `--cmix-sparse on` applies only to eligible single-row single-token calls. Multi-position verification uses dense FFN. See [HIP implementation](mtp.md#hip).
+Reuse the [single-row request and statistics above](#mtp). Restart to change K. For this model, `gpu_emb_mib=512` confirms GPU embedding residency. On MI250, `--cmix-sparse on` enables sparse FFN down projection for FP16 G1l with BSZ 1–8 or single-sequence MTP K=1–8. At K=3, set `RWKV_HIP_GRAPH_LOG=1` to check for `verify_rows=4`. Compare with `RWKV_HIP_DECODE_GRAPH=0` for eager execution. See [HIP implementation](mtp.md#hip).
 
 ## Run on Windows
 

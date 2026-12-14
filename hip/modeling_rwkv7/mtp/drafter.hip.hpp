@@ -31,6 +31,7 @@ class Drafter {
              int width);
   const MtpWeights& m;
   const half* embedding;
+  const bool wave64;
   int position = 0;
   hipStream_t stream = nullptr;
   DeviceBuffer<half> keys, values, shift, hidden;

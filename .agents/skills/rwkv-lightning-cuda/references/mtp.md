@@ -6,7 +6,7 @@
 
 按 [MI250 示例](../../../../docs/run.zh-CN.md#mtp-hip)独立构建，检查 `RWKV_GPU_BACKEND=HIP`、目标架构和动态库路径。用 `HIP_VISIBLE_DEVICES` 选择设备，设置 `RWKV_HIP_GPU_EMB=1`，确认日志中 `gpu_emb_mib=512`。排查未命中时同时检查 `RWKV_HIP_VARLEN` 与 `RWKV_HYBRID_VARLEN`。复用同一组测试，区分同版本 G1l 验证与其他同形状基模的兼容性实验。
 
-[HIP 实现](../../../../docs/mtp.zh-CN.md#hip)使用独立的 [HIP 草稿块](../../../../hip/modeling_rwkv7/mtp/drafter.hip)和[验证器](../../../../hip/modeling_rwkv7/mtp/speculative_decode.hip)，注意 wave64 的 RoPE、hipCUB 归约和 hipBLAS 分组矩阵乘法。多位置验证使用稠密 FFN 和独立的 WKV 前缀快照，跳过单步 HIP Graph。检查 HIP 构建没有引入 `cuda/` 的源码或头文件。状态复制查验证器中的 `copy_prefix`，加载问题查 [HIP 权重加载器](../../../../hip/modeling_rwkv7/mtp/weights.hip)。
+[HIP 实现](../../../../docs/mtp.zh-CN.md#hip)使用独立的 [HIP 草稿块](../../../../hip/modeling_rwkv7/mtp/drafter.hip)和[验证器](../../../../hip/modeling_rwkv7/mtp/speculative_decode.hip)，注意 wave64 的 RoPE、hipCUB 归约和 hipBLAS 分组矩阵乘法。多行验证直接保存 shift 及 WKV 前缀。gfx90a 上 FP16 G1l 的四行验证默认尝试 HIP Graph，普通 BSZ 1–8 与单序列 K=1–8 共享稀疏 FFN 下投影（G1l 上限为 12 个实际计算行）。核查分桶与填充，避免把 K+1 个位置当成多请求 MTP。先运行 `ctest --test-dir build-hip -R "^rwkv_mtp.*_test$" --no-tests=error --output-on-failure`，确认模型测试未跳过。用 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，再用 `RWKV_HIP_DECODE_GRAPH=0` 复查稀疏测试。检查 HIP 构建没有引入 `cuda/` 的源码或头文件。状态复制查验证器中的 `copy_prefix`，加载问题查 [HIP 权重加载器](../../../../hip/modeling_rwkv7/mtp/weights.hip)。
 
 ## 启动和定位
 

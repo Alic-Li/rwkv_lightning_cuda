@@ -106,14 +106,14 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
 cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test -j 8
 RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 \
-  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+  ctest --test-dir build-hip -R '^rwkv_mtp.*_test$' --no-tests=error --output-on-failure
 RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 \
   ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse on \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
   --state-db-path build-hip/mtp.db
 ```
 
-复用[上面的单行请求和统计方法](#mtp)。改 K 后重启即可。日志中 `gpu_emb_mib=512` 表示该基模的 embedding 已驻留 GPU。`--cmix-sparse on` 在 HIP 上只对符合条件的单行单 token 生效，多位置验证仍使用稠密 FFN。详见[HIP 实现](mtp.zh-CN.md#hip)。
+复用[上面的单行请求和统计方法](#mtp)。改 K 后重启即可。日志中 `gpu_emb_mib=512` 表示该基模的 embedding 已驻留 GPU。`--cmix-sparse on` 在 MI250 上为 FP16 G1l 的普通 BSZ 1–8 和单序列 MTP K=1–8 启用稀疏 FFN 下投影。K=3 时，设置 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，用 `RWKV_HIP_DECODE_GRAPH=0` 对照关闭图的结果。详见[HIP 实现](mtp.zh-CN.md#hip)。
 
 ## Windows 运行
 
