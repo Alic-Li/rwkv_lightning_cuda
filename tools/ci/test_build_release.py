@@ -11,7 +11,7 @@ from build_release import (BINARIES, PEFT_BINARY, ROOT, peft_merge_enabled,
 
 
 class ReleaseResourceTests(unittest.TestCase):
-    def test_extracted_readmes_images_skill_and_vocab(self):
+    def test_extracted_docs_readmes_images_skill_and_vocab(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             bundle = root / "bundle"
@@ -32,6 +32,13 @@ class ReleaseResourceTests(unittest.TestCase):
                     self.assertTrue((out / skill / "SKILL.md").is_file())
                     for ref in (ROOT / skill / "references").glob("*.md"):
                         self.assertEqual((out / ref.relative_to(ROOT)).read_bytes(), ref.read_bytes())
+                    for doc in (ROOT / "docs").rglob("*"):
+                        if doc.is_file():
+                            self.assertEqual((out / doc.relative_to(ROOT)).read_bytes(), doc.read_bytes())
+                    for page in [out / "README.md", out / "README_zh.md", *(out / skill).rglob("*.md")]:
+                        for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", page.read_text(encoding="utf-8")):
+                            if "://" not in link:
+                                self.assertTrue((page.parent / link).is_file(), f"{page.name}: {link}")
                     for image in (ROOT / "assets").glob("*.png"):
                         self.assertTrue((out / "assets" / image.name).is_file())
                     self.assertTrue((out / "rwkv_vocab_v20230424.txt").is_file())

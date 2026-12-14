@@ -70,19 +70,18 @@ bundle/
 ├── rwkv_miss_tune_dp     # Linux only
 ├── rwkv_nora_tune_dp     # Linux only
 ├── tools/online_rl.py
-├── docs/online-rl.md
-├── docs/online-rl.zh-CN.md
+├── docs/
 └── rwkv_vocab_v20230424.txt
 ```
 
-The two READMEs use the images in `assets/`. The project skill and its reference guides are in the hidden `.agents/skills/rwkv-lightning-cuda/` directory. Links to source files, tests and other guides outside the archive require the matching repository checkout.
+The two READMEs use the images in `assets/`. The project skill and its reference guides are in the hidden `.agents/skills/rwkv-lightning-cuda/` directory. The archive includes the full `docs/` directory and module guides at their original relative paths. Links to source code and tests require the matching repository checkout.
 
 CI installs frontend dependencies from `bun.lock`, runs lint/tests, and rebuilds
 `dist/` before compiling the launcher. The same frontend is embedded in the Go
 executable and copied into the archive. Asset hashes and library names vary with
 the build and CUDA version; they are not hardcoded. Windows executables use `.exe`
 and runtime DLLs sit beside them. Linux CI installs NCCL and requires all three
-`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included. With PEFT merge enabled, the archive also contains `rwkv_peft_weight_merge` and both [English](peft-weight-merge.md) and [Chinese](peft-weight-merge.zh-CN.md) merge guides.
+`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included. The [English](peft-weight-merge.md) and [Chinese](peft-weight-merge.zh-CN.md) merge guides are always included. The `rwkv_peft_weight_merge` binary is included only when PEFT merge is enabled.
 
 Extract the whole directory, change into it, and run `rwkv_launcher` (Windows:
 `rwkv_launcher.exe`). The launcher uses the included vocabulary by default.

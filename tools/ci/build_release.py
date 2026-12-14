@@ -48,6 +48,19 @@ def release_binaries(include_peft):
 def stage_release_resources(bundle):
     for readme in ("README.md", "README_zh.md"):
         shutil.copy2(ROOT / readme, bundle)
+    shutil.copytree(ROOT / "docs", bundle / "docs")
+    # Keep module guides at their original paths for relative Markdown links.
+    for pattern in (
+        "rwkv_lightning_api_doc*.md", "RWKV_Lightning_CUDA_Launcher/README*.md",
+        "RWKV_Lightning_CUDA_Launcher/docs/*.md", "RWKV_Lightning_CUDA_router/README*.md",
+        "hip/README*.md", "hip/doc/**/*.md", "quant/*.md", "src/README*.md",
+        "src/*/README*.md", "src/training/NCCL_DP*.md", "test/e2e_final_exam/README.md",
+        "tools/calibration/README.md",
+    ):
+        for guide in ROOT.glob(pattern):
+            dest = bundle / guide.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(guide, dest)
     skill = Path(".agents/skills/rwkv-lightning-cuda")
     shutil.copytree(ROOT / skill, bundle / skill,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -186,12 +199,6 @@ def main():
     shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     (bundle / "tools").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "tools/online_rl.py", bundle / "tools")
-    (bundle / "docs").mkdir(exist_ok=True)
-    for guide in ("online-rl.md", "online-rl.zh-CN.md"):
-        shutil.copy2(ROOT / "docs" / guide, bundle / "docs")
-    if include_peft:
-        for guide in ("peft-weight-merge.md", "peft-weight-merge.zh-CN.md"):
-            shutil.copy2(ROOT / "docs" / guide, bundle / "docs")
     # Check relocated CLIs with a clean library path, without loading a model.
     smoke_env = os.environ.copy()
     smoke_env.pop("LD_LIBRARY_PATH", None)

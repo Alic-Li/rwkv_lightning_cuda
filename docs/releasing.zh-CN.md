@@ -63,19 +63,18 @@ bundle/
 ├── rwkv_miss_tune_dp     # Linux only / 仅 Linux
 ├── rwkv_nora_tune_dp     # Linux only / 仅 Linux
 ├── tools/online_rl.py
-├── docs/online-rl.md
-├── docs/online-rl.zh-CN.md
+├── docs/
 └── rwkv_vocab_v20230424.txt
 ```
 
-两份 README 的配图位于 `assets/`。项目技能及其参考页位于隐藏目录 `.agents/skills/rwkv-lightning-cuda/`。查看指向包外源码、测试和其他文档的链接时，请使用对应版本的仓库。
+两份 README 的配图位于 `assets/`。项目技能及其参考页位于隐藏目录 `.agents/skills/rwkv-lightning-cuda/`。发布包保留完整的 `docs/` 目录和模块指南的原始相对路径。查看源码和测试链接时，请使用对应版本的仓库。
 
 CI 根据 `bun.lock` 安装前端依赖，执行 lint/测试，并在编译启动器之前重新构建 `dist/`。
 同一份前端既嵌入 Go 可执行文件，也复制到压缩包中。资源哈希和库名称随构建及 CUDA 版本
 变化，不硬编码。Windows 可执行文件使用 `.exe`，运行时 DLL 与可执行文件放在同一目录。
 Linux CI 安装 NCCL 并强制构建、打包
 三个 `*_tune_dp` 多卡程序；Windows 关闭 NCCL 多卡构建。
-包中不包含模型。启用 PEFT 合并时，包内也包含 `rwkv_peft_weight_merge` 和[中文](peft-weight-merge.zh-CN.md)、[英文](peft-weight-merge.md)使用指南。
+包中不包含模型。包内始终包含 PEFT 合并的[中文](peft-weight-merge.zh-CN.md)和[英文](peft-weight-merge.md)指南，仅在启用合并功能时包含 `rwkv_peft_weight_merge` 可执行文件。
 
 解压整个目录，进入后运行 `rwkv_launcher`（Windows 为 `rwkv_launcher.exe`）。
 启动器默认使用附带词表。Linux 库通过相对于可执行文件位置的 RPATH 解析。
