@@ -7,6 +7,7 @@
 #include <hipblaslt/hipblaslt.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -263,8 +264,14 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
     // dA/dB GEMMs, M for ta=false forward/ds/dx GEMMs) is a multiple of 256,
     // avoiding inline tuning stalls on arbitrary packed tail chunk row counts.
     const int var_dim = ta ? K : M;
+    // Avoid timing-dependent hipBLASLt kernel selection during BF16 training
+    // unless RWKV_HIP_AUTOTUNE=1 is set at process startup.
+    static const bool allow_autotune = []() {
+      const char *v = std::getenv("RWKV_HIP_AUTOTUNE");
+      return v && v[0] == '1' && v[1] == '\0';
+    }();
     const bool want_tune =
-        ((beta == 0.0f) || can_scratch_tune) &&
+        allow_autotune && ((beta == 0.0f) || can_scratch_tune) &&
         (var_dim >= 512 && (var_dim % 256 == 0)) &&
         (M >= 256 || N >= 256 || K >= 256);
     if (fresh || (plan.valid && !plan.tuned && !plan.tune_skipped && want_tune)) {

@@ -588,8 +588,16 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
     auto key = std::make_tuple(M, K, N, orig, accumulate);
     auto [it, fresh] = h.cache.try_emplace(key);
     HipLtPlan &plan = it->second;
-    const bool want_tune = !accumulate && (K >= 2048 || N >= 2048) &&
-                           M >= 512 && (M % 256 == 0);
+    // Training-only BF16 GEMM (rwkv_bf16_training; inference backend is separate).
+    // Avoid timing-dependent hipBLASLt kernel selection unless RWKV_HIP_AUTOTUNE=1
+    // is set at process startup.
+    static const bool allow_autotune = []() {
+      const char *v = std::getenv("RWKV_HIP_AUTOTUNE");
+      return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool want_tune = allow_autotune && !accumulate &&
+                           (K >= 2048 || N >= 2048) && M >= 512 &&
+                           (M % 256 == 0);
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
       hipblasLtMatmulPreference_t pref = nullptr;
       const hipblasOperation_t ta = orig ? HIPBLAS_OP_T : HIPBLAS_OP_N;
