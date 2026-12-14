@@ -204,6 +204,8 @@ export interface RuntimeConfig {
   chunk_load: boolean;
   enable_dynamic_loading: boolean;
   chunk_size: number;
+  decode_batch_size?: number;
+  prefix_cache_capacity?: string;
   state_db_path: string;
   tune_cache: string;
   visible_devices?: string;
@@ -275,14 +277,97 @@ export interface UploadedState {
 export interface AdapterEntry {
   id: string;
   version: string;
-  manifest: { rank: number; scale: number; targets: unknown[] };
+  manifest: {
+    rank: number;
+    scale: number;
+    alpha?: number;
+    method?: string;
+    base_sha256?: string;
+    targets: unknown[];
+  };
 }
 
 export interface AdapterListResponse {
   data: AdapterEntry[];
   ram_bytes: number;
   gpu_bytes: number;
+  gpu_peak_bytes?: number;
+  ram_hits?: number;
+  gpu_hits?: number;
+  gpu_misses?: number;
   uploads: number;
+  h2d_ms?: number;
+}
+
+export interface PrefixCacheStats {
+  hits: number;
+  misses: number;
+  evictions: number;
+  used_slots: number;
+  capacity_slots: number;
+}
+
+export interface ThroughputStats {
+  prompt_tokens: number;
+  cached_prompt_tokens: number;
+  generated_tokens: number;
+  prefill_ms: number;
+  decode_ms: number;
+}
+
+export interface PrefillQueueStats {
+  hard_max_bsz: number;
+  dynamic_max_bsz: number;
+  reserved_bsz: number;
+  available_bsz: number;
+  queued_requests: number;
+  free_vram_bytes: number;
+  total_vram_bytes: number;
+  reserve_vram_bytes: number;
+  bytes_per_bsz: number;
+  reserved_vram_bytes: number;
+  resident_prefill_arena_bytes: number;
+  resident_prefill_lt_bytes: number;
+}
+
+export interface ActiveRequestInfo {
+  id: string;
+  endpoint: string;
+  model: string;
+  state_key?: string;
+  created?: number;
+  finished?: number;
+  prompt_tokens: number;
+  prefilled_tokens: number;
+  generated_tokens: number;
+  max_tokens: number;
+  stop_requested?: boolean;
+  pause_requested?: boolean;
+  prefill_progress: number;
+  prefill_speed: number;
+  decode_speed: number;
+}
+
+/** Structured view of native `GET /v1/server/status`. */
+export interface ServerStatus {
+  status: string;
+  dynamic_loading?: boolean;
+  api_version?: string;
+  engine_version?: string;
+  model?: {
+    id?: string | null;
+    name?: string | null;
+    path?: string | null;
+    loaded?: boolean;
+  };
+  prefill_chunk_size?: number;
+  max_decode_batch_size?: number;
+  prefix_cache?: PrefixCacheStats;
+  throughput?: ThroughputStats;
+  prefill_queue?: PrefillQueueStats;
+  active_requests?: ActiveRequestInfo[];
+  last_request?: ActiveRequestInfo | null;
+  paused_requests?: { id: string; endpoint?: string; model?: string; generated_tokens?: number }[];
 }
 
 export interface ModelListResponse {

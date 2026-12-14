@@ -309,13 +309,40 @@ export function RuntimePage() {
             <CardTitle>{t("runtime.performance")}</CardTitle>
           </CardHeader>
           <CardContent className="grid gap-3.5">
-            <Field label={t("runtime.chunkSize")}>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={t("runtime.chunkSize")}>
+                <MonoInput
+                  type="number"
+                  min={0}
+                  value={config.chunk_size}
+                  onChange={(event) =>
+                    set({ chunk_size: Number(event.target.value) })
+                  }
+                />
+              </Field>
+              <Field
+                label={t("runtime.decodeBatchSize")}
+                hint={t("runtime.decodeBatchSizeHint")}
+              >
+                <MonoInput
+                  type="number"
+                  min={0}
+                  value={config.decode_batch_size ?? 0}
+                  onChange={(event) =>
+                    set({ decode_batch_size: Number(event.target.value) })
+                  }
+                />
+              </Field>
+            </div>
+            <Field
+              label={t("runtime.prefixCacheCapacity")}
+              hint={t("runtime.prefixCacheCapacityHint")}
+            >
               <MonoInput
-                type="number"
-                min={0}
-                value={config.chunk_size}
+                value={config.prefix_cache_capacity ?? ""}
+                placeholder="vram:0G,ram:2G"
                 onChange={(event) =>
-                  set({ chunk_size: Number(event.target.value) })
+                  set({ prefix_cache_capacity: event.target.value })
                 }
               />
             </Field>

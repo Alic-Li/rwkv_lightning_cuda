@@ -8,6 +8,7 @@ import { Rail } from "@/app/rail";
 import { useCurrent } from "@/app/use-current";
 import { tNow, useI18n } from "@/lib/i18n";
 import { useRoute } from "@/lib/router";
+import { CachePage } from "@/pages/cache-page";
 import { ChatPage } from "@/pages/chat-page";
 import { NodesPage } from "@/pages/nodes-page";
 import { OnlineRLPage } from "@/pages/online-rl-page";
@@ -138,6 +139,7 @@ export function App() {
             {route === "chat" && <ChatPage />}
             {route === "translate" && <TranslatePage />}
             {route === "runtime" && <RuntimePage />}
+            {route === "cache" && <CachePage />}
             {route === "training" && <TrainingPage />}
             {route === "online-rl" && <OnlineRLPage />}
             {route === "quant" && <QuantizationPage />}

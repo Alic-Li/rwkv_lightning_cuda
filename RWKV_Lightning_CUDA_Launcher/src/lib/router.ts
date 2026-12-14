@@ -5,6 +5,7 @@ export const ROUTES = [
   "chat",
   "translate",
   "runtime",
+  "cache",
   "training",
   "online-rl",
   "quant",
@@ -19,6 +20,7 @@ const ALIASES: Record<string, Route> = {
   "state-tuning": "training",
   rl: "online-rl",
   quantization: "quant",
+  adapters: "cache",
 };
 
 /** Exported for tests: the single place a hash becomes a Route. */
