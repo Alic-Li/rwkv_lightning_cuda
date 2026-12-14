@@ -344,6 +344,29 @@ curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/batch/completi
   }'
 ```
 
+### Sampled-token logprobs (`logprobs: true`)
+
+`/v1/batch/completions` accepts `"logprobs": true` (boolean, default `false`) to return per-token natural log-probabilities for the generated tokens in `choices[0].logprobs` (`prompt_token_ids`, `token_ids`, `token_logprobs`; delivered on the final SSE event when `stream: true`). It requires a single non-empty stateless prompt (`contents` length 1, no `state_id`) and neutral sampling (`temperature: 1.0`, `top_p: 1.0`, `top_k: 0` or `>= vocab_size`, `alpha_presence: 0`, `alpha_frequency: 0`, `force_reasoning: false`).
+
+## Token scoring (`POST /v1/score`)
+
+Teacher-forced log-probability scoring for a single stateless `prompt` and target continuation (either `completion` text or exact `token_ids`). Supports `adapter_id` and password auth.
+
+```bash
+curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/score" \
+  -H "Content-Type: application/json" \
+  --data '{
+    "prompt":"User: 1+1=?\n\nAssistant:",
+    "completion":" 2"
+  }'
+```
+
+Request rules (`src/server/router/batch_routes.cpp`):
+- `prompt`: required non-empty string; `state_id` must be omitted and `stream` must be `false`.
+- Provide **exactly one** of `completion` (UTF-8 string, tokenized independently) or `token_ids` (array of `1..65536` integers in `[0, vocab_size)` for exact token-boundary replay).
+- Neutral sampling is applied by default (`temperature: 1`, `top_p: 1`, `top_k: 0`, `alpha_presence: 0`, `alpha_frequency: 0`, `force_reasoning: false`); overriding with non-neutral sampling returns HTTP `400`. `stop` and `stop_tokens` are ignored.
+- Response (`object: "score"`): `choices[0].logprobs` contains `prompt_token_ids`, `token_ids`, and `token_logprobs` (natural log-probabilities for each target token).
+
 ## Batch translation
 
 Compatibility endpoint for batch translation-style prompts.

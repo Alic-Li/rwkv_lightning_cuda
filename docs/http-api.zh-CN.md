@@ -393,6 +393,29 @@ curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/batch/completi
   }'
 ```
 
+### 采样词元对数概率（`logprobs: true`）
+
+`/v1/batch/completions` 支持布尔参数 `"logprobs": true`（默认 `false`），在 `choices[0].logprobs` 中返回 `prompt_token_ids`、`token_ids` 与 `token_logprobs`（自然对数；`stream: true` 时在最终 SSE 事件交付）。启用时要求单条非空无状态 prompt（`contents` 长度为 1、不可传 `state_id`）及中性采样（`temperature: 1.0`、`top_p: 1.0`、`top_k: 0` 或 `>= vocab_size`、`alpha_presence: 0`、`alpha_frequency: 0`、`force_reasoning: false`）。
+
+## 词元打分（`POST /v1/score`）
+
+对单条无状态 `prompt` 与指定续写（`completion` 文本或精确 `token_ids`）执行 Teacher-Forced 逐词元对数概率打分，支持鉴权与 `adapter_id`。
+
+```bash
+curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/score" \
+  -H "Content-Type: application/json" \
+  --data '{
+    "prompt":"User: 1+1=?\n\nAssistant:",
+    "completion":" 2"
+  }'
+```
+
+请求约束（`src/server/router/batch_routes.cpp`）：
+- `prompt`：必填非空字符串；不可传 `state_id`，且 `stream` 必须为 `false`。
+- `completion` 与 `token_ids` **二选一互斥**：`completion` 为字符串（独立分词）；`token_ids` 为 `1..65536` 个 `[0, vocab_size)` 整数数组，用于精确重放原始分词边界。
+- 默认采用中性采样（`temperature: 1`、`top_p: 1`、`top_k: 0`、`alpha_presence: 0`、`alpha_frequency: 0`、`force_reasoning: false`）；若传入非中性采样参数返回 HTTP `400`。`stop` 与 `stop_tokens` 被忽略。
+- 返回体（`object: "score"`）：`choices[0].logprobs` 包含 `prompt_token_ids`、`token_ids` 与 `token_logprobs`（每个目标词元的自然对数概率）。
+
 ## 批量翻译
 
 兼容批量翻译风格 prompt 的接口。
