@@ -313,7 +313,9 @@ struct Executor::Impl {
       b->resize(rows, "executor activations");
     for (auto *b : {&shifts, &shift_grad, &terminal_shift})
       b->resize(shift_count, "executor shifts");
-    replay_shifts.resize(size_t(4) * B * C, "executor layer replay shifts");
+    // Slots 0..3 preserve incoming NoRA shifts for backward. Replaying
+    // forward mutates slots 4..7 independently of those saved inputs.
+    replay_shifts.resize(size_t(8) * B * C, "executor layer replay shifts");
     const int logit_rows = std::min(capacity, kOutputTileRows);
     logits.resize(size_t(logit_rows) * V, "executor tiled logits");
     targets.resize(capacity, "executor targets");
@@ -1259,8 +1261,8 @@ struct Executor::Impl {
         auto recompute_layer = [&](int l, bf16 *x_in, bf16 *y_out) {
           const size_t sh_off =
               ((x_stride == 2) && (L > 1) && ((l & 1) != 0))
-                  ? size_t(2) * B * C
-                  : 0;
+                  ? size_t(6) * B * C
+                  : size_t(4) * B * C;
           bf16 *att_rep = replay_shifts.p + sh_off;
           bf16 *ffn_rep = att_rep + size_t(B) * C;
           copy(att_rep, win_shift_ptr(slot, l),
