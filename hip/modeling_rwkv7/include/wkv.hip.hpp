@@ -14,7 +14,7 @@ void rwkv7_wkv_fp16_seq_launch(
 void rwkv7_wkv_fp16_seq_w0_launch(
     hipStream_t stream, int B, int T, int C, int H,
     half* state, const half* r, const half* w, const half* w0, const half* k, const half* v,
-    const half* a, const half* b, half* y, const int* elapsed_t);
+    const half* a, const half* b, half* y, const int* elapsed_t, half* prefixes = nullptr);
 
 void rwkv7_wkv_fp16_one_launch(
     hipStream_t stream, int B, int C, int H,

@@ -1730,3 +1730,16 @@ void rwkv7_v3a_linear_t_vres_f16_launch(
         M, K, N, x, weight_t, v, v_first, v0, y);
   }
 }
+
+void rwkv7_batched_linear_f16_launch(hipStream_t stream, int batches, int M, int K, int N,
+                                    const half* x, const half* weight, bool transpose, half* y) {
+  const float alpha = 1.f, beta = 0.f;
+  auto handle = blas_handle();
+  check_hipblas(hipblasSetStream(handle, stream), "batched linear stream");
+  check_hipblas(hipblasGemmStridedBatchedEx(
+      handle, transpose ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N, N, M, K,
+      &alpha, weight, HIP_R_16F, transpose ? K : N, int64_t(K) * N,
+      x, HIP_R_16F, K, int64_t(M) * K,
+      &beta, y, HIP_R_16F, N, int64_t(M) * N, batches,
+      HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "batched linear");
+}

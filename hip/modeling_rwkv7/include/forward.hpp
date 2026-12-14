@@ -191,6 +191,18 @@ struct DecodeWorkspaceCache {
   }
 };
 
+struct MtpWeights;
+std::shared_ptr<MtpWeights> load_mtp(const std::string&, const HipWeights&);
+std::unique_ptr<SpeculativeDecoder> make_decoder(
+    const ModelBackend&, const HipWeights&, const MtpWeights&, const std::string& sparse);
+
+// Private outputs for one verification sequence.
+struct VerifyOutputs {
+  half* features;  // [3, T, C]: ln_out, block 9 and block 19
+  half* shifts;    // [2 * layers, T, C]
+  half* wkv;       // [layers, T, C, head_size]
+};
+
 struct ForwardEmbedInput {
   const half* d_embeds = nullptr;
   int B = 0;
@@ -216,7 +228,8 @@ void run_backend_forward(
     const std::string& cmix_sparse,
     GenerationState& state,
     DeviceLogits& out,
-    const ForwardEmbedInput* embed_in = nullptr, bool sync_stream = true);
+    const ForwardEmbedInput* embed_in = nullptr, bool sync_stream = true,
+    const VerifyOutputs* verify = nullptr);
 
 void run_backend_forward_indexed_decode(
     const HipWeights& weights,

@@ -17,6 +17,8 @@ kernel tuning can evolve without changing the CUDA implementation.
 The port's warp-oriented kernels are currently validated with the native 32-lane
 wavefront mode on `gfx1100`; other AMD architectures require correctness testing.
 
+[OpenMOSE MTP setup and tests](../../../docs/run.md#mtp-hip) · [HIP implementation](../../../docs/mtp.md#hip)
+
 ## MI250 inference
 
 From the repository root, build the server and select a model, logical device and port.

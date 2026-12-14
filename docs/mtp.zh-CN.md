@@ -1,4 +1,4 @@
-# RWKV7-G1l 7.2B 的原生 CUDA MTP
+# RWKV7-G1l 7.2B 的原生 CUDA / HIP MTP
 
 [启动与测试](run.zh-CN.md#mtp) · [English](mtp.md) · [OpenMOSE 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031) · [上游设计](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md)
 
@@ -66,6 +66,17 @@ d > 0     u = lhd(previous_draft_hidden)
 拒绝时无需反向撤销基模状态，未命中的后缀从未写入活动槽。若全部命中，则用最后一行 logits 采样后开启下一轮。采样惩罚和停止条件仍逐 token 生效。批量验证与单步解码的舍入差异可能改变接近并列的结果。
 
 [主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。K=6 的 7 个前缀仅 WKV 就占 112 MiB，另有工作状态、shift、logits、草稿权重和临时空间。
+
+<a id="hip"></a>
+
+## ROCm 实现与 CUDA 的区别
+
+[HIP 构建](../hip/modeling_rwkv7/CMakeLists.txt)直接编译 [HIP 权重加载器](../hip/modeling_rwkv7/mtp/weights.hip)、[草稿块](../hip/modeling_rwkv7/mtp/drafter.hip)、[滑窗注意力](../hip/modeling_rwkv7/mtp/attention.hip)和[验证器](../hip/modeling_rwkv7/mtp/speculative_decode.hip)。源码和头文件独立存放在 `hip/modeling_rwkv7/`，构建无需 `cuda/` 目录。参阅 [MI250 构建与验证](run.zh-CN.md#mtp-hip)。
+
+- [模型加载](../hip/modeling_rwkv7/backend/lifecycle.hip)要求 FP16 WKV 和 GPU embedding。使用 `RWKV_HIP_GPU_EMB=1`，检查实际的 `gpu_emb_mib`。显存不足时 embedding 可能无法驻留。
+- HIP 的 W8A16 输出头按 [N,K] 存储有符号 INT8 数据，提取候选行时乘对应的 FP16 缩放因子。验证器的 `copy_prefix` 内核在同一条 HIP 流上按 16 字节复制每层的两路 shift 与 WKV，单独更新当前槽的 elapsed。
+- MI250 使用 wave64。RoPE 用宽度 32 的 shuffle 在低半波内交换相距 16 的通道。hipCUB 负责 softmax 最大值与候选 argmax。[hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) 用两次 `hipblasGemmStridedBatchedEx` 分别计算 QKᵀ 和 PV，沿四个 KV 组批处理。
+- [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)在私有工作区和同一 HIP 流上验证。多位置验证走稠密 FFN 和 [FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 的 `SavePrefixes` 特化。验证使用普通内核派发，跳过仅针对单步解码的 HIP Graph。常规解码保留原图路径。
 
 ## 5. 验证与调优
 

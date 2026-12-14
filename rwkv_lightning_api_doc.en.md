@@ -24,7 +24,7 @@ This reference describes the native `rwkv_lighting_cuda` inference service. The 
 | `--chunk-load` | Off | Stream PTH weight loading through bounded pinned buffers. |
 | `--enable-dynamic-loading` | Off | Expose top-level `.pth` and `.rwkvq` files for explicit loading. |
 
-[CUDA MTP](docs/run.md#mtp) uses the server environment variables `RWKV_MTP_PATH` and `RWKV_MTP_K`. Single-row base-model decode can use MTP automatically. Request and response formats stay unchanged. HTTP requests cannot override draft weights or depth.
+MTP on [CUDA](docs/run.md#mtp) and [HIP](docs/run.md#mtp-hip) uses the server environment variables `RWKV_MTP_PATH` and `RWKV_MTP_K`. Single-row base-model decode can use MTP automatically. Request and response formats stay unchanged. HTTP requests cannot override draft weights or depth.
 
 Send JSON with `Content-Type: application/json`. With a server password, use `Authorization: Bearer <password>` or, for JSON requests, a `password` field. Protected routes return HTTP 401 on failure. Status and batch translation are public routes. Uploads use multipart and send the password in the header. Browser preflight uses `OPTIONS`. SSE uses `text/event-stream; charset=utf-8`.
 

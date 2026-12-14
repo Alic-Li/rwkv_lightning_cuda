@@ -84,3 +84,6 @@ void rwkv7_v3a_linear_t_vres_f16_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t,
     const half* v, const half* v_first, const half* v0, half* y);
+
+void rwkv7_batched_linear_f16_launch(hipStream_t stream, int batches, int M, int K, int N,
+                                    const half* x, const half* weight, bool transpose, half* y);

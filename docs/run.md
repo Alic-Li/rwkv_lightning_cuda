@@ -41,6 +41,8 @@ you intentionally want to listen on all IPv4 interfaces.
 
 ## Optional OpenMOSE MTP on CUDA
 
+For AMD GPUs, see [ROCm / HIP setup](#mtp-hip).
+
 Pair the [OpenMOSE 7.2B sidecar](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
 with RWKV7-G1l-7.2B-20261031 in PTH or W8A16 format. Check the release yourself since a standalone sidecar
 can lack base model metadata.
@@ -89,6 +91,32 @@ Here, 93 main passes and 77, 50 and 36 hits at successive depths yield 93 + 163 
 - Keep `RWKV_GPU_EMBEDDING=1`, FP16 WKV (omit `--wkv32`) and hybrid scheduling. Only single-row base-model pure decode speculates. Multiple rows, mixed prefill, adapters or `RWKV_HYBRID_VARLEN=0` use regular execution. Draft history starts cold after cache restore.
 - `--cmix-sparse on` aliases the default `no-fc` and logs `cmix_sparse=no-fc`. Sparse dispatch depends on row count and weight type. Use `--cmix-sparse off` for dense baselines.
 - `RWKV_MTP_STATS=1` reports each uninterrupted decode segment. Warmup can produce short records. The original sampler uses full main logits. Verification rounding can change near ties.
+
+<a id="mtp-hip"></a>
+
+## OpenMOSE MTP on ROCm / HIP
+
+This example targets MI250 (gfx90a). Adjust the GPU index, architecture and ROCm paths for your device. Use the same G1l weights and HTTP protocol as CUDA. Set `RWKV_HIP_GPU_EMB=1` and keep `RWKV_HIP_VARLEN` and `RWKV_HYBRID_VARLEN` enabled.
+
+```bash
+MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
+MTP=/path/to/7.2-mtp.safetensors
+export HIP_VISIBLE_DEVICES=0 RWKV_HIP_GPU_EMB=1
+export LD_LIBRARY_PATH="/opt/rocm/lib:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
+cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 \
+  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 \
+  ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse on \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
+  --state-db-path build-hip/mtp.db
+```
+
+Reuse the [single-row request and statistics above](#mtp). Restart to change K. For this model, `gpu_emb_mib=512` confirms GPU embedding residency. On HIP, `--cmix-sparse on` applies only to eligible single-row single-token calls. Multi-position verification uses dense FFN. See [HIP implementation](mtp.md#hip).
 
 ## Run on Windows
 

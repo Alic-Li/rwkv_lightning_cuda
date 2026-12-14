@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 
 using namespace rwkv7_server;
@@ -48,5 +49,6 @@ int main() {
     token = std::max_element(a.begin(), a.end()) - a.begin();
   }
   if (!accepted) throw std::runtime_error("MTP never reused a verified prefix");
-  std::cout << "accepted " << accepted << " drafts, " << "worst relative logits error " << worst << '\n';
+  std::cout << "accepted " << accepted << " drafts, worst relative logits error " << std::scientific
+            << std::setprecision(6) << worst << '\n';
 }

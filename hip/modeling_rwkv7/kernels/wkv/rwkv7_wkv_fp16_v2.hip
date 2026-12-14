@@ -247,7 +247,7 @@ __device__ __forceinline__ void prefetch_token(
   cp_commit(RWKV_ASYNC_PIPE_PASS);
 }
 
-template <bool Tis1 = false>
+template <bool Tis1 = false, bool SavePrefixes = false>
 __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
     const int B,
     const int T,
@@ -262,7 +262,8 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
     const half* __restrict__ a_ptr,
     const half* __restrict__ b_ptr,
     half* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    half* __restrict__ prefixes = nullptr) {
   if constexpr (Tis1) {
     __builtin_assume(T == 1);
   }
@@ -313,6 +314,11 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
       y2 = __hfma2(s, r[j], y2);
     }
     y_ptr[t + i] = y2.x + y2.y;
+    if constexpr (SavePrefixes) {
+      half* dst = prefixes + (tt * H + h) * N * N;
+#pragma unroll
+      for (int j = 0; j < HALF2_N; ++j) store_state_kv(dst, i, j, state[j]);
+    }
   }
 
 #pragma unroll
@@ -740,9 +746,15 @@ void rwkv7_wkv_fp16_seq_w0_launch(
     const half* a,
     const half* b,
     half* y,
-    const int* elapsed_t) {
+    const int* elapsed_t, half* prefixes) {
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
+  if (prefixes) {
+    if (B != 1) throw std::invalid_argument("prefix capture requires batch one");
+    wkv_fp16_v1_exact_kernel<false, true><<<dim3(H), dim3(N), 0, stream>>>(
+        B, T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, prefixes);
+    return;
+  }
   if (T == 1) {
     rwkv7_wkv_fp16_one_w0_launch(stream, B, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
     return;

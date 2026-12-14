@@ -1,4 +1,8 @@
+#ifdef RWKV_USE_HIP
+#include "mtp_attention.hip.hpp"
+#else
 #include "mtp_attention.cuh"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>

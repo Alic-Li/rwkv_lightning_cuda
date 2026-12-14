@@ -15,6 +15,8 @@ ctest --test-dir build-hip --output-on-failure
 移植中的 warp 算子目前已在 `gfx1100` 原生 32 通道 wavefront 模式下验证；
 其他 AMD 架构仍需正确性测试。
 
+[OpenMOSE MTP 启动与测试](../../../docs/run.zh-CN.md#mtp-hip) · [HIP 架构与实现](../../../docs/mtp.zh-CN.md#hip)
+
 ## MI250 单实例推理
 
 从仓库根目录构建服务并指定模型、逻辑设备和端口。启动脚本为每个实例传入

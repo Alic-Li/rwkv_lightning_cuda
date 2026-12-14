@@ -1,4 +1,4 @@
-# Native CUDA MTP for RWKV7-G1l 7.2B
+# Native CUDA / HIP MTP for RWKV7-G1l 7.2B
 
 [Run and test](run.md#mtp) · [中文](mtp.zh-CN.md) · [OpenMOSE weights](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031) · [Upstream design](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md)
 
@@ -66,6 +66,17 @@ Consider K=3 with sample A and candidates B, C and D.
 Rejected suffixes never reach the active slot, so rollback needs no inverse state update. After all candidates match, the sampler uses the last row of logits to start the next sweep. Penalties and stop conditions still apply per token. Rounding differences between verification and single-step decode can change near ties.
 
 The [main forward](../cuda/modeling_rwkv7/forward/forward.cu) preserves every final normalized row during verification. The [FP16 WKV sequence kernel](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu) saves matrices at each step via its `SavePrefixes` specialization. CUDA Graph keys include destination addresses for features, shifts and WKV so replay writes to the correct buffers. Each FP16 WKV prefix costs 32×4096×64×2 bytes, or 16 MiB. At K=6 the seven prefixes use 112 MiB for WKV alone, plus working state, shifts, logits, draft weights and scratch space.
+
+<a id="hip"></a>
+
+## ROCm implementation
+
+The [HIP build](../hip/modeling_rwkv7/CMakeLists.txt) compiles its own [loader](../hip/modeling_rwkv7/mtp/weights.hip), [drafter](../hip/modeling_rwkv7/mtp/drafter.hip), [attention](../hip/modeling_rwkv7/mtp/attention.hip) and [verifier](../hip/modeling_rwkv7/mtp/speculative_decode.hip). Sources and headers live under `hip/modeling_rwkv7/`. Building this path requires no `cuda/` directory. See [MI250 build and validation](run.md#mtp-hip).
+
+- [Model loading](../hip/modeling_rwkv7/backend/lifecycle.hip) requires FP16 WKV and resident GPU embeddings. Set `RWKV_HIP_GPU_EMB=1` and check `gpu_emb_mib`. Low VRAM can prevent residency.
+- HIP stores W8A16 head rows in signed INT8 [N,K] order. The loader applies each selected row's FP16 scale. The verifier's `copy_prefix` kernel copies both shifts and WKV per layer in 16-byte vectors on the verification stream and updates the slot's elapsed count.
+- On MI250 wave64, RoPE exchanges channels 16 apart within the low 32 lanes using a width-32 shuffle. hipCUB reduces softmax maxima and candidate argmax. [hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) performs QKᵀ and PV with two `hipblasGemmStridedBatchedEx` calls batched across four KV groups.
+- The [HIP forward](../hip/modeling_rwkv7/forward/forward.hip) verifies on a private workspace with one HIP stream. Multi-position verification uses dense FFN and the [FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) `SavePrefixes` specialization. Verification runs eagerly, bypassing single-step HIP Graph capture. Ordinary decode retains its graph path.
 
 ## 5. Validation and tuning
 

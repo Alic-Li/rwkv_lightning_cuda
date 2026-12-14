@@ -2,10 +2,16 @@
 
 从仓库根目录按[运行指南](../../../../docs/run.zh-CN.md#mtp)编译、跑测试和发送单行请求。[架构与实现](../../../../docs/mtp.zh-CN.md)列出权重形状、前向公式、显存计算和拒绝示例。
 
+## ROCm / HIP
+
+按 [MI250 示例](../../../../docs/run.zh-CN.md#mtp-hip)独立构建，检查 `RWKV_GPU_BACKEND=HIP`、目标架构和动态库路径。用 `HIP_VISIBLE_DEVICES` 选择设备，设置 `RWKV_HIP_GPU_EMB=1`，确认日志中 `gpu_emb_mib=512`。排查未命中时同时检查 `RWKV_HIP_VARLEN` 与 `RWKV_HYBRID_VARLEN`。复用同一组测试，区分同版本 G1l 验证与其他同形状基模的兼容性实验。
+
+[HIP 实现](../../../../docs/mtp.zh-CN.md#hip)使用独立的 [HIP 草稿块](../../../../hip/modeling_rwkv7/mtp/drafter.hip)和[验证器](../../../../hip/modeling_rwkv7/mtp/speculative_decode.hip)，注意 wave64 的 RoPE、hipCUB 归约和 hipBLAS 分组矩阵乘法。多位置验证使用稠密 FFN 和独立的 WKV 前缀快照，跳过单步 HIP Graph。检查 HIP 构建没有引入 `cuda/` 的源码或头文件。状态复制查验证器中的 `copy_prefix`，加载问题查 [HIP 权重加载器](../../../../hip/modeling_rwkv7/mtp/weights.hip)。
+
 ## 启动和定位
 
 1. 使用同版本 RWKV7-G1l-7.2B-20261031 基模和 OpenMOSE sidecar。基模为 PTH 或 W8A16，`RWKV_MTP_PATH` 指向单个 safetensors 文件。形状一致不能证明版本匹配。动态加载共享进程环境，给不同模型做测试时隔离进程。
-2. 保留 `RWKV_GPU_EMBEDDING=1`、FP16 WKV 和默认混合调度。加载日志应含 `[mtp]`、目标名、`taps=9,19` 和期望的 K。检查[加载入口](../../../../cuda/modeling_rwkv7/backend/lifecycle.cu)和[张量校验](../../../../cuda/modeling_rwkv7/mtp/weights.cu)定位启动失败。
+2. 保留 GPU embedding（CUDA 用 `RWKV_GPU_EMBEDDING=1`，HIP 用 `RWKV_HIP_GPU_EMB=1`）、FP16 WKV 和默认混合调度。加载日志应含 `[mtp]`、目标名、`taps=9,19` 和期望的 K。检查[加载入口](../../../../cuda/modeling_rwkv7/backend/lifecycle.cu)和[张量校验](../../../../cuda/modeling_rwkv7/mtp/weights.cu)定位启动失败。
 3. `RWKV_MTP_K` 为 1–8，默认 3。改值后重启同一二进制，HTTP 无覆盖参数。关闭时取消设置 `RWKV_MTP_PATH`，不要填 off 或 K=0。环境变量尽量只作用于当前命令。
 4. 用 `RWKV_MTP_STATS=1` 查看真实请求结束时的 `hits_by_depth`，排除预热短记录。只有加载日志时查[调度器](../../../../src/inference/rwkv_inference_engine.cpp)的 `step_hybrid`、`picked.empty()`、`single_base`。确认未设 `RWKV_HYBRID_VARLEN=0`，没有并发多行、混合 prefill 或 adapter。恢复会话和重新进入单行路径时草稿历史从空开始。
 

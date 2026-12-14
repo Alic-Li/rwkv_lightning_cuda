@@ -27,6 +27,7 @@ struct ModelBackend::Impl {
   bool chunk_load = false;
   std::string cmix_sparse = "no-fc";
   modeling::HipWeights weights;
+  std::shared_ptr<modeling::MtpWeights> mtp;
   modeling::DecodeWorkspaceCache decode_workspace;
   std::mutex copy_mutex;
   hipStream_t copy_stream = nullptr;

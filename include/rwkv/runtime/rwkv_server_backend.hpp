@@ -370,9 +370,7 @@ class ModelBackend final : public IModelBackend {
       DeviceLogits& logits) const override;
   void sync_decode(const DeviceLogits& logits) const override;
   cudaStream_t decode_stream(const DeviceLogits& logits) const override;
-#ifndef RWKV_USE_HIP
   std::unique_ptr<SpeculativeDecoder> speculative_decoder() const override;
-#endif
   bool supports_varlen_forward() const override;
   void forward_decode_indexed_async(
       const std::vector<int64_t>& token_batch,
