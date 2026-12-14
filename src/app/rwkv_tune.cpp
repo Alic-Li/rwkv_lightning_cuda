@@ -20,24 +20,124 @@
 #include "rwkv/version.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <json/json.h>
+
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
 
 using rwkv_bf16_training::DeviceBuffer;
+
+std::array<std::uint64_t, 2> make_session_parts() noexcept {
+  const auto ms = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  std::uint64_t nonce = 0;
+  try {
+    std::random_device rd;
+    nonce = static_cast<std::uint64_t>(rd());
+  } catch (...) {
+    nonce = static_cast<std::uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count()) &
+            0xffffffffULL;
+  }
+  return {ms, nonce};
+}
+
+std::string format_session_id(const std::array<std::uint64_t, 2> &parts) {
+  std::ostringstream oss;
+  oss << parts[0] << '_' << std::hex << std::setw(8) << std::setfill('0')
+      << (parts[1] & 0xffffffffULL);
+  return oss.str();
+}
+
+Json::Value finite_json_number(double v, bool &had_nonfinite) {
+  if (!std::isfinite(v)) {
+    had_nonfinite = true;
+    return Json::nullValue;
+  }
+  return Json::Value(v);
+}
+
+std::string serialize_compact_json(const Json::Value &root) {
+  Json::StreamWriterBuilder builder;
+  builder["indentation"] = "";
+  builder["precision"] = std::numeric_limits<double>::max_digits10;
+  builder["precisionType"] = "significant";
+  return Json::writeString(builder, root);
+}
+
+// Single-writer append-only JSONL sink opened once per process.
+// Never throws on I/O error so a rank-local logging failure cannot strand DP collectives.
+class JsonlMetricsWriter {
+public:
+  bool open(const std::filesystem::path &path) {
+    path_ = path;
+    enabled_ = false;
+    warned_ = false;
+    if (path_.has_parent_path()) {
+      std::error_code ec;
+      std::filesystem::create_directories(path_.parent_path(), ec);
+      if (ec) {
+        warn_once("create_directories failed: " + ec.message());
+        return false;
+      }
+    }
+    stream_.open(path_, std::ios::app);
+    if (!stream_.is_open()) {
+      warn_once("failed to open for append");
+      return false;
+    }
+    enabled_ = true;
+    return true;
+  }
+
+  bool is_open() const { return enabled_; }
+
+  void write(const Json::Value &record) {
+    if (!enabled_)
+      return;
+    const std::string line = serialize_compact_json(record);
+    stream_ << line << '\n';
+    stream_.flush();
+    if (!stream_.good()) {
+      warn_once("write/flush failed; disabling metrics writer");
+      enabled_ = false;
+    }
+  }
+
+private:
+  void warn_once(const std::string &reason) {
+    if (warned_)
+      return;
+    warned_ = true;
+    std::fprintf(stderr, "warning: metrics writer (%s): %s\n",
+                 path_.string().c_str(), reason.c_str());
+  }
+
+  std::filesystem::path path_;
+  std::ofstream stream_;
+  bool enabled_ = false;
+  bool warned_ = false;
+};
 
 constexpr const char *program_name =
 #ifdef RWKV_NORA_TUNE
@@ -132,8 +232,12 @@ struct Options {
          "global,\n"
          "                        micro-bsz is per GPU; one process per "
          "device\n"
-      << "  --dp-profile         report each rank's work, compute/reduce time "
-         "and memory\n"
+      << "  --dp-profile         write per-rank JSONL metrics to "
+         "<output>/rank_metrics/rank_<r>.jsonl\n"
+         "                        (or $RWKV_RANK_METRICS_DIR/rank_<r>.jsonl, "
+         "which also enables\n"
+         "                        per-rank logging without --dp-profile; use a "
+         "per-run directory)\n"
 #endif
       << "  --wkv_tape            accepted for compatibility; tape replay is "
          "always enabled\n"
@@ -533,11 +637,13 @@ int main(int argc, char **argv) {
     int resume_epoch = 1;
     std::uint64_t resume_row = 0;
     std::uint64_t start_step = 0;
+    bool is_resumed = false;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
     if (!options.resume.empty()) {
       miss.resume(options.resume, global_step, resume_epoch, resume_row,
                   time_state.p, state_count);
       start_step = global_step;
+      is_resumed = true;
       if (dataset_rows >= resume_row) {
         const std::uint64_t rem_cur =
             (dataset_rows - resume_row + options.batch_size - 1) / options.batch_size;
@@ -581,6 +687,29 @@ int main(int argc, char **argv) {
         if (end > off)
           grad_buckets.push_back({l_lo, off, end - off});
       }
+    }
+#endif
+    std::array<std::uint64_t, 2> session_parts{0, 0};
+    if (primary)
+      session_parts = make_session_parts();
+#ifdef RWKV_NCCL_DP
+    dp.broadcast_u64(session_parts.data(), session_parts.size(), stream.value);
+#endif
+    const std::string session_id = format_session_id(session_parts);
+    JsonlMetricsWriter train_metrics_writer;
+    if (primary)
+      train_metrics_writer.open(std::filesystem::path(options.output) /
+                                "train_metrics.jsonl");
+#ifdef RWKV_NCCL_DP
+    JsonlMetricsWriter rank_metrics_writer;
+    const char *rank_metrics_env = std::getenv("RWKV_RANK_METRICS_DIR");
+    if (options.dp_profile || (rank_metrics_env && rank_metrics_env[0])) {
+      const std::filesystem::path rank_dir =
+          (rank_metrics_env && rank_metrics_env[0])
+              ? std::filesystem::path(rank_metrics_env)
+              : (std::filesystem::path(options.output) / "rank_metrics");
+      rank_metrics_writer.open(
+          rank_dir / ("rank_" + std::to_string(rwkv_dp::rank()) + ".jsonl"));
     }
 #endif
     const auto started = std::chrono::steady_clock::now();
@@ -715,8 +844,16 @@ int main(int argc, char **argv) {
                          });
         batch = std::move(local);
         size_t local_positions = 0;
-        for (const auto &sample : batch)
+        size_t local_supervised_tokens = 0;
+        const bool collect_rank_metrics = rank_metrics_writer.is_open();
+        for (const auto &sample : batch) {
           local_positions += sample.tokens.size() - 1;
+          if (collect_rank_metrics) {
+            for (std::size_t i = 1; i < sample.weights.size(); ++i)
+              if (sample.weights[i] != 0.0f)
+                ++local_supervised_tokens;
+          }
+        }
         const auto compute_started = std::chrono::steady_clock::now();
         // Empty ranks in the last partial batch still reduce a zero gradient.
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
@@ -1024,26 +1161,27 @@ int main(int argc, char **argv) {
         if (!balance_tokens)
           rwkv_dp::update_speed_model(rank_loads, rank_compute_s, dp_inv_speeds,
                                       dp_ema_ready);
-        if (options.dp_profile) {
+        bool have_rank_profile = false;
+        double reduce_and_sync_s = 0.0;
+        std::size_t used_mib = 0;
+        if (rank_metrics_writer.is_open()) {
           const auto reduced = std::chrono::steady_clock::now();
           check(cudaMemGetInfo(&free_bytes, &total_bytes), "DP profile memory");
-          std::fprintf(
-              stderr,
-              "DP step=%llu rank=%d samples=%zu tokens=%zu compute_s=%.3f "
-              "reduce_wait_s=%.3f used_MiB=%zu\n",
-              static_cast<unsigned long long>(next_step), rwkv_dp::rank(),
-              batch.size(), local_positions, local_compute_s,
-              std::chrono::duration<double>(reduced - reduce_started).count(),
-              (total_bytes - free_bytes) / (1024 * 1024));
+          reduce_and_sync_s =
+              std::chrono::duration<double>(reduced - reduce_started).count();
+          used_mib = (total_bytes - free_bytes) / (1024 * 1024);
+          have_rank_profile = true;
         }
 #endif
+        double step_grad_norm = 0.0;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-        (void)miss.update(lr, next_step, options.max_grad_norm);
+        step_grad_norm = miss.update(lr, next_step, options.max_grad_norm);
 #else
         double state_grad_norm_sq = 0.0;
         for (float g : accumulated)
           state_grad_norm_sq += static_cast<double>(g) * g;
         const double state_grad_norm = std::sqrt(state_grad_norm_sq);
+        step_grad_norm = state_grad_norm;
         const float state_grad_scale =
             (options.max_grad_norm > 0.0f &&
              state_grad_norm > static_cast<double>(options.max_grad_norm))
@@ -1068,6 +1206,47 @@ int main(int argc, char **argv) {
         }
 #endif
         check(cudaStreamSynchronize(stream.value), "optimizer update");
+#ifdef RWKV_NCCL_DP
+        if (have_rank_profile) {
+          bool had_nonfinite = false;
+          Json::Value rec(Json::objectValue);
+          rec["session_id"] = session_id;
+          rec["resumed_from_step"] =
+              is_resumed ? Json::Value(static_cast<Json::UInt64>(start_step))
+                         : Json::nullValue;
+          rec["step"] = static_cast<Json::UInt64>(next_step);
+          rec["rank"] = rwkv_dp::rank();
+          rec["samples"] = static_cast<Json::UInt64>(batch.size());
+          rec["positions"] = static_cast<Json::UInt64>(local_positions);
+          rec["supervised_tokens"] =
+              static_cast<Json::UInt64>(local_supervised_tokens);
+          rec["compute_s"] = finite_json_number(local_compute_s, had_nonfinite);
+          rec["reduce_and_sync_s"] =
+              finite_json_number(reduce_and_sync_s, had_nonfinite);
+          rec["used_mib"] = static_cast<Json::UInt64>(used_mib);
+          if (had_nonfinite)
+            rec["nonfinite"] = true;
+          rank_metrics_writer.write(rec);
+        }
+#endif
+        if (primary && train_metrics_writer.is_open()) {
+          bool had_nonfinite = false;
+          Json::Value rec(Json::objectValue);
+          rec["session_id"] = session_id;
+          rec["resumed_from_step"] =
+              is_resumed ? Json::Value(static_cast<Json::UInt64>(start_step))
+                         : Json::nullValue;
+          rec["step"] = static_cast<Json::UInt64>(next_step);
+          rec["epoch"] = epoch;
+          rec["lr"] = finite_json_number(lr, had_nonfinite);
+          rec["loss"] = finite_json_number(batch_loss, had_nonfinite);
+          rec["grad_norm"] = finite_json_number(step_grad_norm, had_nonfinite);
+          rec["batch_tokens"] = static_cast<Json::UInt64>(batch_tokens);
+          rec["batch_positions"] = static_cast<Json::UInt64>(batch_positions);
+          if (had_nonfinite)
+            rec["nonfinite"] = true;
+          train_metrics_writer.write(rec);
+        }
         global_step = next_step;
         processed_tokens += batch_positions;
         const double elapsed = std::chrono::duration<double>(

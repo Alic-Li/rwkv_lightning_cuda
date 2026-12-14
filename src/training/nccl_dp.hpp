@@ -5,6 +5,7 @@
 #else
 #include <nccl.h>
 #endif
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ public:
   float sum_loss_and_times(float local_loss, float local_compute_s,
                            std::vector<float> &rank_compute_s,
                            cudaStream_t stream);
+  void broadcast_u64(std::uint64_t *values, size_t count, cudaStream_t stream);
   void barrier(cudaStream_t stream);
 
 private:
