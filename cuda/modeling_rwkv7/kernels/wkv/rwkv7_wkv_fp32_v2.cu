@@ -329,10 +329,10 @@ void rwkv7_wkv_fp32io16_launch(
     const half* v,
     const half* a,
     const half* b,
-    half* y) {
+    half* y, bool strict_batch_parity) {
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (T == 1 && (mode == 2 || (mode == 0 && B == 1))) {
+  if (T == 1 && (mode == 2 || (mode == 0 && B == 1 && !strict_batch_parity))) {
     wkv_fp32_kv_tile_kernel<<<dim3(H, B, N / VALUE_TILE), dim3(WARP_THREADS), 0, stream>>>(
         C,
         H,
@@ -404,10 +404,10 @@ void rwkv7_wkv_fp32io16_indexed_launch(
     const half* v,
     const half* a,
     const half* b,
-    half* y) {
+    half* y, bool strict_batch_parity) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
     throw std::invalid_argument("invalid indexed FP32 WKV dimensions");
-  if (B == 1) {
+  if (B == 1 && !strict_batch_parity) {
     wkv_fp32_kv_tile_kernel<<<dim3(H, B, N / VALUE_TILE), dim3(WARP_THREADS), 0, stream>>>(
         C, H, state,
         reinterpret_cast<const io_t*>(r), reinterpret_cast<const io_t*>(w),

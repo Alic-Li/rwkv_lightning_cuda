@@ -57,6 +57,7 @@ void print_usage(const char* program) {
       << "  --password <token>      Require a bearer token or JSON password field.\n"
       << "  --wkv32                 Use fp32 WKV state with fp16 IO.\n"
       << "  --chunk-load            Stream model tensors from disk while loading.\n"
+      << "  --strict-batch-parity   Use batch-independent math for unquantized models. Implies --cmix-sparse off.\n"
       << "  --cmix-sparse <mode>    Cmix sparse mode: no-fc (default, alias on) or off.\n"
       << "  --tune-cache <path>     W8A16 tuning cache file (default: alongside state DB).\n"
       << "                          Cache is per-service local state; keep it with the state DB.\n"
@@ -159,6 +160,8 @@ int run_server(int argc, char* argv[]) {
   bool enable_dynamic_loading = false;
   std::string initial_model;
   std::string cmix_sparse = "no-fc";
+  bool cmix_explicit = false;
+  bool strict_batch_parity = false;
   std::string tune_cache;
   bool retune = false;
   std::optional<std::string> password;
@@ -205,6 +208,9 @@ int run_server(int argc, char* argv[]) {
       chunk_load = true;
     } else if (arg == "--cmix-sparse") {
       cmix_sparse = parse_cmix_sparse(require_value(arg));
+      cmix_explicit = true;
+    } else if (arg == "--strict-batch-parity") {
+      strict_batch_parity = true;
     } else if (arg == "--tune-cache") {
       tune_cache = require_value(arg);
     } else if (arg == "--retune") {
@@ -236,6 +242,11 @@ int run_server(int argc, char* argv[]) {
     throw std::runtime_error("--initial-model requires --enable-dynamic-loading");
   }
 
+  if (strict_batch_parity) {
+    if (cmix_explicit && cmix_sparse != "off")
+      throw std::runtime_error("--strict-batch-parity conflicts with sparse FFN. Use --cmix-sparse off.");
+    cmix_sparse = "off";
+  }
   mtp.validate(use_wkv32);
   if (!mtp.path.empty() && !std::filesystem::is_regular_file(mtp.path))
     throw std::runtime_error("--mtp-path is not a regular file: " + mtp.path);
@@ -255,7 +266,7 @@ int run_server(int argc, char* argv[]) {
   if (enable_dynamic_loading) {
     models = std::make_unique<rwkv7_server::ModelRouter>(
         model_path, tokenizer, prefill_chunk_size, use_wkv32, chunk_load, cmix_sparse,
-        tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity, mtp);
+        tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity, mtp, strict_batch_parity);
     if (!initial_model.empty()) {
       models->load(initial_model);
       if (auto lease = models->try_acquire(); lease.has_value()) {
@@ -265,7 +276,7 @@ int run_server(int argc, char* argv[]) {
   } else {
     auto model = std::make_shared<rwkv7_server::ModelBackend>(
         model_path, use_wkv32, chunk_load, cmix_sparse, tune_cache, retune,
-        tune_cache_directory, mtp);
+        tune_cache_directory, mtp, strict_batch_parity);
     auto engine = std::make_shared<rwkv7_server::InferenceEngine>(model, tokenizer, model->model_name(), prefill_chunk_size, cache_capacity, max_decode_batch_size);
     effective_decode_batch_size = engine->max_decode_batch_size();
     models = std::make_unique<rwkv7_server::ModelRouter>(std::move(engine));
@@ -298,6 +309,7 @@ int run_server(int argc, char* argv[]) {
             << " wkv=" << (use_wkv32 ? "fp32io16" : "fp16")
             << " chunk_load=" << (chunk_load ? "enabled" : "disabled")
             << " cmix_sparse=" << cmix_sparse
+            << " strict_batch_parity=" << (strict_batch_parity ? "on" : "off")
             << " tune_cache=" << (tune_cache.empty() ? "default" : tune_cache)
             << " retune=" << (retune ? "enabled" : "disabled")
             << " dynamic_loading=" << (enable_dynamic_loading ? "enabled" : "disabled")

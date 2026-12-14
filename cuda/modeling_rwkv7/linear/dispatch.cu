@@ -37,6 +37,10 @@ void linear_orig_layout_launch(
   }
 
   const half* weight_orig = hp(weight_tensor);
+  if (path.stable_dense) {
+    rwkv7_dense_linear_launch(stream, M, K, N, x, weight_orig, false, workspace, workspace_bytes, y);
+    return;
+  }
   if (path.rows == 1) {
     if (group == LinearGroup::FfnKey) {
       if (K == 2560) {

@@ -85,6 +85,7 @@ struct PathConfig {
   int rows = 1;
   bool use_batched_rkv = false;
   CmixMode cmix = CmixMode::NoFcOne;
+  bool stable_dense = false;
 };
 
 inline void check_cuda(cudaError_t err, const char* what) {

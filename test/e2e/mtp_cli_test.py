@@ -13,7 +13,8 @@ import urllib.request
 def exercise(args, root, name, limit, sizes):
     dynamic = name == "custom"
     model = args.model
-    extra = []
+    strict = name in ("default", "custom")
+    extra = ["--strict-batch-parity"] if strict else ["--cmix-sparse", "off"]
     if dynamic:
         model = root / "models"
         model.mkdir()
@@ -23,7 +24,7 @@ def exercise(args, root, name, limit, sizes):
     if limit:
         extra += ["--mtp-path", args.mtp_path, "--mtp-stats"]
     cmd = [args.server, "--host", "127.0.0.1", "--port", str(args.port),
-           "--model-path", model, "--vocab-path", args.vocab, "--cmix-sparse", "off",
+           "--model-path", model, "--vocab-path", args.vocab,
            "--decode-batch-size", "40", "--chunk-size", "2048",
            "--prefix-cache-capacity", "vram:0G,ram:0G",
            "--state-db-path", root / (name + ".db"), *extra]
@@ -49,6 +50,7 @@ def exercise(args, root, name, limit, sizes):
             stats = "on" if limit else "off"
             assert f"mtp={status} mtp_max_batch_size={limit or 32} mtp_k=3 mtp_stats={stats}" in startup
             assert "cmix_sparse=off" in startup
+            assert "strict_batch_parity=" + ("on" if strict else "off") in startup
             for b in sizes:
                 pos = log.stat().st_size
                 body = dict(contents=["User: Write a story about Mars.\n\nAssistant:"] * b,
@@ -89,6 +91,7 @@ def main():
     args.vocab = Path(__file__).resolve().parents[2] / "assets/rwkv_vocab_v20230424.txt"
     for flags in (["--mtp-max-batch-size", "0"], ["--mtp-max-batch-size", "129"],
                   ["--mtp-k", "9"], ["--mtp-path", ""], ["--mtp-path", "/nonexistent"],
+                  ["--strict-batch-parity", "--cmix-sparse", "on"],
                   ["--mtp-path", args.mtp_path, "--wkv32"]):
         result = subprocess.run([args.server, "--model-path", args.model, "--vocab-path",
                                  args.vocab, *flags], capture_output=True, text=True, timeout=10)

@@ -65,7 +65,9 @@ d > 0     u = lhd(previous_draft_hidden)
 
 拒绝时无需反向撤销基模状态，未命中的后缀从未写入活动槽。若全部命中，则用最后一行 logits 采样后开启下一轮。采样惩罚和停止条件仍逐 token 生效。批量验证与单步解码的舍入差异可能改变接近并列的结果。
 
-[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。B=128、K=3 的 512 个前缀仅 WKV 就占 8 GiB，另有工作状态、shift、logits、草稿权重和临时空间。
+需要在同一设备上严格对比主模型 logits 时，普通解码和 MTP 两端均传 [`--strict-batch-parity`](run.zh-CN.md#strict-batch-parity)。CUDA 使用非融合 WKV 保存验证前缀。HIP 固定投影形状，验证的每个位置与普通单步共用输出归一化内核。草稿命中率不作为精度判据。
+
+[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)在严格对齐路径直接保存每步的状态矩阵，融合路径使用 `SavePrefixes`。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。B=128、K=3 的 512 个前缀仅 WKV 就占 8 GiB，另有工作状态、shift、logits、草稿权重和临时空间。
 
 <a id="hip"></a>
 
@@ -78,7 +80,7 @@ d > 0     u = lhd(previous_draft_hidden)
 - MI250 使用 wave64。RoPE 用宽度 32 的 shuffle 在低半波内交换相距 16 的通道。hipCUB 负责 softmax 最大值与候选 argmax。[hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) 用两次 `hipblasGemmStridedBatchedEx` 分别计算 QKᵀ 和 PV，沿四个 KV 组批处理。
 - [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)使用独立工作区。多行验证将两次 LayerNorm 的输出直接写入每层对应的 shift 前缀，[FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 用 `SavePrefixes` 保存每个时间步。验证结束后只提交选定的前缀。
 - 在 gfx90a 上，单行草稿投影复用 wave64 内核。草稿 FFN 下投影每个输出通道由两个 wave 分摊 16384 项点积，FP32 累加后转回 FP16。
-- K=3 每条序列验证四个位置，即当前输入和三个草稿。以下特化仅用于 B=1。gfx90a、C=4096、FFN=16384、FP16 输出头时，低秩投影按四行并行，复用共享内存里的激活。hipBLAS 将 FP16 FFN 上投影和输出头分别分成 8 和 16 组，共用输入并写入互不重叠的输出列。
+- K=3 每条序列验证四个位置，即当前输入和三个草稿。以下特化仅用于快速路径的 B=1。gfx90a、C=4096、FFN=16384、FP16 输出头时，低秩投影按四行并行，复用共享内存里的激活。hipBLAS 将 FP16 FFN 上投影和输出头分别分成 8 和 16 组，共用输入并写入互不重叠的输出列。
 - FP16 基模的[多行 FFN 下投影](../hip/modeling_rwkv7/kernels/mixing/sparse_ffn.hip)使用[共享行数阈值](../include/rwkv/runtime/rwkv7_fast_v4_common.hpp)。G1l 在 1–12 个实际计算行时走稀疏，覆盖普通 BSZ 1–8 和单序列 MTP K=1–8（验证宽度 K+1）。普通前向按 B×T 判断，索引解码按图分桶后的行数判断，变长输入按填充后的行数判断。多行 adapter 和量化下投影保留原有路径。`--cmix-sparse off` 强制稠密。K=3 时，冷启动后的批量验证按 4B 个实际计算行判断。
 - gfx90a 上 C=4096、FFN=16384 的多行内核沿网格 z 轴区分行，每个线程读取 8 个连续 FP16 权重，跳过非正激活。每行 64 份 FP16 分块结果用固定的 FP32 归约树求和，临时空间为每行 512 KiB。其他兼容形状复用通用内核，8 行起优先使用 512 元素分块。上投影始终为稠密计算。
 - 符合条件的 K=3 验证在所有支持的批量上默认尝试捕获 HIP Graph。缓存键包含验证宽度、特征、shift、WKV 前缀和稀疏临时缓冲区的地址。用 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，设置 `RWKV_HIP_DECODE_GRAPH=0` 可禁用图。

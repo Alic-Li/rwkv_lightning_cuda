@@ -21,6 +21,7 @@ This reference describes the native `rwkv_lighting_cuda` inference service. The 
 | `--password` | Unset | Enable Bearer or JSON password authentication on protected routes. |
 | `--wkv32` | Off | Use FP32 WKV state. |
 | `--cmix-sparse` | `no-fc` | `on` aliases `no-fc`. Use `off` for dense FFN. |
+| `--strict-batch-parity` | Off | [Strict batch parity on CUDA/HIP](docs/run.md#strict-batch-parity). Selects dense FFN for unquantized models in direct and dynamic loading. |
 | `--chunk-load` | Off | Stream PTH weight loading through bounded pinned buffers. |
 | `--enable-dynamic-loading` | Off | Expose top-level `.pth` and `.rwkvq` files for explicit loading. |
 

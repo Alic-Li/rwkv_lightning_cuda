@@ -9,6 +9,7 @@ using namespace rwkv7_fast_v4;
 struct WeightLoadPipeline;
 
 struct HipWeights {
+  bool strict_batch_parity = false;
   bool gfx90a = false;
   ModelDims dims;
   std::unordered_map<std::string, std::unique_ptr<GpuTensor>> tensors;

@@ -1621,12 +1621,13 @@ __device__ __forceinline__ __half* lr_smem_addr(__half* stage, int row, int chun
 }
 #endif
 
-// Fused multi-group Tensor Core low-rank input projection:
+// Tensor Core projection. Groups=1 produces FP32 partials for dense GEMM.
+// Groups=3/4 fuse the low-rank input projections:
 //   Y_g[M, R_g] = X_g[M, K] @ W_g_t^T[R_g, K],  g in [0, Groups)
 // Zero wasted CTAs: active N-tiles across all groups are packed contiguously into blockIdx.x.
-template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int STAGES, int MIN_BLOCKS>
+template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int STAGES, int MIN_BLOCKS, bool WeightKN = false>
 __global__ __launch_bounds__(WARP_M * WARP_N * 32, MIN_BLOCKS)
-void linear_wagv_rank_in_mma_kernel(
+void linear_grouped_mma_kernel(
     int M,
     int K,
     int Rw,
@@ -1644,7 +1645,7 @@ void linear_wagv_rank_in_mma_kernel(
     dtype* __restrict__ w1,
     dtype* __restrict__ a1,
     dtype* __restrict__ g1,
-    dtype* __restrict__ v1) {
+    dtype* __restrict__ v1, float* partials = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int THREADS = WARP_M * WARP_N * 32;
   constexpr int M_SUBS = BM / (WARP_M * 16);
@@ -1708,10 +1709,13 @@ void linear_wagv_rank_in_mma_kernel(
     }
   }
 
-  const int k_tiles = K / BK;
+  // Dense projections split K, never the reduction order within a row.
+  // The number of splits depends only on the weight shape.
+  const int k_tiles = Groups == 1 ? K / BK / gridDim.z : K / BK;
+  const int k_start = Groups == 1 ? blockIdx.z * k_tiles * BK : 0;
   auto fetch_stage = [&](int stage, int tile, bool pred) {
     if (pred) {
-      const int k_base = tile * BK;
+      const int k_base = k_start + tile * BK;
       constexpr int x_segs = BM * CHUNKS;
 #pragma unroll
       for (int idx = tid; idx < x_segs; idx += THREADS) {
@@ -1729,6 +1733,12 @@ void linear_wagv_rank_in_mma_kernel(
       for (int idx = tid; idx < w_segs; idx += THREADS) {
         const int row = idx / CHUNKS;
         const int ch = idx & (CHUNKS - 1);
+        if constexpr (WeightKN) {
+          static_assert(BK == BN);
+          lr_cp_async_16_z(lr_smem_addr<BK>(w_shared[stage], row, ch),
+                           wt_ptr + static_cast<int64_t>(k_base + row) * R + block_n + ch * 8, 16);
+          continue;
+        }
         const int gn = block_n + row;
         const int safe_n = (gn < R) ? gn : (R - 1);
         lr_cp_async_16_z(
@@ -1747,6 +1757,14 @@ void linear_wagv_rank_in_mma_kernel(
       const int ch = kp * 2 + (lane >> 4);
       lr_ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
                      lr_smem_addr<BK>(x_shared[stage], row, ch));
+    }
+    if constexpr (WeightKN) {
+      // FFN value is stored [K,N]. Transpose its 8x8 fragments on load.
+      const int address = __cvta_generic_to_shared(lr_smem_addr<BK>(
+          w_shared[stage], kp * 16 + (lane & 15), warp_n * 2 + (lane >> 4)));
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(address));
+      return;
     }
     const int n_row = warp_n * 16 + ((lane >> 4) << 3) + (lane & 7);
     const int k_ch = kp * 2 + ((lane >> 3) & 1);
@@ -1812,7 +1830,11 @@ void linear_wagv_rank_in_mma_kernel(
 #pragma unroll
     for (int ns = 0; ns < 2; ++ns) {
       const int col = block_n + (warp_n * 2 + ns) * 8 + 2 * r;
-      if (col < R) {
+      if constexpr (Groups == 1) {
+        float* base = partials + static_cast<int64_t>(blockIdx.z) * M * R + col;
+        if (row0 < M) *reinterpret_cast<float2*>(base + row0 * R) = make_float2(acc[m][ns][0], acc[m][ns][1]);
+        if (row1 < M) *reinterpret_cast<float2*>(base + row1 * R) = make_float2(acc[m][ns][2], acc[m][ns][3]);
+      } else if (col < R) {
         if (row0 < M) {
           *reinterpret_cast<__half2*>(y_ptr + static_cast<int64_t>(row0) * R + col) =
               __floats2half2_rn(acc[m][ns][0], acc[m][ns][1]);
@@ -2964,6 +2986,72 @@ void rwkv7_v3a_linear_t_act_f16_launch(
   }
 }
 
+namespace {
+bool projection_mma_supported(bool stable) {
+  if (!rwkv7_v3a_lowrank_mma_supported()) return false;
+  if (!stable) return true;
+  static const bool compiled = []() {
+    // A compute_75-only PTX build can also run on a newer GPU, but the
+    // SM80 MMA body was compiled out of that image.
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, linear_grouped_mma_kernel<1, 32, 32, 32, 2, 2, 3, 4>) != cudaSuccess)
+      return false;
+    return attr.ptxVersion >= 80;
+  }();
+  return compiled;
+}
+
+__global__ void sum_dense_partials(const float2* partials, int pairs, int splits, half2* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= pairs) return;
+  float2 sum = partials[i];
+  for (int j = 1; j < splits; ++j) {
+    const float2 v = partials[j * pairs + i];
+    sum.x += v.x;
+    sum.y += v.y;
+  }
+  out[i] = __floats2half2_rn(sum.x, sum.y);
+}
+
+template<bool WeightKN>
+void dense_tiles(cudaStream_t stream, int M, int K, int N, int splits, const half* x,
+                 const half* weight, float* partials, half* out) {
+  const dim3 grid(N / 32, ceil_div(M, 32), splits);
+  linear_grouped_mma_kernel<1, 32, 32, 32, 2, 2, 3, 4, WeightKN>
+      <<<grid, 128, 0, stream>>>(M, K, N, 0, 0, 0, x, nullptr, nullptr, nullptr,
+          weight, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, partials);
+  const int pairs = M * N / 2;
+  sum_dense_partials<<<ceil_div(pairs, 256), 256, 0, stream>>>(
+      reinterpret_cast<const float2*>(partials), pairs, splits, reinterpret_cast<half2*>(out));
+}
+}  // namespace
+
+void rwkv7_dense_linear_launch(cudaStream_t stream, int M, int K, int N, const half* x,
+                               const half* weight, bool weight_kn, void* workspace,
+                               size_t bytes, half* out) {
+  // Bound scratch to 65536 FP32 values per row for the 7.2B model.
+  // Never vary splits with M, including the last chunk of a long prefill.
+  int splits = N >= 32768 ? 1 : (N >= 8192 ? 4 : 16);
+  while (splits > 1 && K % (32 * splits)) splits /= 2;
+  const size_t capacity = bytes / (sizeof(float) * splits * N);
+  if (!capacity || !workspace || K % 32 || N % 32 || !projection_mma_supported(true)) {
+    // Older architectures and untiled shapes retain a fixed GEMV per row.
+    for (int i = 0; i < M; ++i) {
+      if (weight_kn) rwkv7_v3a_linear_f16_launch(stream, 1, K, N, x + i * K, weight, out + i * N);
+      else rwkv7_v3a_linear_f16_orig_launch(stream, 1, K, N, x + i * K, weight, out + i * N);
+    }
+    return;
+  }
+  while (M > 0) {
+    const int rows = static_cast<int>(std::min<size_t>(capacity, M));
+    const auto launch = weight_kn ? dense_tiles<true> : dense_tiles<false>;
+    launch(stream, rows, K, N, splits, x, weight, static_cast<float*>(workspace), out);
+    x += rows * K;
+    out += rows * N;
+    M -= rows;
+  }
+}
+
 bool rwkv7_v3a_lowrank_mma_supported() {
   static const bool supported = []() {
     if (const char* env = std::getenv("RWKV_LOWRANK_MMA")) {
@@ -2982,33 +3070,33 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
-    half* w1, half* a1, half* g1) {
-  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
+    half* w1, half* a1, half* g1, bool stable) {
+  if ((stable || M >= 5) && projection_mma_supported(stable) &&
       (K % 64 == 0) && (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0)) {
     if (M <= 16) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16);
-      linear_wagv_rank_in_mma_kernel<3, 16, 16, 64, 1, 1, 3, 8>
+      linear_grouped_mma_kernel<3, 16, 16, 64, 1, 1, 3, 8>
           <<<dim3(n_tiles, 1, 1), 32, 0, stream>>>(
               M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
     } else if (M <= 32) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16);
-      linear_wagv_rank_in_mma_kernel<3, 32, 16, 64, 2, 1, 3, 5>
+      linear_grouped_mma_kernel<3, 32, 16, 64, 2, 1, 3, 5>
           <<<dim3(n_tiles, 1, 1), 64, 0, stream>>>(
               M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
     } else if (M <= 64) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16);
-      linear_wagv_rank_in_mma_kernel<3, 64, 16, 64, 4, 1, 3, 3>
+      linear_grouped_mma_kernel<3, 64, 16, 64, 4, 1, 3, 3>
           <<<dim3(n_tiles, 1, 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
     } else {
       const int n_tiles = ceil_div(Rw, 32) + ceil_div(Ra, 32) + ceil_div(Rg, 32);
-      linear_wagv_rank_in_mma_kernel<3, 64, 32, 64, 2, 2, 3, 2>
+      linear_grouped_mma_kernel<3, 64, 32, 64, 2, 2, 3, 2>
           <<<dim3(n_tiles, ceil_div(M, 64), 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
     }
     return;
   }
-  if (M >= 1 && M <= 8 && (K % 8 == 0) &&
+  if (!stable && M >= 1 && M <= 8 && (K % 8 == 0) &&
       (((reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
          reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(w1_t) |
          reinterpret_cast<std::uintptr_t>(a1_t) | reinterpret_cast<std::uintptr_t>(g1_t)) & 15u) == 0)) {
@@ -3029,7 +3117,7 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     return;
   }
   const int Rmax = std::max(Rw, std::max(Ra, Rg));
-  if (M <= 1) {
+  if (stable || M <= 1) {
     linear_wag_rank_in_f16_kernel<256><<<dim3(Rmax, M, 3), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rmax, xw, xa, xg, w1_t, a1_t, g1_t, w1, a1, g1);
   } else if (M <= 4) {
@@ -3045,33 +3133,33 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1) {
-  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
+    half* w1, half* a1, half* g1, half* v1, bool stable) {
+  if ((stable || M >= 5) && projection_mma_supported(stable) &&
       (K % 64 == 0) && (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0) && (Rv % 16 == 0)) {
     if (M <= 16) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) + ceil_div(Rv, 16);
-      linear_wagv_rank_in_mma_kernel<4, 16, 16, 64, 1, 1, 3, 8>
+      linear_grouped_mma_kernel<4, 16, 16, 64, 1, 1, 3, 8>
           <<<dim3(n_tiles, 1, 1), 32, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 32) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) + ceil_div(Rv, 16);
-      linear_wagv_rank_in_mma_kernel<4, 32, 16, 64, 2, 1, 3, 5>
+      linear_grouped_mma_kernel<4, 32, 16, 64, 2, 1, 3, 5>
           <<<dim3(n_tiles, 1, 1), 64, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 64) {
       const int n_tiles = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) + ceil_div(Rv, 16);
-      linear_wagv_rank_in_mma_kernel<4, 64, 16, 64, 4, 1, 3, 3>
+      linear_grouped_mma_kernel<4, 64, 16, 64, 4, 1, 3, 3>
           <<<dim3(n_tiles, 1, 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else {
       const int n_tiles = ceil_div(Rw, 32) + ceil_div(Ra, 32) + ceil_div(Rg, 32) + ceil_div(Rv, 32);
-      linear_wagv_rank_in_mma_kernel<4, 64, 32, 64, 2, 2, 3, 2>
+      linear_grouped_mma_kernel<4, 64, 32, 64, 2, 2, 3, 2>
           <<<dim3(n_tiles, ceil_div(M, 64), 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     }
     return;
   }
-  if (M >= 1 && M <= 8 && (K % 8 == 0) &&
+  if (!stable && M >= 1 && M <= 8 && (K % 8 == 0) &&
       (((reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
          reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(xv) |
          reinterpret_cast<std::uintptr_t>(w1_t) | reinterpret_cast<std::uintptr_t>(a1_t) |
@@ -3093,7 +3181,7 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     return;
   }
   const int Rmax = std::max(std::max(Rw, Ra), std::max(Rg, Rv));
-  if (M <= 1) {
+  if (stable || M <= 1) {
     linear_wagv_rank_in_f16_kernel<256><<<dim3(Rmax, M, 4), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
   } else if (M <= 4) {
@@ -3109,8 +3197,8 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg,
     const half* w1, const half* a1, const half* g1,
     const half* w2_t, const half* a2_t, const half* g2_t,
-    half* w, half* a, half* g) {
-  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
+    half* w, half* a, half* g, bool stable) {
+  if ((stable || M >= 5) && projection_mma_supported(stable) &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0)) {
     linear_wagv_rank_out_mma_kernel<3, 32, 64, 32, 3, 5>
         <<<dim3(C / 64, ceil_div(M, 32), 3), 128, 0, stream>>>(
@@ -3118,7 +3206,7 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
             nullptr, nullptr, nullptr, w, a, g, nullptr);
     return;
   }
-  if (M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) &&
+  if (!stable && M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) &&
       (((reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
          reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(w2_t) |
          reinterpret_cast<std::uintptr_t>(a2_t) | reinterpret_cast<std::uintptr_t>(g2_t)) & 15u) == 0)) {
@@ -3142,7 +3230,7 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     }
     return;
   }
-  if (M <= 1) {
+  if (stable || M <= 1) {
     linear_wag_rank_out_f16_kernel<128, 4><<<dim3(ceil_div(C, 4), M, 3), 128, 0, stream>>>(
         M, C, Kw, Ka, Kg, w1, a1, g1, w2_t, a2_t, g2_t, w, a, g);
   } else if (M <= 4) {
@@ -3159,8 +3247,8 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w1, const half* a1, const half* g1, const half* v1,
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
-    half* w, half* a, half* g, half* v_out) {
-  if (M >= 5 && rwkv7_v3a_lowrank_mma_supported() &&
+    half* w, half* a, half* g, half* v_out, bool stable) {
+  if ((stable || M >= 5) && projection_mma_supported(stable) &&
       (C % 64 == 0) && (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0) && (Kv % 32 == 0)) {
     linear_wagv_rank_out_mma_kernel<4, 32, 64, 32, 3, 5>
         <<<dim3(C / 64, ceil_div(M, 32), 4), 128, 0, stream>>>(
@@ -3168,7 +3256,7 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             v, v_first, v0, w, a, g, v_out);
     return;
   }
-  if (M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) && (Kv % 8 == 0) &&
+  if (!stable && M >= 1 && M <= 8 && (C % 32 == 0) && (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) && (Kv % 8 == 0) &&
       (((reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
          reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(v1) |
          reinterpret_cast<std::uintptr_t>(w2_t) | reinterpret_cast<std::uintptr_t>(a2_t) |
@@ -3193,7 +3281,7 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     }
     return;
   }
-  if (M <= 1) {
+  if (stable || M <= 1) {
     linear_wagv_rank_out_f16_kernel<128, 4><<<dim3(ceil_div(C, 4), M, 4), 128, 0, stream>>>(
         M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
   } else if (M <= 4) {

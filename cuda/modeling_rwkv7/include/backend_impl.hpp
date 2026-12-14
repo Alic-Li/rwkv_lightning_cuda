@@ -9,7 +9,7 @@ namespace rwkv7_server {
 struct ModelBackend::Impl {
   explicit Impl(std::string path, bool use_wkv32_, bool chunk_load_, std::string cmix_sparse_,
                 std::string tune_cache_, bool retune_, std::string tune_cache_directory_,
-                const MtpOptions& options);
+                const MtpOptions& options, bool strict_batch_parity);
 
   ~Impl();
 

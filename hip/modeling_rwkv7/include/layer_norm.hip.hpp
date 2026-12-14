@@ -7,17 +7,17 @@
 
 void rwkv7_v3a_layer_norm_f16_launch(
     hipStream_t stream, int rows, int C,
-    const half* x, const half* weight, const half* bias, half* y, float eps);
+    const half* x, const half* weight, const half* bias, half* y, float eps, bool strict_batch_parity = false);
 
 void rwkv7_v3a_add_layer_norm_f16_launch(
     hipStream_t stream, int rows, int C,
     const half* x, const half* residual, const half* weight, const half* bias,
-    half* x_out, half* y, float eps);
+    half* x_out, half* y, float eps, bool strict_batch_parity = false);
 
 void rwkv7_v3a_add_last_layer_norm_f16_launch(
     hipStream_t stream, int B, int T, int C,
     const half* x, const half* residual, const half* weight, const half* bias,
-    half* y, float eps);
+    half* y, float eps, bool strict_batch_parity = false);
 
 void rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
     hipStream_t stream, int rows, int C,

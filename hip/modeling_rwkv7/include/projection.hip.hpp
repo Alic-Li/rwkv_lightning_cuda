@@ -6,6 +6,11 @@
 #include <stdint.h>
 #include <cstddef>
 
+constexpr int kStrictTileRows = 32;
+void rwkv7_dense_linear_launch(hipStream_t stream, int M, int K, int N, const half* x,
+                               const half* weight, bool weight_kn, void* workspace,
+                               size_t bytes, half* out);
+
 void rwkv7_v3a_linear_t_f16_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, half* y);

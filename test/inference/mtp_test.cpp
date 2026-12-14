@@ -13,14 +13,15 @@ int main(int argc, char** argv) {
   const char* path = std::getenv("RWKV_TEST_MTP_PATH");
   if (!model || !*model || !path || !*path) return 77;
   MtpOptions mtp{path};
-  bool sparse = false;
+  bool sparse = false, strict = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--sparse") sparse = true;
+    else if (arg == "--strict-batch-parity") strict = true;
     else if (arg == "--mtp-k" && i + 1 < argc) mtp.depth = std::stoi(argv[++i]);
     else throw std::invalid_argument("invalid MTP test option: " + arg);
   }
-  ModelBackend backend(model, false, sparse, sparse ? "no-fc" : "off", {}, false, {}, mtp);
+  ModelBackend backend(model, false, sparse, sparse ? "no-fc" : "off", {}, false, {}, mtp, strict);
   auto spec = backend.speculative_decoder();
   if (!spec) throw std::runtime_error("MTP not active");
   auto ref = backend.create_state(1);
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
       energy += a[i] * a[i];
     }
     double rel = std::sqrt(err / energy);
-    if (!(rel < 0.01))
+    if (strict ? rel != 0.0 : !(rel < 0.01))
       throw std::runtime_error("MTP relative logits error " + std::to_string(rel) + " at step " +
                                std::to_string(step));
     worst = std::max(worst, rel);

@@ -40,6 +40,13 @@ python3 test/e2e_final_exam/run.py --build "$BUILD_DIR" --model "$MODEL" \
 - 精确字符串对齐保留空格、换行和标点。分别核对单条与混合 batch、SSE 重组、行索引和结束原因。压测记录超过固定基线前缀后的分叉。发现分叉时保留第一个差异位置、两侧字符串和运行设置。
 - bsz=1 稠密 FFN 基线使用 `--cmix-sparse off`。README 中的 105.0 tok/s 对应特定 7.2B 权重、GPU 和单请求单行的端到端测量。稀疏模式和其他后端、权重或测试形状分别留证据。`--mode capture` 输出新基线供审阅。
 
+<a id="strict-batch-parity"></a>
+
+## 严格批量对齐
+
+- 按[运行指南](../../../../docs/run.zh-CN.md#strict-batch-parity)准备未量化的 7.2B 基模。运行 `rwkv_dense_projection_test` 比较 CPU 参考值和重复行。运行 `rwkv_dense_batch_parity_test 512` 和 `rwkv_dense_batch_parity_test --wkv32 512`，每种精度分别对照 BS=1，包含预填充后的首个预测。检查每行、每步、全词表数值完全相等。
+- HTTP 对照用贪心采样和相同输入，分别测试重复提示与混排提示。保持设备、构建、缓存、权重和 WKV 精度一致。跨硬件、随机采样、量化与适配器另外验证。对照默认快速路径时去掉严格开关，记录自动调优配置。
+
 ## 性能和显存
 
 - HTTP 服务吞吐用 [bench_continuous_http.py](../../../../tools/bench_continuous_http.py) 或版本对应的 E2E。CUDA 同步模型前向用 [bench_model.cpp](../../../../tools/bench_model.cpp)，内核比较选 [CUDA/HIP 工具目标](../../../../tools/CMakeLists.txt)。查 [公开评测](../../../../docs/benchmark.zh-CN.md) 获取设置和口径。

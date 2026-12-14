@@ -56,6 +56,7 @@ struct TunedFp16Plan : LtDescriptors {
 // Create each handle on first use so the ordinary GEMM also works if Lt initialization fails.
 struct ThreadBlasHandles {
   hipblasHandle_t blas = nullptr;
+  hipblasHandle_t strict_blas = nullptr;
   hipblasLtHandle_t lt = nullptr;
   using PlanKey = std::tuple<int, int, int, std::size_t, int, bool>;
   std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
@@ -66,6 +67,7 @@ struct ThreadBlasHandles {
     plans.clear();
     if (lt) hipblasLtDestroy(lt);
     if (blas) hipblasDestroy(blas);
+    if (strict_blas) hipblasDestroy(strict_blas);
   }
   ThreadBlasHandles() = default;
   ThreadBlasHandles(const ThreadBlasHandles&) = delete;
@@ -1289,6 +1291,44 @@ __global__ __launch_bounds__(Threads, 2) void linear_t_vres_f16_ntile_kernel(
 }
 
 }  // namespace
+
+// Keep the rocBLAS problem shape and reduction order independent of the
+// active row count. The dedicated handle never changes fast-path atomics.
+void rwkv7_dense_linear_launch(hipStream_t stream, int M, int K, int N, const half* x,
+                               const half* weight, bool weight_kn, void* workspace,
+                               size_t bytes, half* out) {
+  constexpr int tile = kStrictTileRows;
+  if (bytes < sizeof(half) * tile * (K + N) || !workspace)
+    throw std::invalid_argument("strict projection workspace too small");
+  auto& handle = thread_blas_handles().strict_blas;
+  if (!handle) {
+    check_hipblas(hipblasCreate(&handle), "create strict GEMM handle");
+    check_hipblas(hipblasSetAtomicsMode(handle, HIPBLAS_ATOMICS_NOT_ALLOWED), "strict GEMM atomics");
+  }
+  check_hipblas(hipblasSetStream(handle, stream), "strict GEMM stream");
+  const float alpha = 1.f, beta = 0.f;
+  auto* padded = static_cast<half*>(workspace);
+  auto* result = padded + tile * K;
+  auto check = [](hipError_t status) {
+    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+  };
+  for (int i = 0; i < M; i += tile) {
+    const int count = std::min(tile, M - i);
+    const half* input = x + size_t(i) * K;
+    half* output = out + size_t(i) * N;
+    if (count < tile) {
+      check(hipMemcpyAsync(padded, input, sizeof(half) * count * K, hipMemcpyDeviceToDevice, stream));
+      check(hipMemsetAsync(padded + count * K, 0, sizeof(half) * (tile - count) * K, stream));
+      input = padded;
+    }
+    check_hipblas(hipblasGemmEx(handle, weight_kn ? HIPBLAS_OP_N : HIPBLAS_OP_T, HIPBLAS_OP_N,
+        N, tile, K, &alpha, weight, HIP_R_16F, weight_kn ? N : K, input, HIP_R_16F, K,
+        &beta, count < tile ? result : output, HIP_R_16F, N, HIPBLAS_COMPUTE_32F,
+        HIPBLAS_GEMM_DEFAULT), "strict GEMM");
+    if (count < tile)
+      check(hipMemcpyAsync(output, result, sizeof(half) * count * N, hipMemcpyDeviceToDevice, stream));
+  }
+}
 
 void rwkv7_v3a_linear_t_f16_launch(
     hipStream_t stream, int M, int K, int N,

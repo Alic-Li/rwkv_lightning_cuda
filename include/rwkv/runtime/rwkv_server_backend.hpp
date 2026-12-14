@@ -354,7 +354,7 @@ class ModelBackend final : public IModelBackend {
       std::string tune_cache = {},
       bool retune = false,
       std::string tune_cache_directory = {},
-      const MtpOptions& mtp = {});
+      const MtpOptions& mtp = {}, bool strict_batch_parity = false);
   PrefixRowLayout prefix_row_layout() const override;
   ~ModelBackend() override;
 

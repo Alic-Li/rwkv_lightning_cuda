@@ -22,6 +22,7 @@ description: Help agents operate and develop the RWKV Lightning CUDA repository.
 
 - 确认实际二进制、源码版本、平台、CUDA/HIP 后端、权重与词表。CLI 参数查该构建的 `--help`，API 参数查对应服务的文档和实际路由。原生推理 API、在线 RL API 和 Launcher 控制面各有自己的请求契约。
 - CUDA/HIP 仅传 `--mtp-path` 启用 MTP，默认 `--mtp-max-batch-size 32 --mtp-k 3`。超过阈值走普通解码。精度验证两组都关稀疏 FFN，按 [MTP 回归](references/mtp.md)检查边界与全词表 logits。
+- 跨 batch 严格精度复测按[严格批量对齐](../../../docs/run.zh-CN.md#strict-batch-parity)在两端加 `--strict-batch-parity`，核对 `cmix_sparse=off strict_batch_parity=on`。该开关默认关闭。仅传 `--cmix-sparse off` 仍使用快速稠密路径。
 - 做数值或性能 A/B 时，只改变被测变量。保留源码与二进制版本、模型及词表摘要、采样、缓存、精度、FFN、prefill 和 decode 设置。**复现 bsz=1 稠密 FFN 吞吐或 7.2B 字符串基线时省略 `--mtp-path` 并显式使用 `--cmix-sparse off`**，启动日志应显示 `cmix_sparse=off`。稀疏 FFN 可产生不同的续写，单独记录其输出和吞吐。
 - 优先用独立测试实例、端口、状态库和输出目录复现问题。涉及远程实例、模型切换或压测时按当前任务的授权使用相应服务。
 - 把验证跑到改动触及的正常入口。报告具体命令、后端和通过/失败/跳过情况。对无法实测的设备和平台说明验证停在哪一层。

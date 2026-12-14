@@ -7,10 +7,10 @@ using namespace modeling;
 
 ModelBackend::ModelBackend(std::string model_path, bool use_wkv32, bool chunk_load, std::string cmix_sparse,
                            std::string tune_cache, bool retune, std::string tune_cache_directory,
-                           const MtpOptions& mtp)
+                           const MtpOptions& mtp, bool strict_batch_parity)
     : impl_(std::make_unique<Impl>(std::move(model_path), use_wkv32, chunk_load,
                                    std::move(cmix_sparse), std::move(tune_cache), retune,
-                                   std::move(tune_cache_directory), mtp)) {}
+                                   std::move(tune_cache_directory), mtp, strict_batch_parity)) {}
 
 ModelBackend::~ModelBackend() = default;
 

@@ -104,6 +104,36 @@ export RWKV_GPU_EMBEDDING=1
 python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$MODEL" --mtp-path "$MTP"
 ```
 
+<a id="strict-batch-parity"></a>
+
+### Strict batch parity on CUDA and HIP
+
+Pass `--strict-batch-parity` at startup for an unquantized base model. This applies to direct and dynamic loading. It defaults to off. Using `--cmix-sparse off` alone keeps the fast dense path. Strict mode disables sparse FFN automatically and rejects explicit `--cmix-sparse on` or `no-fc`. Check for `cmix_sparse=off strict_batch_parity=on` in the startup log.
+
+Use `BUILD=build-mtp` or `BUILD=build-hip` with the device environment and model paths for that backend. Strict mode can reduce throughput. Omit the flag for default performance measurements.
+
+```bash
+"$BUILD/rwkv_lighting_cuda" --model-path "$MODEL" --strict-batch-parity \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000
+```
+
+Add `--wkv32` for ordinary decoding with FP32 state. For K=3 MTP use `--mtp-path "$MTP" --mtp-k 3` with FP16 WKV. Compare main-model logits for identical input histories on the same device, build and WKV precision. This does not cover cross-device or cross-precision comparisons, adapters or random sampling.
+
+CUDA fixes K partitioning and FP32 accumulation order for linear and FFN projections. HIP uses fixed 32-row hipBLAS tiles, pads the tail, disables atomic reductions and aligns LayerNorm reductions across prefill, decode and verification. Both backends use the same FP32 WKV update order for single and multiple rows in strict mode.
+
+Stop the server before running these model tests. The batch test repeats a 16-token prompt and compares every logit in every row at BS=4, 8, 16 and 32 against BS=1. The 512 steps include the first prediction after prefill. MTP tests require the sidecar and check for zero relative L2 error in strict mode. The `--default-limit` run probes the first, middle and last of 32 rows.
+
+```bash
+cmake --build "$BUILD" --target rwkv_dense_projection_test rwkv_dense_batch_parity_test \
+  rwkv_mtp_test rwkv_mtp_batch_test -j 8
+export RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP"
+"$BUILD/test/rwkv_dense_projection_test"
+"$BUILD/test/rwkv_dense_batch_parity_test" 512
+"$BUILD/test/rwkv_dense_batch_parity_test" --wkv32 512
+"$BUILD/test/rwkv_mtp_test" --strict-batch-parity
+"$BUILD/test/rwkv_mtp_batch_test" --strict-batch-parity --default-limit
+```
+
 <a id="mtp-hip"></a>
 
 ## OpenMOSE MTP on ROCm / HIP

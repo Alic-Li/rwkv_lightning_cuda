@@ -37,13 +37,13 @@ void rwkv7_wkv_fp16_varlen_w0_launch(
 void rwkv7_wkv_fp32io16_launch(
     hipStream_t stream, int B, int T, int C, int H, int mode,
     float* state, const half* r, const half* w, const half* k, const half* v,
-    const half* a, const half* b, half* y);
+    const half* a, const half* b, half* y, bool strict_batch_parity = false);
 
 void rwkv7_wkv_fp32io16_indexed_launch(
     hipStream_t stream, int B, int C, int H,
     float* state, const int32_t* slot_indices,
     const half* r, const half* w, const half* k, const half* v,
-    const half* a, const half* b, half* y);
+    const half* a, const half* b, half* y, bool strict_batch_parity = false);
 
 void rwkv7_wkv_fp32io16_varlen_launch(
     hipStream_t stream, int num_seqs, int num_decode_seqs, int C, int H,

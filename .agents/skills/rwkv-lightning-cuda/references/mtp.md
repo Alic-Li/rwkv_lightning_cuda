@@ -25,6 +25,7 @@
 ## 回归和吞吐
 
 - 按运行指南用 `RWKV_TEST_MODEL_PATH`、`RWKV_TEST_MTP_PATH` 给测试程序传权重。两端跑 `ctest --test-dir "$BUILD" -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error -V`，确认三项通过，无返回 77 跳过。此筛选固定 K=3，排除额外的深度和稀疏测试。
+- 严格模式另跑 `ctest --test-dir "$BUILD" -R "^rwkv_mtp(_batch)?_strict_test$" --no-tests=error -V`。两项 K=3 测试均要求误差为 0。扩展到 BS=32 用 `rwkv_mtp_batch_test --strict-batch-parity --default-limit`。仅在显存足够时用 `--large`。普通解码与 MTP 的 HTTP 对照组使用相同的严格开关。
 - 对照[注意力 CPU 参考](../../../../test/kernels/mtp_attention_test.cpp)、[单行](../../../../test/inference/mtp_test.cpp)及[批量](../../../../test/inference/mtp_batch_test.cpp)测试。FP16 WKV，稠密 FFN，确认逐步全词表相对 L2 小于 0.01，命中、拒绝及各槽 elapsed 正确。批量默认 3 行，`--default-limit` 测 32 行，`--large` 测 128 行。后两种只对首、中、尾行比较 logits。
 - [HTTP 回归](../../../../test/e2e/mtp_cli_test.py)检查旧变量失效、无路径关闭、32/33 分界和动态加载 2/3 分界。精度实验两端显式传 `--cmix-sparse off` 并核对启动日志。稀疏吞吐另测。
 - 同一二进制、基模、提示、缓存和采样，分别省略与传入 `--mtp-path`。每行长解码（例如 1024 token），预热后重复。两组都开 `RWKV_DECODE_STATS=1`，按 `[decode-request]` 的总 token 除以总秒数，计算开启与关闭的吞吐比。另按 `[decode-window]` 筛选满批稳态，避免缩批干扰。交点附近加密测试。分段核对 `tokens=batch×sweeps+accepted`、`accepted=sum(hits_by_depth)`，命中率不能代替实测速比。

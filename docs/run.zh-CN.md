@@ -101,6 +101,36 @@ export RWKV_GPU_EMBEDDING=1
 python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$MODEL" --mtp-path "$MTP"
 ```
 
+<a id="strict-batch-parity"></a>
+
+### CUDA 与 HIP 严格批量对齐
+
+启动时加 `--strict-batch-parity`，对同一设备、同一构建、同一 WKV 精度下的未量化基模固定计算顺序。该选项同时适用于直接加载和动态加载。默认关闭，单独使用 `--cmix-sparse off` 仍走原来的快速稠密路径。严格模式自动关闭稀疏 FFN，显式传 `--cmix-sparse on` 或 `no-fc` 会报错。启动日志应显示 `cmix_sparse=off strict_batch_parity=on`。
+
+设置 `BUILD=build-mtp` 或 `BUILD=build-hip`，并按对应后端的说明设置 GPU 环境和模型路径。严格模式可能降低吞吐。测试默认速度时省略这个开关。
+
+```bash
+"$BUILD/rwkv_lighting_cuda" --model-path "$MODEL" --strict-batch-parity \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000
+```
+
+普通解码可以另加 `--wkv32`。测试 K=3 MTP 时改用 `--mtp-path "$MTP" --mtp-k 3`，保留 FP16 WKV。对齐目标是同一输入历史的主模型 logits。跨设备、跨精度、适配器和随机采样结果不在对齐范围内。
+
+CUDA 为常规线性层和 FFN 上下投影固定 K 维切分及 FP32 求和顺序。HIP 使用固定 32 行的 hipBLAS 计算块，末块补零，禁用原子归约，并统一预填充、解码和验证的 LayerNorm 归约。两个后端在严格模式下对单行和多行 FP32 WKV 使用相同的状态更新顺序。
+
+停服后运行以下实模测试。批量测试用同一条 16-token 提示，将 BS=4、8、16、32 的每一行与 BS=1 逐步比较。512 步包含预填充后的首个预测。每一步检查整个词表。MTP 测试需要草稿权重，严格模式要求相对 L2 误差为 0，`--default-limit` 抽查 32 行中的首、中、尾行。
+
+```bash
+cmake --build "$BUILD" --target rwkv_dense_projection_test rwkv_dense_batch_parity_test \
+  rwkv_mtp_test rwkv_mtp_batch_test -j 8
+export RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP"
+"$BUILD/test/rwkv_dense_projection_test"
+"$BUILD/test/rwkv_dense_batch_parity_test" 512
+"$BUILD/test/rwkv_dense_batch_parity_test" --wkv32 512
+"$BUILD/test/rwkv_mtp_test" --strict-batch-parity
+"$BUILD/test/rwkv_mtp_batch_test" --strict-batch-parity --default-limit
+```
+
 <a id="mtp-hip"></a>
 
 ## ROCm / HIP 上的 OpenMOSE MTP

@@ -60,7 +60,7 @@ class ModelRouter {
               std::string cmix_sparse = "no-fc", std::string tune_cache = {},
               bool retune = false, std::string tune_cache_directory = {},
               int max_decode_batch_size = 64, PrefixCacheCapacity cache_capacity = {},
-              MtpOptions mtp = {});
+              MtpOptions mtp = {}, bool strict_batch_parity = false);
 
   // Pins the currently loaded model for a request. Request model IDs are not
   // routing directives: switching is exclusively done by load().
@@ -96,6 +96,7 @@ class ModelRouter {
   bool retune_ = false;
   std::string tune_cache_directory_;
   MtpOptions mtp_;
+  bool strict_batch_parity_ = false;
 
   mutable std::mutex mutex_;
   std::condition_variable changed_;

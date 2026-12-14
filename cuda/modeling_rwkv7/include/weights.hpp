@@ -15,6 +15,7 @@ constexpr int kDefaultQuantizedCmixSparseMaxRows = 32;
 inline std::atomic<std::uint64_t> next_weight_generation{1};
 
 struct CudaWeights {
+  bool strict_batch_parity = false;
   std::uint64_t generation = next_weight_generation.fetch_add(1, std::memory_order_relaxed);
   struct CmixStatsBuffers {
     bool enabled = false;

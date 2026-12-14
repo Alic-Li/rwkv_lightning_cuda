@@ -362,6 +362,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
   }
 }
 
+template <bool SavePrefixes = false>
 __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
     int T,
     int C,
@@ -377,7 +378,8 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
     half* __restrict__ y_ptr,
     const int* __restrict__ elapsed_t,
     const int32_t* __restrict__ cu_seqlens = nullptr,
-    const int32_t* __restrict__ slot_indices = nullptr) {
+    const int32_t* __restrict__ slot_indices = nullptr,
+    half* __restrict__ prefixes = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
@@ -431,6 +433,10 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
       half2 s = state[j];
       s = __hfma2(s, w[cur][j], __hfma2(k[cur][j], vv2, __hfma2(sa2, bvec[cur][j], s)));
       state[j] = s;
+      if constexpr (SavePrefixes) {
+        half* dst = prefixes + (static_cast<int64_t>(b_id) * T + tt) * C * N + h * N * N;
+        store_state_kv(dst, i, j, s);
+      }
       y2 = __hfma2(s, r[cur][j], y2);
     }
     y_ptr[token + i] = y2.x + y2.y;
@@ -1636,17 +1642,20 @@ void rwkv7_wkv_fp16_seq_w0_launch(
     const half* a,
     const half* b,
     half* y,
-    const int* elapsed_t) {
+    const int* elapsed_t, half* prefixes, bool stable) {
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   if (T == 1) {
     rwkv7_wkv_fp16_one_w0_launch(stream, B, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
     return;
   }
-  if (use_chunk_dplr(B, T, H)) {
+  if (prefixes) {
+    wkv_fp16_seq_v2_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, nullptr, nullptr, prefixes);
+  } else if (!stable && use_chunk_dplr(B, T, H)) {
     wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
         T, C, H, state, r, w, w0, k, v, a, b, y);
-  } else if (use_v2_seq(B, T)) {
+  } else if (stable || use_v2_seq(B, T)) {
     wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
         T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
   } else {
@@ -1757,7 +1766,7 @@ void rwkv7_wkv_fp16_varlen_w0_launch(
     const half* a,
     const half* b,
     half* y,
-    const int* elapsed_t) {
+    const int* elapsed_t, bool stable) {
   if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N ||
       num_decode_seqs < 0 || num_decode_seqs > num_seqs)
     throw std::invalid_argument("invalid varlen WKV dimensions");
@@ -1770,7 +1779,7 @@ void rwkv7_wkv_fp16_varlen_w0_launch(
   if (num_prefill <= 0) return;
   const int32_t* prefill_cu = cu_seqlens + num_decode_seqs;
   const int32_t* prefill_slots = slot_indices + num_decode_seqs;
-  if (max_prefill_len >= 32 && use_chunk_dplr(num_prefill, max_prefill_len, H)) {
+  if (!stable && max_prefill_len >= 32 && use_chunk_dplr(num_prefill, max_prefill_len, H)) {
     wkv_fp16_chunk_dplr_kernel<<<dim3(num_prefill * H), dim3(128), 0, stream>>>(
         max_prefill_len, C, H, state, r, w, w0, k, v, a, b, y, prefill_cu, prefill_slots);
   } else {

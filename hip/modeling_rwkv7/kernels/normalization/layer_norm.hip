@@ -814,10 +814,12 @@ __global__ __launch_bounds__(Threads, 1) void add_layer_norm_tmix_mix6_f16_gener
 
 }  // namespace
 
+// Indexed mixing and varlen output use LN_THREADS. Strict prefill and
+// verification must use the same reduction, even at 512+ packed tokens.
 void rwkv7_v3a_layer_norm_f16_launch(
     hipStream_t stream, int rows, int C,
-    const half* x, const half* weight, const half* bias, half* y, float eps) {
-  if (C == LN_SMALL_C) {
+    const half* x, const half* weight, const half* bias, half* y, float eps, bool strict_batch_parity) {
+  if (!strict_batch_parity && C == LN_SMALL_C) {
     if (rows >= 1024) {
       layer_norm_f16_small_kernel<LN_SMALL512_THREADS, true, true><<<rows, LN_SMALL512_THREADS, 0, stream>>>(
           x, weight, bias, y, rows, eps);
@@ -836,8 +838,8 @@ void rwkv7_v3a_layer_norm_f16_launch(
 void rwkv7_v3a_add_layer_norm_f16_launch(
     hipStream_t stream, int rows, int C,
     const half* x, const half* residual, const half* weight, const half* bias,
-    half* x_out, half* y, float eps) {
-  if (C == LN_SMALL_C) {
+    half* x_out, half* y, float eps, bool strict_batch_parity) {
+  if (!strict_batch_parity && C == LN_SMALL_C) {
     if (rows >= 1024) {
       add_layer_norm_f16_small_kernel<LN_SMALL512_THREADS, true, true><<<rows, LN_SMALL512_THREADS, 0, stream>>>(
           x, residual, weight, bias, x_out, y, rows, eps);
@@ -857,9 +859,9 @@ void rwkv7_v3a_add_layer_norm_f16_launch(
 void rwkv7_v3a_add_last_layer_norm_f16_launch(
     hipStream_t stream, int B, int T, int C,
     const half* x, const half* residual, const half* weight, const half* bias,
-    half* y, float eps) {
+    half* y, float eps, bool strict_batch_parity) {
   if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
-  if (C != LN_SMALL_C) {
+  if (strict_batch_parity || C != LN_SMALL_C) {
     add_last_layer_norm_f16_generic_kernel<LN_THREADS><<<B, LN_THREADS, 0, stream>>>(
         x, residual, weight, bias, y, B, T, C, eps);
     return;

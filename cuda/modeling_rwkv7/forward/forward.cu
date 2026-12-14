@@ -118,6 +118,14 @@ struct DecodeGraphKeyHash {
   }
 };
 
+// Use the same policy for ordinary, indexed, varlen and verification calls.
+// A sparse request may happen to select dense FFN at a large batch size.
+PathConfig forward_path(const Case& run, const CudaWeights& weights) {
+  PathConfig path = select_path(run, weights.dims.channels);
+  path.stable_dense = weights.strict_batch_parity;
+  return path;
+}
+
 int select_decode_bucket(int active_B) {
   static constexpr int kBuckets[] = {
       1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512};
@@ -287,7 +295,7 @@ void run_backend_forward(
   run.wkv32 = use_wkv32;
   run.cmix_sparse = cmix_sparse;
   const int C = dims.channels;
-  PathConfig path = select_path(run, C);
+  const PathConfig path = forward_path(run, weights);
   const int rows = B * T;
   if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
@@ -568,7 +576,7 @@ void run_backend_forward(
       half* v_use = v_base;
       bool v_done = false;
 
-      const int lr_limit = lowrank_rows_limit(C);
+      const int lr_limit = path.stable_dense ? rows : lowrank_rows_limit(C);
       const bool use_lr_mma =
           rows >= 5 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
           (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
@@ -576,7 +584,7 @@ void run_backend_forward(
           rwkv7_v3a_lowrank_mma_supported();
       const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
       const bool use_lr_lt =
-          rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
+          !path.stable_dense && rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
           (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
       if (use_lr_lt) {
         rwkv7_v3a_linear_f16_orig_lt_best_launch(
@@ -592,10 +600,10 @@ void run_backend_forward(
       } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
+            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, path.stable_dense);
       } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
+            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1, path.stable_dense);
       } else {
         linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
         linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -608,12 +616,12 @@ void run_backend_forward(
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
             hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, path.stable_dense);
         v_use = v_out;
         v_done = true;
       } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
+            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g, path.stable_dense);
       } else {
         linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
         linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -640,7 +648,7 @@ void run_backend_forward(
         const char* env = std::getenv("RWKV_WKV_FUSED_SEQ");
         return !(env && env[0] == '0' && env[1] == '\0');
       }();
-      if (allow_wkv_fused_one && T == 1 && !use_wkv32) {
+      if (!path.stable_dense && allow_wkv_fused_one && T == 1 && !use_wkv32) {
         const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
         rwkv7_wkv_fp16_one_fused_launch(
             stream, B, C, H, layer_state16,
@@ -649,7 +657,7 @@ void run_backend_forward(
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
             y2, state.elapsed.p);
         profiler.end(stream, profile_wkv_fused);
-      } else if (T > 1 && (verify || (allow_wkv_fused_seq && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
+      } else if (!path.stable_dense && T > 1 && (verify || (allow_wkv_fused_seq && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
         const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
         rwkv7_wkv_fp16_seq_fused_launch(
             stream, B, T, C, H, layer_state16,
@@ -665,9 +673,12 @@ void run_backend_forward(
         const int profile_wkv = profiler.begin(stream, "wkv");
         if (use_wkv32) {
           rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-          rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
-        } else if (T <= 16 || allow_wkv_fused_seq) {
-          rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
+          rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y, weights.strict_batch_parity);
+        } else if (path.stable_dense || T <= 16 || allow_wkv_fused_seq) {
+          half* prefixes = verify && T > 1
+              ? verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr;
+          rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0),
+              k2, v_use, neg_kk, kka, y, state.elapsed.p, prefixes, path.stable_dense);
         } else {
           rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
           rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
@@ -779,6 +790,9 @@ void run_backend_forward(
           rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
               reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
               w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
+        } else if (path.stable_dense) {
+          rwkv7_dense_linear_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), true,
+                                    lt_workspace.p, lt_workspace.n, cmix_out);
         } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
           rwkv7_v3a_linear_f16_lt_best_launch(
               stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
@@ -842,6 +856,7 @@ void run_backend_forward(
           "copy backend hidden out");
     }
     PathConfig head_path;
+    head_path.stable_dense = path.stable_dense;
     head_path.rows = output_rows;
     head_path.use_batched_rkv = false;
     head_path.cmix = CmixMode::Dense;
@@ -1031,7 +1046,7 @@ void run_backend_forward_indexed_decode(
   run.T = 1;
   run.wkv32 = use_wkv32;
   run.cmix_sparse = cmix_sparse;
-  PathConfig path = select_path(run, C);
+  const PathConfig path = forward_path(run, weights);
   const int rows = B;
   const int output_rows = B;
 
@@ -1219,14 +1234,14 @@ void run_backend_forward_indexed_decode(
       half* v_use = v_base;
       bool v_done = false;
 
-      const int lr_limit = lowrank_rows_limit(C);
+      const int lr_limit = path.stable_dense ? rows : lowrank_rows_limit(C);
       const bool use_lr_mma =
           rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
           (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
           (layer == 0 || (Rv % 32 == 0)) &&
           rwkv7_v3a_lowrank_mma_supported();
       const bool use_lr_lt =
-          rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
+          !path.stable_dense && rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
           (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
       const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
       if (use_lr_lt) {
@@ -1239,10 +1254,10 @@ void run_backend_forward_indexed_decode(
       } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
+            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, path.stable_dense);
       } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
+            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1, path.stable_dense);
       } else {
         linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
         linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -1255,12 +1270,12 @@ void run_backend_forward_indexed_decode(
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
             hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, path.stable_dense);
         v_use = v_out;
         v_done = true;
       } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
         rwkv7_v3a_linear_wag_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
+            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g, path.stable_dense);
       } else {
         linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
         linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -1287,7 +1302,7 @@ void run_backend_forward_indexed_decode(
         rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
         rwkv7_wkv_fp32io16_indexed_launch(
             stream, B, C, H, layer_state32, resources->d_slot_indices.p,
-            r, w_raw, k2, v_use, neg_kk, kka, y);
+            r, w_raw, k2, v_use, neg_kk, kka, y, weights.strict_batch_parity);
       } else {
         rwkv7_wkv_fp16_one_w0_indexed_launch(
             stream, B, C, H, layer_state16, resources->d_slot_indices.p,
@@ -1369,6 +1384,9 @@ void run_backend_forward_indexed_decode(
           rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
               reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
               w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
+        } else if (path.stable_dense) {
+          rwkv7_dense_linear_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), true,
+                                    lt_workspace.p, lt_workspace.n, cmix_out);
         } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
           rwkv7_v3a_linear_f16_lt_best_launch(
               stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
@@ -1413,6 +1431,7 @@ void run_backend_forward_indexed_decode(
     profiler.end(stream, profile_advance);
 
     PathConfig head_path;
+    head_path.stable_dense = path.stable_dense;
     head_path.rows = output_rows;
     head_path.use_batched_rkv = false;
     head_path.cmix = CmixMode::Dense;
@@ -1600,7 +1619,7 @@ void run_backend_forward_varlen(
   run.T = rows;
   run.wkv32 = use_wkv32;
   run.cmix_sparse = cmix_sparse;
-  PathConfig path = select_path(run, C);
+  const PathConfig path = forward_path(run, weights);
 
   resources->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
                                    static_cast<std::size_t>(output_rows) * C +
@@ -1799,14 +1818,14 @@ void run_backend_forward_varlen(
     half* v_use = v_base;
     bool v_done = false;
 
-    const int lr_limit = lowrank_rows_limit(C);
+    const int lr_limit = path.stable_dense ? rows : lowrank_rows_limit(C);
     const bool use_lr_mma =
         rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
         (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
         (layer == 0 || (Rv % 32 == 0)) &&
         rwkv7_v3a_lowrank_mma_supported();
     const bool use_lr_lt =
-        rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
+        !path.stable_dense && rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
         (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
     if (use_lr_lt) {
       rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rw, xw, hp(w.att_w1_t), lt_workspace.p, lt_workspace.n, w1);
@@ -1818,10 +1837,10 @@ void run_backend_forward_varlen(
     } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, path.stable_dense);
     } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
+          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1, path.stable_dense);
     } else {
       linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -1832,12 +1851,12 @@ void run_backend_forward_varlen(
       rwkv7_v3a_linear_wagv_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, path.stable_dense);
       v_use = v_out;
       v_done = true;
     } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
       rwkv7_v3a_linear_wag_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
+          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g, path.stable_dense);
     } else {
       linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
       linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -1868,7 +1887,7 @@ void run_backend_forward_varlen(
       rwkv7_wkv_fp16_varlen_w0_launch(
           stream, num_seqs, batch.num_decode_seqs, max_prefill_len, C, H, layer_state16,
           resources->d_cu_seqlens.p, resources->v_slot_indices.p,
-          r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
+          r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p, path.stable_dense);
     }
     profiler.end(stream, profile_wkv);
 
@@ -1945,6 +1964,9 @@ void run_backend_forward_varlen(
         rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
             reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
             w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
+      } else if (path.stable_dense) {
+        rwkv7_dense_linear_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), true,
+                                  lt_workspace.p, lt_workspace.n, cmix_out);
       } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
         rwkv7_v3a_linear_f16_lt_best_launch(
             stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
@@ -1973,6 +1995,7 @@ void run_backend_forward_varlen(
 
   if (num_outputs > 0) {
     PathConfig head_path;
+    head_path.stable_dense = path.stable_dense;
     head_path.rows = num_outputs;
     head_path.use_batched_rkv = false;
     head_path.cmix = CmixMode::Dense;

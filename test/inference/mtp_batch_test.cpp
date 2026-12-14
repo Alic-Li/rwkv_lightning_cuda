@@ -18,15 +18,17 @@ int main(int argc, char** argv) {
   // The maximum shape needs over 8 GiB just for WKV prefixes at K=3.
   // Keep the default test small enough for machines with limited free VRAM.
   int B = 3;
-  if (argc == 2 && std::string_view(argv[1]) == "--large")
-    B = MtpOptions::MaxBatch;
-  else if (argc == 2 && std::string_view(argv[1]) == "--default-limit")
-    B = MtpOptions{}.max_batch_size;
-  else if (argc != 1)
-    throw std::invalid_argument("usage: rwkv_mtp_batch_test [--default-limit|--large]");
+  bool strict = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--large") B = MtpOptions::MaxBatch;
+    else if (arg == "--default-limit") B = MtpOptions{}.max_batch_size;
+    else if (arg == "--strict-batch-parity") strict = true;
+    else throw std::invalid_argument("invalid MTP batch test option: " + std::string(arg));
+  }
   MtpOptions mtp{path};
   if (B == MtpOptions::MaxBatch) mtp.max_batch_size = B;
-  ModelBackend backend(model, false, false, "off", {}, false, {}, mtp);
+  ModelBackend backend(model, false, false, "off", {}, false, {}, mtp, strict);
   const std::vector<int> probes{0, B / 2, B - 1};
   std::vector<int> slots(B);
   for (int i = 0; i < B; ++i) slots[i] = B + 1 - i;
@@ -63,7 +65,7 @@ int main(int argc, char** argv) {
       energy += a[j] * a[j];
     }
     const double rel = std::sqrt(err / energy);
-    if (!(rel < 0.01))
+    if (strict ? rel != 0.0 : !(rel < 0.01))
       throw std::runtime_error("bad MTP logits, row " + std::to_string(i) + " step " +
                                std::to_string(lengths[slots[i]]) + " error " + std::to_string(rel));
     worst = std::max(worst, rel);

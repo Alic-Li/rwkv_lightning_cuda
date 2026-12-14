@@ -12,7 +12,7 @@ using namespace modeling;
 
 ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, std::string cmix_sparse_,
                          std::string tune_cache_, bool retune_, std::string tune_cache_directory_,
-                         const MtpOptions& options)
+                         const MtpOptions& options, bool strict_batch_parity)
     : model_path(std::move(path)),
       model_name(std::filesystem::path(model_path).stem().string()),
       use_wkv32(use_wkv32_),
@@ -25,6 +25,9 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
       mtp_max_batch_size(options.max_batch_size) {
   configure_w8a16_tuning(weights, model_path, tune_cache, tune_cache_directory, retune);
   check_cuda(cudaGetDevice(&device), "query backend device");
+  if (strict_batch_parity && (cmix_sparse != "off" || llm_infer::is_quantized_archive(model_path)))
+    throw std::invalid_argument("--strict-batch-parity requires unquantized weights and --cmix-sparse off");
+  weights.strict_batch_parity = strict_batch_parity;
   options.validate(use_wkv32);
   if (!options.path.empty()) mtp = load_mtp(options, weights);
   // Hash the base model off the request path so the first adapter request

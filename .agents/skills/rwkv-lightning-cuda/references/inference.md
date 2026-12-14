@@ -4,6 +4,8 @@
 
 G1l 7.2B 的草稿权重、批量推测解码、活动行数阈值及回退条件见 [OpenMOSE MTP](mtp.md)。
 
+直接和动态加载共用启动参数 `--strict-batch-parity`。未量化基模启用后自动关闭稀疏 FFN，拒绝显式 `--cmix-sparse on/no-fc`。需要 FP32 状态时加 `--wkv32` 并省略 MTP。按[验证步骤](validation.md#strict-batch-parity)分别记录默认与严格模式。
+
 先查 [运行指南](../../../../docs/run.zh-CN.md)、[HTTP 示例](../../../../docs/http-api.zh-CN.md) 和 [接口参考](../../../../rwkv_lightning_api_doc.md)。英文见 [Run](../../../../docs/run.md)、[HTTP examples](../../../../docs/http-api.md)、[API reference](../../../../rwkv_lightning_api_doc.en.md)。
 
 本地单模型联调示例。将 `MODEL` 指向已存在的权重，使用空闲端口和独立工作目录。
