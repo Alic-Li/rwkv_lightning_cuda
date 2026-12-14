@@ -35,23 +35,42 @@ MiSS and NoRA both expose `--rank` and `--alpha` in the training CLI and the onl
 
 ## Benchmark
 
-RWKV-7 7.2B on an RTX PRO 6000 Blackwell: up to **+45.7%** HTTP throughput at batch 1 over
-[irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256),
-**10,890 tok/s** end to end at batch 256 (peak decode 12,896 tok/s) in ~14.2 GB
-VRAM. A 16 GB RTX 4060 Ti reference is included as a mainstream-card baseline.
+On an RTX PRO 6000 Blackwell, RWKV-7 G1l 7.2B delivered **44.4%** higher HTTP throughput at batch 1 than the published [irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256) baseline. CUDA reached **11,492 tok/s** end to end at batch 256. The benchmark also covers the 16 GB RTX 4060 Ti.
 
-![Throughput comparison](assets/throughput.png)
+Each batch group has its own linear tokens-per-second (TPS) axis starting at zero. Read the scale above each group.
+
+![HTTP throughput and long-generation CUDA decode throughput](assets/throughput.svg)
 
 Full tables, TTFT/latency charts, test conditions and raw data: [benchmark](docs/benchmark.md).
 
+<a id="mtp-benchmark"></a>
+
+### CUDA MTP speedup on long generations
+
+RWKV-7 G1l 7.2B ran on an RTX PRO 6000 Blackwell with FP16 inference, FP16 WKV and MTP K=3. Each mode generated 1,024 tokens per row twice. Throughput is total tokens divided by total decode time, including the tail as rows finish and excluding warmup and prefill.
+
+| Initial batch | Plain (tok/s) | MTP (tok/s) | Speedup | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 141.9 | 227.9 | 1.606× | +60.59% |
+| 2 | 268.6 | 417.3 | 1.554× | +55.36% |
+| 4 | 489.6 | 662.4 | 1.353× | +35.30% |
+| 8 | 915.7 | 1,249.3 | 1.364× | +36.43% |
+| 16 | 1,556.0 | 2,181.0 | 1.402× | +40.17% |
+| 24 | 2,284.1 | 2,883.8 | 1.263× | +26.26% |
+| 32 | 3,009.3 | 3,623.6 | 1.204× | +20.41% |
+
+MTP improved throughput at every batch size tested with these prompts. The gain was **60.59%** at batch 1 and **20.41%** at batch 32.
+
+[Method and reproduction](docs/benchmark.md#mtp-decode) · [Raw data](test/benchmark/result/mtp_cuda.jsonl)
+
 ### Ecosystem Comparison
 
-The throughput row uses the published RTX PRO 6000 Blackwell comparison for RWKV-7 7.2B with BF16 source weights. The largest relative gain was measured at batch 1. The throughput figures at batch 256 describe a different point on the same curve. Albatross publishes separate CUDA kernel and model benchmarks. [Benchmark protocol and results](docs/benchmark.md)
+The throughput row compares the CUDA retest on 2026-12-15 with the published irwkv baseline on an RTX PRO 6000 Blackwell. Albatross publishes separate CUDA kernel and model benchmarks. [Benchmark protocol and results](docs/benchmark.md)
 
 | Dimension | rwkv_lightning_cuda | irwkv (vLLM-based) | Albatross | transformers-rwkv |
 | --- | --- | --- | --- | --- |
 | Runtime and deployment | C++17 GPU server with ready-to-run standalone binaries, bundled runtime libraries, and a Web UI launcher. Development workflows can use Python or PyTorch as needed. **Built on the core Albatross inference implementation**. | Python, vLLM, pinned PyTorch and FlashRWKV2 dependencies. Source installation and an optional Rust frontend. | PyTorch/CUDA implementations and a standalone C++/CUDA variant. | Transformers and PyTorch model library for inference and training. |
-| Measured throughput | Up to **+45.7%** HTTP throughput at batch 1. At batch 256, **10,890 tok/s end to end** and **12,896 tok/s decode**. | Same test baseline, **8,462 tok/s end to end** at batch 256. | Project microbenchmarks at fixed batch and sequence sizes. | Reference model execution. |
+| Measured throughput | Up to **+44.4%** HTTP throughput at batch 1. At batch 256, **11,492 tok/s end to end** and **13,376 tok/s decode**. | Published baseline, **8,462 tok/s end to end** at batch 256. | Project microbenchmarks at fixed batch and sequence sizes. | Reference model execution. |
 | Quantization and VRAM | Native W8A16 on CUDA/HIP and SB6 W4/W6 on CUDA. | The documented RWKV path uses BF16 weights with configurable recurrent-state precision. | Optimized floating-point CUDA examples. | PyTorch dtype and device selection. |
 | Weight format | Direct BlinkDL `.pth` loading and native `.rwkvq` archives. | Canonical Transformers safetensors, tokenizer, and configs. | Official `.pth`. | Transformers checkpoints and safetensors. |
 | Hardware and OS | NVIDIA CUDA release targets `sm_75`, `80`, `86`, `87`, `89`, `90`, `100`, `120` on Linux/Windows. AMD ROCm/HIP source builds on Linux and Windows with the corresponding toolchain. The repository documents runtime validation on Linux. HIP is distributed as source because the ROCm runtime bundle is large. | Documented NVIDIA CUDA deployment on Linux only. | NVIDIA CUDA implementations. | PyTorch devices, with accelerated kernels dependent on the selected backend. |

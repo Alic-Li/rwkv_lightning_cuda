@@ -4,138 +4,138 @@
   "non_streaming": {
     "1": {
       "status": 200,
-      "wall_time": 0.46148612606339157,
+      "wall_time": 0.46556760906241834,
       "gen_tokens": 64,
       "prompt_tokens": 18,
-      "prefill_speed": 12408.145258020486,
-      "decode_speed": 139.65412500033113,
-      "e2e_throughput": 138.68239235258983,
-      "per_token_ms": 7.210720719740493
+      "prefill_speed": 1631.06120466556,
+      "decode_speed": 142.03368450000406,
+      "e2e_throughput": 137.46660797319248,
+      "per_token_ms": 7.274493891600287
     },
     "8": {
       "status": 200,
-      "wall_time": 0.5369989990722388,
+      "wall_time": 0.5448660640977323,
       "gen_tokens": 512,
       "prompt_tokens": 144,
-      "prefill_speed": 14402.421046977997,
-      "decode_speed": 978.3726820430725,
-      "e2e_throughput": 953.4468423303786,
-      "per_token_ms": 8.390609360503731
+      "prefill_speed": 10730.010288887644,
+      "decode_speed": 970.1540610901958,
+      "e2e_throughput": 939.680471471174,
+      "per_token_ms": 8.513532251527067
     },
     "16": {
       "status": 200,
-      "wall_time": 0.6853791349567473,
+      "wall_time": 0.6830998829100281,
       "gen_tokens": 1024,
       "prompt_tokens": 288,
-      "prefill_speed": 20895.36948454751,
-      "decode_speed": 1533.9771673191137,
-      "e2e_throughput": 1494.0635741189033,
-      "per_token_ms": 10.709048983699176
+      "prefill_speed": 18468.047264349963,
+      "decode_speed": 1543.2512305744401,
+      "e2e_throughput": 1499.0487125216976,
+      "per_token_ms": 10.673435670469189
     },
     "32": {
       "status": 200,
-      "wall_time": 0.7324322969652712,
+      "wall_time": 0.7183027171995491,
       "gen_tokens": 2048,
       "prompt_tokens": 576,
-      "prefill_speed": 18622.752405948067,
-      "decode_speed": 2944.200512751783,
-      "e2e_throughput": 2796.162878788382,
-      "per_token_ms": 11.444254640082363
+      "prefill_speed": 20023.37033230382,
+      "decode_speed": 2992.4577557018038,
+      "e2e_throughput": 2851.16560324949,
+      "per_token_ms": 11.223479956242954
     },
     "64": {
       "status": 200,
-      "wall_time": 0.8101882899645716,
+      "wall_time": 0.7952645411714911,
       "gen_tokens": 4096,
       "prompt_tokens": 1152,
-      "prefill_speed": 20874.44613181564,
-      "decode_speed": 5479.482350573303,
-      "e2e_throughput": 5055.614911663451,
-      "per_token_ms": 12.659192030696431
+      "prefill_speed": 24333.546512380715,
+      "decode_speed": 5515.508444297963,
+      "e2e_throughput": 5150.487401294479,
+      "per_token_ms": 12.42600845580455
     },
     "128": {
       "status": 200,
-      "wall_time": 1.0329600351396948,
+      "wall_time": 0.9775455491617322,
       "gen_tokens": 8192,
       "prompt_tokens": 2304,
-      "prefill_speed": 18901.786669234378,
-      "decode_speed": 9119.354723543494,
-      "e2e_throughput": 7930.606917325834,
-      "per_token_ms": 16.14000054905773
+      "prefill_speed": 23890.072568480286,
+      "decode_speed": 9372.738395666882,
+      "e2e_throughput": 8380.172163869836,
+      "per_token_ms": 15.274149205652066
     },
     "256": {
       "status": 200,
-      "wall_time": 1.5044562430121005,
+      "wall_time": 1.425674939993769,
       "gen_tokens": 16384,
       "prompt_tokens": 4608,
-      "prefill_speed": 21374.066564873294,
-      "decode_speed": 12896.298240775452,
-      "e2e_throughput": 10890.313411307518,
-      "per_token_ms": 23.50712879706407
+      "prefill_speed": 24148.692555825928,
+      "decode_speed": 13376.110129172224,
+      "e2e_throughput": 11492.100716921916,
+      "per_token_ms": 22.27617093740264
     }
   },
   "streaming": {
     "1": {
       "status": 200,
-      "ttft": 0.0038047139532864094,
-      "wall_time": 0.46169297490268946,
+      "ttft": 0.013385529164224863,
+      "wall_time": 0.46291785407811403,
       "gen_tokens": 64,
-      "prefill_speed": 12189.052199616044,
-      "decode_speed": 139.77449163531458,
-      "throughput": 138.62025952092776
+      "prefill_speed": 1608.4536032175506,
+      "decode_speed": 142.37549925526045,
+      "throughput": 138.2534707533671
     },
     "8": {
       "status": 200,
-      "ttft": 0.010648399125784636,
-      "wall_time": 0.5357787359971553,
+      "ttft": 0.020944470074027777,
+      "wall_time": 0.5378434401936829,
       "gen_tokens": 512,
-      "prefill_speed": 18583.5274064442,
-      "decode_speed": 975.8133325509039,
-      "throughput": 955.6183655685776
+      "prefill_speed": 8952.557599605441,
+      "decode_speed": 986.21982962124,
+      "throughput": 951.9498830656437
     },
     "16": {
       "status": 200,
-      "ttft": 0.01772555080242455,
-      "wall_time": 0.6858114479109645,
+      "ttft": 0.021186758065596223,
+      "wall_time": 0.6794653760734946,
       "gen_tokens": 1024,
-      "prefill_speed": 19944.799995900234,
-      "decode_speed": 1534.3163095589657,
-      "throughput": 1493.1217656386232
+      "prefill_speed": 16671.696154632762,
+      "decode_speed": 1554.6078318045495,
+      "throughput": 1507.0672267621753
     },
     "32": {
       "status": 200,
-      "ttft": 0.035734098171815276,
-      "wall_time": 0.7311132200993598,
+      "ttft": 0.03409511502832174,
+      "wall_time": 0.7168136001564562,
       "gen_tokens": 2048,
-      "prefill_speed": 18200.138965644393,
-      "decode_speed": 2949.269269360027,
-      "throughput": 2801.2077250110083
+      "prefill_speed": 19463.179819980454,
+      "decode_speed": 2997.0872204917996,
+      "throughput": 2857.0886483640807
     },
     "64": {
       "status": 200,
-      "ttft": 0.06006458099000156,
-      "wall_time": 0.808893287088722,
+      "ttft": 0.05500927800312638,
+      "wall_time": 0.7916325649712235,
       "gen_tokens": 4096,
-      "prefill_speed": 21138.49435055389,
-      "decode_speed": 5479.353810226992,
-      "throughput": 5063.708730655763
+      "prefill_speed": 24256.094838635698,
+      "decode_speed": 5535.971695268719,
+      "throughput": 5174.1176162313295
     },
     "128": {
       "status": 200,
-      "ttft": 0.11992889316752553,
-      "wall_time": 1.0307447081431746,
+      "ttft": 0.10928586218506098,
+      "wall_time": 0.9735400991048664,
       "gen_tokens": 8192,
-      "prefill_speed": 20796.552740310486,
-      "decode_speed": 9180.538231691391,
-      "throughput": 7947.651766029827
+      "prefill_speed": 23350.430665958436,
+      "decode_speed": 9447.01015056101,
+      "throughput": 8414.650826948204
     },
     "256": {
       "status": 200,
-      "ttft": 0.25867999414913356,
-      "wall_time": 1.5327954120002687,
+      "ttft": 0.20867243292741477,
+      "wall_time": 1.6784747699275613,
       "gen_tokens": 16384,
-      "prefill_speed": 18948.436997588084,
-      "decode_speed": 12834.991153977446,
-      "throughput": 10688.967276212807
+      "prefill_speed": 24029.111017694697,
+      "decode_speed": 11085.280969071366,
+      "throughput": 9761.242941237117
     }
   }
 }

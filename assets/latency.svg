@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="798" viewBox="0 0 1120 798" role="img" aria-labelledby="title desc">
+<title id="title">RWKV-7 7.2B · HTTP latency on an RTX PRO 6000 Blackwell</title>
+<desc id="desc">Each group uses a linear latency axis starting at zero. Read the scale above each group. End to end  /  s. 64 tokens per row   ·   CUDA vs. published irwkv baseline. Time to first token  /  ms. CUDA batch request vs. mean of concurrent irwkv requests.</desc>
+<style>text { font-family: "Liberation Sans", Arial, sans-serif; font-variant-numeric: tabular-nums; }</style>
+<rect x="0" y="0" width="1120" height="798" rx="16" fill="white"/>
+<text x="28" y="38" text-anchor="start" font-weight="700" font-size="27" fill="#11243d">RWKV Lightning CUDA   /   RWKV-7 7.2B</text>
+<text x="28" y="65" text-anchor="start" font-weight="400" font-size="17" fill="#455c77">NVIDIA RTX PRO 6000 Blackwell   ·   96 GB</text>
+<text x="1092" y="38" text-anchor="end" font-weight="700" font-size="22" fill="#11243d">HTTP latency</text>
+<text x="1092" y="65" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">Lower is better</text>
+<rect x="16" y="90" width="1088" height="44" rx="8" fill="#edf3fc"/>
+<text x="32" y="119" text-anchor="start" font-weight="700" font-size="22" fill="#11243d">End to end  /  s</text>
+<text x="1088" y="119" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">64 tokens per row   ·   CUDA vs. published irwkv baseline</text>
+<text x="72" y="158" text-anchor="end" font-weight="700" font-size="15" fill="#455c77">Batch</text>
+<text x="108.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0.0</text>
+<text x="220.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0.4</text>
+<text x="332.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0.8</text>
+<text x="444.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">1.2</text>
+<text x="556.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">1.6</text>
+<text x="668.0" y="158" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">2.0</text>
+<rect x="765" y="146" width="11" height="11" rx="2" fill="#98abc4"/>
+<text x="822" y="158" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">irwkv</text>
+<rect x="883" y="146" width="11" height="11" rx="2" fill="#165ad8"/>
+<text x="951" y="158" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">CUDA</text>
+<text x="1085" y="158" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">Change</text>
+<rect x="16" y="170" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="242" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="314" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="386" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="108.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="220.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="332.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="444.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="556.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="668.0" y="170" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<text x="72" y="194" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">1</text>
+<rect x="108.0" y="176" width="188.29" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="189" width="130.36" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="194" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">0.672</text>
+<text x="951" y="194" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.466</text>
+<text x="1085" y="194" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−30.8%</text>
+<text x="72" y="230" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">8</text>
+<rect x="108.0" y="212" width="195.45" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="225" width="152.56" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="230" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">0.698</text>
+<text x="951" y="230" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.545</text>
+<text x="1085" y="230" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−21.9%</text>
+<text x="72" y="266" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">16</text>
+<rect x="108.0" y="248" width="206.33" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="261" width="191.27" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="266" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">0.737</text>
+<text x="951" y="266" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.683</text>
+<text x="1085" y="266" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−7.3%</text>
+<text x="72" y="302" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">32</text>
+<rect x="108.0" y="284" width="211.8" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="297" width="201.12" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="302" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">0.756</text>
+<text x="951" y="302" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.718</text>
+<text x="1085" y="302" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−5.0%</text>
+<text x="72" y="338" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">64</text>
+<rect x="108.0" y="320" width="243.26" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="333" width="222.67" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="338" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">0.869</text>
+<text x="951" y="338" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.795</text>
+<text x="1085" y="338" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−8.5%</text>
+<text x="72" y="374" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">128</text>
+<rect x="108.0" y="356" width="311.0" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="369" width="273.71" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="374" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">1.111</text>
+<text x="951" y="374" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">0.978</text>
+<text x="1085" y="374" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−12.0%</text>
+<text x="72" y="410" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">256</text>
+<rect x="108.0" y="392" width="542.15" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="405" width="399.19" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="410" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">1.936</text>
+<text x="951" y="410" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">1.426</text>
+<text x="1085" y="410" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−26.4%</text>
+<rect x="16" y="444" width="1088" height="44" rx="8" fill="#edf3fc"/>
+<text x="32" y="473" text-anchor="start" font-weight="700" font-size="22" fill="#11243d">Time to first token  /  ms</text>
+<text x="1088" y="473" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">CUDA batch request vs. mean of concurrent irwkv requests</text>
+<text x="72" y="512" text-anchor="end" font-weight="700" font-size="15" fill="#455c77">Batch</text>
+<text x="108.0" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0</text>
+<text x="201.33" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">50</text>
+<text x="294.67" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">100</text>
+<text x="388.0" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">150</text>
+<text x="481.33" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">200</text>
+<text x="574.67" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">250</text>
+<text x="668.0" y="512" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">300</text>
+<rect x="765" y="500" width="11" height="11" rx="2" fill="#98abc4"/>
+<text x="822" y="512" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">irwkv</text>
+<rect x="883" y="500" width="11" height="11" rx="2" fill="#165ad8"/>
+<text x="951" y="512" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">CUDA</text>
+<text x="1085" y="512" text-anchor="end" font-weight="700" font-size="16" fill="#11243d">Change</text>
+<rect x="16" y="524" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="596" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="668" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="740" width="1088" height="36" rx="4" fill="#f5f8fc"/>
+<rect x="108.0" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="201.33" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="294.67" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="388.0" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="481.33" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="574.67" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<rect x="668.0" y="524" width="1" height="252" rx="0" fill="#d7e1ea"/>
+<text x="72" y="548" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">1</text>
+<rect x="108.0" y="530" width="30.17" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="543" width="24.99" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="548" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">16.2</text>
+<text x="951" y="548" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">13.4</text>
+<text x="1085" y="548" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−17.2%</text>
+<text x="72" y="584" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">8</text>
+<rect x="108.0" y="566" width="66.57" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="579" width="39.1" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="584" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">35.7</text>
+<text x="951" y="584" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">20.9</text>
+<text x="1085" y="584" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−41.3%</text>
+<text x="72" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">16</text>
+<rect x="108.0" y="602" width="82.96" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="615" width="39.55" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="620" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">44.4</text>
+<text x="951" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">21.2</text>
+<text x="1085" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−52.3%</text>
+<text x="72" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">32</text>
+<rect x="108.0" y="638" width="115.94" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="651" width="63.64" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="656" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">62.1</text>
+<text x="951" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">34.1</text>
+<text x="1085" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−45.1%</text>
+<text x="72" y="692" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">64</text>
+<rect x="108.0" y="674" width="185.99" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="687" width="102.68" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="692" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">99.6</text>
+<text x="951" y="692" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">55.0</text>
+<text x="1085" y="692" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−44.8%</text>
+<text x="72" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">128</text>
+<rect x="108.0" y="710" width="323.18" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="723" width="204.0" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="728" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">173.1</text>
+<text x="951" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">109.3</text>
+<text x="1085" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−36.9%</text>
+<text x="72" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">256</text>
+<rect x="108.0" y="746" width="550.28" height="10" rx="2" fill="#98abc4"/>
+<rect x="108.0" y="759" width="389.52" height="10" rx="2" fill="#165ad8"/>
+<text x="822" y="764" text-anchor="end" font-weight="400" font-size="18" fill="#455c77">294.8</text>
+<text x="951" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#165ad8">208.7</text>
+<text x="1085" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#007467">−29.2%</text>
+</svg>

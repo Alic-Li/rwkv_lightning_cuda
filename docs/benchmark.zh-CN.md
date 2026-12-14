@@ -2,44 +2,60 @@
 
 [English](benchmark.md)
 
-所有数据都来自 [`test/benchmark/src`](../test/benchmark/src) 下的脚本：同一个
-prompt（`"User: Please describe the history and development of artificial
-intelligence in brief.\nAssistant:"`），`max_tokens=64`，每个批大小取最好的一轮。
-原始结果见 [`test/benchmark/result`](../test/benchmark/result)。
+下表说明 HTTP 对比的指标。该测试使用[基准脚本](../test/benchmark/src)，固定提示为 `"User: Please describe the history and development of artificial intelligence in brief.\nAssistant:"`，每行生成 64 个 token，每个批量选最快一轮。[原始结果](../test/benchmark/result)和 [MTP 长序列测试](#mtp-decode)分别记录两种口径。
 
 | 列 | 含义 |
 | --- | --- |
-| 端到端延迟 | 一次非流式 `/v1/batch/completions` 请求的总耗时 |
-| TTFT | 同一请求以流式发送时，收到第一个 SSE 分块的时间 |
+| 端到端延迟 | 非流式 CUDA 批量请求或一组 irwkv 并发请求的总耗时 |
+| TTFT | 流式 CUDA 批量请求收到首个 SSE 分块的时间，irwkv 取各并发请求的均值 |
 | 吞吐 | 生成 token 数 / 端到端耗时 |
 | Decode | `/v1/server/status` 报告的纯 decode 速度 |
 
 ## RTX PRO 6000 Blackwell 对比 irwkv
 
-**RWKV_Lightning_CUDA** 与
-[irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256)
-在不同并发/批大小下的推理性能对比：
+在 NVIDIA RTX PRO 6000 Blackwell 96 GB 上使用 `benchmark_8060.py` 复测 CUDA，[irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256) 沿用 `benchmark_8059.py` 的历史结果。两组分别使用批量和并发 HTTP 接口。原始数据见 CUDA [`results_8060.json`](../test/benchmark/result/results_8060.json) 和 irwkv [`results_8059.json`](../test/benchmark/result/results_8059.json)。
 
-- **测试硬件**：NVIDIA RTX PRO 6000 Blackwell（96 GB VRAM）
-- **模型规格**：RWKV-7 7.2B，BF16 权重
-- **脚本**：`benchmark_8060.py`（CUDA）、`benchmark_8059.py`（irwkv）
+- 2026-12-15 从 [`90e85e1`](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/90e85e159bc81f004d7d43418fe1f32cc03d5031) 编译 Release 后端，使用 CUDA 13.5、SM 120 和驱动 620.73.04。RWKV-7 G1l 7.2B 20261031 使用 BF16 源权重、FP16 推理和 FP16 WKV，关闭 MTP，启用 GPU embedding。监控中另一个服务占用显存，逐秒采样未见其使用 GPU 算力。
+- 启动参数为 `--chunk-load --chunk-size 2048 --decode-batch-size 256 --cmix-sparse no-fc --prefix-cache-capacity vram:0G,ram:0G`。BS=4 预热一次。非流式请求在 BS≤32 时测三轮，更大批量测两轮。流式各测两轮。两种模式分别选吞吐最高的一轮，TTFT 取自入选的流式请求。
+- 吞吐图按批量分组，每组横轴均从零开始，使用组内上方标注的 TPS 线性刻度。端到端延迟以秒为单位，首 token 延迟以毫秒为单位。
 
-![Throughput comparison](../assets/throughput.png)
-![E2E latency comparison](../assets/latency.png)
-![Time to first token comparison](../assets/ttft.png)
+![HTTP 端到端吞吐与 CUDA 长序列解码吞吐](../assets/throughput.svg)
+![端到端延迟和首 token 延迟](../assets/latency.svg)
 
 | Batch / Concurrency | E2E latency (s) ↓ CUDA / irwkv | TTFT (ms) ↓ CUDA / irwkv | Throughput (tok/s) ↑ CUDA / irwkv | Throughput gain ↑ |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | **0.461** / 0.672 | **3.8** / 16.2 | **138.7** / 95.2 | **+45.7%** |
-| 8 | **0.537** / 0.698 | **10.6** / 35.7 | **953.5** / 733.5 | **+30.0%** |
-| 16 | **0.685** / 0.737 | **17.7** / 44.4 | **1,494.1** / 1,389.6 | **+7.5%** |
-| 32 | **0.732** / 0.756 | **35.7** / 62.1 | **2,796.2** / 2,707.4 | **+3.3%** |
-| 64 | **0.810** / 0.869 | **60.1** / 99.6 | **5,055.6** / 4,714.6 | **+7.2%** |
-| 128 | **1.033** / 1.111 | **119.9** / 173.1 | **7,930.6** / 7,375.4 | **+7.5%** |
-| 256 | **1.504** / 1.936 | **258.7** / 294.8 | **10,890.3** / 8,461.7 | **+28.7%** |
+| 1 | **0.466** / 0.672 | **13.4** / 16.2 | **137.5** / 95.2 | **+44.4%** |
+| 8 | **0.545** / 0.698 | **20.9** / 35.7 | **939.7** / 733.5 | **+28.1%** |
+| 16 | **0.683** / 0.737 | **21.2** / 44.4 | **1,499.0** / 1,389.6 | **+7.9%** |
+| 32 | **0.718** / 0.756 | **34.1** / 62.1 | **2,851.2** / 2,707.4 | **+5.3%** |
+| 64 | **0.795** / 0.869 | **55.0** / 99.6 | **5,150.5** / 4,714.6 | **+9.2%** |
+| 128 | **0.978** / 1.111 | **109.3** / 173.1 | **8,380.2** / 7,375.4 | **+13.6%** |
+| 256 | **1.426** / 1.936 | **208.7** / 294.8 | **11,492.1** / 8,461.7 | **+35.8%** |
 
-*注：在 bsz=256 时，RWKV_Lightning_CUDA 的纯 Decode 速度高达 **12,896 tokens/s**，
-常驻显存仅约 14.2 GB（对比 irwkv 需预分配约 66.2 GB 显存）。*
+BS=256 时，入选的非流式 CUDA 请求端到端吞吐为 **11,492.1 tok/s**，服务端报告的解码吞吐为 **13,376.1 tok/s**。
+
+<a id="mtp-decode"></a>
+
+## CUDA 长序列解码与 MTP
+
+[逐次测量](../test/benchmark/result/mtp_cuda.jsonl) · [README 表格](../README_zh.md#mtp-benchmark) · [复测脚本和提示](../test/benchmark/src/benchmark_mtp.py)
+
+2026-12-15 在 NVIDIA RTX PRO 6000 Blackwell 96 GB 上使用同一份 [CUDA 构建源码](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/5c949082cd257bc666723b89613c696aa64af463) 测量。Release 构建面向 SM 120，CUDA 13.5，驱动 620.73.04，功率上限 600 W。清理同卡其他推理服务后，重新测量全部批量，并用 `nvidia-smi pmon` 每秒检查 GPU 活动。两组均使用 G1l 7.2B 20261031、FP16 计算和 FP16 WKV，采用默认快速路径、GPU embedding 和 `--cmix-sparse no-fc`，关闭前缀缓存。
+
+- 两个本地进程分别运行普通解码和 MTP，串行发送非流式批量请求。MTP 使用 `7.2B_mtp.safetensors`，设置 `--mtp-k 3 --mtp-max-batch-size 128 --mtp-stats`。表中所有批量均在 MTP 的默认上限 32 以内。
+- 每个批量先分别预热 48 个 token，再测两轮，每行生成 1,024 个 token。`top_k=1`，不设停止 token，重复惩罚为零。每轮两组使用相同提示，依次轮换 8 条中英文写作、编程和技术解释提示，第二轮起点后移一条，并反转两组执行顺序。小批量只覆盖部分提示。
+- 每组吞吐为两轮生成 token 总数除以 `[decode-request]` 累计秒数，包含调度、缩批和最终状态导出，排除预填充、HTTP 传输和预热。加速比为 MTP 吞吐除以普通解码吞吐。快速路径的生成文本可能不同，提示和命中率会影响结果。
+- 每条记录中的 `batch` 是初始行数，`offset` 是提示起点，`mtp` 为 0 或 1，`tokens` 是总生成数，`seconds` 是解码时间，`wall` 是请求总秒数，`accepted` 是所有解码阶段接受的草稿 token 数。
+- `full_tokens` 和 `full_seconds` 仅累计与初始批量相同的稳态 `[decode-window]` 窗口，可用于单独计算满批速度。README 使用整个请求的解码统计。例如 BS=32 时，MTP 在满批窗口达到 4,100.9 tok/s，整轮平均为 3,623.6 tok/s。
+
+从仓库根目录运行，指定新输出目录。两个服务同时驻留 GPU，需要足够显存。默认测试批量为 1、2、4、8、16、24 和 32。
+
+```bash
+python3 test/benchmark/src/benchmark_mtp.py \
+  --server build/rwkv_lighting_cuda --vocab assets/rwkv_vocab_v20230424.txt \
+  --model /path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth \
+  --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
+```
 
 ## RTX 4060 Ti 16 GB（甜品卡参考）
 

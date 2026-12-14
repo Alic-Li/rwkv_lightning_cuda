@@ -33,23 +33,42 @@ MiSS 和 NoRA 的训练 CLI 与在线 RL 服务均提供 `--rank` 和 `--alpha`�
 
 ## 性能评测 (Benchmark)
 
-RWKV-7 7.2B 在 RTX PRO 6000 Blackwell 上，吞吐比
-[irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256)
-在 bsz=1 时最高提升 **45.7%**，bsz=256 时端到端 **10,890 tok/s**（纯 Decode 峰值 12,896 tok/s），
-常驻显存仅约 14.2 GB。另附 16 GB RTX 4060 Ti 的成绩作为甜品卡参考。
+在 RTX PRO 6000 Blackwell 上，RWKV-7 G1l 7.2B 的 CUDA 后端在 BS=1 时比 [irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256) 已发布的 HTTP 基线快 **44.4%**，BS=256 时端到端吞吐达到 **11,492 tok/s**。另附 RTX 4060 Ti 16 GB 的测试结果。
 
-![Throughput comparison](assets/throughput.png)
+横轴为每秒生成的 token 数（TPS）。每组批量使用独立的线性刻度，均从零开始，具体刻度见各组上方。
+
+![HTTP 端到端吞吐与 CUDA 长序列解码吞吐](assets/throughput.svg)
 
 完整表格、TTFT/延迟图、测试条件和原始数据见 [性能评测](docs/benchmark.zh-CN.md)。
 
+<a id="mtp-benchmark"></a>
+
+### CUDA 长序列解码的 MTP 加速效果
+
+在 RTX PRO 6000 Blackwell 上，RWKV-7 G1l 7.2B 使用 FP16 计算和 FP16 WKV，MTP 取 K=3。每组测两轮，每行每轮生成 1,024 个 token。吞吐按总生成量除以两轮解码总时间计算，包含缩批尾段，排除预热和预填充。
+
+| 初始批量 | 普通解码 (tok/s) | MTP (tok/s) | 加速比 | 吞吐变化 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 141.9 | 227.9 | 1.606× | +60.59% |
+| 2 | 268.6 | 417.3 | 1.554× | +55.36% |
+| 4 | 489.6 | 662.4 | 1.353× | +35.30% |
+| 8 | 915.7 | 1,249.3 | 1.364× | +36.43% |
+| 16 | 1,556.0 | 2,181.0 | 1.402× | +40.17% |
+| 24 | 2,284.1 | 2,883.8 | 1.263× | +26.26% |
+| 32 | 3,009.3 | 3,623.6 | 1.204× | +20.41% |
+
+这组提示下，MTP 在所有实测批量都提高了吞吐。BS=1 提升 **60.59%**，BS=32 仍提升 **20.41%**。
+
+[测试条件和复测命令](docs/benchmark.zh-CN.md#mtp-decode) · [逐次测量](test/benchmark/result/mtp_cuda.jsonl)
+
 ### 生态对比
 
-吞吐数据来自 RTX PRO 6000 Blackwell 上使用 BF16 源权重的 RWKV-7 7.2B 公开对比。最大相对提升出现在 bsz=1，bsz=256 的吞吐对应同一曲线上的另一档。Albatross 发布了独立的 CUDA 算子和模型跑分。[评测方法与原始结果](docs/benchmark.zh-CN.md)
+吞吐数据对比了 RTX PRO 6000 Blackwell 上 2026-12-15 的 CUDA 复测结果和已发布的 irwkv 基线。Albatross 发布了独立的 CUDA 算子和模型跑分。[评测方法与原始结果](docs/benchmark.zh-CN.md)
 
 | 维度 | rwkv_lightning_cuda | irwkv（基于 vLLM） | Albatross | transformers-rwkv |
 | --- | --- | --- | --- | --- |
 | 运行时与部署 | C++17 GPU 服务，提供可直接运行的预编译独立二进制包，随包附带所需运行库和 Web UI 启动器。开发流程按需使用 Python 或 PyTorch。**基于 Albatross 核心推理实现开发**。 | Python、vLLM、锁定版本的 PyTorch 和 FlashRWKV2。源码安装，可选 Rust 前端。 | PyTorch/CUDA 实现及独立 C++/CUDA 版本。 | 基于 Transformers 和 PyTorch 的训推模型库。 |
-| 实测吞吐 | bsz=1 的 HTTP 吞吐最高提升 **45.7%**。bsz=256 达到 **10,890 tok/s 端到端**和 **12,896 tok/s 纯 Decode**。 | 同一测试的基线，bsz=256 时端到端 **8,462 tok/s**。 | 项目提供固定 batch 与序列长度的独立跑分。 | 模型参考执行。 |
+| 实测吞吐 | bsz=1 的 HTTP 吞吐最高提升 **44.4%**。bsz=256 达到 **11,492 tok/s 端到端**和 **13,376 tok/s 纯 Decode**。 | 已发布的基线，bsz=256 时端到端 **8,462 tok/s**。 | 项目提供固定 batch 与序列长度的独立跑分。 | 模型参考执行。 |
 | 量化与显存 | CUDA/HIP 原生 W8A16，CUDA 原生 SB6 W4/W6。 | 文档中的 RWKV 路径使用 BF16 权重，循环状态精度可配置。 | 浮点 CUDA 优化示例。 | 精度与设备由 PyTorch 配置。 |
 | 权重格式 | 直读 BlinkDL `.pth` 和原生 `.rwkvq`。 | 规范的 Transformers safetensors、词表和配置。 | 官方 `.pth`。 | Transformers 检查点和 safetensors。 |
 | 硬件与系统 | Linux/Windows CUDA 发布目标为 `sm_75`、`80`、`86`、`87`、`89`、`90`、`100`、`120`。Linux/Windows 可通过对应的 AMD ROCm/HIP 工具链从源码构建。当前文档实测覆盖 Linux。ROCm 运行库体积较大，HIP 采用源码构建的交付方式。 | 文档提供 NVIDIA CUDA 部署方式，仅覆盖 Linux。 | NVIDIA CUDA 实现。 | 采用 PyTorch 设备接口，加速算子取决于所选后端。 |

@@ -2,43 +2,60 @@
 
 [中文](benchmark.zh-CN.md)
 
-All numbers come from the scripts in [`test/benchmark/src`](../test/benchmark/src):
-the same prompt (`"User: Please describe the history and development of
-artificial intelligence in brief.\nAssistant:"`), `max_tokens=64`, best run per
-batch size. Raw results are in [`test/benchmark/result`](../test/benchmark/result).
+The HTTP comparison uses the [benchmark scripts](../test/benchmark/src) with the prompt `"User: Please describe the history and development of artificial intelligence in brief.\nAssistant:"`, 64 generated tokens per row and the best run at each batch size. See the [HTTP results](../test/benchmark/result) and the separate [long-generation MTP test](#mtp-decode).
 
 | Column | Meaning |
 | --- | --- |
-| E2E latency | Wall time of one non-streaming `/v1/batch/completions` request |
-| TTFT | Time to the first SSE chunk of the same request in streaming mode |
+| E2E latency | Wall time of a non-streaming CUDA batch or a group of concurrent irwkv requests |
+| TTFT | Time to the first SSE chunk for a CUDA batch, or mean time across concurrent irwkv requests |
 | Throughput | Generated tokens / E2E wall time |
 | Decode | Decode-only speed reported by `/v1/server/status` |
 
 ## RTX PRO 6000 Blackwell vs irwkv
 
-RWKV_Lightning_CUDA compared with
-[irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256):
+We reran CUDA on an NVIDIA RTX PRO 6000 Blackwell 96 GB using `benchmark_8060.py`. The [irwkv](https://github.com/rwkv-org/irwkv/commit/1f0bd68709f11219669550903a6bcb63dd6be256) baseline comes from the earlier `benchmark_8059.py` run. CUDA uses one batch request and irwkv uses concurrent requests. See CUDA [`results_8060.json`](../test/benchmark/result/results_8060.json) and irwkv [`results_8059.json`](../test/benchmark/result/results_8059.json).
 
-- **Hardware**: NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)
-- **Model**: RWKV-7 7.2B, BF16 weights
-- **Scripts**: `benchmark_8060.py` (CUDA), `benchmark_8059.py` (irwkv)
+- On 2026-12-15 we built [`90e85e1`](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/90e85e159bc81f004d7d43418fe1f32cc03d5031) in Release mode with CUDA 13.5 for SM 120 and ran it with driver 620.73.04. RWKV-7 G1l 7.2B 20261031 used BF16 source weights, FP16 inference, FP16 WKV, GPU embeddings and no MTP. Another service held GPU memory. One-second samples showed no GPU compute activity from that service.
+- Server options were `--chunk-load --chunk-size 2048 --decode-batch-size 256 --cmix-sparse no-fc --prefix-cache-capacity vram:0G,ram:0G`. After one warmup at batch 4, CUDA ran three non-streaming trials per batch up to 32 and two at larger sizes. Streaming used two trials per batch. Each mode reports its highest-throughput trial. TTFT comes from the selected streaming trial.
+- Each batch group has a linear throughput axis in tokens per second (TPS) starting at zero. Compare bars against the scale above their group. Latency uses seconds for end-to-end time and milliseconds for TTFT.
 
-![Throughput comparison](../assets/throughput.png)
-![E2E latency comparison](../assets/latency.png)
-![Time to first token comparison](../assets/ttft.png)
+![HTTP throughput and long-generation CUDA decode throughput](../assets/throughput.svg)
+![End-to-end latency and time to first token](../assets/latency.svg)
 
 | Batch / Concurrency | E2E latency (s) ↓ CUDA / irwkv | TTFT (ms) ↓ CUDA / irwkv | Throughput (tok/s) ↑ CUDA / irwkv | Throughput gain ↑ |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | **0.461** / 0.672 | **3.8** / 16.2 | **138.7** / 95.2 | **+45.7%** |
-| 8 | **0.537** / 0.698 | **10.6** / 35.7 | **953.5** / 733.5 | **+30.0%** |
-| 16 | **0.685** / 0.737 | **17.7** / 44.4 | **1,494.1** / 1,389.6 | **+7.5%** |
-| 32 | **0.732** / 0.756 | **35.7** / 62.1 | **2,796.2** / 2,707.4 | **+3.3%** |
-| 64 | **0.810** / 0.869 | **60.1** / 99.6 | **5,055.6** / 4,714.6 | **+7.2%** |
-| 128 | **1.033** / 1.111 | **119.9** / 173.1 | **7,930.6** / 7,375.4 | **+7.5%** |
-| 256 | **1.504** / 1.936 | **258.7** / 294.8 | **10,890.3** / 8,461.7 | **+28.7%** |
+| 1 | **0.466** / 0.672 | **13.4** / 16.2 | **137.5** / 95.2 | **+44.4%** |
+| 8 | **0.545** / 0.698 | **20.9** / 35.7 | **939.7** / 733.5 | **+28.1%** |
+| 16 | **0.683** / 0.737 | **21.2** / 44.4 | **1,499.0** / 1,389.6 | **+7.9%** |
+| 32 | **0.718** / 0.756 | **34.1** / 62.1 | **2,851.2** / 2,707.4 | **+5.3%** |
+| 64 | **0.795** / 0.869 | **55.0** / 99.6 | **5,150.5** / 4,714.6 | **+9.2%** |
+| 128 | **0.978** / 1.111 | **109.3** / 173.1 | **8,380.2** / 7,375.4 | **+13.6%** |
+| 256 | **1.426** / 1.936 | **208.7** / 294.8 | **11,492.1** / 8,461.7 | **+35.8%** |
 
-*Peak decode speed reaches **12,896 tokens/s** at batch size 256 with only
-~14.2 GB VRAM footprint (irwkv allocates ~66.2 GB).*
+At batch 256 the selected non-streaming CUDA request reached **11,492.1 tok/s** end to end. The server reported **13,376.1 tok/s** for decode alone.
+
+<a id="mtp-decode"></a>
+
+## CUDA decode with MTP on long generations
+
+[Per-request data](../test/benchmark/result/mtp_cuda.jsonl) · [README table](../README.md#mtp-benchmark) · [Runner and prompts](../test/benchmark/src/benchmark_mtp.py)
+
+Both modes used the [same CUDA build](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/5c949082cd257bc666723b89613c696aa64af463) on an NVIDIA RTX PRO 6000 Blackwell 96 GB on 2026-12-15. The Release build targeted SM 120 with CUDA 13.5, driver 620.73.04 and a 600 W power limit. We reran all batch sizes after the other inference service exited and monitored GPU activity every second with `nvidia-smi pmon`. Both modes used G1l 7.2B 20261031 with FP16 inference and FP16 WKV, the default fast path, GPU embeddings, `--cmix-sparse no-fc` and no prefix cache.
+
+- Two local processes served plain and speculative decode. The runner submitted non-streaming batch requests serially. The MTP server used `7.2B_mtp.safetensors` with `--mtp-k 3 --mtp-max-batch-size 128 --mtp-stats`. All reported batches fit within the default MTP limit of 32.
+- Each mode warmed up for 48 tokens per row at each batch size. Two measured rounds generated 1,024 tokens per row with `top_k=1`, no stop tokens and zero repetition penalties. Each pair used the same prompts, cycling through eight English and Chinese writing, coding and technical tasks. Round two advanced the prompt offset by one and reversed the mode order. Small batches covered a subset of the prompts.
+- For each mode, divide total generated tokens by total `[decode-request]` seconds across both rounds. Timing includes scheduling, shrinking batches and state export. It excludes prefill, HTTP transfer and warmup. Speedup is MTP throughput divided by plain throughput. The fast paths can generate different text. Prompt mix and draft acceptance affect the result.
+- Each row records initial batch size (`batch`), prompt index (`offset`), MTP switch (`mtp`, 0 or 1), total generated `tokens`, decode `seconds`, HTTP wall time in seconds (`wall`) and draft tokens accepted across all segments (`accepted`).
+- `full_tokens` and `full_seconds` sum steady-state `[decode-window]` records at the initial batch size. Use them to calculate full-batch throughput separately. The README uses the entire decode request. At batch 32, for example, MTP reached 4,100.9 tok/s in full-batch windows and averaged 3,623.6 tok/s over the entire decode.
+
+Run from the repository root with a fresh output directory and enough VRAM for both servers. The default sweep covers batches 1, 2, 4, 8, 16, 24 and 32.
+
+```bash
+python3 test/benchmark/src/benchmark_mtp.py \
+  --server build/rwkv_lighting_cuda --vocab assets/rwkv_vocab_v20230424.txt \
+  --model /path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth \
+  --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
+```
 
 ## RTX 4060 Ti 16 GB (mainstream card reference)
 
