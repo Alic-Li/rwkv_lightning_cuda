@@ -235,7 +235,9 @@ function ProcessActions({
             () =>
               row.key === "runtime"
                 ? nodes().stopRuntime(backendId)
-                : nodes().stopJob(backendId, row.key),
+                : row.key === "online_rl"
+                  ? nodes().stopOnlineRL(backendId)
+                  : nodes().stopJob(backendId, row.key),
             t("runtime.stopped"),
           )
         }

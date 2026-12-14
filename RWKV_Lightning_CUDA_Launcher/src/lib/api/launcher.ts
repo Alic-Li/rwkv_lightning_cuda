@@ -1,5 +1,7 @@
 import type {
   DeviceSelection,
+  OnlineRLConfig,
+  OnlineRLMethod,
   QuantizationConfig,
   RuntimeConfig,
   TuningConfig,
@@ -64,6 +66,46 @@ export const defaultQuantization: QuantizationConfig = {
   output_path: "",
   format: "w8a16",
   calibrated_manifest: "",
+};
+
+export function onlineRLDefaultPort(method: OnlineRLMethod): string {
+  switch (method) {
+    case "state":
+      return "8849";
+    case "nora":
+      return "8850";
+    default:
+      return "8848";
+  }
+}
+
+export function onlineRLDefaultOutput(method: OnlineRLMethod): string {
+  return `./online-rl-output/${method}`;
+}
+
+export const defaultOnlineRL: OnlineRLConfig = {
+  method: "miss",
+  model: "",
+  vocab: "./rwkv_vocab_v20230424.txt",
+  output: "./online-rl-output/miss",
+  adapter: "",
+  state: "",
+  resume: "",
+  port: "8848",
+  role: "colocated",
+  gemm_mode: "bf16",
+  continuous_batching: false,
+  max_policy_lag: 0,
+  ctx: 4096,
+  chunk: 64,
+  max_batch: 8,
+  micro_bsz: 1,
+  max_tokens: 1024,
+  keep_versions: 2,
+  prefix_cache_capacity: "vram:0G,ram:2G",
+  rank: 16,
+  alpha: 16,
+  targets: "all",
 };
 
 export function suggestedQuantizedPath(

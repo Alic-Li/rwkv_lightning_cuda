@@ -8,6 +8,7 @@ import {
   PanelLeft,
   Server,
   Settings2,
+  Zap,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { NodeCard } from "@/app/node-card";
@@ -45,6 +46,7 @@ const SECTIONS: { title: MessageKey; items: NavItem[] }[] = [
       { route: "runtime", label: "nav.runtime", icon: Cpu },
       { route: "cache", label: "nav.cache", icon: Layers },
       { route: "training", label: "nav.training", icon: ChartLine },
+      { route: "online-rl", label: "nav.onlineRL", icon: Zap },
       { route: "quant", label: "nav.quantization", icon: Archive },
     ],
   },
@@ -68,8 +70,16 @@ export function Rail() {
   const route = useRoute();
   const collapsed = useRail((s) => s.collapsed);
   const backendCount = useBackends((s) => s.list.length);
-  const { backend, runtime, jobs } = useCurrent();
+  const { backend, runtime, jobs, onlineRL } = useCurrent();
   const trainingRunning = Boolean(jobs?.tuning?.running);
+  const onlineRLTone: StatusTone | undefined =
+    onlineRL?.status === "starting" || onlineRL?.status === "stopping"
+      ? "warn"
+      : onlineRL?.status === "ready" || onlineRL?.running
+        ? "ok"
+        : onlineRL?.status === "error"
+          ? "bad"
+          : undefined;
   const runtimeState: StatusTone =
     backend?.reachable === false ? "bad" : runtimeTone(runtime);
 
@@ -99,7 +109,9 @@ export function Rail() {
                     : item.route === "training" && trainingRunning
                       ? // Steady, not pulsing: training runs for hours.
                         "warn"
-                      : undefined
+                      : item.route === "online-rl"
+                        ? onlineRLTone
+                        : undefined
                 }
               />
             ))}

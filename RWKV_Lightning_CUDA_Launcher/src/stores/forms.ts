@@ -1,12 +1,14 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
+  defaultOnlineRL,
   defaultQuantization,
   defaultRuntime,
   defaultTuning,
 } from "@/lib/api/launcher";
 import type {
   DeviceSelection,
+  OnlineRLConfig,
   QuantizationConfig,
   RuntimeConfig,
   TuningConfig,
@@ -163,6 +165,11 @@ export const EMPTY_QUANTIZATION_FORM: FormEntry<QuantizationConfig> = {
   devices: INHERIT,
 };
 
+export const EMPTY_ONLINE_RL_FORM: FormEntry<OnlineRLConfig> = {
+  config: defaultOnlineRL,
+  devices: INHERIT,
+};
+
 export const useRuntimeForm = createFormStore<RuntimeConfig>({
   name: "rwkv-runtime-form-v3",
   version: 3,
@@ -183,6 +190,12 @@ export const useQuantizationForm = createFormStore<QuantizationConfig>({
   empty: EMPTY_QUANTIZATION_FORM,
 });
 
+export const useOnlineRLForm = createFormStore<OnlineRLConfig>({
+  name: "rwkv-online-rl-form-v1",
+  version: 1,
+  empty: EMPTY_ONLINE_RL_FORM,
+});
+
 /** Current node's entry, or a stable default while it has none. */
 export function useRuntimeFormEntry(backendId: string) {
   return useRuntimeForm((s) => s.byBackend[backendId] ?? EMPTY_RUNTIME_FORM);
@@ -196,6 +209,30 @@ export function useQuantizationFormEntry(backendId: string) {
   return useQuantizationForm(
     (s) => s.byBackend[backendId] ?? EMPTY_QUANTIZATION_FORM,
   );
+}
+
+export function useOnlineRLFormEntry(backendId: string) {
+  return useOnlineRLForm((s) => s.byBackend[backendId] ?? EMPTY_ONLINE_RL_FORM);
+}
+
+/**
+ * Restore Online RL hyperparameters to defaults while preserving the user's
+ * method and file paths on this node.
+ */
+export function resetOnlineRLParameters(backendId: string) {
+  const entry =
+    useOnlineRLForm.getState().byBackend[backendId] ?? EMPTY_ONLINE_RL_FORM;
+  useOnlineRLForm.getState().set(backendId, {
+    ...defaultOnlineRL,
+    method: entry.config.method,
+    model: entry.config.model,
+    vocab: entry.config.vocab,
+    output: entry.config.output,
+    adapter: entry.config.adapter,
+    state: entry.config.state,
+    resume: entry.config.resume,
+    port: entry.config.port,
+  });
 }
 
 /**

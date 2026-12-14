@@ -51,3 +51,29 @@ type quantizeRequest struct {
 	CalibratedManifest string  `json:"calibrated_manifest"`
 	VisibleDevices     *string `json:"visible_devices,omitempty"`
 }
+
+type onlineRLRequest struct {
+	Method              string  `json:"method"`
+	Model               string  `json:"model"`
+	Vocab               string  `json:"vocab"`
+	Output              string  `json:"output"`
+	Adapter             string  `json:"adapter"`
+	State               string  `json:"state"`
+	Resume              string  `json:"resume"`
+	Port                string  `json:"port"`
+	Role                string  `json:"role"`
+	GemmMode            string  `json:"gemm_mode"`
+	ContinuousBatching  bool    `json:"continuous_batching"`
+	MaxPolicyLag        int     `json:"max_policy_lag"`
+	Ctx                 int     `json:"ctx"`
+	Chunk               int     `json:"chunk"`
+	MaxBatch            int     `json:"max_batch"`
+	MicroBsz            int     `json:"micro_bsz"`
+	MaxTokens           int     `json:"max_tokens"`
+	KeepVersions        int     `json:"keep_versions"`
+	PrefixCacheCapacity string  `json:"prefix_cache_capacity"`
+	Rank                int     `json:"rank"`
+	Alpha               float64 `json:"alpha"`
+	Targets             string  `json:"targets"`
+	VisibleDevices      *string `json:"visible_devices,omitempty"`
+}

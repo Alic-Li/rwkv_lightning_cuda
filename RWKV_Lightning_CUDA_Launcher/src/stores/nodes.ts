@@ -3,6 +3,7 @@ import { applyDevice } from "@/lib/api/launcher";
 import { inferenceApi } from "@/lib/api/inference";
 import { jobsApi } from "@/lib/api/jobs";
 import { nodeApi } from "@/lib/api/node";
+import { onlineRLApi } from "@/lib/api/online-rl";
 import { runtimeApi } from "@/lib/api/runtime";
 import { tNow } from "@/lib/i18n";
 import type {
@@ -11,6 +12,8 @@ import type {
   Jobs,
   MetricsResponse,
   NodeInfo,
+  OnlineRLConfig,
+  OnlineRLStatus,
   QuantizationConfig,
   RuntimeConfig,
   RuntimeState,
@@ -23,6 +26,7 @@ export interface NodeSnapshot {
   runtime?: RuntimeState;
   /** Unwrapped `jobs` map, so consumers read `snapshot.jobs.tuning`. */
   jobs?: Jobs;
+  onlineRL?: OnlineRLStatus;
   metrics?: MetricsResponse;
   metricsError?: string;
   error: string;
@@ -75,6 +79,13 @@ interface NodesState {
   restartRuntime: (id: string) => Promise<void>;
   startTuning: (id: string, config: TuningConfig) => Promise<void>;
   startQuantization: (id: string, config: QuantizationConfig) => Promise<void>;
+  startOnlineRL: (id: string, config: OnlineRLConfig) => Promise<void>;
+  stopOnlineRL: (id: string) => Promise<void>;
+  refreshOnlineRL: (
+    id: string,
+    port?: string,
+    signal?: AbortSignal,
+  ) => Promise<OnlineRLStatus | undefined>;
   stopJob: (id: string, job: JobID) => Promise<void>;
   validateDataset: (id: string, path: string) => Promise<number>;
   loadModel: (id: string, model: string) => Promise<void>;
@@ -107,15 +118,17 @@ export const useNodes = create<NodesState>((set, get) => ({
     }
     const timeout = withTimeout(signal, 6000);
     try {
-      const [info, jobsResponse] = await Promise.all([
+      const [info, jobsResponse, onlineRL] = await Promise.all([
         nodeApi.info(id, timeout.signal),
         jobsApi.list(id, timeout.signal),
+        onlineRLApi.status(id, timeout.signal).catch(() => undefined),
       ]);
       const runtime: RuntimeState = info;
       patch(set, id, {
         info,
         runtime,
         jobs: jobsResponse.jobs,
+        onlineRL,
         error: "",
         fetchedAt: Date.now(),
       });
@@ -205,6 +218,33 @@ export const useNodes = create<NodesState>((set, get) => ({
     } finally {
       set((s) => ({ busy: { ...s.busy, [id]: false } }));
     }
+  },
+
+  startOnlineRL: async (id, config) => {
+    set((s) => ({ busy: { ...s.busy, [id]: true } }));
+    try {
+      await onlineRLApi.start(id, config);
+      await get().refresh(id);
+    } finally {
+      set((s) => ({ busy: { ...s.busy, [id]: false } }));
+    }
+  },
+
+  stopOnlineRL: async (id) => {
+    set((s) => ({ busy: { ...s.busy, [id]: true } }));
+    try {
+      await onlineRLApi.stop(id);
+      await get().refresh(id);
+    } finally {
+      set((s) => ({ busy: { ...s.busy, [id]: false } }));
+    }
+  },
+
+  refreshOnlineRL: async (id, port, signal) => {
+    if (!id) return undefined;
+    const onlineRL = await onlineRLApi.status(id, signal, port);
+    patch(set, id, { onlineRL });
+    return onlineRL;
   },
 
   stopJob: async (id, job) => {

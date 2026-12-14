@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { readLogStream } from "@/lib/api/runtime";
 import { jobsApi } from "@/lib/api/jobs";
+import { onlineRLApi } from "@/lib/api/online-rl";
 
-export type LogKind = "runtime" | "tuning" | "quantization";
+export type LogKind = "runtime" | "tuning" | "quantization" | "online_rl";
 
 export interface LogStream {
   lines: string[];
@@ -15,7 +16,11 @@ const MAX_LINES = 4000;
 const streamKey = (backendId: string, kind: LogKind) => `${backendId}:${kind}`;
 
 const pathFor = (kind: LogKind) =>
-  kind === "runtime" ? "/api/v1/runtime/logs" : jobsApi.logsPath(kind);
+  kind === "runtime"
+    ? "/api/v1/runtime/logs"
+    : kind === "online_rl"
+      ? onlineRLApi.logsPath
+      : jobsApi.logsPath(kind);
 
 /** Live SSE connections, keyed so switching nodes never mixes logs. */
 const controllers = new Map<string, AbortController>();
@@ -100,7 +105,12 @@ export const useLogs = create<LogsState>((set, get) => {
     },
 
     closeBackend: (backendId) => {
-      for (const kind of ["runtime", "tuning", "quantization"] as LogKind[])
+      for (const kind of [
+        "runtime",
+        "tuning",
+        "quantization",
+        "online_rl",
+      ] as LogKind[])
         get().close(backendId, kind);
     },
 

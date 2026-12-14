@@ -7,6 +7,7 @@ export const ROUTES = [
   "runtime",
   "cache",
   "training",
+  "online-rl",
   "quant",
   "settings",
 ] as const;
@@ -17,6 +18,7 @@ export type Route = (typeof ROUTES)[number];
 const ALIASES: Record<string, Route> = {
   "": "nodes",
   "state-tuning": "training",
+  rl: "online-rl",
   quantization: "quant",
   adapters: "cache",
 };

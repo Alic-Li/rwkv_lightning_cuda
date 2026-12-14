@@ -4,6 +4,7 @@ import type {
   Jobs,
   MetricsResponse,
   NodeInfo,
+  OnlineRLStatus,
   RuntimeState,
 } from "@/lib/api/types";
 import { useBackends } from "@/stores/backends";
@@ -16,6 +17,7 @@ export interface CurrentContext {
   info: NodeInfo | undefined;
   runtime: RuntimeState | undefined;
   jobs: Jobs | undefined;
+  onlineRL: OnlineRLStatus | undefined;
   metrics: MetricsResponse | undefined;
   metricsError: string | undefined;
   error: string;
@@ -52,6 +54,7 @@ export function useCurrent(): CurrentContext {
       info: snapshot?.info,
       runtime,
       jobs: snapshot?.jobs,
+      onlineRL: snapshot?.onlineRL,
       metrics: snapshot?.metrics,
       metricsError: snapshot?.metricsError,
       error: snapshot?.error ?? "",

@@ -11,6 +11,7 @@ import { useRoute } from "@/lib/router";
 import { CachePage } from "@/pages/cache-page";
 import { ChatPage } from "@/pages/chat-page";
 import { NodesPage } from "@/pages/nodes-page";
+import { OnlineRLPage } from "@/pages/online-rl-page";
 import { QuantizationPage } from "@/pages/quantization-page";
 import { RuntimePage } from "@/pages/runtime-page";
 import { SettingsPage } from "@/pages/settings-page";
@@ -140,6 +141,7 @@ export function App() {
             {route === "runtime" && <RuntimePage />}
             {route === "cache" && <CachePage />}
             {route === "training" && <TrainingPage />}
+            {route === "online-rl" && <OnlineRLPage />}
             {route === "quant" && <QuantizationPage />}
             {route === "settings" && <SettingsPage />}
           </main>

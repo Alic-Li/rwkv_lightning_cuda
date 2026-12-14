@@ -88,7 +88,7 @@ export const usePageTitle = create<PageTitleState>((set) => ({
  * a card at the bottom of three separate pages, which meant they were only
  * readable on the page that happened to own that stream.
  */
-export type LogKind = "runtime" | "tuning" | "quantization";
+export type LogKind = "runtime" | "tuning" | "quantization" | "online_rl";
 
 interface LogDockState {
   open: boolean;

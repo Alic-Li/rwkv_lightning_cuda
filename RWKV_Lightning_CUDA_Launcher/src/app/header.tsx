@@ -11,6 +11,7 @@ const TITLES: Record<Route, MessageKey> = {
   runtime: "runtime.title",
   cache: "cache.title",
   training: "training.title",
+  "online-rl": "onlineRL.title",
   quant: "quant.title",
   settings: "settings.title",
 };

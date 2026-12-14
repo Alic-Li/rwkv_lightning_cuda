@@ -191,6 +191,28 @@ func (l *launcher) handler() http.Handler {
 		}
 	})
 
+	// ---- Online RL Server (Agent) ----
+	apiV1(mux, "GET /api/v1/online-rl", func(w http.ResponseWriter, r *http.Request) error {
+		if !l.agentGate(w) {
+			return nil
+		}
+		writeJSON(w, 200, l.onlineRLStatus(r.URL.Query().Get("port")))
+		return nil
+	})
+	apiV1(mux, "POST /api/v1/online-rl/start", l.handleOnlineRLStart)
+	apiV1(mux, "POST /api/v1/online-rl/stop", l.handleOnlineRLStop)
+	mux.HandleFunc("GET /api/v1/online-rl/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !l.agentGate(w) {
+			return
+		}
+		l.onlineRL.sse(w, r)
+	})
+	mux.HandleFunc("POST /api/v1/online-rl/publish", l.onlineRLProxyHandler("/v1/publish"))
+	mux.HandleFunc("POST /api/v1/online-rl/tokenize", l.onlineRLProxyHandler("/v1/tokenize"))
+	mux.HandleFunc("POST /api/v1/online-rl/completions", l.onlineRLProxyHandler("/v1/completions"))
+	mux.HandleFunc("POST /api/v1/online-rl/logprobs", l.onlineRLProxyHandler("/v1/logprobs"))
+	mux.HandleFunc("POST /api/v1/online-rl/weights/export", l.onlineRLProxyHandler("/v1/weights/export"))
+
 	// ---- Backends (Client) ----
 	apiV1(mux, "GET /api/v1/backends", func(w http.ResponseWriter, r *http.Request) error {
 		writeJSON(w, 200, map[string]any{"backends": l.backends.list(l.localBackend)})
@@ -389,6 +411,9 @@ func (l *launcher) handleTuningStart(w http.ResponseWriter, r *http.Request) err
 	devices := l.resolveVisibleDevices(req.VisibleDevices)
 	if l.runtime.active() && devicesOverlap(devices, l.runtimeDevices) {
 		return fmt.Errorf("inference is using the GPU; stop inference before starting tuning")
+	}
+	if l.onlineRL.active() && devicesOverlap(devices, l.onlineRLDevices) {
+		return fmt.Errorf("online RL server is using the GPU; stop online RL before starting tuning")
 	}
 	name := "rwkv_state_tune"
 	if req.Method == "miss" {
