@@ -13,6 +13,8 @@ type startRequest struct {
 	ChunkLoad            bool    `json:"chunk_load"`
 	EnableDynamicLoading bool    `json:"enable_dynamic_loading"`
 	ChunkSize            int     `json:"chunk_size"`
+	DecodeBatchSize      int     `json:"decode_batch_size,omitempty"`
+	PrefixCacheCapacity  string  `json:"prefix_cache_capacity,omitempty"`
 	StateDBPath          string  `json:"state_db_path"`
 	TuneCache            string  `json:"tune_cache"`
 	VisibleDevices       *string `json:"visible_devices,omitempty"`

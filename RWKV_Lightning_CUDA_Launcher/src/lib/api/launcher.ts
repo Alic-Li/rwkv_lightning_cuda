@@ -21,6 +21,8 @@ export const defaultRuntime: RuntimeConfig = {
   chunk_load: false,
   enable_dynamic_loading: false,
   chunk_size: 128,
+  decode_batch_size: 0,
+  prefix_cache_capacity: "",
   state_db_path: "rwkv_sessions.db",
   tune_cache: "",
 };
