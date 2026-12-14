@@ -39,8 +39,10 @@ class ReleaseResourceTests(unittest.TestCase):
                         for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", page.read_text(encoding="utf-8")):
                             if "://" not in link:
                                 self.assertTrue((page.parent / link).is_file(), f"{page.name}: {link}")
-                    for image in (ROOT / "assets").glob("*.png"):
-                        self.assertTrue((out / "assets" / image.name).is_file())
+                    for pattern in ("assets/*.png", "assets/*.svg"):
+                        for image in ROOT.glob(pattern):
+                            packaged = out / image.relative_to(ROOT)
+                            self.assertEqual(packaged.read_bytes(), image.read_bytes(), image.name)
                     self.assertTrue((out / "rwkv_vocab_v20230424.txt").is_file())
 
 

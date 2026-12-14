@@ -64,10 +64,11 @@ def stage_release_resources(bundle):
     skill = Path(".agents/skills/rwkv-lightning-cuda")
     shutil.copytree(ROOT / skill, bundle / skill,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    # Keep README image paths separate from the launcher's dist/assets.
+    # Keep README and docs images separate from the launcher's dist/assets.
     (bundle / "assets").mkdir()
-    for image in (ROOT / "assets").glob("*.png"):
-        shutil.copy2(image, bundle / "assets")
+    for image in (ROOT / "assets").iterdir():
+        if image.is_file() and image.suffix.lower() in {".png", ".svg"}:
+            shutil.copy2(image, bundle / "assets")
     shutil.copy2(ROOT / "assets/rwkv_vocab_v20230424.txt", bundle)
 
 
