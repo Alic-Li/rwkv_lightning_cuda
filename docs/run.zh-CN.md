@@ -34,6 +34,59 @@ state 数据库存放在同一目录（同样是当前工作目录）。部署�
 服务端默认绑定 `127.0.0.1`。仅在你明确希望监听所有 IPv4 接口时才使用
 `--host 0.0.0.0`。
 
+<a id="mtp"></a>
+
+## OpenMOSE MTP 推测解码（可选，CUDA）
+
+使用 [OpenMOSE 7.2B 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
+和对应的 RWKV7-G1l-7.2B-20261031 基模（`.pth` 或 W8A16 `.rwkvq`）。
+单文件缺少基模标识时，加载器只能校验张量和架构，需自行确认基模版本。
+
+CUDA 服务已内置原生 MTP，无需 LibTorch 或单独的编译开关。详见[模型架构、CUDA 实现与状态提交](mtp.zh-CN.md)。
+
+**编译与验证**　从仓库根目录执行，替换两个文件路径。测试覆盖原生注意力、K=3 和 K=6 的稠密解码。检查三项均通过，缺少测试权重时可能显示跳过。
+
+```bash
+MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
+MTP=/path/to/7.2B_mtp.safetensors
+cmake -S . -B build-mtp -DCMAKE_BUILD_TYPE=Release -DRWKV7_FAST_BUILD_TESTS=ON
+cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_attention_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 RWKV_MTP_K=3 \
+  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+```
+
+**启动服务**　在同一终端运行。环境变量只作用于本次启动。
+
+```bash
+RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 RWKV_GPU_EMBEDDING=1 \
+  ./build-mtp/rwkv_lighting_cuda --model-path "$MODEL" \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse on \
+  --host 127.0.0.1 --port 18000 --state-db-path build-mtp/mtp.db
+```
+
+**验证请求**　在另一终端发送单行原始续写。以下示例为定长测试禁用了停止 token，可能产生重复文本。
+
+```bash
+curl -fsS http://127.0.0.1:18000/v1/batch/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"contents":["English: Hello\n\nChinese:"],"max_tokens":256,"top_k":1,"alpha_presence":0,"alpha_frequency":0,"stop_tokens":[],"stream":false}'
+```
+
+在服务端查看加载日志和请求结束时的统计。以下为示例，实际命中次数随输入变化。
+
+```text
+[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
+[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36
+```
+
+本例中主模型前向 93 次，三个深度分别命中 77、50、36 次，共提交 93 + 163 = 256 个 token。平均每轮提交 2.75 个 token。计算实际加速比时，用相同设置下开启与关闭 MTP 的实测 tokens/s 相除。
+
+- `RWKV_MTP_PATH` 指向单个 safetensors 文件。取消设置或留空即可关闭。动态切换模型时该进程仍会使用同一路径。HTTP 请求无法单独设置 MTP。
+- `RWKV_MTP_K` 在加载模型时读取，取 1–8，默认 3。改成 `RWKV_MTP_K=6` 后重启同一二进制即可，每轮最多验证 7 个位置。权重只训练了前三个深度，后续命中少时可能减速。K=0 无效。
+- 保持 `RWKV_GPU_EMBEDDING=1`、FP16 WKV（不传 `--wkv32`）和混合调度。只有单行基模纯解码走 MTP。多行、混合 prefill、adapter 或 `RWKV_HYBRID_VARLEN=0` 走常规路径。恢复缓存后草稿滑窗从空开始。
+- `--cmix-sparse on` 是默认 `no-fc` 的别名，日志显示 `cmix_sparse=no-fc`。稀疏派发取决于行数和权重类型。测试稠密基线时显式传 `--cmix-sparse off`。
+- `RWKV_MTP_STATS=1` 按连续解码段输出统计。预热也可能产生短日志。原采样器使用主模型全词表 logits，批量验证的浮点舍入差异可能改变接近并列时的结果。
+
 ## Windows 运行
 
 ```powershell

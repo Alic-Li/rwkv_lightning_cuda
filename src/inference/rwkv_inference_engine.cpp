@@ -262,6 +262,12 @@ struct InferenceEngine::Scheduler {
     std::string pending, stop_tail;
     int buffered_tokens = 0;
     std::unique_ptr<SamplerPenaltyState> saved_sampler;
+    std::unique_ptr<SpeculativeDecoder> draft;
+    bool draft_checked = false;
+    void discard_draft() {
+      draft.reset();
+      draft_checked = false;
+    }
   };
   struct Group {
     std::vector<std::shared_ptr<Row>> rows, incoming;
@@ -865,6 +871,7 @@ struct InferenceEngine::Scheduler {
         append_sampler_row_copies(group.sampler, row.slot, *row.saved_sampler, 0, exports);
         freed_slots.push_back(row.slot);
         row.slot = -1;
+        row.discard_draft();
         paused.push_back(row_ptr);
       } else {
         kept_rows.push_back(row_ptr);
@@ -1100,9 +1107,21 @@ struct InferenceEngine::Scheduler {
       if (group.rows.empty()) return prefill_res;
       std::vector<int64_t> decode;
       decode.reserve(group.rows.size());
-      for (const auto& row : group.rows) decode.push_back(row->token);
+      const bool single_base = group.rows.size() == 1 && !any_row_adapter;
+      for (const auto& row : group.rows) {
+        decode.push_back(row->token);
+        if (!single_base && row->draft_checked) row->discard_draft();
+      }
       group.logits.backend_workspace = decode_workspace;
-      model->forward_decode_indexed_async(decode, group.active_slots, group.state, group.logits);
+      auto& first = *group.rows.front();
+      if (single_base && !first.draft_checked) {
+        first.draft = model->speculative_decoder();
+        first.draft_checked = true;
+      }
+      if (first.draft)
+        first.draft->advance(first.token, first.slot, group.state, group.logits);
+      else
+        model->forward_decode_indexed_async(decode, group.active_slots, group.state, group.logits);
       decode_workspace = group.logits.backend_workspace;
       group.decode_inflight = true;
       postprocess_decoded_rows(group);
@@ -1192,6 +1211,7 @@ struct InferenceEngine::Scheduler {
     group.state.advanced = false;
     group.logits.backend_workspace = decode_workspace;
     try {
+      for (auto& row : group.rows) row->discard_draft();
       model->forward_varlen_async(batch, group.state, group.logits);
       decode_workspace = group.logits.backend_workspace;
       if (!group.rows.empty()) {

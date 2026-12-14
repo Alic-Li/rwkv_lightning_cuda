@@ -37,6 +37,59 @@ retaining `active_request` for compatibility.
 The server binds to `127.0.0.1` by default. Use `--host 0.0.0.0` only when
 you intentionally want to listen on all IPv4 interfaces.
 
+<a id="mtp"></a>
+
+## Optional OpenMOSE MTP on CUDA
+
+Pair the [OpenMOSE 7.2B sidecar](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
+with RWKV7-G1l-7.2B-20261031 in PTH or W8A16 format. Check the release yourself since a standalone sidecar
+can lack base model metadata.
+
+The CUDA server includes native MTP without LibTorch or a separate build flag. See [model architecture, CUDA implementation and state commits](mtp.md).
+
+**Build and verify** from the repository root after replacing both file paths. Check that the native attention test and the dense K=3 and K=6 decode tests all pass. Missing model variables can cause skips.
+
+```bash
+MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
+MTP=/path/to/7.2B_mtp.safetensors
+cmake -S . -B build-mtp -DCMAKE_BUILD_TYPE=Release -DRWKV7_FAST_BUILD_TESTS=ON
+cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_attention_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 RWKV_MTP_K=3 \
+  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+```
+
+**Start the server** in the same shell. The environment settings apply only to this invocation.
+
+```bash
+RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 RWKV_GPU_EMBEDDING=1 \
+  ./build-mtp/rwkv_lighting_cuda --model-path "$MODEL" \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse on \
+  --host 127.0.0.1 --port 18000 --state-db-path build-mtp/mtp.db
+```
+
+**Check a request** from another terminal with a single raw completion. This fixed-length test disables stop tokens and can produce repetitive output.
+
+```bash
+curl -fsS http://127.0.0.1:18000/v1/batch/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"contents":["English: Hello\n\nChinese:"],"max_tokens":256,"top_k":1,"alpha_presence":0,"alpha_frequency":0,"stop_tokens":[],"stream":false}'
+```
+
+Look for the load message and segment statistics in the server log. Counts below are illustrative and depend on the input.
+
+```text
+[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
+[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36
+```
+
+Here, 93 main passes and 77, 50 and 36 hits at successive depths yield 93 + 163 = 256 committed tokens, or 2.75 tokens per pass. Measure speedup by dividing observed tokens/s with MTP by tokens/s without it under the same conditions.
+
+- Point `RWKV_MTP_PATH` at a single safetensors file. Unset it or leave it empty to disable MTP. Dynamic model switches reuse the process setting. HTTP requests cannot override it.
+- The model reads `RWKV_MTP_K` at load time (1–8, default 3). Restart the same binary with `RWKV_MTP_K=6` to verify up to seven positions per sweep. Only the first three depths were trained. Low acceptance at later depths can slow generation. K=0 is invalid.
+- Keep `RWKV_GPU_EMBEDDING=1`, FP16 WKV (omit `--wkv32`) and hybrid scheduling. Only single-row base-model pure decode speculates. Multiple rows, mixed prefill, adapters or `RWKV_HYBRID_VARLEN=0` use regular execution. Draft history starts cold after cache restore.
+- `--cmix-sparse on` aliases the default `no-fc` and logs `cmix_sparse=no-fc`. Sparse dispatch depends on row count and weight type. Use `--cmix-sparse off` for dense baselines.
+- `RWKV_MTP_STATS=1` reports each uninterrupted decode segment. Warmup can produce short records. The original sampler uses full main logits. Verification rounding can change near ties.
+
 ## Run on Windows
 
 ```powershell

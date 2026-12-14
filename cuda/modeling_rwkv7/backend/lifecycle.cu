@@ -22,6 +22,10 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
       weights(load_backend_weights(model_path, chunk_load)) {
   configure_w8a16_tuning(weights, model_path, tune_cache, tune_cache_directory, retune);
   check_cuda(cudaGetDevice(&device), "query backend device");
+  if (const char* path = std::getenv("RWKV_MTP_PATH"); path && *path) {
+    if (use_wkv32) throw std::runtime_error("MTP requires FP16 WKV state");
+    mtp = load_mtp(path, weights);
+  }
   // Hash the base model off the request path so the first adapter request
   // does not wait for it; failures surface again on first adapter use.
   fingerprint_job = std::async(std::launch::async, [this] {
@@ -30,6 +34,11 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
     } catch (...) {
     }
   });
+}
+
+std::unique_ptr<SpeculativeDecoder> ModelBackend::speculative_decoder() const {
+  if (impl_->mtp) return make_decoder(*this, impl_->weights, *impl_->mtp, impl_->cmix_sparse);
+  return {};
 }
 
 ModelBackend::Impl::~Impl() {

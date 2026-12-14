@@ -2,6 +2,10 @@ target_sources(rwkv7_fast_backend_core PRIVATE
   adapters/table.cu
   backend/lifecycle.cu
   forward/forward.cu
+  mtp/attention.cu
+  mtp/drafter.cu
+  mtp/speculative_decode.cu
+  mtp/weights.cu
   kernels/linear/projection.cu
   kernels/mixing/sparse_ffn.cu
   kernels/mixing/time_channel_mix.cu

@@ -43,8 +43,11 @@
 | `--state-db-path` | 否 | `rwkv_sessions.db` | 会话状态 SQLite 数据库。 |
 | `--password` | 否 | 禁用鉴权 | 启用 Bearer token 或 JSON `password` 鉴权。 |
 | `--wkv32` | 否 | 关闭 | 使用 FP32 WKV state 和 FP16 IO。 |
+| `--cmix-sparse` | 否 | `no-fc` | `on` 等同于 `no-fc`，`off` 使用稠密 FFN。 |
 | `--chunk-load` | 否 | 关闭 | 使用持久文件流和两个可复用的 32 MiB pinned 缓冲分块读取、上传和预处理权重；每批完整载入并完成 4 层后再同步，不会将整个 `.pth` 或整个大张量载入内存。Linux 下每次读取后还会提示内核回收对应文件缓存。动态加载模式同样生效。 |
 | `--enable-dynamic-loading` | 否 | 关闭 | 启用按需模型加载。启用后 `--model-path` 必须是目录；扫描目录顶层的 `.pth` 和 `.rwkvq` 文件。 |
+
+[CUDA MTP 推测解码](docs/run.zh-CN.md#mtp)通过服务进程的 `RWKV_MTP_PATH` 和 `RWKV_MTP_K` 配置。单行基模纯解码可自动使用 MTP，无需修改请求或响应格式。HTTP 请求不能切换草稿权重或深度。
 
 所有 JSON 请求都必须带：
 

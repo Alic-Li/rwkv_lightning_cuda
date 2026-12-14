@@ -1,0 +1,22 @@
+# OpenMOSE MTP 推测解码
+
+从仓库根目录按[运行指南](../../../../docs/run.zh-CN.md#mtp)编译、跑测试和发送单行请求。[架构与实现](../../../../docs/mtp.zh-CN.md)列出权重形状、前向公式、显存计算和拒绝示例。
+
+## 启动和定位
+
+1. 使用同版本 RWKV7-G1l-7.2B-20261031 基模和 OpenMOSE sidecar。基模为 PTH 或 W8A16，`RWKV_MTP_PATH` 指向单个 safetensors 文件。形状一致不能证明版本匹配。动态加载共享进程环境，给不同模型做测试时隔离进程。
+2. 保留 `RWKV_GPU_EMBEDDING=1`、FP16 WKV 和默认混合调度。加载日志应含 `[mtp]`、目标名、`taps=9,19` 和期望的 K。检查[加载入口](../../../../cuda/modeling_rwkv7/backend/lifecycle.cu)和[张量校验](../../../../cuda/modeling_rwkv7/mtp/weights.cu)定位启动失败。
+3. `RWKV_MTP_K` 为 1–8，默认 3。改值后重启同一二进制，HTTP 无覆盖参数。关闭时取消设置 `RWKV_MTP_PATH`，不要填 off 或 K=0。环境变量尽量只作用于当前命令。
+4. 用 `RWKV_MTP_STATS=1` 查看真实请求结束时的 `hits_by_depth`，排除预热短记录。只有加载日志时查[调度器](../../../../src/inference/rwkv_inference_engine.cpp)的 `step_hybrid`、`picked.empty()`、`single_base`。确认未设 `RWKV_HYBRID_VARLEN=0`，没有并发多行、混合 prefill 或 adapter。恢复会话和重新进入单行路径时草稿历史从空开始。
+
+## 审查架构和实现
+
+- [草稿块](../../../../cuda/modeling_rwkv7/mtp/drafter.cu)首个深度按 final、层 9、层 19 融合三路 4096 维特征。若上一轮验证宽度为 T、命中 a 个候选，实际更新 a+1 行，特征平面步长仍为 T×4096。后续深度共享权重，隔离推测 shift。检查 16384 行草稿头的索引映射，主采样仍用 65536 个 logits。
+- [原生注意力](../../../../cuda/modeling_rwkv7/mtp/attention.cu)为 16Q/4KV、头宽 128，前 32 维 RoPE。检查 512 可见位置与 520 物理槽的区别、分组布局、未来行掩码及拒绝后的覆盖。复用 CUDA、CUB 和 cuBLAS。
+- [验证与提交](../../../../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理一个 token，之后验证一条 K+1 长的序列。逐次核对 cursor、活动槽、两路 shift、WKV、elapsed 和对应行 logits。拒绝后从最后提交的状态继续。改[主模型前向](../../../../cuda/modeling_rwkv7/forward/forward.cu)时同步检查 CUDA Graph 键的验证输出地址和 FP16 WKV 前缀快照。
+
+## 回归和吞吐
+
+- 构建 `rwkv_mtp_attention_test` 与 `rwkv_mtp_test`。按运行指南传入两个权重路径和 K=3，确认三项 CTest 都通过。`rwkv_mtp_k6_test` 由 CTest 覆盖 K=6，复用同一可执行文件。返回 77 表示跳过。对照[注意力 CPU 参考](../../../../test/kernels/mtp_attention_test.cpp)与[逐步 logits 测试](../../../../test/inference/mtp_test.cpp)判断失败位于注意力还是状态提交。
+- 单独跑 HTTP 稀疏测试。要求 `--cmix-sparse on` 时核对日志 `cmix_sparse=no-fc`，关闭 MTP、K=3、K=6 三组都用同一设置。复现稠密字符串或吞吐基线时取消设置 `RWKV_MTP_PATH` 并显式传 `--cmix-sparse off`。
+- 固定提示、缓存、采样、请求并发和输出长度。预热后重复测量，注明计时范围和实际生成长度。报告各组 tokens/s 中位数及相对关闭组的比值。核对 `tokens=sweeps+accepted`、`accepted=sum(hits_by_depth)`。每轮 token 数衡量复用程度，不能代替实测加速比。检查深度 4–6 的边际命中，避免重复结束符夸大收益。

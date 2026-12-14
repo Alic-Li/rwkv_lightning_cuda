@@ -1,0 +1,74 @@
+# RWKV7-G1l 7.2B 的原生 CUDA MTP
+
+[启动与测试](run.zh-CN.md#mtp) · [English](mtp.md) · [OpenMOSE 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031) · [上游设计](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md)
+
+MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理当前 token 和这 K 个候选，保存每个位置的状态及全词表 logits。原采样器每次仍只选一个 token。只要采样结果与下一候选一致，就能直接取出已算好的结果，省去一次主模型前向。
+
+## 1. 权重和张量布局
+
+[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)固定为 G1l-7.2B-20261031。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。
+
+[加载器](../cuda/modeling_rwkv7/mtp/weights.cu)直接读取 safetensors，校验所需张量的类型、形状、偏移和字节数。除 I64 的 `draft_vocab` 外，下表权重均由 BF16 转为 GPU FP16。线性层形状按 `[输出, 输入]` 列出。单文件不一定带基模标识，形状检查无法区分相同架构的不同版本。
+
+| 文件中的参数 | 形状 | 用途 |
+| --- | --- | --- |
+| `draft_vocab` | [65536] | 必须是全词表 ID 的排列，取前 16384 项作为候选表 |
+| `lh`, `lf.0`, `lf.1`, `le`, `lhd`, `lo`, `blk.ln0/1/2` | 各有 [4096] 的 weight 和 bias | 特征、嵌入、递归输入、输出及块内 LayerNorm，ε=1e-5 |
+| `fproj.weight`, `proj.weight`, `dep` | [4096,12288], [4096,8192], [8,4096] | 三路特征融合、嵌入融合、深度偏置 |
+| `attn.{q,g,k,v,o}.weight` | Q/G [2048,4096], K/V [512,4096], O [4096,2048] | 分组查询注意力与逐元素门控 |
+| `attn.{q_norm,k_norm}.weight` | 各 [128] | 逐头 RMSNorm 的缩放参数 |
+| `blk.ffn.x_k`, `blk.ffn.{key,value}.weight` | [1,1,4096], [16384,4096], [4096,16384] | ChannelMix 的时间混合、升维与降维 |
+
+草稿复用基模经过 ln0 的 GPU embedding。加载时从基模输出头抽取候选表对应的行，生成 [16384,4096] 的 FP16 草稿头（128 MiB）。FP16 直接取行。W8A16 需要非转置、按行缩放的输出头，加载器按需还原打包布局并反量化选中行。该表只限制草稿，主模型仍可采样任意词表 ID。
+
+## 2. 从主模型特征到 K 个候选
+
+[草稿前向](../cuda/modeling_rwkv7/mtp/drafter.cu)用上轮的主模型特征和本轮已知的 token 配对。设上轮验证宽度为 T，连续命中 a 个候选，本轮输入为这 a 个 token 再加当前采样 token，共 n=a+1 行。每行特征来自预测该 token 的前一位置。特征缓存布局是 `[3,T,C]`，截取前 n 行时三个平面的步长仍为 T×C。
+
+```text
+d = 0     u = fproj(concat(lh(final_ln_out), lf.0(layer[9]), lf.1(layer[19])))
+d > 0     u = lhd(previous_draft_hidden)
+          x = ln0(proj(concat(u, le(embedding[token]))) + dep[d])
+          z = ln1(x)
+          r = x + O(attention(Q(z), K(z), V(z)) * sigmoid(G(z)))
+          b = ln2(r)
+          m = b + (previous_b - b) * x_k
+          h = lo(r + value(relu(key(m))²))
+          next = draft_vocab[argmax(draft_head(h))]
+```
+
+- 深度从 0 开始。首层取基模最终归一化输出和从 0 编号的第 9、19 层残差输出。全部 n 行更新 KV 和 [ChannelMix](../cuda/modeling_rwkv7/kernels/mixing/time_channel_mix.cu) 的 shift。只有最后一行执行两次大 FFN 投影和草稿头。服务的稀疏开关作用于基模，草稿 FFN 使用 FP16 线性层。
+- 后续深度每次只处理一行，输入上次的 h 和刚预测的 token。先复制一份已提交的 shift 供推测使用，避免污染真实历史。CUB 归约选最大 logit，同分取较小的候选表下标。K 个 ID 生成完后一次性传回主机。
+
+## 3. 原生滑窗注意力
+
+[注意力实现](../cuda/modeling_rwkv7/mtp/attention.cu)使用 CUDA、CUB 和[两次步幅批量 cuBLAS GEMM](../cuda/modeling_rwkv7/kernels/linear/projection.cu)，无需 LibTorch 或 PyTorch SDPA。
+
+1. 每头 128 维，16 个 Q 头按每 4 个一组共享 4 个 KV 头。Q、K 逐头做 RMSNorm（ε=1e-6），前 32 维按 i 与 i+16 成对旋转，RoPE 基数为 10⁶。Q 重排为 [4,n,4,128]，K、V 直接写入各自的 [4,520,128] 环形缓存。
+2. 分组计算 QKᵀ，分数乘 1/√128。位置 p 对槽 i 的年龄为 `(p % 520 + 520 - i) % 520`。只允许年龄小于 512 且不超过 p 的位置参与 softmax。这样既能屏蔽未来行，也能排除冷启动时的空槽。
+3. 每行用 256 个线程在 FP32 中减最大值、求指数并归一化，再乘 V，恢复头顺序并乘 sigmoid 门。两次 GEMM 均使用 FP16 输入输出和 FP32 累加。
+4. [环长](../cuda/modeling_rwkv7/include/mtp_attention.cuh)为 512+8，供最多 9 行同时写入，保护第一行仍需读取的最老位置。只有首个深度把持久位置推进 n 格。更深的推测从该位置临时写入，下轮沿真实前缀重写，过期后缀被掩码隔离。512 仅限制草稿历史，基模继续使用完整的递归状态。
+
+## 4. 验证、拒绝与状态提交
+
+[调度器](../src/inference/rwkv_inference_engine.cpp)在 `step_hybrid` 的纯解码分支检查当前组是否只有一行且无 adapter。无需把批量上限设为 1。多行或混合 prefill 会丢弃草稿上下文。恢复单行解码时重新开始，prompt 和恢复的会话状态不会预填草稿 KV。
+
+[解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，再以一条长度 T=K+1 的序列验证。验证保留 T 行 logits、每层两路 shift、WKV 矩阵及 `elapsed[t]=原值+t+1`。对每次实际采样，解码器只向活动槽复制对应的一行状态和下一步 logits，并同步验证流。
+
+以 K=3 为例，当前采样 token 为 A，草稿为 B、C、D。
+
+| 事件 | 主模型操作 | 对外可见状态 |
+| --- | --- | --- |
+| 输入 A | 验证 [A,B,C,D] | 前缀 A，使用第 0 行 logits |
+| 下一次采样得到 B | 命中，复用第 1 行 | 前缀 AB |
+| 下一次采样得到 X，X ≠ C | 放弃 C、D，从 AB 验证 [X,新候选…] | 前缀 ABX |
+
+拒绝时无需反向撤销基模状态，未命中的后缀从未写入活动槽。若全部命中，则用最后一行 logits 采样后开启下一轮。采样惩罚和停止条件仍逐 token 生效。批量验证与单步解码的舍入差异可能改变接近并列的结果。
+
+[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。K=6 的 7 个前缀仅 WKV 就占 112 MiB，另有工作状态、shift、logits、草稿权重和临时空间。
+
+## 5. 验证与调优
+
+按[运行指南](run.zh-CN.md#mtp)运行三个测试。[注意力测试](../test/kernels/mtp_attention_test.cpp)与 CPU 参考比较，覆盖重复写入、环绕、9 行及位置 32768，要求绝对误差小于 0.002。[解码测试](../test/inference/mtp_test.cpp)在稠密模式下执行 96 步，周期性改变输入来触发拒绝，检查每步全词表 logits 相对 L2 误差小于 0.01、槽 1 的 elapsed 逐步递增、槽 0 不变且至少有一次命中。CTest 另用 K=6 运行同一测试。
+
+评估吞吐时固定基模、稀疏模式、提示、采样、缓存和输出长度。用相同二进制分别测试关闭、K=3、K=6，预热后重复测量并比较 tokens/s 中位数。每段应满足 `tokens = sweeps + accepted` 和 `accepted = sum(hits_by_depth)`。若第 4–6 个位置很少命中，额外的串行草稿、前缀写入与同步可能抵消收益。定长测试若反复生成结束符，应另测正常停止的真实请求。

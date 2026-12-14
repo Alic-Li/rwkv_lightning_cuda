@@ -207,9 +207,18 @@ struct PrefixRowLayout {
   }
 };
 
+// Speculation is local to one uninterrupted run of a scheduler row.
+// Each call publishes exactly one sampled token's state and next logits.
+struct SpeculativeDecoder {
+  virtual ~SpeculativeDecoder() = default;
+  // Returns true if the sampled token matched a previously verified draft.
+  virtual bool advance(int token, int slot, GenerationState&, DeviceLogits&) = 0;
+};
+
 class IModelBackend {
  public:
   virtual ~IModelBackend() = default;
+  virtual std::unique_ptr<SpeculativeDecoder> speculative_decoder() const { return {}; }
 
   virtual GenerationState create_state(int batch_size) const = 0;
   // Simple backends store a contiguous state per row.
@@ -361,6 +370,9 @@ class ModelBackend final : public IModelBackend {
       DeviceLogits& logits) const override;
   void sync_decode(const DeviceLogits& logits) const override;
   cudaStream_t decode_stream(const DeviceLogits& logits) const override;
+#ifndef RWKV_USE_HIP
+  std::unique_ptr<SpeculativeDecoder> speculative_decoder() const override;
+#endif
   bool supports_varlen_forward() const override;
   void forward_decode_indexed_async(
       const std::vector<int64_t>& token_batch,

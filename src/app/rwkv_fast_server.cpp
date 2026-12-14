@@ -53,7 +53,7 @@ void print_usage(const char* program) {
       << "  --password <token>      Require a bearer token or JSON password field.\n"
       << "  --wkv32                 Use fp32 WKV state with fp16 IO.\n"
       << "  --chunk-load            Stream model tensors from disk while loading.\n"
-      << "  --cmix-sparse <mode>    Cmix sparse mode: no-fc (default) or off.\n"
+      << "  --cmix-sparse <mode>    Cmix sparse mode: no-fc (default, alias on) or off.\n"
       << "  --tune-cache <path>     W8A16 tuning cache file (default: alongside state DB).\n"
       << "                          Cache is per-service local state; keep it with the state DB.\n"
       << "  --retune                Force W8A16 tuning even when cache exists.\n"
@@ -92,6 +92,7 @@ int parse_positive_int(const std::string& option, const std::string& value) {
 }
 
 std::string parse_cmix_sparse(const std::string& value) {
+  if (value == "on") return "no-fc";
   if (value != "no-fc" && value != "off") {
     throw std::runtime_error("invalid value for --cmix-sparse: " + value);
   }

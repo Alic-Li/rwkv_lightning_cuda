@@ -2,6 +2,7 @@
 #include "pinned_host_buffer.hpp"
 #include "rwkv_asym_a16.cuh"
 #include "forward.hpp"
+#include "mtp_config.hpp"
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
 #include <thread>
@@ -73,6 +74,8 @@ struct DecodeGraphKey {
   const void* tokens_p = nullptr;
   const void* slots_p = nullptr;
   const void* gpu_emb_p = nullptr;
+  // Graph replay writes directly into these buffers, including on rejected drafts.
+  VerifyOutputs verify{};
 
   bool operator==(const DecodeGraphKey& o) const {
     return generation == o.generation &&
@@ -82,7 +85,8 @@ struct DecodeGraphKey {
            elapsed_p == o.elapsed_p && lt_ws_p == o.lt_ws_p &&
            out_p == o.out_p && tokens_p == o.tokens_p &&
            slots_p == o.slots_p && gpu_emb_p == o.gpu_emb_p &&
-           cmix_sparse == o.cmix_sparse;
+           verify.features == o.verify.features && verify.shifts == o.verify.shifts &&
+           verify.wkv == o.verify.wkv && cmix_sparse == o.cmix_sparse;
   }
 };
 
@@ -105,6 +109,11 @@ struct DecodeGraphKeyHash {
     mix(reinterpret_cast<std::size_t>(k.tokens_p));
     mix(reinterpret_cast<std::size_t>(k.slots_p));
     mix(reinterpret_cast<std::size_t>(k.gpu_emb_p));
+    if (k.verify.features) {
+      mix(reinterpret_cast<std::size_t>(k.verify.features));
+      mix(reinterpret_cast<std::size_t>(k.verify.shifts));
+      mix(reinterpret_cast<std::size_t>(k.verify.wkv));
+    }
     return h;
   }
 };
@@ -223,7 +232,7 @@ void run_backend_forward(
     GenerationState& state,
     DeviceLogits& out,
     bool sync_stream,
-    const ForwardEmbedInput* embed_in) {
+    const ForwardEmbedInput* embed_in, const VerifyOutputs* verify) {
   const auto& dims = weights.dims;
   // Normal callers prepared the lease on their request thread; this fallback
   // keeps direct backend users working.
@@ -280,7 +289,9 @@ void run_backend_forward(
   const int C = dims.channels;
   PathConfig path = select_path(run, C);
   const int rows = B * T;
-  const int output_rows = B;
+  if (verify && (B != 1 || S != 1 || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
+    throw std::invalid_argument("invalid MTP verification shape");
+  const int output_rows = verify ? T : B;
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -488,6 +499,9 @@ void run_backend_forward(
         layer_state16 = state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N;
       }
 
+      if (verify && T > 1)
+        check_cuda(cudaMemcpyAsync(verify->shifts + layer * 2 * T * C, xx_cur,
+                                   T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift0");
       if (!pre_mix_ready) {
         const int profile_tmix = profiler.begin(stream, "tmix_mix6");
         rwkv7_tmix_mix6_launch(
@@ -635,14 +649,14 @@ void run_backend_forward(
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
             y2, state.elapsed.p);
         profiler.end(stream, profile_wkv_fused);
-      } else if (allow_wkv_fused_seq && T > 1 && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)) {
+      } else if (T > 1 && (verify || (allow_wkv_fused_seq && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
         const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
         rwkv7_wkv_fp16_seq_fused_launch(
             stream, B, T, C, H, layer_state16,
             r, w12, hp(w.att_w0),
             k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-            y2, state.elapsed.p);
+            y2, state.elapsed.p, verify ? verify->wkv + layer * T * C * N : nullptr);
         profiler.end(stream, profile_wkv_fused);
       } else {
         const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
@@ -675,6 +689,9 @@ void run_backend_forward(
       } else {
         rwkv7_v3a_add_layer_norm_f16_launch(
             stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, ln2_out, kLnEps);
+        if (verify)
+          check_cuda(cudaMemcpyAsync(verify->shifts + (layer * 2 + 1) * T * C, ln2_out,
+                                     T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift1");
         rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
       }
       profiler.end(stream, profile_ffn_mix);
@@ -790,12 +807,22 @@ void run_backend_forward(
           rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
           profiler.end(stream, profile_next_ln);
         }
+        if (verify && (layer == mtp::FirstTap || layer == mtp::SecondTap))
+          check_cuda(cudaMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * T * C, x_next,
+                                     T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP tap");
         std::swap(x_cur, x_next);
         std::swap(xx_cur, xx_next);
       } else {
         const int profile_last_ln = profiler.begin(stream, "layer_norm_last");
-        rwkv7_v3a_add_last_layer_norm_f16_launch(
-            stream, B, T, C, x_after_att, cmix_out, hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
+        if (verify) {
+          rwkv7_v3a_add_layer_norm_f16_launch(stream, T, C, x_after_att, cmix_out,
+              hp(weights.ln_out_w), hp(weights.ln_out_b), x_next, final_x, kLnEps);
+          check_cuda(cudaMemcpyAsync(verify->features, final_x, T * C * sizeof(half),
+                                     cudaMemcpyDeviceToDevice, stream), "save MTP hidden");
+        } else {
+          rwkv7_v3a_add_last_layer_norm_f16_launch(
+              stream, B, T, C, x_after_att, cmix_out, hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
+        }
         profiler.end(stream, profile_last_ln);
       }
       check_launch("launch backend layer");
@@ -842,7 +869,7 @@ void run_backend_forward(
 
   const bool graph_eligible =
       embed_in == nullptr &&
-      (T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
+      (verify || T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
       !profiler.enabled && !weights.cmix_stats.enabled &&
       !packed_adapters && !uniform_adapter &&
       !resources->graph_capture_failed && cuda_graphs_enabled();
@@ -869,7 +896,8 @@ void run_backend_forward(
         out.values.p,
         use_gpu_emb ? static_cast<const void*>(resources->d_tokens.p) : nullptr,
         nullptr,
-        use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr};
+        use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr,
+        verify ? *verify : VerifyOutputs{}};
 
     auto git = resources->decode_graphs.find(key);
     if (git != resources->decode_graphs.end() && git->second != nullptr) {

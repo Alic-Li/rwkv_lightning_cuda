@@ -32,6 +32,7 @@ struct ModelBackend::Impl {
   bool retune = false;
   std::string tune_cache_directory;
   modeling::CudaWeights weights;
+  std::shared_ptr<modeling::MtpWeights> mtp;
   std::mutex copy_mutex;
   cudaStream_t copy_stream = nullptr;
   cudaEvent_t copy_ready = nullptr;

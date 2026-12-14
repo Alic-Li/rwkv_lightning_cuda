@@ -2,6 +2,8 @@
 
 ## 启动和接入
 
+G1l 7.2B 的草稿权重、单行推测解码及回退条件见 [OpenMOSE MTP](mtp.md)。
+
 先查 [运行指南](../../../../docs/run.zh-CN.md)、[HTTP 示例](../../../../docs/http-api.zh-CN.md) 和 [接口参考](../../../../rwkv_lightning_api_doc.md)。英文见 [Run](../../../../docs/run.md)、[HTTP examples](../../../../docs/http-api.md)、[API reference](../../../../rwkv_lightning_api_doc.en.md)。
 
 本地单模型联调示例。将 `MODEL` 指向已存在的权重，使用空闲端口和独立工作目录。
