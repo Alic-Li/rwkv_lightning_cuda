@@ -206,15 +206,15 @@ struct DecodeWorkspaceCache {
 };
 
 struct MtpWeights;
-std::shared_ptr<MtpWeights> load_mtp(const std::string&, const HipWeights&);
+std::shared_ptr<MtpWeights> load_mtp(const MtpOptions&, const HipWeights&);
 std::unique_ptr<SpeculativeDecoder> make_decoder(
-    const ModelBackend&, const HipWeights&, const MtpWeights&, const std::string& sparse);
+    const ModelBackend&, const HipWeights&, const MtpWeights&, const std::string& sparse, int batch_size);
 
-// Private outputs for one verification sequence.
+// Private outputs for batched verification.
 struct VerifyOutputs {
-  half* features;  // [3, T, C]: ln_out, block 9 and block 19
-  half* shifts;    // [2 * layers, T, C]
-  half* wkv;       // [layers, T, C, head_size]
+  half* features;  // [3, B, T, C]: ln_out, block 9 and block 19
+  half* shifts;    // [2 * layers, B, T, C]
+  half* wkv;       // [layers, B, T, C, head_size]
 };
 
 struct ForwardEmbedInput {

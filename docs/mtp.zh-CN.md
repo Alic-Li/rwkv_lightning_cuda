@@ -6,7 +6,7 @@ MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理�
 
 ## 1. 权重和张量布局
 
-[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)固定为 G1l-7.2B-20261031。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。
+[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)固定为 G1l-7.2B-20261031。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。 启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，只有传入 `--mtp-path` 才启用。
 
 [加载器](../cuda/modeling_rwkv7/mtp/weights.cu)直接读取 safetensors，校验所需张量的类型、形状、偏移和字节数。除 I64 的 `draft_vocab` 外，下表权重均由 BF16 转为 GPU FP16。线性层形状按 `[输出, 输入]` 列出。单文件不一定带基模标识，形状检查无法区分相同架构的不同版本。
 
@@ -23,7 +23,7 @@ MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理�
 
 ## 2. 从主模型特征到 K 个候选
 
-[草稿前向](../cuda/modeling_rwkv7/mtp/drafter.cu)用上轮的主模型特征和本轮已知的 token 配对。设上轮验证宽度为 T，连续命中 a 个候选，本轮输入为这 a 个 token 再加当前采样 token，共 n=a+1 行。每行特征来自预测该 token 的前一位置。特征缓存布局是 `[3,T,C]`，截取前 n 行时三个平面的步长仍为 T×C。
+[草稿前向](../cuda/modeling_rwkv7/mtp/drafter.cu)用上轮的主模型特征和本轮已知的 token 配对。设上轮验证宽度为 T，连续命中 a 个候选，本轮输入为这 a 个 token 再加当前采样 token，共 n=a+1 行。每行特征来自预测该 token 的前一位置。批量 B 的特征缓存布局为 `[3,B,T,C]`，每个平面步长为 B×T×C。各序列独立维护命中数、位置、滑窗和 shift。多路时深度 0 在右侧补齐到 T，按每行实际命中数选择最后有效的 shift 和隐藏向量，后续深度每条序列只计算一个位置。
 
 ```text
 d = 0     u = fproj(concat(lh(final_ln_out), lf.0(layer[9]), lf.1(layer[19])))
@@ -51,9 +51,9 @@ d > 0     u = lhd(previous_draft_hidden)
 
 ## 4. 验证、拒绝与状态提交
 
-[调度器](../src/inference/rwkv_inference_engine.cpp)在 `step_hybrid` 的纯解码分支检查当前组是否只有一行且无 adapter。无需把批量上限设为 1。多行或混合 prefill 会丢弃草稿上下文。恢复单行解码时重新开始，prompt 和恢复的会话状态不会预填草稿 KV。
+[调度器](../src/inference/rwkv_inference_engine.cpp)在 `step_hybrid` 的纯解码分支为无 adapter 的 CUDA 或 HIP 组（活动行数 ≤ `--mtp-max-batch-size`，默认 32，可设 1–128）创建批量解码器。命中的行提交状态并继续采样，未命中的行保留已采样的 token，下一轮一起验证。组成员变化或混合 prefill 会丢弃草稿上下文，prompt 和恢复的会话状态不会预填草稿 KV。
 
-[解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，再以一条长度 T=K+1 的序列验证。验证保留 T 行 logits、每层两路 shift、WKV 矩阵及 `elapsed[t]=原值+t+1`。对每次实际采样，解码器只向活动槽复制对应的一行状态和下一步 logits，并同步验证流。
+[解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，并行验证 B 条长度 T=K+1 的序列。验证保留 B×T 行 logits、每层两路 shift、WKV 矩阵及 `elapsed[t]=原值+t+1`。对每次实际采样，解码器只向活动槽复制对应的一行状态和下一步 logits，并同步验证流。
 
 以 K=3 为例，当前采样 token 为 A，草稿为 B、C、D。
 
@@ -65,7 +65,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 拒绝时无需反向撤销基模状态，未命中的后缀从未写入活动槽。若全部命中，则用最后一行 logits 采样后开启下一轮。采样惩罚和停止条件仍逐 token 生效。批量验证与单步解码的舍入差异可能改变接近并列的结果。
 
-[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。K=6 的 7 个前缀仅 WKV 就占 112 MiB，另有工作状态、shift、logits、草稿权重和临时空间。
+[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。B=128、K=3 的 512 个前缀仅 WKV 就占 8 GiB，另有工作状态、shift、logits、草稿权重和临时空间。
 
 <a id="hip"></a>
 
@@ -78,13 +78,13 @@ d > 0     u = lhd(previous_draft_hidden)
 - MI250 使用 wave64。RoPE 用宽度 32 的 shuffle 在低半波内交换相距 16 的通道。hipCUB 负责 softmax 最大值与候选 argmax。[hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) 用两次 `hipblasGemmStridedBatchedEx` 分别计算 QKᵀ 和 PV，沿四个 KV 组批处理。
 - [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)使用独立工作区。多行验证将两次 LayerNorm 的输出直接写入每层对应的 shift 前缀，[FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 用 `SavePrefixes` 保存每个时间步。验证结束后只提交选定的前缀。
 - 在 gfx90a 上，单行草稿投影复用 wave64 内核。草稿 FFN 下投影每个输出通道由两个 wave 分摊 16384 项点积，FP32 累加后转回 FP16。
-- K=3 通常验证四行，即当前输入和三个草稿。gfx90a、C=4096、FFN=16384、FP16 输出头时，低秩投影按四行并行，复用共享内存里的激活。hipBLAS 将 FP16 FFN 上投影和输出头分别分成 8 和 16 组，共用输入并写入互不重叠的输出列。
-- FP16 基模的[多行 FFN 下投影](../hip/modeling_rwkv7/kernels/mixing/sparse_ffn.hip)使用[共享行数阈值](../include/rwkv/runtime/rwkv7_fast_v4_common.hpp)。G1l 在 1–12 个实际计算行时走稀疏，覆盖普通 BSZ 1–8 和单序列 MTP K=1–8（验证宽度 K+1）。普通前向按 B×T 判断，索引解码按图分桶后的行数判断，变长输入按填充后的行数判断。多行 adapter 和量化下投影保留原有路径。`--cmix-sparse off` 强制稠密。多序列同时解码时仍走普通批量推理。
+- K=3 每条序列验证四个位置，即当前输入和三个草稿。以下特化仅用于 B=1。gfx90a、C=4096、FFN=16384、FP16 输出头时，低秩投影按四行并行，复用共享内存里的激活。hipBLAS 将 FP16 FFN 上投影和输出头分别分成 8 和 16 组，共用输入并写入互不重叠的输出列。
+- FP16 基模的[多行 FFN 下投影](../hip/modeling_rwkv7/kernels/mixing/sparse_ffn.hip)使用[共享行数阈值](../include/rwkv/runtime/rwkv7_fast_v4_common.hpp)。G1l 在 1–12 个实际计算行时走稀疏，覆盖普通 BSZ 1–8 和单序列 MTP K=1–8（验证宽度 K+1）。普通前向按 B×T 判断，索引解码按图分桶后的行数判断，变长输入按填充后的行数判断。多行 adapter 和量化下投影保留原有路径。`--cmix-sparse off` 强制稠密。K=3 时，冷启动后的批量验证按 4B 个实际计算行判断。
 - gfx90a 上 C=4096、FFN=16384 的多行内核沿网格 z 轴区分行，每个线程读取 8 个连续 FP16 权重，跳过非正激活。每行 64 份 FP16 分块结果用固定的 FP32 归约树求和，临时空间为每行 512 KiB。其他兼容形状复用通用内核，8 行起优先使用 512 元素分块。上投影始终为稠密计算。
-- 四行特化默认尝试捕获 HIP Graph。缓存键包含验证宽度、特征、shift、WKV 前缀和稀疏临时缓冲区的地址。用 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，设置 `RWKV_HIP_DECODE_GRAPH=0` 可禁用图。
+- 符合条件的 K=3 验证在所有支持的批量上默认尝试捕获 HIP Graph。缓存键包含验证宽度、特征、shift、WKV 前缀和稀疏临时缓冲区的地址。用 `RWKV_HIP_GRAPH_LOG=1` 检查 `verify_rows=4`，设置 `RWKV_HIP_DECODE_GRAPH=0` 可禁用图。
 
 ## 5. 验证与调优
 
-按[运行指南](run.zh-CN.md#mtp)运行 CUDA 测试。[注意力测试](../test/kernels/mtp_attention_test.cpp)与 CPU 参考比较，覆盖重复写入、环绕、9 行及位置 32768，要求绝对误差小于 0.002。[解码测试](../test/inference/mtp_test.cpp)在稠密模式下执行 96 步，周期性改变输入来触发拒绝，检查每步全词表 logits 相对 L2 误差小于 0.01、槽 1 的 elapsed 逐步递增、槽 0 不变且至少有一次命中。CTest 另用 K=6 运行同一测试。HIP 另对 K=1–8 逐一比较稀疏单步与稀疏验证的 logits。
+按[运行指南](run.zh-CN.md#mtp)运行 CUDA 测试。[注意力测试](../test/kernels/mtp_attention_test.cpp)与 CPU 参考比较，覆盖重复写入、环绕、9 行及位置 32768，要求绝对误差小于 0.002。[解码测试](../test/inference/mtp_test.cpp)在稠密模式下执行 96 步，周期性改变输入来触发拒绝，检查每步全词表 logits 相对 L2 误差小于 0.01、槽 1 的 elapsed 逐步递增、槽 0 不变且至少有一次命中。[批量测试](../test/inference/mtp_batch_test.cpp)逐步对照三条独立参考序列，检查非连续槽位、拒绝及未使用的槽位。显存充足时可运行 `rwkv_mtp_batch_test --large`，对照 B=128 的首、中、尾三行。CTest 另用 K=6 运行同一测试。HIP 另对 K=1–8 逐一比较稀疏单步与稀疏验证的 logits。 用 `--default-limit` 检查默认 32 行的首、中、尾。精度对照统一关闭稀疏 FFN，服务端传 `--cmix-sparse off`。
 
-评估吞吐时固定基模、稀疏模式、提示、采样、缓存和输出长度。用相同二进制分别测试关闭、K=3、K=6，预热后重复测量并比较 tokens/s 中位数。每段应满足 `tokens = sweeps + accepted` 和 `accepted = sum(hits_by_depth)`。若第 4–6 个位置很少命中，额外的串行草稿、前缀写入与同步可能抵消收益。定长测试若反复生成结束符，应另测正常停止的真实请求。
+评估吞吐时固定基模、稀疏模式、提示、采样、缓存和输出长度。同一二进制分别测试关闭和启用 K=3，两个批量上限都要覆盖待测范围。预热后重复长解码（如每行 1024 token）。两组均设 `RWKV_DECODE_STATS=1`，分别用 `[decode-request]` 的总提交 token 数除以总解码秒数，计算开启与关闭的吞吐比，在 1× 附近加密测点。另报 `[decode-window]` 的稳态满批吞吐。每段应满足 `tokens = batch × sweeps + accepted` 和 `accepted = sum(hits_by_depth)`。定长测试若反复生成结束符，应另测正常停止的真实请求。

@@ -315,7 +315,7 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
     }
     y_ptr[t + i] = y2.x + y2.y;
     if constexpr (SavePrefixes) {
-      half* dst = prefixes + (tt * H + h) * N * N;
+      half* dst = prefixes + ((b_id * T + tt) * H + h) * N * N;
 #pragma unroll
       for (int j = 0; j < HALF2_N; ++j) store_state_kv(dst, i, j, state[j]);
     }
@@ -750,8 +750,7 @@ void rwkv7_wkv_fp16_seq_w0_launch(
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   if (prefixes) {
-    if (B != 1) throw std::invalid_argument("prefix capture requires batch one");
-    wkv_fp16_v1_exact_kernel<false, true><<<dim3(H), dim3(N), 0, stream>>>(
+    wkv_fp16_v1_exact_kernel<false, true><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, prefixes);
     return;
   }

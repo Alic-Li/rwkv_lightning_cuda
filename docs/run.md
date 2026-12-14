@@ -49,23 +49,24 @@ can lack base model metadata.
 
 The CUDA server includes native MTP without LibTorch or a separate build flag. See [model architecture, CUDA implementation and state commits](mtp.md).
 
-**Build and verify** from the repository root after replacing both file paths. Check that the native attention test and the dense K=3 and K=6 decode tests all pass. Missing model variables can cause skips.
+**Build and verify** from the repository root after replacing both file paths. Check that the native attention test and both single-row and batched dense K=3 tests all pass. Missing model variables can cause skips.
 
 ```bash
 MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
 MTP=/path/to/7.2B_mtp.safetensors
 cmake -S . -B build-mtp -DCMAKE_BUILD_TYPE=Release -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_attention_test -j 8
-RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 RWKV_MTP_K=3 \
-  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_batch_test rwkv_mtp_attention_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 \
+  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
 ```
 
 **Start the server** in the same shell. The environment settings apply only to this invocation.
 
 ```bash
-RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 RWKV_GPU_EMBEDDING=1 \
+RWKV_GPU_EMBEDDING=1 \
   ./build-mtp/rwkv_lighting_cuda --model-path "$MODEL" \
-  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse on \
+  --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse off \
   --host 127.0.0.1 --port 18000 --state-db-path build-mtp/mtp.db
 ```
 
@@ -81,16 +82,27 @@ Look for the load message and segment statistics in the server log. Counts below
 
 ```text
 [mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
-[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36
+[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36 batch=1
 ```
 
 Here, 93 main passes and 77, 50 and 36 hits at successive depths yield 93 + 163 = 256 committed tokens, or 2.75 tokens per pass. Measure speedup by dividing observed tokens/s with MTP by tokens/s without it under the same conditions.
 
-- Point `RWKV_MTP_PATH` at a single safetensors file. Unset it or leave it empty to disable MTP. Dynamic model switches reuse the process setting. HTTP requests cannot override it.
-- The model reads `RWKV_MTP_K` at load time (1–8, default 3). Restart the same binary with `RWKV_MTP_K=6` to verify up to seven positions per sweep. Only the first three depths were trained. Low acceptance at later depths can slow generation. K=0 is invalid.
-- Keep `RWKV_GPU_EMBEDDING=1`, FP16 WKV (omit `--wkv32`) and hybrid scheduling. Only single-row base-model pure decode speculates. Multiple rows, mixed prefill, adapters or `RWKV_HYBRID_VARLEN=0` use regular execution. Draft history starts cold after cache restore.
+- Pass `--mtp-path "$MTP"` at startup to load the drafter. Omit it to disable MTP. Empty paths, missing files and combining a sidecar with `--wkv32` are errors. All dynamically loaded models share these settings. HTTP cannot override them. The server ignores the legacy variables `RWKV_MTP_PATH`, `RWKV_MTP_K` and `RWKV_MTP_STATS`.
+- `--mtp-max-batch-size` sets the inclusive active-row limit for a pure decode group (1–128, default 32). At the default, 33 rows use regular decode and MTP becomes eligible again at 32. The scheduler limit `--decode-batch-size` is independent. For 128 rows set `--decode-batch-size 128 --mtp-max-batch-size 128`. WKV prefixes alone need 8 GiB at K=3 for that batch.
+- `--mtp-k` sets draft depth (1–8, default 3). Only the first three depths were trained. Keep GPU embedding, FP16 WKV and hybrid scheduling. Mixed prefill, adapters or `RWKV_HYBRID_VARLEN=0` use regular execution. Draft history starts cold after membership changes or cache restore.
 - `--cmix-sparse on` aliases the default `no-fc` and logs `cmix_sparse=no-fc`. Sparse dispatch depends on row count and weight type. Use `--cmix-sparse off` for dense baselines.
-- `RWKV_MTP_STATS=1` reports each uninterrupted decode segment. Warmup can produce short records. The original sampler uses full main logits. Verification rounding can change near ties.
+- `--mtp-stats` reports each uninterrupted decode segment. Both backends count `tokens = batch × sweeps + accepted`. Warmup can produce short records. The original sampler uses full main logits. Verification rounding can change near ties.
+- Enable `RWKV_DECODE_STATS=1` on both servers. Divide total tokens by total seconds from `[decode-request]` to include scheduling, shrinking batches and state export while excluding prefill. For steady full batches, use `[decode-window]` records matching the target batch size. Timing restarts on membership changes and uses synchronized sampling boundaries after 16 initial passes. Sum tokens and seconds separately across matching windows before dividing.
+
+**Dense regression** runs before starting the server. For HIP use the device environment below and set BUILD to build-hip. The two RWKV_TEST variables only supply test fixtures. The HTTP test starts its own servers to check 32/33, dynamic loading at 2/3 and ignored legacy variables. With ample VRAM replace `--default-limit` with `--large` for 128 rows.
+
+```bash
+BUILD=build-mtp
+export RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP"
+export RWKV_GPU_EMBEDDING=1
+"$BUILD/test/rwkv_mtp_batch_test" --default-limit
+python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$MODEL" --mtp-path "$MTP"
+```
 
 <a id="mtp-hip"></a>
 
@@ -107,11 +119,11 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test -j 8
-RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 \
-  ctest --test-dir build-hip -R '^rwkv_mtp.*_test$' --no-tests=error --output-on-failure
-RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 \
-  ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse on \
+cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" \
+  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
+./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse off \
+  --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
   --state-db-path build-hip/mtp.db
 ```

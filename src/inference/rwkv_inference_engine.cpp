@@ -4,6 +4,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <cstdlib>
+#include <cstdio>
 #include <future>
 #include <thread>
 #include <unordered_set>
@@ -15,6 +17,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <stdexcept>
 
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
@@ -26,6 +29,14 @@
 
 namespace rwkv7_server {
 namespace {
+
+bool decode_stats_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("RWKV_DECODE_STATS");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
 
 // One JSON record per adapter request. TTFT includes admission/H2D/prefill;
 // TPOT measures sample-to-sample wall time.
@@ -262,12 +273,6 @@ struct InferenceEngine::Scheduler {
     std::string pending, stop_tail;
     int buffered_tokens = 0;
     std::unique_ptr<SamplerPenaltyState> saved_sampler;
-    std::unique_ptr<SpeculativeDecoder> draft;
-    bool draft_checked = false;
-    void discard_draft() {
-      draft.reset();
-      draft_checked = false;
-    }
   };
   struct Group {
     std::vector<std::shared_ptr<Row>> rows, incoming;
@@ -283,6 +288,30 @@ struct InferenceEngine::Scheduler {
     int pinned_prefill_slots = 0;
     bool wkv32 = false;
     bool decode_inflight = false;
+    std::unique_ptr<SpeculativeDecoder> draft;
+    bool draft_checked = false;
+    // Measure between synchronized sampling boundaries while membership
+    // stays fixed. Exclude startup and the partially completed final sweep.
+    int passes = 0, first_tokens = 0, last_tokens = 0;
+    std::chrono::steady_clock::time_point first_sample{}, last_sample{};
+    void record_sample() {
+      if (++passes <= 16) return;
+      last_sample = std::chrono::steady_clock::now();
+      last_tokens = 0;
+      for (const auto& row : rows) last_tokens += row->step;
+      if (passes == 17) {
+        first_sample = last_sample;
+        first_tokens = last_tokens;
+      }
+    }
+    void discard_draft() {
+      if (passes > 17)
+        std::fprintf(stderr, "[decode-window] batch=%zu tokens=%d seconds=%.9f\n", rows.size(),
+                     last_tokens - first_tokens, std::chrono::duration<double>(last_sample - first_sample).count());
+      passes = 0;
+      draft.reset();
+      draft_checked = false;
+    }
   };
   // Multi-chunk prefill job owned by the scheduler until all prompt tokens
   // finish, eliminating per-chunk HTTP thread ping-pong fragmentation across
@@ -765,6 +794,9 @@ struct InferenceEngine::Scheduler {
       req.metrics.reset();
       req.stats.decode_seconds = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - req.start).count();
+      if (decode_stats_enabled())
+        std::fprintf(stderr, "[decode-request] batch=%zu tokens=%d seconds=%.9f\n",
+                     req.stats.finish_reasons.size(), int(req.stats.generated_tokens), req.stats.decode_seconds);
       std::lock_guard<std::mutex> lock(req.mutex);
       req.done = true;
       req.changed.notify_one();
@@ -787,6 +819,7 @@ struct InferenceEngine::Scheduler {
 
   void release(Group& group) {
     sync_group_if_inflight(group);
+    group.discard_draft();
     group.rows.clear();
     group.options.clear();
     group.free_slots.clear();
@@ -871,7 +904,6 @@ struct InferenceEngine::Scheduler {
         append_sampler_row_copies(group.sampler, row.slot, *row.saved_sampler, 0, exports);
         freed_slots.push_back(row.slot);
         row.slot = -1;
-        row.discard_draft();
         paused.push_back(row_ptr);
       } else {
         kept_rows.push_back(row_ptr);
@@ -889,6 +921,8 @@ struct InferenceEngine::Scheduler {
       return;
     }
 
+    // A changed row order invalidates private KV rings and verified prefixes.
+    group.discard_draft();
     const int avail_after_free =
         static_cast<int>(group.free_slots.size() + freed_slots.size());
     const bool needs_grow = static_cast<int>(arrivals.size()) > avail_after_free;
@@ -962,57 +996,65 @@ struct InferenceEngine::Scheduler {
            !job.state->adapter && job.state->initial_state_identity == "zero";
   }
 
-  void postprocess_decoded_rows(Group& group) {
-    for (auto& row_ptr : group.rows) {
-      auto& row = *row_ptr;
-      auto& req = *row.request;
-      const auto& o = req.options;
-      const auto decoded = tokenizer->decode(row.token);
-      row.pending += decoded;
-      ++row.buffered_tokens;
-      if (o.stop) {
-        auto matched = req.text_stops->append(row.stop_tail, decoded);
-        if (!matched.empty()) {
-          req.stats.matched_stops[row.index] = std::move(matched);
-          req.stats.finish_reasons[row.index] = "stop";
-          row.stop_tail.clear();
-        }
+  void postprocess_decoded_row(Row& row) {
+    auto& req = *row.request;
+    const auto& o = req.options;
+    const auto decoded = tokenizer->decode(row.token);
+    row.pending += decoded;
+    ++row.buffered_tokens;
+    if (o.stop) {
+      auto matched = req.text_stops->append(row.stop_tail, decoded);
+      if (!matched.empty()) {
+        req.stats.matched_stops[row.index] = std::move(matched);
+        req.stats.finish_reasons[row.index] = "stop";
+        row.stop_tail.clear();
       }
-      if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size))
-        flush(row, false);
-      if (row.step >= req.options.max_tokens ||
-          req.stats.finish_reasons[row.index] == "stop")
-        row.finished = true;
     }
+    if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size))
+      flush(row, false);
+    if (row.step >= req.options.max_tokens ||
+        req.stats.finish_reasons[row.index] == "stop")
+      row.finished = true;
   }
 
-  // Unified indexed decode + 1D varlen hybrid prefill/decode step.
-  // - Pure decode steps run on Bucketed Full CUDA Graphs with 0 state copies.
-  // - When eligible prefill chunks are queued, arbitrary-length chunks (including
-  //   short tails) piggyback onto active decode rows in ONE 32-layer weight sweep.
-  PrefillPassResult step_hybrid(
-      Group& group, const std::vector<std::shared_ptr<PrefillJob>>& eligible_prefills) {
-    PrefillPassResult prefill_res;
-    rebuild_indexed(group, true);
+  void postprocess_decoded_rows(Group& group) {
+    for (auto& row : group.rows) postprocess_decoded_row(*row);
+  }
 
-    // 1) Sample active decode rows from last step's logits and drop EOS/cancelled rows.
-    if (!group.rows.empty()) {
-      std::vector<int> steps;
-      steps.reserve(group.rows.size());
-      for (const auto& row : group.rows) steps.push_back(row->step);
+  // A miss already owns its sampled token and penalty update. Hold it until
+  // all other rows have exhausted their accepted prefixes, then verify once.
+  void sample_decode_rows(Group& group) {
+    std::vector<int> active;
+    for (int i = 0; i < static_cast<int>(group.rows.size()); ++i) active.push_back(i);
+    bool first_pass = true;
+    while (!active.empty()) {
+      std::vector<int> steps, slots;
+      std::vector<GenerateOptions> options;
+      const bool subset = active.size() != group.rows.size();
+      for (int i : active) {
+        steps.push_back(group.rows[i]->step);
+        if (subset) {
+          slots.push_back(group.rows[i]->slot);
+          options.push_back(group.options[i]);
+        }
+      }
       group.logits.backend_workspace = decode_workspace;
       const auto tokens = sample_rows_indexed(
-          group.logits, group.sampler, group.active_slots, group.options, steps,
-          model->decode_stream(group.logits));
-      // sample_rows_indexed runs on decode_stream and synchronizes it after D2H copy.
+          group.logits, group.sampler, subset ? slots : group.active_slots,
+          subset ? options : group.options, steps, model->decode_stream(group.logits));
       group.decode_inflight = false;
+      if (first_pass && decode_stats_enabled()) group.record_sample();
+      first_pass = false;
+      bool accepted = false;
       std::unordered_set<Request*> sampled;
-      for (std::size_t i = 0; i < group.rows.size(); ++i) {
+      std::vector<int> next;
+      for (std::size_t j = 0; j < active.size(); ++j) {
+        const int i = active[j];
         auto& row = *group.rows[i];
         auto& req = *row.request;
         if (sampled.insert(&req).second) req.metrics->token();
         const auto& o = req.options;
-        row.token = tokens[i];
+        row.token = tokens[j];
         if (req.cancelled) {
           row.finished = true;
           continue;
@@ -1025,9 +1067,30 @@ struct InferenceEngine::Scheduler {
         }
         ++row.step;
         ++req.stats.generated_tokens;
+        if (group.draft && group.rows.size() > 1 &&
+            group.draft->accept(i, row.token, row.slot, group.state, group.logits)) {
+          accepted = true;
+          postprocess_decoded_row(row);
+          if (!row.finished) next.push_back(i);
+        }
       }
-      rebuild_indexed(group);
+      if (accepted) group.draft->sync_accepted();
+      active.swap(next);
     }
+    rebuild_indexed(group);
+  }
+
+  // Unified indexed decode + 1D varlen hybrid prefill/decode step.
+  // - Ordinary decode uses indexed graphs. MTP verifies private prefixes in batches.
+  // - When eligible prefill chunks are queued, arbitrary-length chunks (including
+  //   short tails) piggyback onto active decode rows in ONE 32-layer weight sweep.
+  PrefillPassResult step_hybrid(
+      Group& group, const std::vector<std::shared_ptr<PrefillJob>>& eligible_prefills) {
+    PrefillPassResult prefill_res;
+    rebuild_indexed(group, true);
+
+    // 1) Sample active decode rows from last step's logits and drop EOS/cancelled rows.
+    if (!group.rows.empty()) sample_decode_rows(group);
 
     // Check whether any active decode row carries a per-row adapter.
     bool any_row_adapter = false;
@@ -1107,19 +1170,16 @@ struct InferenceEngine::Scheduler {
       if (group.rows.empty()) return prefill_res;
       std::vector<int64_t> decode;
       decode.reserve(group.rows.size());
-      const bool single_base = group.rows.size() == 1 && !any_row_adapter;
-      for (const auto& row : group.rows) {
-        decode.push_back(row->token);
-        if (!single_base && row->draft_checked) row->discard_draft();
-      }
+      for (const auto& row : group.rows) decode.push_back(row->token);
       group.logits.backend_workspace = decode_workspace;
-      auto& first = *group.rows.front();
-      if (single_base && !first.draft_checked) {
-        first.draft = model->speculative_decoder();
-        first.draft_checked = true;
+      if (!any_row_adapter && !group.draft_checked) {
+        group.draft = model->speculative_decoder(static_cast<int>(group.rows.size()));
+        group.draft_checked = true;
       }
-      if (first.draft)
-        first.draft->advance(first.token, first.slot, group.state, group.logits);
+      if (group.draft && group.rows.size() > 1)
+        group.draft->verify_batch(decode, group.active_slots, group.state, group.logits);
+      else if (group.draft)
+        group.draft->advance(decode.front(), group.active_slots.front(), group.state, group.logits);
       else
         model->forward_decode_indexed_async(decode, group.active_slots, group.state, group.logits);
       decode_workspace = group.logits.backend_workspace;
@@ -1211,7 +1271,7 @@ struct InferenceEngine::Scheduler {
     group.state.advanced = false;
     group.logits.backend_workspace = decode_workspace;
     try {
-      for (auto& row : group.rows) row->discard_draft();
+      group.discard_draft();
       model->forward_varlen_async(batch, group.state, group.logits);
       decode_workspace = group.logits.backend_workspace;
       if (!group.rows.empty()) {

@@ -12,7 +12,7 @@ ctest --test-dir "$BUILD_DIR" -C Release -R '^rwkv_prefill_admission_test$' --ou
 
 | 改动 | 先跑 | 按需补真实路径 |
 | --- | --- | --- |
-| [OpenMOSE MTP](mtp.md) | `rwkv_mtp_attention_test`、`rwkv_mtp_test`、`rwkv_mtp_k6_test` | 同一二进制单行 HTTP 对比关闭、K=3、K=6，记录各深度命中和实际吞吐 |
+| [OpenMOSE MTP](mtp.md) | `rwkv_mtp_attention_test`、`rwkv_mtp_test`、`rwkv_mtp_batch_test` | `test/e2e/mtp_cli_test.py` 验启停和默认/自定义阈值，关闭稀疏 FFN 比较 K=3 全词表 logits，另测长解码加速比 |
 | Tokenizer、采样、模板、停止 | [tokenizer、sampler 和引擎测试](../../../../test/inference/) | [HTTP SSE 与字符串停止](../../../../test/e2e/string_stop_http_test.py)、[有状态非流式停止](../../../../test/e2e/state_nonstream_stop_test.py)。 |
 | Prefill、decode 调度、缓存和显存 | [prefill admission、continuous batching、varlen parity、缓存测试](../../../../test/inference/) | [HTTP 并发压力](../../../../test/e2e/continuous_http_stress_test.py)、真实长 prompt 和连续多轮的空闲显存观测。 |
 | HTTP、动态模型、state、adapter | [通用 HTTP 验收](../../../../test/e2e/http_e2e_test.py)、[动态模型验收](../../../../test/e2e/dynamic_http_e2e_test.py) | 用真实权重和对应 state/adapter 覆盖注册、版本切换、并发生成与资源删除后的引用行为。跨组件改动用 [Router/Launcher 联调](../../../../test/e2e/router_launcher_e2e_test.py)。 |

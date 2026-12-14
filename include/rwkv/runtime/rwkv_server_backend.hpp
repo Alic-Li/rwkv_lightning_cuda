@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "rwkv/runtime/mtp_options.hpp"
 #include "rwkv/runtime/rwkv_adapter.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 
@@ -207,10 +208,18 @@ struct PrefixRowLayout {
   }
 };
 
-// Speculation is local to one uninterrupted run of a scheduler row.
-// Each call publishes exactly one sampled token's state and next logits.
+// A decoder belongs to one stable, ordered set of scheduler rows.
+// Each accepted token publishes only its own prefix and next logits.
 struct SpeculativeDecoder {
   virtual ~SpeculativeDecoder() = default;
+  // Consume verified hits independently, then verify all remaining misses together.
+  // Call sync_accepted before sampling or exporting any updated slots.
+  virtual bool accept(int row, int token, int slot, GenerationState&, DeviceLogits&) { return false; }
+  virtual void sync_accepted() {}
+  virtual void verify_batch(const std::vector<int64_t>& tokens, const std::vector<int>& slots,
+                            GenerationState&, DeviceLogits&) {
+    throw std::logic_error("batched speculation unavailable");
+  }
   // Returns true if the sampled token matched a previously verified draft.
   virtual bool advance(int token, int slot, GenerationState&, DeviceLogits&) = 0;
 };
@@ -218,7 +227,7 @@ struct SpeculativeDecoder {
 class IModelBackend {
  public:
   virtual ~IModelBackend() = default;
-  virtual std::unique_ptr<SpeculativeDecoder> speculative_decoder() const { return {}; }
+  virtual std::unique_ptr<SpeculativeDecoder> speculative_decoder(int = 1) const { return {}; }
 
   virtual GenerationState create_state(int batch_size) const = 0;
   // Simple backends store a contiguous state per row.
@@ -344,7 +353,8 @@ class ModelBackend final : public IModelBackend {
       std::string cmix_sparse = "no-fc",
       std::string tune_cache = {},
       bool retune = false,
-      std::string tune_cache_directory = {});
+      std::string tune_cache_directory = {},
+      const MtpOptions& mtp = {});
   PrefixRowLayout prefix_row_layout() const override;
   ~ModelBackend() override;
 
@@ -370,7 +380,7 @@ class ModelBackend final : public IModelBackend {
       DeviceLogits& logits) const override;
   void sync_decode(const DeviceLogits& logits) const override;
   cudaStream_t decode_stream(const DeviceLogits& logits) const override;
-  std::unique_ptr<SpeculativeDecoder> speculative_decoder() const override;
+  std::unique_ptr<SpeculativeDecoder> speculative_decoder(int batch_size = 1) const override;
   bool supports_varlen_forward() const override;
   void forward_decode_indexed_async(
       const std::vector<int64_t>& token_batch,

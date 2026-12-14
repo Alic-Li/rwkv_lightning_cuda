@@ -792,7 +792,7 @@ __global__ __launch_bounds__(N, 8) void wkv_fp16_seq_v2_fused_kernel(
       y2_acc = __hfma2(s, r2[j], y2_acc);
     }
     if constexpr (SavePrefixes) {
-      half* dst = prefixes + (t * H + h) * N * N;
+      half* dst = prefixes + ((b_id * T + t) * H + h) * N * N;
 #pragma unroll
       for (int j = 0; j < HALF2_N; ++j) store_state_kv(dst, i, j, s_reg[j]);
     }
@@ -1836,8 +1836,7 @@ void rwkv7_wkv_fp16_seq_fused_launch(
     return;
   }
   if (prefixes) {
-    if (B != 1) throw std::invalid_argument("prefix capture requires batch one");
-    wkv_fp16_seq_v2_fused_kernel<true><<<dim3(H), dim3(N), 0, stream>>>(
+    wkv_fp16_seq_v2_fused_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
         T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, prefixes);
     return;
   }

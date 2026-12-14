@@ -11,6 +11,7 @@ struct MtpWeights {
     Buffer weight, bias;
   };
   int depth = mtp::DefaultDepth;
+  bool stats = false;
   Norm hidden, tap0, tap1, embedding, recurrent, output, ln0, ln1, ln2;
   Buffer fusion, projection, depth_bias;
   Buffer q, k, v, gate, out, q_norm, k_norm;
@@ -21,18 +22,19 @@ struct MtpWeights {
 namespace mtp {
 class Drafter {
  public:
-  Drafter(const CudaWeights& main, const MtpWeights& weights);
+  Drafter(const CudaWeights& main, const MtpWeights& weights, int batch);
   // Replace the previous guesses after consuming the accepted prefix and
   // the new main-model token. Features use the previous verification stride.
-  void propose(cudaStream_t stream, const half* features, int width, int accepted, int token,
-               std::vector<int64_t>& drafts);
+  void propose(cudaStream_t stream, const half* features, int width, const std::vector<int>& accepted,
+               const std::vector<int64_t>& input, std::vector<std::vector<int64_t>>& drafts);
 
  private:
-  void block(int rows, int depth, int pos, const int32_t* input, int32_t* next, const half* features,
-             int width);
+  void block(int width, int depth, const int32_t* input, int32_t* next, const half* features,
+             int stride);
   const MtpWeights& m;
   const half* embedding;
-  int position = 0;
+  const int batch;
+  std::vector<int> positions;
   cudaStream_t stream = nullptr;
   DeviceBuffer<half> keys, values, shift, hidden;
   DeviceBuffer<int32_t> tokens;

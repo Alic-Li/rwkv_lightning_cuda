@@ -47,7 +47,7 @@
 | `--chunk-load` | 否 | 关闭 | 使用持久文件流和两个可复用的 32 MiB pinned 缓冲分块读取、上传和预处理权重；每批完整载入并完成 4 层后再同步，不会将整个 `.pth` 或整个大张量载入内存。Linux 下每次读取后还会提示内核回收对应文件缓存。动态加载模式同样生效。 |
 | `--enable-dynamic-loading` | 否 | 关闭 | 启用按需模型加载。启用后 `--model-path` 必须是目录；扫描目录顶层的 `.pth` 和 `.rwkvq` 文件。 |
 
-[CUDA](docs/run.zh-CN.md#mtp) 和 [HIP](docs/run.zh-CN.md#mtp-hip) 的 MTP 推测解码通过服务进程的 `RWKV_MTP_PATH` 和 `RWKV_MTP_K` 配置。单行基模纯解码可自动使用 MTP，无需修改请求或响应格式。HTTP 请求不能切换草稿权重或深度。
+[CUDA](docs/run.zh-CN.md#mtp) 和 [HIP](docs/run.zh-CN.md#mtp-hip) 后端仅在启动传入 `--mtp-path` 时启用 MTP。基模纯解码的活动行数上限由 `--mtp-max-batch-size` 指定（1–128，默认 32，含上限）。超出时走普通解码。`--mtp-k` 默认 3，`--mtp-stats` 打开统计。HTTP 请求和响应格式不变，请求无法覆盖这些参数。
 
 所有 JSON 请求都必须带：
 

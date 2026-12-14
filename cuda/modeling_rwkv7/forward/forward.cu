@@ -289,9 +289,9 @@ void run_backend_forward(
   const int C = dims.channels;
   PathConfig path = select_path(run, C);
   const int rows = B * T;
-  if (verify && (B != 1 || S != 1 || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
+  if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
-  const int output_rows = verify ? T : B;
+  const int output_rows = verify ? rows : B;
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -500,8 +500,8 @@ void run_backend_forward(
       }
 
       if (verify && T > 1)
-        check_cuda(cudaMemcpyAsync(verify->shifts + layer * 2 * T * C, xx_cur,
-                                   T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift0");
+        check_cuda(cudaMemcpyAsync(verify->shifts + layer * 2 * rows * C, xx_cur,
+                                   rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift0");
       if (!pre_mix_ready) {
         const int profile_tmix = profiler.begin(stream, "tmix_mix6");
         rwkv7_tmix_mix6_launch(
@@ -656,7 +656,7 @@ void run_backend_forward(
             r, w12, hp(w.att_w0),
             k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-            y2, state.elapsed.p, verify ? verify->wkv + layer * T * C * N : nullptr);
+            y2, state.elapsed.p, verify ? verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
         profiler.end(stream, profile_wkv_fused);
       } else {
         const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
@@ -690,8 +690,8 @@ void run_backend_forward(
         rwkv7_v3a_add_layer_norm_f16_launch(
             stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, ln2_out, kLnEps);
         if (verify)
-          check_cuda(cudaMemcpyAsync(verify->shifts + (layer * 2 + 1) * T * C, ln2_out,
-                                     T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift1");
+          check_cuda(cudaMemcpyAsync(verify->shifts + (layer * 2 + 1) * rows * C, ln2_out,
+                                     rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift1");
         rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
       }
       profiler.end(stream, profile_ffn_mix);
@@ -808,16 +808,16 @@ void run_backend_forward(
           profiler.end(stream, profile_next_ln);
         }
         if (verify && (layer == mtp::FirstTap || layer == mtp::SecondTap))
-          check_cuda(cudaMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * T * C, x_next,
-                                     T * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP tap");
+          check_cuda(cudaMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * rows * C, x_next,
+                                     rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP tap");
         std::swap(x_cur, x_next);
         std::swap(xx_cur, xx_next);
       } else {
         const int profile_last_ln = profiler.begin(stream, "layer_norm_last");
         if (verify) {
-          rwkv7_v3a_add_layer_norm_f16_launch(stream, T, C, x_after_att, cmix_out,
+          rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out,
               hp(weights.ln_out_w), hp(weights.ln_out_b), x_next, final_x, kLnEps);
-          check_cuda(cudaMemcpyAsync(verify->features, final_x, T * C * sizeof(half),
+          check_cuda(cudaMemcpyAsync(verify->features, final_x, rows * C * sizeof(half),
                                      cudaMemcpyDeviceToDevice, stream), "save MTP hidden");
         } else {
           rwkv7_v3a_add_last_layer_norm_f16_launch(

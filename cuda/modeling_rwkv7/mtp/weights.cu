@@ -72,16 +72,14 @@ __global__ void gather_head(const int32_t* ids, const int8_t* bytes, bool packed
 
 }  // namespace
 
-std::shared_ptr<MtpWeights> load_mtp(const std::string& path, const CudaWeights& main) {
+std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const CudaWeights& main) {
+  const auto& path = options.path;
   if (main.dims.layers != Layers || main.dims.channels != C || main.dims.vocab != V ||
       main.dims.head_size != HeadSize || !main.gpu_emb_ln0_f16.p)
     throw std::runtime_error("MTP requires G1l 7.2B and RWKV_GPU_EMBEDDING=1");
   auto m = std::make_shared<MtpWeights>();
-  if (const char* k = std::getenv("RWKV_MTP_K")) {
-    if (!*k || k[1] || *k < '1' || *k > '0' + MaxDepth)
-      throw std::runtime_error("RWKV_MTP_K must be between 1 and 8");
-    m->depth = *k - '0';
-  }
+  m->depth = options.depth;
+  m->stats = options.stats;
   Sidecar file(path);
   auto ids = file.read<int64_t>("draft_vocab", {V});
   std::vector<bool> seen(V);

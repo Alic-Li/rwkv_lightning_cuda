@@ -174,11 +174,12 @@ void run_backend_forward(
 
   const int C = dims.channels;
   const int rows = B * T;
-  if (verify && (B != 1 || S != 1 || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
+  if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
-  const int output_rows = verify ? T : B;
-  const bool verify4 = verify && weights.gfx90a && T == 4 && C == mtp::C &&
+  const int output_rows = verify ? rows : B;
+  const bool graph_verify = verify && weights.gfx90a && T == 4 && C == mtp::C &&
                        dims.ffn == 4 * mtp::C && dims.vocab == mtp::V && !weights.head_w->is_quantized();
+  const bool verify4 = graph_verify && B == 1;
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -732,7 +733,7 @@ void run_backend_forward(
       } else if (T <= 16) {
         rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2,
                                      v_use, neg_kk, kka, y, state.elapsed.p,
-                                     verify && T > 1 ? verify->wkv + layer * T * C * N : nullptr);
+                                     verify && T > 1 ? verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
       } else {
         rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
         rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
@@ -820,14 +821,14 @@ void run_backend_forward(
                                               hp(next.ln1_b), x_next, xx_next, kLnEps);
         }
         if (verify && (layer == mtp::FirstTap || layer == mtp::SecondTap))
-          check_hip(hipMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * T * C, x_next,
-                                   T * C * sizeof(half), hipMemcpyDeviceToDevice, stream), "save MTP tap");
+          check_hip(hipMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * rows * C, x_next,
+                                   rows * C * sizeof(half), hipMemcpyDeviceToDevice, stream), "save MTP tap");
         std::swap(x_cur, x_next);
         std::swap(xx_cur, xx_next);
       } else if (verify) {
-        rwkv7_v3a_add_layer_norm_f16_launch(stream, T, C, x_after_att, cmix_out,
+        rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out,
             hp(weights.ln_out_w), hp(weights.ln_out_b), x_next, final_x, kLnEps);
-        check_hip(hipMemcpyAsync(verify->features, final_x, T * C * sizeof(half),
+        check_hip(hipMemcpyAsync(verify->features, final_x, rows * C * sizeof(half),
                                  hipMemcpyDeviceToDevice, stream), "save MTP hidden");
       } else {
         rwkv7_v3a_add_last_layer_norm_f16_launch(stream, B, T, C, x_after_att, cmix_out,
@@ -864,9 +865,9 @@ void run_backend_forward(
   // buffers above make them capture-safe. A failed capture latches the workspace
   // back to eager so later steps never retry it.
   const bool graph_eligible =
-      embed_in == nullptr && ((!verify && T == 1) || verify4) && (!adapter_present || hip_adapter_graphs_enabled()) &&
+      embed_in == nullptr && ((!verify && T == 1) || graph_verify) && (!adapter_present || hip_adapter_graphs_enabled()) &&
       !workspace->graph_capture_failed &&
-      (verify4 ? hip_indexed_decode_graphs_enabled() : hip_decode_graphs_enabled());
+      (graph_verify ? hip_indexed_decode_graphs_enabled() : hip_decode_graphs_enabled());
   bool graph_launched = false;
   if (graph_eligible) {
     evict_stale_adapter_graphs(*workspace);

@@ -2,14 +2,13 @@
 #include "copy_slice.cuh"
 #include <array>
 #include <numeric>
-#include <string_view>
 
 namespace rwkv7_server::modeling {
 namespace {
 using namespace mtp;
 
 __global__ void prefix_positions(const int* elapsed, int* positions) {
-  positions[threadIdx.x] = *elapsed + threadIdx.x + 1;
+  positions[blockIdx.x * blockDim.x + threadIdx.x] = elapsed[blockIdx.x] + threadIdx.x + 1;
 }
 
 // A verification sweep evaluates [sampled token, draft 1, ..., draft K].
@@ -21,8 +20,10 @@ class Decoder final : public SpeculativeDecoder {
   GenerationState work, prefixes;
   DeviceBuffer<half> features;
   DeviceLogits verified;
-  std::vector<int64_t> drafts;
-  int cursor = 0;
+  const int batch, depth;
+  const bool stats;
+  std::vector<std::vector<int64_t>> drafts;
+  std::vector<int> cursor;
   int sweeps = 0;
   std::array<int, MaxDepth> hits{};
   cudaStream_t stream = nullptr;  // Borrow the verification workspace stream after warmup.
@@ -34,69 +35,90 @@ class Decoder final : public SpeculativeDecoder {
     check_cuda(cudaGetLastError(), "copy MTP state");
   }
 
-  void verify(int token, int slot, const GenerationState& pool) {
-    // A cold start needs one plain forward to obtain the first set of taps.
-    if (sweeps) drafter.propose(stream, features.p, verified.rows, cursor, token, drafts);
-    cursor = 0;
-    std::vector<int64_t> batch{token};
-    batch.insert(batch.end(), drafts.begin(), drafts.end());
-    copy_row(pool, slot, work, 0);
+  void validate(int b, int64_t token, int slot, const GenerationState& pool, const DeviceLogits& logits) {
+    if (b < 0 || b >= batch || token < 0 || token >= V || slot < 0 || slot >= state_row_stride(pool) ||
+        pool.wkv32 || logits.values.n < (size_t(slot) + 1) * V)
+      throw std::invalid_argument("invalid MTP decode row, slot, token or state");
+  }
+
+  void publish(int b, int slot, GenerationState& pool, DeviceLogits& logits) {
+    const int row = b * (verified.rows / batch) + cursor[b];
+    copy_row(drafts[b].empty() ? work : prefixes, row, pool, slot);
+    check_cuda(cudaMemcpyAsync(logits.values.p + slot * V, verified.values.p + row * V, V * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream), "publish MTP logits");
+  }
+
+ public:
+  Decoder(const ModelBackend& backend, const CudaWeights& main_, const MtpWeights& weights,
+          const std::string& sparse_, int count)
+      : main(main_), sparse(sparse_), drafter(main_, weights, count),
+        work(backend.create_state(count)), prefixes(backend.create_state(count * (weights.depth + 1))),
+        batch(count), depth(weights.depth), stats(weights.stats), drafts(count), cursor(count) {
+    features.resize(3 * batch * (depth + 1) * C, "MTP features");
+  }
+
+  ~Decoder() override {
+    if (!stats) return;
+    int accepted = std::accumulate(hits.begin(), hits.end(), 0);
+    std::fprintf(stderr, "[mtp] sweeps=%d accepted=%d tokens=%d hits_by_depth=", sweeps, accepted,
+                 sweeps * batch + accepted);
+    for (int i = 0; i < depth; ++i) std::fprintf(stderr, "%s%d", i ? "," : "", hits[i]);
+    std::fprintf(stderr, " batch=%d\n", batch);
+  }
+
+  void verify_batch(const std::vector<int64_t>& tokens, const std::vector<int>& slots,
+                    GenerationState& pool, DeviceLogits& logits) override {
+    if (tokens.size() != drafts.size() || slots.size() != drafts.size())
+      throw std::invalid_argument("invalid MTP batch size");
+    for (int b = 0; b < batch; ++b) validate(b, tokens[b], slots[b], pool, logits);
+    if (sweeps) drafter.propose(stream, features.p, verified.rows / batch, cursor, tokens, drafts);
+    std::vector<std::vector<int64_t>> input(batch);
+    for (int b = 0; b < batch; ++b) {
+      cursor[b] = 0;
+      input[b].push_back(tokens[b]);
+      input[b].insert(input[b].end(), drafts[b].begin(), drafts[b].end());
+      copy_row(pool, slots[b], work, b);
+    }
     if (sweeps) {
-      prefix_positions<<<1, batch.size(), 0, stream>>>(work.elapsed.p, prefixes.elapsed.p);
+      prefix_positions<<<batch, depth + 1, 0, stream>>>(work.elapsed.p, prefixes.elapsed.p);
       check_cuda(cudaGetLastError(), "MTP prefix positions");
     } else {
       check_cuda(cudaStreamSynchronize(stream), "prepare first MTP verification");
     }
     VerifyOutputs taps{features.p, prefixes.shift.p, prefixes.wkv_state.p};
-    run_backend_forward(main, {batch}, false, sparse, work, verified, true, nullptr, &taps);
+    run_backend_forward(main, input, false, sparse, work, verified, false, nullptr, &taps);
     stream = backend_workspace_stream(verified);
     ++sweeps;
+    for (int b = 0; b < batch; ++b) publish(b, slots[b], pool, logits);
+    check_cuda(cudaStreamSynchronize(stream), "publish MTP batch");
   }
 
- public:
-  Decoder(const ModelBackend& backend, const CudaWeights& main_, const MtpWeights& weights,
-          const std::string& sparse_)
-      : main(main_),
-        sparse(sparse_),
-        drafter(main_, weights),
-        work(backend.create_state(1)),
-        prefixes(backend.create_state(weights.depth + 1)) {
-    features.resize(3 * (weights.depth + 1) * C, "MTP features");
-    drafts.reserve(weights.depth);
+  bool accept(int b, int token, int slot, GenerationState& pool, DeviceLogits& logits) override {
+    validate(b, token, slot, pool, logits);
+    if (cursor[b] >= int(drafts[b].size()) || drafts[b][cursor[b]] != token) return false;
+    ++hits[cursor[b]++];
+    publish(b, slot, pool, logits);
+    return true;
   }
 
-  ~Decoder() override {
-    const char* stats = std::getenv("RWKV_MTP_STATS");
-    if (!stats || std::string_view(stats) != "1") return;
-    int accepted = std::accumulate(hits.begin(), hits.end(), 0);
-    std::fprintf(stderr, "[mtp] sweeps=%d accepted=%d tokens=%d hits_by_depth=", sweeps, accepted,
-                 sweeps + accepted);
-    for (int i = 0; i < prefixes.batch_size - 1; ++i) std::fprintf(stderr, "%s%d", i ? "," : "", hits[i]);
-    std::fprintf(stderr, "\n");
+  void sync_accepted() override {
+    check_cuda(cudaStreamSynchronize(stream), "publish MTP state");
   }
 
   bool advance(int token, int slot, GenerationState& pool, DeviceLogits& logits) override {
-    if (token < 0 || token >= V || slot < 0 || slot >= state_row_stride(pool) || pool.wkv32 ||
-        logits.values.n < (size_t(slot) + 1) * V)
-      throw std::invalid_argument("invalid MTP decode slot, token or state");
-    const bool match = cursor < int(drafts.size()) && drafts[cursor] == token;
-    if (match) {
-      ++hits[cursor++];
-    } else {
-      verify(token, slot, pool);
+    if (batch != 1) throw std::logic_error("advance requires a single row");
+    if (accept(0, token, slot, pool, logits)) {
+      sync_accepted();
+      return true;
     }
-    copy_row(drafts.empty() ? work : prefixes, cursor, pool, slot);
-    check_cuda(cudaMemcpyAsync(logits.values.p + slot * V, verified.values.p + cursor * V, V * sizeof(float),
-                               cudaMemcpyDeviceToDevice, stream),
-               "publish MTP logits");
-    check_cuda(cudaStreamSynchronize(stream), "publish MTP state");
-    return match;
+    verify_batch({token}, {slot}, pool, logits);
+    return false;
   }
 };
 }  // namespace
 
 std::unique_ptr<SpeculativeDecoder> make_decoder(const ModelBackend& backend, const CudaWeights& main,
-                                                 const MtpWeights& m, const std::string& sparse) {
-  return std::make_unique<Decoder>(backend, main, m, sparse);
+                                                 const MtpWeights& m, const std::string& sparse, int batch) {
+  return std::make_unique<Decoder>(backend, main, m, sparse, batch);
 }
 }  // namespace rwkv7_server::modeling

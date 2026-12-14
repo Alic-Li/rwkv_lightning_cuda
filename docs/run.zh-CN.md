@@ -46,23 +46,24 @@ AMD GPU 请参阅 [ROCm / HIP 启动示例](#mtp-hip)。
 
 CUDA 服务已内置原生 MTP，无需 LibTorch 或单独的编译开关。详见[模型架构、CUDA 实现与状态提交](mtp.zh-CN.md)。
 
-**编译与验证**　从仓库根目录执行，替换两个文件路径。测试覆盖原生注意力、K=3 和 K=6 的稠密解码。检查三项均通过，缺少测试权重时可能显示跳过。
+**编译与验证**　从仓库根目录执行，替换两个文件路径。测试覆盖原生注意力、K=3 单行及批量稠密解码。检查三项均通过，缺少测试权重时可能显示跳过。
 
 ```bash
 MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
 MTP=/path/to/7.2B_mtp.safetensors
 cmake -S . -B build-mtp -DCMAKE_BUILD_TYPE=Release -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_attention_test -j 8
-RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 RWKV_MTP_K=3 \
-  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_k6)?_test$' --no-tests=error --output-on-failure
+cmake --build build-mtp --target rwkv_lighting_cuda rwkv_mtp_test rwkv_mtp_batch_test rwkv_mtp_attention_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" RWKV_GPU_EMBEDDING=1 \
+  ctest --test-dir build-mtp -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
 ```
 
 **启动服务**　在同一终端运行。环境变量只作用于本次启动。
 
 ```bash
-RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 RWKV_GPU_EMBEDDING=1 \
+RWKV_GPU_EMBEDDING=1 \
   ./build-mtp/rwkv_lighting_cuda --model-path "$MODEL" \
-  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse on \
+  --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
+  --vocab-path assets/rwkv_vocab_v20230424.txt --cmix-sparse off \
   --host 127.0.0.1 --port 18000 --state-db-path build-mtp/mtp.db
 ```
 
@@ -78,16 +79,27 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 
 ```text
 [mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
-[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36
+[mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36 batch=1
 ```
 
 本例中主模型前向 93 次，三个深度分别命中 77、50、36 次，共提交 93 + 163 = 256 个 token。平均每轮提交 2.75 个 token。计算实际加速比时，用相同设置下开启与关闭 MTP 的实测 tokens/s 相除。
 
-- `RWKV_MTP_PATH` 指向单个 safetensors 文件。取消设置或留空即可关闭。动态切换模型时该进程仍会使用同一路径。HTTP 请求无法单独设置 MTP。
-- `RWKV_MTP_K` 在加载模型时读取，取 1–8，默认 3。改成 `RWKV_MTP_K=6` 后重启同一二进制即可，每轮最多验证 7 个位置。权重只训练了前三个深度，后续命中少时可能减速。K=0 无效。
-- 保持 `RWKV_GPU_EMBEDDING=1`、FP16 WKV（不传 `--wkv32`）和混合调度。只有单行基模纯解码走 MTP。多行、混合 prefill、adapter 或 `RWKV_HYBRID_VARLEN=0` 走常规路径。恢复缓存后草稿滑窗从空开始。
+- 仅在启动时传入 `--mtp-path "$MTP"` 才会加载草稿模型。省略即关闭，空路径、文件不存在或同时指定 `--wkv32` 会报错。动态加载的所有模型共用该配置，HTTP 无法覆盖。旧环境变量 `RWKV_MTP_PATH`、`RWKV_MTP_K`、`RWKV_MTP_STATS` 均已停用。
+- `--mtp-max-batch-size` 默认 32，范围 1–128，含上限。按纯解码组当前活动行数判定。默认 32 行可用，33 行走普通解码，回落到 32 行可重新启用。它独立于调度上限 `--decode-batch-size`。测试 128 行要同时指定 `--decode-batch-size 128 --mtp-max-batch-size 128`，K=3 时仅 WKV 前缀就需 8 GiB。
+- `--mtp-k` 默认 3，范围 1–8，仅前三个深度经过训练。保留 GPU embedding、FP16 WKV 和混合调度。混合 prefill、adapter 或 `RWKV_HYBRID_VARLEN=0` 走常规路径。组成员变化或缓存恢复后草稿滑窗从空开始。
 - `--cmix-sparse on` 是默认 `no-fc` 的别名，日志显示 `cmix_sparse=no-fc`。稀疏派发取决于行数和权重类型。测试稠密基线时显式传 `--cmix-sparse off`。
-- `RWKV_MTP_STATS=1` 按连续解码段输出统计。预热也可能产生短日志。原采样器使用主模型全词表 logits，批量验证的浮点舍入差异可能改变接近并列时的结果。
+- `--mtp-stats` 按连续解码段输出统计。两端每段均满足 `tokens = batch × sweeps + accepted`。预热也可能产生短日志。原采样器使用主模型全词表 logits，批量验证的浮点舍入差异可能改变接近并列时的结果。
+- 开关 MTP 两组均可设置 `RWKV_DECODE_STATS=1`。用 `[decode-request]` 的总 tokens 除以总秒数，包含调度、分批结束及状态导出，不含 prefill。评估满批吞吐时，取 `[decode-window]` 中与目标批量相同的记录。每次组成员变化会重新计时，跳过前 16 次调度，按同步采样边界计数。同一批量有多个窗口时分别加总 token 数和秒数再相除。
+
+**稠密回归**　下列测试在服务启动前执行。HIP 使用下方的设备环境并将 BUILD 改成 build-hip。两个 RWKV_TEST 变量只为测试程序提供权重。HTTP 测试会自行启停服务，检查默认 32/33、动态加载 2/3 和旧变量失效。显存充足时可将 `--default-limit` 换为 `--large` 测 128 行。
+
+```bash
+BUILD=build-mtp
+export RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP"
+export RWKV_GPU_EMBEDDING=1
+"$BUILD/test/rwkv_mtp_batch_test" --default-limit
+python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$MODEL" --mtp-path "$MTP"
+```
 
 <a id="mtp-hip"></a>
 
@@ -104,11 +116,11 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test -j 8
-RWKV_TEST_MODEL_PATH="$MODEL" RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 \
-  ctest --test-dir build-hip -R '^rwkv_mtp.*_test$' --no-tests=error --output-on-failure
-RWKV_MTP_PATH="$MTP" RWKV_MTP_K=3 RWKV_MTP_STATS=1 \
-  ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse on \
+cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test -j 8
+RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" \
+  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
+./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse off \
+  --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
   --state-db-path build-hip/mtp.db
 ```

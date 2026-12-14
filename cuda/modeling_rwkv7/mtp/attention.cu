@@ -9,7 +9,15 @@ namespace {
 // One block per head. Pack Q by KV group, and write K/V straight to the
 // ring in the layout consumed by the two strided cuBLAS calls.
 __global__ void pack_qkv(int n, int pos, const half* q, const half* k, const half* v, const half* qw,
-                         const half* kw, half* queries, half* keys, half* values) {
+                         const half* kw, half* queries, half* keys, half* values, const int* positions) {
+  const int b = blockIdx.z;
+  if (positions) pos += positions[b];
+  q += b * n * H * D;
+  k += b * n * KV * D;
+  v += b * n * KV * D;
+  queries += b * n * H * D;
+  keys += b * CacheSize;
+  values += b * CacheSize;
   int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
   bool query = h < H;
   int row = query ? t * H + h : t * KV + h - H;
@@ -35,7 +43,8 @@ struct Maximum {
   __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
 };
 
-__global__ void window_softmax(half* scores, int n, int pos) {
+__global__ void window_softmax(half* scores, int n, int pos, const int* positions) {
+  if (positions) pos += positions[blockIdx.x / (n * H)];
   using Reduce = cub::BlockReduce<float, 256>;
   __shared__ typename Reduce::TempStorage tmp;
   __shared__ float maximum;
@@ -68,8 +77,8 @@ __global__ void window_softmax(half* scores, int n, int pos) {
 
 __global__ void gated_output(int n, const half* grouped, const half* gate, half* y) {
   int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
-  int dst = (t * H + h) * D + i;
-  int src = ((h / Group * n + t) * Group + h % Group) * D + i;
+  int dst = ((blockIdx.z * n + t) * H + h) * D + i;
+  int src = (((blockIdx.z * KV + h / Group) * n + t) * Group + h % Group) * D + i;
   y[dst] = __float2half(__half2float(grouped[src]) * rwkv7_mixing::sigmoid_fast(__half2float(gate[dst])));
 }
 
@@ -77,14 +86,14 @@ __global__ void gated_output(int n, const half* grouped, const half* gate, half*
 
 void attention(cudaStream_t stream, int n, int pos, const half* q, const half* k, const half* v,
                const half* qw, const half* kw, const half* gate, half* keys, half* values, half* y,
-               rwkv7_fast_v4::HalfArena& scratch) {
-  auto rows = [&](int channels) { return scratch.take(n * channels, "MTP attention"); };
+               rwkv7_fast_v4::HalfArena& scratch, int batch, const int* positions) {
+  auto rows = [&](int channels) { return scratch.take(batch * n * channels, "MTP attention"); };
   half *queries = rows(H * D), *scores = rows(H * Ring), *grouped = rows(H * D);
-  pack_qkv<<<dim3(H + KV, n), D, 0, stream>>>(n, pos, q, k, v, qw, kw, queries, keys, values);
-  rwkv7_batched_linear_f16_launch(stream, KV, n * Group, D, Ring, queries, keys, true, scores);
-  window_softmax<<<n * H, 256, 0, stream>>>(scores, n, pos);
-  rwkv7_batched_linear_f16_launch(stream, KV, n * Group, Ring, D, scores, values, false, grouped);
-  gated_output<<<dim3(H, n), D, 0, stream>>>(n, grouped, gate, y);
+  pack_qkv<<<dim3(H + KV, n, batch), D, 0, stream>>>(n, pos, q, k, v, qw, kw, queries, keys, values, positions);
+  rwkv7_batched_linear_f16_launch(stream, batch * KV, n * Group, D, Ring, queries, keys, true, scores);
+  window_softmax<<<batch * n * H, 256, 0, stream>>>(scores, n, pos, positions);
+  rwkv7_batched_linear_f16_launch(stream, batch * KV, n * Group, Ring, D, scores, values, false, grouped);
+  gated_output<<<dim3(H, n, batch), D, 0, stream>>>(n, grouped, gate, y);
   rwkv7_fast_v4::check_cuda(cudaGetLastError(), "MTP attention");
 }
 }  // namespace rwkv7_server::modeling::mtp

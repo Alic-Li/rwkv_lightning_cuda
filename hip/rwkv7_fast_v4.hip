@@ -6,8 +6,9 @@ namespace rwkv7_server {
 using namespace modeling;
 
 ModelBackend::ModelBackend(std::string model_path, bool use_wkv32, bool chunk_load, std::string cmix_sparse,
-                           std::string tune_cache, bool retune, std::string tune_cache_directory)
-    : impl_(std::make_unique<Impl>(std::move(model_path), use_wkv32, chunk_load, std::move(cmix_sparse))) {}
+                           std::string tune_cache, bool retune, std::string tune_cache_directory,
+                           const MtpOptions& mtp)
+    : impl_(std::make_unique<Impl>(std::move(model_path), use_wkv32, chunk_load, std::move(cmix_sparse), mtp)) {}
 
 ModelBackend::~ModelBackend() = default;
 

@@ -6,15 +6,15 @@
 namespace rwkv7_server::modeling {
 
 struct MtpWeights;
-std::shared_ptr<MtpWeights> load_mtp(const std::string&, const CudaWeights&);
+std::shared_ptr<MtpWeights> load_mtp(const MtpOptions&, const CudaWeights&);
 std::unique_ptr<SpeculativeDecoder> make_decoder(
-    const ModelBackend&, const CudaWeights&, const MtpWeights&, const std::string& sparse);
+    const ModelBackend&, const CudaWeights&, const MtpWeights&, const std::string& sparse, int batch_size);
 
-// Dedicated, fixed-address workspace for single-row verification graphs.
+// Dedicated, fixed-address workspace for batched verification graphs.
 struct VerifyOutputs {
-  half* features;  // [3, T, C]: ln_out, block 9 and block 19
-  half* shifts;    // [2 * layers, T, C]
-  half* wkv;       // [layers, T, C, head_size]
+  half* features;  // [3, B, T, C]: ln_out, block 9 and block 19
+  half* shifts;    // [2 * layers, B, T, C]
+  half* wkv;       // [layers, B, T, C, head_size]
 };
 
 struct ForwardEmbedInput {

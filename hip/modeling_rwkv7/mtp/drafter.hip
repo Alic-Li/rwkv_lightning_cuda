@@ -38,6 +38,8 @@ struct Pick {
 };
 
 __global__ void pick(const half* logits, const int32_t* ids, int32_t* token) {
+  logits += blockIdx.x * DraftVocab;
+  token += blockIdx.x;
   using Reduce = hipcub::BlockReduce<Best, 512>;
   __shared__ typename Reduce::TempStorage tmp;
   Best best{-INFINITY, 0};
@@ -46,27 +48,48 @@ __global__ void pick(const half* logits, const int32_t* ids, int32_t* token) {
   if (!threadIdx.x) *token = ids[best.index];
 }
 
+// Convert [planes, rows, C] into the concatenated inputs of a projection.
+__global__ void interleave(const half* src, half* dst, int rows, int planes) {
+  int r = blockIdx.x, p = blockIdx.y;
+  for (int i = threadIdx.x; i < C; i += blockDim.x)
+    dst[(r * planes + p) * C + i] = src[(p * rows + r) * C + i];
+}
+
+// Depth zero may have a different committed length in each sequence. Future
+// padding is masked in attention and must never become the next shift.
+__global__ void select_last(int width, const int* accepted, const half* ln, const half* mixed,
+                            const half* res, half* shift, half* last_mix, half* last_res) {
+  int b = blockIdx.x, row = b * width + accepted[b];
+  for (int i = threadIdx.x; i < C; i += blockDim.x) {
+    shift[b * C + i] = ln[row * C + i];
+    last_mix[b * C + i] = mixed[row * C + i];
+    last_res[b * C + i] = res[row * C + i];
+  }
+}
+
 }  // namespace
 
-Drafter::Drafter(const HipWeights& main, const MtpWeights& weights)
-    : m(weights), embedding(reinterpret_cast<const half*>(main.gpu_emb_ln0_f16.p)), wave64(main.gfx90a) {
-  keys.resize(CacheSize, "MTP keys");
-  values.resize(CacheSize, "MTP values");
-  shift.resize(2 * C, "MTP shift");
-  hidden.resize(C, "MTP hidden");
-  tokens.resize(2 * m.depth + 1, "MTP tokens");
-  host.resize((m.depth + 1) * sizeof(int32_t));
+Drafter::Drafter(const HipWeights& main, const MtpWeights& weights, int batch_)
+    : m(weights), embedding(reinterpret_cast<const half*>(main.gpu_emb_ln0_f16.p)),
+      wave64(main.gfx90a), batch(batch_), positions(batch) {
+  keys.resize(batch * CacheSize, "MTP keys");
+  values.resize(batch * CacheSize, "MTP values");
+  shift.resize(batch * 2 * C, "MTP shift");
+  hidden.resize(batch * C, "MTP hidden");
+  tokens.resize(batch * (2 * m.depth + 4), "MTP tokens");
+  host.resize(tokens.n * sizeof(int32_t));
   // Per-row buffers for fusion, projections, attention and ChannelMix.
-  constexpr int per_row = 15 * C + (3 * H + 2 * KV) * D + ScratchPerRow;
-  scratch.allocate((m.depth + 1) * per_row + 5 * C + DraftVocab);
+  constexpr int per_row = 20 * C + (3 * H + 2 * KV) * D + ScratchPerRow;
+  scratch.allocate(batch * ((m.depth + 1) * per_row + 7 * C + DraftVocab));
   keys.zero("zero MTP keys");
   values.zero("zero MTP values");
   shift.zero("zero MTP shift");
 }
 
-void Drafter::block(int n, int depth, int pos, const int32_t* input, int32_t* next, const half* features,
-                    int width) {
-  auto norm = [&](const MtpWeights::Norm& params, const half* x, half* out, int rows = 1) {
+void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, const half* features,
+                    int stride) {
+  const int n = batch * width;
+  auto norm = [&](const MtpWeights::Norm& params, const half* x, half* out, int rows) {
     rwkv7_v3a_layer_norm_f16_launch(stream, rows, C, x, params.weight.p, params.bias.p, out, Eps);
   };
   auto linear = [&](const MtpWeights::Buffer& weight, int rows, int in, int out, const half* x, half* y) {
@@ -83,23 +106,21 @@ void Drafter::block(int n, int depth, int pos, const int32_t* input, int32_t* ne
   half* u = rows(C);
   rwkv7_v4_gather_emb_f16_launch(stream, n, C, input, embedding, emb);
   if (depth == 0) {
-    // The tap stride is the full verification width, not the accepted count.
+    half* planes = rows(3 * C);
     half* fuse = rows(3 * C);
-    for (int i = 0; i < n; ++i) {
-      norm(m.hidden, features + i * C, fuse + 3 * i * C);
-      norm(m.tap0, features + (width + i) * C, fuse + (3 * i + 1) * C);
-      norm(m.tap1, features + (2 * width + i) * C, fuse + (3 * i + 2) * C);
-    }
+    norm(m.hidden, features, planes, n);
+    norm(m.tap0, features + stride * C, planes + n * C, n);
+    norm(m.tap1, features + 2 * stride * C, planes + 2 * n * C, n);
+    interleave<<<dim3(n, 3), 256, 0, stream>>>(planes, fuse, n, 3);
     linear(m.fusion, n, 3 * C, C, fuse, u);
   } else {
-    norm(m.recurrent, hidden.p, u);
+    norm(m.recurrent, hidden.p, u, n);
   }
-  for (int i = 0; i < n; ++i) {
-    check_hip(
-        hipMemcpyAsync(pairs + 2 * i * C, u + i * C, C * sizeof(half), hipMemcpyDeviceToDevice, stream),
-        "MTP pair");
-    norm(m.embedding, emb + i * C, pairs + (2 * i + 1) * C);
-  }
+  half* normalized = rows(2 * C);
+  check_hip(hipMemcpyAsync(normalized, u, n * C * sizeof(half), hipMemcpyDeviceToDevice, stream),
+             "MTP pair");
+  norm(m.embedding, emb, normalized + n * C, n);
+  interleave<<<dim3(n, 2), 256, 0, stream>>>(normalized, pairs, n, 2);
   half *proj = rows(C), *biased = rows(C), *x = rows(C), *xl = rows(C);
   linear(m.projection, n, 2 * C, C, pairs, proj);
   rwkv7_add_vec_launch(stream, C, proj, m.depth_bias.p + depth * C, biased, n * C);
@@ -112,47 +133,67 @@ void Drafter::block(int n, int depth, int pos, const int32_t* input, int32_t* ne
   linear(m.v, n, C, KV * D, xl, v);
   linear(m.gate, n, C, H * D, xl, gate);
   half* y = rows(H * D);
-  mtp::attention(stream, n, pos, q, k, v, m.q_norm.p, m.k_norm.p, gate, keys.p, values.p, y, scratch);
+  mtp::attention(stream, width, depth ? depth - 1 : 0, q, k, v, m.q_norm.p, m.k_norm.p, gate, keys.p, values.p, y, scratch,
+                 batch, tokens.p + (depth ? batch : 0));
 
   half *att = rows(C), *res = rows(C), *ln2 = rows(C), *mixed = rows(C);
   linear(m.out, n, H * D, C, y, att);
   rwkv7_v3a_add_layer_norm_f16_launch(stream, n, C, x, att, m.ln2.weight.p, m.ln2.bias.p, res, ln2, Eps);
-  rwkv7_cmix_mix_launch(stream, 1, n, C, ln2, shift.p + (depth ? C : 0), m.mix.p, mixed);
-  // Previous committed rows contribute KV and shift only. Only the last
-  // row needs the two large channel-mix projections and draft head.
-  half *ff = take(4 * C), *down = take(C), *logits = take(DraftVocab);
-  linear(m.key, 1, C, 4 * C, mixed + (n - 1) * C, ff);
-  rwkv7_relu_square_launch(stream, ff, ff, 4 * C);
-  if (wave64)
+  rwkv7_cmix_mix_launch(stream, batch, width, C, ln2, shift.p + (depth ? batch * C : 0), m.mix.p, mixed);
+  if (width > 1) {
+    half *last_mix = take(batch * C), *last_res = take(batch * C);
+    select_last<<<batch, 256, 0, stream>>>(width, tokens.p + 2 * batch, ln2, mixed, res,
+                                          shift.p, last_mix, last_res);
+    mixed = last_mix;
+    res = last_res;
+  }
+  half *ff = take(batch * 4 * C), *down = take(batch * C), *logits = take(batch * DraftVocab);
+  linear(m.key, batch, C, 4 * C, mixed, ff);
+  rwkv7_relu_square_launch(stream, ff, ff, batch * 4 * C);
+  if (wave64 && batch == 1)
     draft_down<<<C, 128, 0, stream>>>(ff, m.value.p, down);
   else
-    linear(m.value, 1, 4 * C, C, ff, down);
-  rwkv7_v3a_add_last_layer_norm_f16_launch(stream, 1, 1, C, res + (n - 1) * C, down, m.output.weight.p,
+    linear(m.value, batch, 4 * C, C, ff, down);
+  rwkv7_v3a_add_last_layer_norm_f16_launch(stream, batch, 1, C, res, down, m.output.weight.p,
                                            m.output.bias.p, hidden.p, Eps);
-  linear(m.head, 1, C, DraftVocab, hidden.p, logits);
-  pick<<<1, 512, 0, stream>>>(logits, m.ids.p, next);
+  linear(m.head, batch, C, DraftVocab, hidden.p, logits);
+  pick<<<batch, 512, 0, stream>>>(logits, m.ids.p, next);
   check_hip(hipGetLastError(), "MTP draft block");
 }
 
-void Drafter::propose(hipStream_t verification_stream, const half* features, int width, int accepted,
-                      int token, std::vector<int64_t>& drafts) {
+void Drafter::propose(hipStream_t verification_stream, const half* features, int width,
+                      const std::vector<int>& accepted, const std::vector<int64_t>& input,
+                      std::vector<std::vector<int64_t>>& drafts) {
   stream = verification_stream;
   auto* ids = reinterpret_cast<int32_t*>(host.p);
-  std::copy_n(drafts.begin(), accepted, ids);
-  ids[accepted] = token;
-  const int n = accepted + 1;
-  auto* out = tokens.p + m.depth + 1;
-  check_hip(hipMemcpyAsync(tokens.p, ids, n * sizeof(int32_t), hipMemcpyHostToDevice, stream),
-             "MTP tokens");
-  block(n, 0, position, tokens.p, out, features, width);
-  position += n;
+  // Keep the full tap stride for a rectangular batch. Single-row decoding
+  // can skip the padded suffix without gathering the feature planes.
+  const int n = batch == 1 ? accepted[0] + 1 : width;
+  for (int b = 0; b < batch; ++b) {
+    ids[b] = positions[b];
+    positions[b] += accepted[b] + 1;
+    ids[batch + b] = positions[b];
+    ids[2 * batch + b] = accepted[b];
+    auto* row = ids + 3 * batch + b * n;
+    std::copy_n(drafts[b].begin(), accepted[b], row);
+    row[accepted[b]] = input[b];
+    std::fill(row + accepted[b] + 1, row + n, 0);
+  }
+  auto* out = tokens.p + batch * (m.depth + 4);
+  check_hip(hipMemcpyAsync(tokens.p, ids, batch * (3 + n) * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream), "MTP tokens");
+  block(n, 0, tokens.p + 3 * batch, out, features, batch * width);
   if (m.depth > 1)
-    check_hip(hipMemcpyAsync(shift.p + C, shift.p, C * sizeof(half), hipMemcpyDeviceToDevice, stream),
-               "MTP shift");
-  for (int d = 1; d < m.depth; ++d) block(1, d, position + d - 1, out + d - 1, out + d, nullptr, 0);
-  check_hip(hipMemcpyAsync(ids, out, m.depth * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
+    check_hip(hipMemcpyAsync(shift.p + batch * C, shift.p, batch * C * sizeof(half),
+                               hipMemcpyDeviceToDevice, stream), "MTP shift");
+  for (int d = 1; d < m.depth; ++d)
+    block(1, d, out + (d - 1) * batch, out + d * batch, nullptr, 0);
+  check_hip(hipMemcpyAsync(ids, out, batch * m.depth * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
              "MTP drafts");
   check_hip(hipStreamSynchronize(stream), "read MTP drafts");
-  drafts.assign(ids, ids + m.depth);
+  for (int b = 0; b < batch; ++b) {
+    drafts[b].resize(m.depth);
+    for (int d = 0; d < m.depth; ++d) drafts[b][d] = ids[d * batch + b];
+  }
 }
 }  // namespace rwkv7_server::modeling::mtp

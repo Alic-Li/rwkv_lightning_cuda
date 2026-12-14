@@ -10,9 +10,17 @@ using namespace rwkv7_server;
 
 int main(int argc, char** argv) {
   const char* model = std::getenv("RWKV_TEST_MODEL_PATH");
-  if (!model || !std::getenv("RWKV_MTP_PATH")) return 77;
-  const bool sparse = argc == 2 && std::string(argv[1]) == "--sparse";
-  ModelBackend backend(model, false, sparse, sparse ? "no-fc" : "off");
+  const char* path = std::getenv("RWKV_TEST_MTP_PATH");
+  if (!model || !*model || !path || !*path) return 77;
+  MtpOptions mtp{path};
+  bool sparse = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--sparse") sparse = true;
+    else if (arg == "--mtp-k" && i + 1 < argc) mtp.depth = std::stoi(argv[++i]);
+    else throw std::invalid_argument("invalid MTP test option: " + arg);
+  }
+  ModelBackend backend(model, false, sparse, sparse ? "no-fc" : "off", {}, false, {}, mtp);
   auto spec = backend.speculative_decoder();
   if (!spec) throw std::runtime_error("MTP not active");
   auto ref = backend.create_state(1);
