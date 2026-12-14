@@ -8,7 +8,7 @@ namespace rwkv7_server {
 
 struct ModelBackend::Impl {
   explicit Impl(std::string path, bool use_wkv32_, bool chunk_load_,
-                std::string cmix_sparse_);
+                std::string cmix_sparse_, const MtpOptions& options);
 
   // Base digest is only needed to bind adapters; hashing a multi-GiB model at
   // startup would delay every server, so compute it on first adapter use.
@@ -27,6 +27,8 @@ struct ModelBackend::Impl {
   bool chunk_load = false;
   std::string cmix_sparse = "no-fc";
   modeling::HipWeights weights;
+  int mtp_max_batch_size;
+  std::shared_ptr<modeling::MtpWeights> mtp;
   modeling::DecodeWorkspaceCache decode_workspace;
   std::mutex copy_mutex;
   hipStream_t copy_stream = nullptr;

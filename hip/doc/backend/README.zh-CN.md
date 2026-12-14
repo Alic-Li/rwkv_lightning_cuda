@@ -15,13 +15,20 @@ ctest --test-dir build-hip --output-on-failure
 移植中的 warp 算子目前已在 `gfx1100` 原生 32 通道 wavefront 模式下验证；
 其他 AMD 架构仍需正确性测试。
 
+[OpenMOSE MTP 启动与测试](../../../docs/run.zh-CN.md#mtp-hip) · [HIP 架构与实现](../../../docs/mtp.zh-CN.md#hip)
+
 ## MI250 单实例推理
 
 从仓库根目录构建服务并指定模型、逻辑设备和端口。启动脚本为每个实例传入
 `--prefix-cache-capacity "vram:32G,ram:0G"`。自定义构建目录可通过 `RWKV_HIP_BUILD_DIR` 指定。
 
-对浮点权重，默认的 `--cmix-sparse no-fc` 只在单行单 token（`B = T = 1`）时使用稀疏 FFN 下投影。
-多行 decode 和多 token prefill 均使用稠密下投影。`--cmix-sparse off` 可在所有规模下启用稠密路径。
+FP16 G1l 默认在 1–12 个实际计算行时使用稀疏 FFN 下投影，覆盖普通 BSZ 1–8 以及单序列 MTP K=1–8。
+分桶和填充后的行数决定是否启用稀疏计算。多行 adapter 保留原路径。`--cmix-sparse off` 强制稠密。
+
+在共享 MI250 上测量 G1l 7.2B 的 32 层，固定 32 token 输入，按行数截取每层的真实 FFN 激活。
+每层每个形状交替计时 80 对，先取层内中位数，再对各层等权平均。12、13、14 行的稀疏下投影分别约为 214、226、236 µs，
+稠密 ReLU² 加下投影分别约为 229、232、230 µs。交叉点随正激活比例、GEMM 算法和负载变化，16 行稠密使用独立的 hipBLASLt 路径。
+这些数字仅覆盖下投影及激活，端到端吞吐需另测。
 
 ```sh
 cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release \

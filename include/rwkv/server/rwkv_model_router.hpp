@@ -1,4 +1,5 @@
 #pragma once
+#include "rwkv/runtime/mtp_options.hpp"
 #include "rwkv/inference/prefix_cache_capacity.hpp"
 
 #include <condition_variable>
@@ -58,7 +59,8 @@ class ModelRouter {
               int prefill_chunk_size, bool use_wkv32, bool chunk_load = false,
               std::string cmix_sparse = "no-fc", std::string tune_cache = {},
               bool retune = false, std::string tune_cache_directory = {},
-              int max_decode_batch_size = 64, PrefixCacheCapacity cache_capacity = {});
+              int max_decode_batch_size = 64, PrefixCacheCapacity cache_capacity = {},
+              MtpOptions mtp = {});
 
   // Pins the currently loaded model for a request. Request model IDs are not
   // routing directives: switching is exclusively done by load().
@@ -93,6 +95,7 @@ class ModelRouter {
   std::string tune_cache_;
   bool retune_ = false;
   std::string tune_cache_directory_;
+  MtpOptions mtp_;
 
   mutable std::mutex mutex_;
   std::condition_variable changed_;

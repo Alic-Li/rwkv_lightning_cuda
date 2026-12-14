@@ -47,13 +47,17 @@ void print_usage(const char* program) {
       << "                          Use 0.0.0.0 explicitly to listen on all IPv4 interfaces.\n"
       << "  --port <port>           TCP port to bind. Default: 8000.\n"
       << "  --decode-batch-size <rows> Maximum active continuous decode rows. Default: 64.\n"
+      << "  --mtp-path <path>       Enable MTP with an OpenMOSE .safetensors file. Default: off.\n"
+      << "  --mtp-max-batch-size <rows> MTP active row limit, inclusive (1-128). Default: 32.\n"
+      << "  --mtp-k <depth>         Draft tokens per MTP sweep (1-8). Default: 3.\n"
+      << "  --mtp-stats             Log MTP acceptance for each decode segment.\n"
       << "  --chunk-size <tokens>   Prefill chunk size. Default: 128.\n"
       << "  --prefix-cache-capacity vram:XG,ram:XG (default vram:0G,ram:2G)\n"
       << "  --state-db-path <path>  SQLite state cache path. Default: rwkv_sessions.db in cwd.\n"
       << "  --password <token>      Require a bearer token or JSON password field.\n"
       << "  --wkv32                 Use fp32 WKV state with fp16 IO.\n"
       << "  --chunk-load            Stream model tensors from disk while loading.\n"
-      << "  --cmix-sparse <mode>    Cmix sparse mode: no-fc (default) or off.\n"
+      << "  --cmix-sparse <mode>    Cmix sparse mode: no-fc (default, alias on) or off.\n"
       << "  --tune-cache <path>     W8A16 tuning cache file (default: alongside state DB).\n"
       << "                          Cache is per-service local state; keep it with the state DB.\n"
       << "  --retune                Force W8A16 tuning even when cache exists.\n"
@@ -92,6 +96,7 @@ int parse_positive_int(const std::string& option, const std::string& value) {
 }
 
 std::string parse_cmix_sparse(const std::string& value) {
+  if (value == "on") return "no-fc";
   if (value != "no-fc" && value != "off") {
     throw std::runtime_error("invalid value for --cmix-sparse: " + value);
   }
@@ -148,6 +153,7 @@ int run_server(int argc, char* argv[]) {
   int prefill_chunk_size = 128;
   rwkv7_server::PrefixCacheCapacity cache_capacity;
   int max_decode_batch_size = 64;
+  rwkv7_server::MtpOptions mtp;
   bool use_wkv32 = false;
   bool chunk_load = false;
   bool enable_dynamic_loading = false;
@@ -171,6 +177,16 @@ int run_server(int argc, char* argv[]) {
       cache_capacity = rwkv7_server::parse_prefix_cache_capacity(require_value(arg));
     } else if (arg == "--decode-batch-size") {
       max_decode_batch_size = parse_positive_int(arg, require_value(arg));
+    } else if (arg == "--mtp-path") {
+      mtp.path = require_value(arg);
+      if (mtp.path.empty() || mtp.path.rfind("--", 0) == 0)
+        throw std::runtime_error("missing value for --mtp-path");
+    } else if (arg == "--mtp-max-batch-size") {
+      mtp.max_batch_size = parse_positive_int(arg, require_value(arg));
+    } else if (arg == "--mtp-k") {
+      mtp.depth = parse_positive_int(arg, require_value(arg));
+    } else if (arg == "--mtp-stats") {
+      mtp.stats = true;
     } else if (arg == "--vocab-path") {
       vocab_path = require_value(arg);
     } else if (arg == "--host") {
@@ -220,6 +236,10 @@ int run_server(int argc, char* argv[]) {
     throw std::runtime_error("--initial-model requires --enable-dynamic-loading");
   }
 
+  mtp.validate(use_wkv32);
+  if (!mtp.path.empty() && !std::filesystem::is_regular_file(mtp.path))
+    throw std::runtime_error("--mtp-path is not a regular file: " + mtp.path);
+
   const std::filesystem::path state_db_parent = std::filesystem::path(state_db_path).parent_path();
   const std::string tune_cache_directory = state_db_parent.empty()
       ? std::filesystem::current_path().string()
@@ -235,7 +255,7 @@ int run_server(int argc, char* argv[]) {
   if (enable_dynamic_loading) {
     models = std::make_unique<rwkv7_server::ModelRouter>(
         model_path, tokenizer, prefill_chunk_size, use_wkv32, chunk_load, cmix_sparse,
-        tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity);
+        tune_cache, retune, tune_cache_directory, max_decode_batch_size, cache_capacity, mtp);
     if (!initial_model.empty()) {
       models->load(initial_model);
       if (auto lease = models->try_acquire(); lease.has_value()) {
@@ -245,7 +265,7 @@ int run_server(int argc, char* argv[]) {
   } else {
     auto model = std::make_shared<rwkv7_server::ModelBackend>(
         model_path, use_wkv32, chunk_load, cmix_sparse, tune_cache, retune,
-        tune_cache_directory);
+        tune_cache_directory, mtp);
     auto engine = std::make_shared<rwkv7_server::InferenceEngine>(model, tokenizer, model->model_name(), prefill_chunk_size, cache_capacity, max_decode_batch_size);
     effective_decode_batch_size = engine->max_decode_batch_size();
     models = std::make_unique<rwkv7_server::ModelRouter>(std::move(engine));
@@ -270,6 +290,10 @@ int run_server(int argc, char* argv[]) {
             << " host=" << host
             << " port=" << port
             << " decode_batch_size=" << effective_decode_batch_size
+            << " mtp=" << (mtp.path.empty() ? "off" : "enabled")
+            << " mtp_max_batch_size=" << mtp.max_batch_size
+            << " mtp_k=" << mtp.depth
+            << " mtp_stats=" << (mtp.stats ? "on" : "off")
             << " prefill_chunk_size=" << prefill_chunk_size
             << " wkv=" << (use_wkv32 ? "fp32io16" : "fp16")
             << " chunk_load=" << (chunk_load ? "enabled" : "disabled")

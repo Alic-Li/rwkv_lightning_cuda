@@ -13,6 +13,10 @@ target_sources(rwkv7_fast_backend_core PRIVATE
   kernels/wkv/rwkv7_wkv_fp16_v2.hip
   kernels/wkv/rwkv7_wkv_fp32_v2.hip
   linear/dispatch.hip
+  mtp/attention.hip
+  mtp/drafter.hip
+  mtp/speculative_decode.hip
+  mtp/weights.hip
   state/generation_state.hip
   weights/load.hip
 )

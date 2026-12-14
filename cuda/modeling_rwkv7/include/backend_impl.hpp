@@ -8,7 +8,8 @@ namespace rwkv7_server {
 
 struct ModelBackend::Impl {
   explicit Impl(std::string path, bool use_wkv32_, bool chunk_load_, std::string cmix_sparse_,
-                std::string tune_cache_, bool retune_, std::string tune_cache_directory_);
+                std::string tune_cache_, bool retune_, std::string tune_cache_directory_,
+                const MtpOptions& options);
 
   ~Impl();
 
@@ -32,6 +33,8 @@ struct ModelBackend::Impl {
   bool retune = false;
   std::string tune_cache_directory;
   modeling::CudaWeights weights;
+  int mtp_max_batch_size;
+  std::shared_ptr<modeling::MtpWeights> mtp;
   std::mutex copy_mutex;
   cudaStream_t copy_stream = nullptr;
   cudaEvent_t copy_ready = nullptr;

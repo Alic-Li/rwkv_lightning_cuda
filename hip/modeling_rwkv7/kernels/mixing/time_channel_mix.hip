@@ -539,7 +539,7 @@ void rwkv7_tmix_mix6_launch(
     half* out_k,
     half* out_v,
     half* out_a,
-    half* out_g) {
+    half* out_g, bool update_state) {
   if (B <= 0 || T <= 0 || C <= 0 || (C & 1))
     throw std::invalid_argument("time mixing requires positive dimensions and even channels");
   constexpr int threads = 256;
@@ -549,6 +549,7 @@ void rwkv7_tmix_mix6_launch(
       x, shift_state, x_r, x_w, x_k, x_v, x_a, x_g,
       out_r, out_w, out_k, out_v, out_a, out_g,
       total_pairs);
+  if (!update_state) return;
   const int64_t state_pairs = static_cast<int64_t>(B) * (C / 2);
   update_shift_state_last_kernel<<<static_cast<int>(ceil_div(state_pairs, threads)), threads, 0, stream>>>(
       T, C, x, shift_state, state_pairs);
@@ -626,13 +627,14 @@ void rwkv7_cmix_mix_launch(
     const half* x,
     half* shift_state,
     const half* x_k,
-    half* out) {
+    half* out, bool update_state) {
   if (B <= 0 || T <= 0 || C <= 0 || (C & 1))
     throw std::invalid_argument("time mixing requires positive dimensions and even channels");
   constexpr int threads = 256;
   const int64_t total_pairs = static_cast<int64_t>(B) * T * (C / 2);
   cmix_mix_kernel<<<static_cast<int>(ceil_div(total_pairs, threads)), threads, 0, stream>>>(
       T, C, x, shift_state, x_k, out, total_pairs);
+  if (!update_state) return;
   const int64_t state_pairs = static_cast<int64_t>(B) * (C / 2);
   update_shift_state_last_kernel<<<static_cast<int>(ceil_div(state_pairs, threads)), threads, 0, stream>>>(
       T, C, x, shift_state, state_pairs);

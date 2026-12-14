@@ -688,6 +688,7 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
 //   tmix_kk_a_gate + w0_add + wkv_fp16_seq + tmix_lnx_rkvres_xg
 // Keeps state in registers across T, eliminates 5 [B, T, C] global intermediate buffers,
 // and preserves exact FP16 intermediate rounding.
+template<bool SavePrefixes>
 __global__ __launch_bounds__(N, 8) void wkv_fp16_seq_v2_fused_kernel(
     int T,
     int C,
@@ -707,7 +708,7 @@ __global__ __launch_bounds__(N, 8) void wkv_fp16_seq_v2_fused_kernel(
     const half* __restrict__ ln_x_b_ptr,
     const half* __restrict__ g_ptr,
     half* __restrict__ y2_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t, half* __restrict__ prefixes) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
@@ -789,6 +790,11 @@ __global__ __launch_bounds__(N, 8) void wkv_fp16_seq_v2_fused_kernel(
       s = __hfma2(s, w2[j], __hfma2(k2[j], vv2, __hfma2(sa2, b2[j], s)));
       s_reg[j] = s;
       y2_acc = __hfma2(s, r2[j], y2_acc);
+    }
+    if constexpr (SavePrefixes) {
+      half* dst = prefixes + ((b_id * T + t) * H + h) * N * N;
+#pragma unroll
+      for (int j = 0; j < HALF2_N; ++j) store_state_kv(dst, i, j, s_reg[j]);
     }
     const half y_h = y2_acc.x + y2_acc.y;
 
@@ -1821,7 +1827,7 @@ void rwkv7_wkv_fp16_seq_fused_launch(
     const half* ln_x_b,
     const half* g,
     half* y2,
-    const int* elapsed_t) {
+    const int* elapsed_t, half* prefixes) {
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   if (T == 1) {
@@ -1829,6 +1835,11 @@ void rwkv7_wkv_fp16_seq_fused_launch(
         stream, B, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
     return;
   }
-  wkv_fp16_seq_v2_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-      T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
+  if (prefixes) {
+    wkv_fp16_seq_v2_fused_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, prefixes);
+    return;
+  }
+  wkv_fp16_seq_v2_fused_kernel<false><<<dim3(B * H), dim3(N), 0, stream>>>(
+      T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, nullptr);
 }

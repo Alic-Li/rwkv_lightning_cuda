@@ -1,0 +1,138 @@
+// OpenMOSE RWKV7-G1l-7.2B sidecar v1. Architecture and commit protocol:
+// https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md
+#include "drafter.hip.hpp"
+#include "rwkv7_fast_v4_kernels.hip.hpp"
+#include <json/json.h>
+#include <fstream>
+
+namespace rwkv7_server::modeling {
+namespace {
+using namespace mtp;
+
+// Only read tensors with the precise shape and byte range required by v1.
+class Sidecar {
+  std::ifstream file;
+  Json::Value header;
+  uint64_t base, length;
+
+ public:
+  explicit Sidecar(const std::string& path) : file(path, std::ios::binary | std::ios::ate) {
+    if (!file) throw std::runtime_error("cannot open MTP file " + path);
+    length = file.tellg();
+    file.seekg(0);
+    uint64_t size = 0;
+    if (!file.read(reinterpret_cast<char*>(&size), 8) || size > (1 << 20) || size + 8 > length)
+      throw std::runtime_error("invalid MTP safetensors header length");
+    base = 8 + size;
+    std::string json(size, '\0'), error;
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    if (!file.read(json.data(), size) || !reader->parse(json.data(), json.data() + size, &header, &error))
+      throw std::runtime_error("invalid MTP safetensors header " + error);
+  }
+  template <class T>
+  std::vector<T> read(const std::string& key, std::initializer_list<int> shape) {
+    const auto& entry = header[key];
+    const auto& offsets = entry["data_offsets"];
+    Json::Value dims(Json::arrayValue);
+    size_t count = 1;
+    for (auto dim : shape) {
+      dims.append(Json::Int64(dim));
+      count *= dim;
+    }
+    const size_t bytes = count * sizeof(T);
+    std::vector<T> data(count);
+    if (entry["dtype"].asString() != (sizeof(T) == 8 ? "I64" : "BF16") || entry["shape"] != dims ||
+        offsets.size() != 2 || !offsets[0].isUInt64() || !offsets[1].isUInt64() ||
+        offsets[1].asUInt64() > length - base || offsets[0].asUInt64() > offsets[1].asUInt64() ||
+        offsets[1].asUInt64() - offsets[0].asUInt64() != bytes ||
+        !file.seekg(base + offsets[0].asUInt64()).read(reinterpret_cast<char*>(data.data()), bytes))
+      throw std::runtime_error("invalid or missing MTP tensor " + key);
+    return data;
+  }
+};
+
+// HIP stores signed W8A16 rows in NK order with one scale per vocabulary ID.
+__global__ void gather_head(const int32_t* ids, const int8_t* bytes, const half* scale, half* out) {
+  const int row = ids[blockIdx.x];
+  const float factor = __half2float(scale[row]);
+  for (int c = threadIdx.x; c < C; c += blockDim.x)
+    out[blockIdx.x * C + c] = __float2half(bytes[row * C + c] * factor);
+}
+
+}  // namespace
+
+std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights& main) {
+  const auto& path = options.path;
+  if (main.dims.layers != Layers || main.dims.channels != C || main.dims.vocab != V ||
+      main.dims.head_size != HeadSize || !main.gpu_emb_ln0_f16.p)
+    throw std::runtime_error("MTP requires G1l 7.2B and RWKV_HIP_GPU_EMB=1");
+  auto m = std::make_shared<MtpWeights>();
+  m->depth = options.depth;
+  m->stats = options.stats;
+  Sidecar file(path);
+  auto ids = file.read<int64_t>("draft_vocab", {V});
+  std::vector<bool> seen(V);
+  for (int i = 0; i < V; ++i) {
+    auto id = ids[i];
+    if (id < 0 || id >= V || seen[id]) throw std::runtime_error("invalid MTP draft_vocab");
+    seen[id] = true;
+  }
+
+  const auto& head = *main.head_w;
+  m->ids.resize(DraftVocab, "MTP vocab");
+  std::vector<int32_t> shortlist(ids.begin(), ids.begin() + DraftVocab);
+  check_hip(hipMemcpy(m->ids.p, shortlist.data(), DraftVocab * sizeof(int32_t), hipMemcpyHostToDevice),
+             "MTP vocab");
+  m->head.resize(DraftVocab * C, "MTP head");
+  if (!head.is_quantized()) {
+    rwkv7_v4_gather_emb_f16_launch(nullptr, DraftVocab, C, m->ids.p, hp(&head), m->head.p);
+  } else {
+    if (!head.is_int8() || head.i8_transposed || head.i8_packed || head.scale.n != V)
+      throw std::runtime_error("MTP needs an FP16 or W8A16 main head");
+    gather_head<<<DraftVocab, 256>>>(m->ids.p, head.i8.p,
+                                     reinterpret_cast<const half*>(head.scale.p), m->head.p);
+  }
+  check_hip(hipGetLastError(), "gather MTP head");
+  DeviceBuffer<uint16_t> staging;
+  auto load = [&](MtpWeights::Buffer& w, const std::string& key, std::initializer_list<int> shape) {
+    auto data = file.read<uint16_t>(key, shape);
+    staging.resize(data.size(), "stage MTP weights");
+    check_hip(hipMemcpy(staging.p, data.data(), data.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
+               "upload MTP weights");
+    w.resize(data.size(), "MTP weights");
+    rwkv7_v4_bf16_to_f16_launch(nullptr, staging.p, reinterpret_cast<uint16_t*>(w.p), data.size());
+  };
+  auto norm = [&](MtpWeights::Norm& dst, const std::string& name) {
+    load(dst.weight, name + ".weight", {C});
+    load(dst.bias, name + ".bias", {C});
+  };
+  norm(m->hidden, "lh");
+  norm(m->tap0, "lf.0");
+  norm(m->tap1, "lf.1");
+  norm(m->embedding, "le");
+  norm(m->recurrent, "lhd");
+  norm(m->output, "lo");
+  norm(m->ln0, "blk.ln0");
+  norm(m->ln1, "blk.ln1");
+  norm(m->ln2, "blk.ln2");
+  load(m->fusion, "fproj.weight", {C, 3 * C});
+  load(m->projection, "proj.weight", {C, 2 * C});
+  load(m->depth_bias, "dep", {MaxDepth, C});
+  load(m->q, "attn.q.weight", {H * D, C});
+  load(m->gate, "attn.g.weight", {H * D, C});
+  load(m->k, "attn.k.weight", {KV * D, C});
+  load(m->v, "attn.v.weight", {KV * D, C});
+  load(m->out, "attn.o.weight", {C, H * D});
+  load(m->q_norm, "attn.q_norm.weight", {D});
+  load(m->k_norm, "attn.k_norm.weight", {D});
+  load(m->mix, "blk.ffn.x_k", {1, 1, C});
+  load(m->key, "blk.ffn.key.weight", {4 * C, C});
+  load(m->value, "blk.ffn.value.weight", {C, 4 * C});
+  check_hip(hipDeviceSynchronize(), "initialize MTP");
+  std::cerr << "[mtp] " << path << " K=" << m->depth << " taps=9,19 target=G1l-7.2B-20261031\n";
+  return m;
+}
+
+}  // namespace rwkv7_server::modeling

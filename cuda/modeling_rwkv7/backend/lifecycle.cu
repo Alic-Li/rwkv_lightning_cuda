@@ -1,4 +1,5 @@
 #include "backend_impl.hpp"
+#include "mtp_config.hpp"
 #include "tuning.hpp"
 #include "rwkv/io/fingerprint.hpp"
 #include "rwkv_quantized.hpp"
@@ -10,7 +11,8 @@ namespace rwkv7_server {
 using namespace modeling;
 
 ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, std::string cmix_sparse_,
-                         std::string tune_cache_, bool retune_, std::string tune_cache_directory_)
+                         std::string tune_cache_, bool retune_, std::string tune_cache_directory_,
+                         const MtpOptions& options)
     : model_path(std::move(path)),
       model_name(std::filesystem::path(model_path).stem().string()),
       use_wkv32(use_wkv32_),
@@ -19,9 +21,12 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
       tune_cache(std::move(tune_cache_)),
       retune(retune_),
       tune_cache_directory(std::move(tune_cache_directory_)),
-      weights(load_backend_weights(model_path, chunk_load)) {
+      weights(load_backend_weights(model_path, chunk_load)),
+      mtp_max_batch_size(options.max_batch_size) {
   configure_w8a16_tuning(weights, model_path, tune_cache, tune_cache_directory, retune);
   check_cuda(cudaGetDevice(&device), "query backend device");
+  options.validate(use_wkv32);
+  if (!options.path.empty()) mtp = load_mtp(options, weights);
   // Hash the base model off the request path so the first adapter request
   // does not wait for it; failures surface again on first adapter use.
   fingerprint_job = std::async(std::launch::async, [this] {
@@ -30,6 +35,12 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
     } catch (...) {
     }
   });
+}
+
+std::unique_ptr<SpeculativeDecoder> ModelBackend::speculative_decoder(int batch_size) const {
+  if (batch_size < 1 || batch_size > impl_->mtp_max_batch_size) return {};
+  if (impl_->mtp) return make_decoder(*this, impl_->weights, *impl_->mtp, impl_->cmix_sparse, batch_size);
+  return {};
 }
 
 ModelBackend::Impl::~Impl() {

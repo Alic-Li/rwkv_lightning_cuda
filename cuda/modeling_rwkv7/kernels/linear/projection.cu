@@ -3217,3 +3217,16 @@ void rwkv7_v3a_linear_t_vres_f16_launch(
         M, K, N, x, weight_t, v, v_first, v0, y);
   }
 }
+
+void rwkv7_batched_linear_f16_launch(cudaStream_t stream, int batches, int M, int K, int N,
+                                    const half* x, const half* weight, bool transpose, half* y) {
+  const float alpha = 1.f, beta = 0.f;
+  auto handle = blas_handle();
+  check_cublas(cublasSetStream(handle, stream), "batched linear stream");
+  check_cublas(cublasGemmStridedBatchedEx(
+      handle, transpose ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, N, M, K,
+      &alpha, weight, CUDA_R_16F, transpose ? K : N, int64_t(K) * N,
+      x, CUDA_R_16F, K, int64_t(M) * K,
+      &beta, y, CUDA_R_16F, N, int64_t(M) * N, batches,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "batched linear");
+}
