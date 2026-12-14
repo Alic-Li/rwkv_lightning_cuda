@@ -576,6 +576,23 @@ float Group::sum_loss_and_times(float local_loss, float local_compute_s,
   rank_compute_s.assign(buf.begin() + 1, buf.end());
   return buf[0];
 }
+void Group::broadcast_u64(std::uint64_t *values, size_t count,
+                          cudaStream_t stream) {
+  if (!count)
+    return;
+  using rwkv_bf16_training::gpu_check;
+  rwkv_bf16_training::DeviceBuffer<std::uint64_t> buf;
+  buf.resize(count, "DP broadcast u64");
+  if (worker_rank == 0)
+    gpu_check(cudaMemcpyAsync(buf.p, values, count * sizeof(std::uint64_t),
+                              cudaMemcpyHostToDevice, stream),
+              "DP upload broadcast u64");
+  check(ncclBroadcast(buf.p, buf.p, count, ncclUint64, 0, comm_, stream));
+  gpu_check(cudaMemcpyAsync(values, buf.p, count * sizeof(std::uint64_t),
+                            cudaMemcpyDeviceToHost, stream),
+            "DP download broadcast u64");
+  gpu_check(cudaStreamSynchronize(stream), "DP broadcast u64");
+}
 void Group::barrier(cudaStream_t stream) { (void)sum_loss(0, stream); }
 std::vector<int> assign(const std::vector<size_t> &lengths, int ranks,
                         int micro_bsz, const std::vector<double> *inv_speeds,
