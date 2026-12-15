@@ -1023,6 +1023,43 @@ int main() {
       near(met[3], 2.0, 1e-4, "RL metrics kl_tokens");
       const double expected_k3 = std::exp(-0.5) - (-0.5) - 1.0;
       near(met[0], expected_k3, 2e-3, "RL metrics kl_k3_sum");
+
+      // Check both CE paths at rollout temperature with no reference pass.
+      // Ratio 1.24 must survive Clip-Higher. TIS caps the negative 2.5 row.
+      constexpr float temp = 0.6f;
+      const float ratios[rows] = {1.24f, 1.30f, 0.79f, 0.81f, 2.5f};
+      const double expected[rows] = {1.24, 0.0, 0.0, -0.81, -2.0};
+      h_weights = {1.0f, 1.0f, -1.0f, -1.0f, -1.0f};
+      double prob[rows];
+      for (int r = 0; r < rows; ++r) {
+        double denom = 0.0;
+        for (int v = 0; v < vocab; ++v)
+          denom += std::exp(double(to_float(h_logits[r * vocab + v])) / temp);
+        prob[r] = std::exp(double(to_float(h_logits[r * vocab + h_targets[r]])) /
+                           temp) / denom;
+        h_beh[r] = float(std::log(prob[r] / ratios[r]));
+      }
+      upload(d_weights, h_weights);
+      upload(d_beh, h_beh);
+      opts.behavior_logprobs = d_beh.p;
+      opts.ref_logprobs = nullptr;
+      opts.kl_beta = 0.0f;
+      d_metrics.zero("zero no-KL metrics");
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, temp, false,
+                                          opts);
+      const auto grad = download(d_grad);
+      const auto stats = download(d_metrics);
+      for (int r = 0; r < rows; ++r)
+        near(to_float(grad[r * vocab + h_targets[r]]),
+             (prob[r] - 1.0) * expected[r] / temp, 2e-2,
+             "temperature-scaled PPO and TIS gradient without KL");
+      near(stats[1], 6.64, 1e-4, "raw IS ratio sum");
+      near(stats[2], 5.0, 1e-4, "IS tokens without KL");
+      near(stats[3], 0.0, 1e-4, "no reference tokens");
+      near(stats[4], 2.0, 1e-4, "asymmetric clipped tokens");
+      near(stats[5], 1.0, 1e-4, "TIS capped tokens");
     }
 
     // Regression test for BF16 sparse CMix FFN value down-projection parity
