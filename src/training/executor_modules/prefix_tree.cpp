@@ -1,5 +1,6 @@
 #include "executor_impl.hpp"
 #include "prefix_plan.hpp"
+#include "rwkv/bf16_training/ops.hpp"
 #include <cmath>
 
 namespace rwkv_bf16_training {
@@ -10,7 +11,8 @@ using executor_detail::PrefixPlan;
 // One slot per live fork, not per request. Never cache across model updates.
 struct Fork {
   DeviceBuffer<float> state, grad;
-  DeviceBuffer<bf16> shift, shift_grad;
+  DeviceBuffer<bf16> shift;
+  DeviceBuffer<float> shift_grad;
   void allocate(size_t states, size_t shifts, bool training) {
     state.resize(states, "prefix WKV");
     shift.resize(shifts, "prefix shifts");
@@ -103,7 +105,7 @@ bool Executor::backward_tree(const FrozenModelView &m,
                              RlBackwardStats *stats, float &loss, size_t &saved) {
   auto &e = *impl_;
   saved = 0;
-  if (batch.size() < 2 || e.layer_bwd_hook)
+  if (batch.size() < 2 || e.layer_bwd_hook || e.B != 1)
     return false;
   std::vector<const std::vector<int> *> rows;
   std::vector<const RlSample *> active;
@@ -134,6 +136,8 @@ bool Executor::backward_tree(const FrozenModelView &m,
   std::vector<Fork> stack(plan.depth);
   for (auto &f : stack)
     f.allocate(e.states, e.shift_count, true);
+  DeviceBuffer<float> shift_scratch;
+  shift_scratch.resize(e.shift_count, "prefix shift reduction");
   const size_t state_bytes = e.states * sizeof(float);
   const size_t shift_bytes = e.shift_count * sizeof(bf16);
   const float temperature = batch.front().temperature;
@@ -177,16 +181,19 @@ bool Executor::backward_tree(const FrozenModelView &m,
       e.copy(f.state.p, e.carried.p, state_bytes);
       e.copy(f.shift.p, e.shifts.p, shift_bytes);
       e.zero(f.grad.p, state_bytes);
-      e.zero(f.shift_grad.p, shift_bytes);
+      e.zero(f.shift_grad.p, e.shift_count * sizeof(float));
       for (const auto &child : node.children) {
         self(self, child, node.end, depth + 1);
         reduce_state_gradient_f32(e.stream, 1, e.L * e.B * e.H, 64,
                                   e.state_gradient.p, f.grad.p, true);
-        add_inplace_bf16(e.stream, f.shift_grad.p, e.shift_grad.p, e.shift_count);
+        // Accumulate fan-out in FP32, rounding only once per fork.
+        cast_bf16_to_f32(e.stream, e.shift_grad.p, shift_scratch.p, e.shift_count);
+        reduce_state_gradient_f32(e.stream, 1, int(e.shift_count), 1,
+                                  shift_scratch.p, f.shift_grad.p, true);
       }
       restore();
       e.copy(e.state_gradient.p, f.grad.p, state_bytes);
-      e.copy(e.terminal_shift.p, f.shift_grad.p, shift_bytes);
+      cast_f32_to_bf16(e.stream, f.shift_grad.p, e.terminal_shift.p, e.shift_count);
     }
     loss += e.execute_windowed_backward(m, chunks, initial, temperature, options,
                                         stats, true);

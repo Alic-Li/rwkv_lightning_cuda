@@ -1120,7 +1120,7 @@ public:
     r["dp_world_size"] = 1;
 #endif
     r["max_batch"] = o_.batch;
-    r["prefix_tree"] = true;
+    r["prefix_tree"] = trainer_ && o_.micro_bsz == 1;
     r["micro_bsz"] = o_.micro_bsz;
     r["default_max_tokens"] = o_.max_tokens;
     r["default_stop"] = Json::Value(Json::arrayValue);
@@ -1758,11 +1758,10 @@ public:
     }
     for (size_t i = 0; i < batch.size(); ++i) {
       Json::Value row(Json::arrayValue);
-      if (suffixes.empty())
-        suffixes.resize(batch.size());
-      if (suffixes[i].empty())
-        suffixes[i] = actor_exec_->score(score_view, batch[i], score_init, temperature);
-      for (float v : suffixes[i])
+      auto scores = suffixes.empty()
+                        ? actor_exec_->score(score_view, batch[i], score_init, temperature)
+                        : std::move(suffixes[i]);
+      for (float v : scores)
         row.append(v);
       out["logprobs"].append(row);
     }
@@ -1880,6 +1879,8 @@ public:
     try {
       require(!r.isMember("prefix_tree") || r["prefix_tree"].isBool(),
               "prefix_tree must be boolean");
+      require(!r["prefix_tree"].asBool() || (trainer_ && o_.micro_bsz == 1),
+              "prefix_tree needs adapter training with --micro-bsz 1");
       require(r["policy_version"].isString(),
               "train requires policy_version from rollout");
       p = policy(r);

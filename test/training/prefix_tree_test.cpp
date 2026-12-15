@@ -1,0 +1,111 @@
+#include "bf16_model_fixture.hpp"
+#include "rwkv/bf16_training/executor.hpp"
+#include "rwkv/bf16_training/trainer.hpp"
+#include <cmath>
+#include <iostream>
+using namespace rwkv_bf16_training;
+
+namespace {
+std::vector<float> gradients(const FrozenModelView &view) {
+  std::vector<float> out;
+  auto append = [&](const float *p, size_t n) {
+    if (!p)
+      return;
+    size_t offset = out.size();
+    out.resize(offset + n);
+    gpu_check(cudaMemcpy(out.data() + offset, p, n * sizeof(float),
+                         cudaMemcpyDeviceToHost), "read NoRA gradients");
+  };
+  for (const auto &b : view.blocks)
+    for (const auto &w : b.miss) {
+      append(w.gradient, size_t(w.out) * w.rank);
+      append(w.gradient_a, size_t(w.rank) * w.in);
+    }
+  return out;
+}
+
+void check(bool duplicates) {
+  Bf16ModelFixture fixture(3);
+  auto &view = fixture.view;
+  Json::Value config;
+  config["method"] = "nora";
+  config["initialization"] = "nora_init";
+  rwkv_bf16_miss::Trainer trainer(view, 16, 16, "all", 16, config, nullptr);
+  Executor exec(view, 16, nullptr);
+  DeviceBuffer<float> initial;
+  const size_t states = size_t(view.layers) * view.heads * 4096;
+  initial.resize(states, "initial state");
+  gpu_check(cudaMemset(initial.p, 0, states * sizeof(float)), "zero initial");
+  trainer.bind_tapes(exec.tapes());
+  std::vector<RlSample> batch(4);
+  std::vector<std::vector<int>> rows;
+  std::vector<size_t> first;
+  std::vector<std::vector<float>> expected;
+  size_t count = 0, saved = 0;
+  for (int i = 0; i < 4; ++i) {
+    auto &s = batch[i];
+    int k = duplicates ? 0 : i;
+    for (int j = 0; j < 87 + k; ++j)
+      s.tokens.push_back((j * 13 + (j < 36 ? 0 : j < 52 ? k / 2 : k)) % view.vocab);
+    rows.push_back(s.tokens);
+    first.push_back(53 + k);
+    s.has_rl_meta = true;
+    s.temperature = 0.75f;
+    auto scores = exec.score(view, s.tokens, initial.p, s.temperature);
+    expected.emplace_back(scores.begin() + first.back() - 1, scores.end());
+    s.weights.resize(s.tokens.size());
+    s.rl_meta.resize(s.tokens.size());
+    for (size_t j = first.back(); j < s.tokens.size(); ++j) {
+      if (j >= 63 && j < 76)
+        continue;
+      ++count;
+      s.weights[j] = k % 2 ? -0.4f : 0.6f;
+      s.rl_meta[j] = {scores[j - 1] - (j % 3 ? 0.0f : 0.6f),
+                      scores[j - 1] - 0.3f};
+    }
+  }
+  auto actual = exec.score_tree(view, rows, first, initial.p, 0.75f, saved);
+  if (actual != expected || saved != (duplicates ? 144 : 128))
+    throw std::runtime_error("suffix scores or fork plan mismatch");
+  BackwardOptions opts;
+  opts.kl_beta = 0.03f;
+  opts.ppo_clip_low = opts.ppo_clip_high = 0.2f;
+  RlBackwardStats a, b;
+  float base = 0, tree = 0;
+  trainer.zero_gradient();
+  for (const auto &s : batch)
+    base += exec.backward(view, s.tokens, s.weights, initial.p, count,
+                          s.temperature, nullptr, nullptr, opts, &s.rl_meta, &a);
+  auto ref = gradients(view);
+  trainer.zero_gradient();
+  if (!exec.backward_tree(view, batch, initial.p, count, opts, &b, tree, saved) ||
+      !std::isfinite(tree) || std::abs(base - tree) > 1e-5 ||
+      a.is_tokens != count || a.kl_tokens != count || b.is_tokens != count ||
+      b.kl_tokens != count || !a.clipped_tokens || b.clipped_tokens != a.clipped_tokens)
+    throw std::runtime_error("masked loss or RL statistics mismatch");
+  auto got = gradients(view);
+  double norm = 0, diff = 0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    norm += double(ref[i]) * ref[i];
+    diff += std::pow(double(ref[i]) - got[i], 2);
+  }
+  double rel = std::sqrt(diff / norm);
+  std::cout << std::scientific << "duplicates=" << duplicates << " loss=" << tree
+            << " saved=" << saved << " relative_l2=" << rel << '\n';
+  if (!std::isfinite(rel) || rel > (duplicates ? 1e-5 : 0.02))
+    throw std::runtime_error("NoRA gradient mismatch");
+}
+} // namespace
+
+int main() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || !n)
+    return 77;
+  try {
+    check(true);
+    check(false);
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}
