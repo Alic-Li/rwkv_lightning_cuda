@@ -44,6 +44,15 @@ class ReleaseResourceTests(unittest.TestCase):
                             packaged = out / image.relative_to(ROOT)
                             self.assertEqual(packaged.read_bytes(), image.read_bytes(), image.name)
                     self.assertTrue((out / "rwkv_vocab_v20230424.txt").is_file())
+                    license_name = "RWKV-Infer4CUDA-LICENSE.txt"
+                    self.assertEqual((out / license_name).read_bytes(),
+                                     (ROOT / "docs/licenses" / license_name).read_bytes())
+                    self.assertTrue((out / "src/mtp_train/README.md").is_file())
+
+    def test_mtp_trainer_is_always_packaged(self):
+        for include_peft in (False, True):
+            with self.subTest(include_peft=include_peft):
+                self.assertEqual(release_binaries(include_peft).count("rwkv_mtp_train"), 1)
 
 
 class MergeBuildOptionTests(unittest.TestCase):

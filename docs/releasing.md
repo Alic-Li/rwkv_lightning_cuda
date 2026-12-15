@@ -47,6 +47,7 @@ Each archive contains a single `bundle/` directory, staged at
 bundle/
 ├── README.md
 ├── README_zh.md
+├── RWKV-Infer4CUDA-LICENSE.txt
 ├── assets/
 ├── .agents/skills/rwkv-lightning-cuda/
 │   ├── SKILL.md
@@ -60,6 +61,7 @@ bundle/
 ├── router.config.example.toml
 ├── rwkv_lighting_cuda
 ├── rwkv_miss_tune
+├── rwkv_mtp_train
 ├── rwkv_nora_tune
 ├── rwkv_nora_tune_server
 ├── rwkv_miss_tune_server
@@ -120,12 +122,17 @@ with a plain `go build`.
 
 ## What CI verifies
 
-Both platforms run router tests and Go vet, compile all C++/CUDA targets (including
-GPU tests), and run eight CPU-only CTest suites: tokenizer, PTH archive, quantized
-archive, prefill admission, state-tuning API, uploaded-state store, prefix-cache index, and checkpoint configuration. Packaging fails on unresolved
-runtime dependencies and runs each relocated C++ CLI's `--help` as a smoke check,
-then checks that every packaged executable's `--version` and `-v` print exactly
-`<program> <version>`.
+Both platforms run router tests and Go vet, compile all C++/CUDA targets including
+GPU tests, and run nine CPU-only CTest suites covering the tokenizer, PTH archive,
+quantized archive, prefill admission, state-tuning API, uploaded-state store,
+prefix-cache index, checkpoint configuration and MTP training windows.
+Packaging fails on unresolved runtime dependencies. CI checks each relocated
+C++ CLI's `--help` and verifies that `--version` and `-v` print exactly
+`<program> <version>` for every packaged executable.
+
+The [MTP trainer](../src/mtp_train/README.md) ships in all four CUDA packages.
+CI runs `rwkv_mtp_train --check-data` from outside the bundle using a small JSONL
+sample and the vocabulary beside the executable. This check needs no model or GPU.
 
 Hosted runners have no CUDA GPU. Kernel correctness, inference, GPU state tuning
 and performance still require validation on a GPU before publishing; CI does not

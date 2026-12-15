@@ -1,17 +1,42 @@
 #include "batch.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/version.hpp"
 #include "windows.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace mtp_train {
 using namespace rwkv_bf16_training;
 namespace fs = std::filesystem;
+
+// Release archives put the vocabulary next to the executable. Keep the
+// source-tree path as a fallback for running directly from a build directory.
+std::string default_vocab(const char *argv0) {
+  fs::path executable(argv0);
+  std::error_code ec;
+#ifdef _WIN32
+  std::wstring path(32768, L'\0');
+  const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+  if (n && n < path.size())
+    executable = path.substr(0, n);
+#elif defined(__linux__)
+  auto path = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec)
+    executable = path;
+#endif
+  const auto vocab =
+      executable.parent_path() / fs::path(RWKV_MTP_DEFAULT_VOCAB).filename();
+  return fs::is_regular_file(vocab, ec) ? vocab.string() : RWKV_MTP_DEFAULT_VOCAB;
+}
+
 struct Options {
-  std::string model, mtp, data, output, vocab = RWKV_MTP_DEFAULT_VOCAB;
+  std::string model, mtp, data, output, vocab;
   int ctx = 32768, chunk = 512, batch = 1, epochs = 1, max_steps = 0,
       save_every = 0;
   float lr = 1e-5f, clip = 1.f;
@@ -22,7 +47,8 @@ void usage() {
   std::cout
       << R"(rwkv_mtp_train --model BASE.pth --mtp-init MTP.safetensors --data TRAIN.jsonl --output DIR
   Frozen G1l 7.2B BF16 teacher, shared OpenMOSE v1 drafter, fixed K=3 and window=512.
-  --vocab PATH           RWKV vocabulary
+  --vocab PATH           RWKV vocabulary (defaults to the bundled file)
+  --version, -v          print the version and exit
   --ctx N                maximum positions per JSONL row (32768)
   --chunk N              backbone prefill rows per call (512)
   --batch-size N         samples accumulated per AdamW update (1)
@@ -42,6 +68,8 @@ Options parse(int argc, char **argv) {
   Options o;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
+    if (rwkv::is_version_flag(arg))
+      std::exit(rwkv::print_version("rwkv_mtp_train"));
     if (arg == "--help" || arg == "-h") {
       usage();
       std::exit(0);
@@ -111,6 +139,8 @@ Options parse(int argc, char **argv) {
   if (!o.ctx || !o.chunk || o.chunk > 65535 || !o.batch || !o.epochs || !o.lr)
     throw std::invalid_argument(
         "positive ctx, chunk (<=65535), batch-size, epochs and lr required");
+  if (o.vocab.empty())
+    o.vocab = default_vocab(argv[0]);
   return o;
 }
 

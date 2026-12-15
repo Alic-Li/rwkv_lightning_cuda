@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = platform.system() == "Windows"
@@ -18,12 +19,12 @@ ARCHS = os.environ.get("CUDA_ARCHITECTURES", "75;80;86;87;89;90;100;120")
 CPU_TESTS = (
     "tokenizer", "pth_archive", "quantized_archive", "prefill_admission",
     "state_tuning_api", "uploaded_state_store", "prefix_cache_index",
-    "checkpoint_config",
+    "checkpoint_config", "mtp_windows",
 )
 BINARIES = (
     "rwkv_lighting_cuda", "rwkv_quantize", "rwkv_state_tune", "rwkv_miss_tune",
     "rwkv_miss_tune_server", "rwkv_state_tune_server",
-    "rwkv_nora_tune", "rwkv_nora_tune_server",
+    "rwkv_nora_tune", "rwkv_nora_tune_server", "rwkv_mtp_train",
 ) + (() if WINDOWS else (
     "rwkv_state_tune_dp", "rwkv_miss_tune_dp", "rwkv_nora_tune_dp",
 ))
@@ -49,6 +50,7 @@ def stage_release_resources(bundle):
     for readme in ("README.md", "README_zh.md"):
         shutil.copy2(ROOT / readme, bundle)
     shutil.copytree(ROOT / "docs", bundle / "docs")
+    shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     # Keep module guides at their original paths for relative Markdown links.
     for pattern in (
         "rwkv_lightning_api_doc*.md", "RWKV_Lightning_CUDA_Launcher/README*.md",
@@ -197,7 +199,6 @@ def main():
                  bundle / "router.config.example.toml")
     shutil.copytree(ROOT / "RWKV_Lightning_CUDA_Launcher/dist", bundle / "dist")
     stage_release_resources(bundle)
-    shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
     (bundle / "tools").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "tools/online_rl.py", bundle / "tools")
     # Check relocated CLIs with a clean library path, without loading a model.
@@ -207,6 +208,12 @@ def main():
         smoke_env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
     for binary in (*binaries, "rwkv_router"):
         run(bundle / (binary + SUFFIX), "--help", cwd=bundle, env=smoke_env)
+    # Exercise the packaged tokenizer and JSONL reader from outside the bundle.
+    with tempfile.TemporaryDirectory() as work:
+        sample = Path(work) / "train.jsonl"
+        sample.write_text('{"text":"One two three four five six seven eight."}\n', encoding="utf-8")
+        run(bundle / ("rwkv_mtp_train" + SUFFIX), "--check-data", "--data", sample,
+            cwd=work, env=smoke_env)
     # Every shipped binary answers -v/--version with exactly "<name> <version>".
     # The C++ binaries take the version from VERSION at configure time; the Go
     # ones only know it when stamped above.

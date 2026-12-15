@@ -4,6 +4,8 @@
 
 ## 构建和运行
 
+使用 Linux 或 Windows CUDA 发布包时可跳过编译。解压后直接运行包内的 `rwkv_mtp_train`（Windows 为 `rwkv_mtp_train.exe`），默认加载程序同目录下的 `rwkv_vocab_v20230424.txt`。指定 `--vocab` 可覆盖默认路径。
+
 从仓库根目录执行。按[构建指南](../../docs/build.zh-CN.md)选择本机 CUDA 架构。
 
 ```bash
@@ -16,7 +18,7 @@ DATA=/path/to/baton_g1m_r1_clean.jsonl
 OUT=out/mtp-k3
 ./build/rwkv_mtp_train --check-data --data "$DATA" --ctx 32768
 ./build/rwkv_mtp_train --model "$MODEL" --mtp-init "$MTP" \
-  --data "$DATA" --vocab assets/rwkv_vocab_v20230424.txt \
+  --data "$DATA" \
   --ctx 32768 --chunk 512 --batch-size 2 --depth 3 \
   --epochs 1 --lr 1e-5 --max-grad-norm 1 --save-every 50 --output "$OUT"
 ```

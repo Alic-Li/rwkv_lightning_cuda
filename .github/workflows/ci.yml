@@ -217,10 +217,8 @@ jobs:
           restore-keys: |
             vcpkg-${{ matrix.os }}-2025.06.13-${{ hashFiles('tools/ci/vcpkg.json') }}-
             vcpkg-${{ matrix.os }}-2025.06.13-${{ hashFiles('tools/ci/vcpkg.json') }}
-      # Includes the optional CPU PEFT merger, all three online RL servers,
-      # runtime dependencies, guides and client;
-      # relocated --help checks run without a GPU or model on hosted runners.
-      - name: Build, test and package CLIs, PEFT merger and online RL servers
+      # Relocated CLI checks, including MTP data validation, need no GPU or weights.
+      - name: Build, test and package CLIs, MTP trainer, PEFT merger and online RL servers
         run: python tools/ci/build_release.py
       - name: Save C++ dependencies
         if: >-

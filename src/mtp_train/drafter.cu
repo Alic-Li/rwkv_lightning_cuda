@@ -5,6 +5,7 @@
 #include <cub/block/block_reduce.cuh>
 #include <cublas_v2.h>
 #include <functional>
+#include <math_constants.h>
 
 namespace mtp_train {
 using namespace rwkv_bf16_training;
@@ -131,7 +132,7 @@ __global__ void mix(int n, Tensor x, Tensor prev, Tensor w, Tensor y) {
 __global__ void teacher_kl(const bf16 *teacher, bf16 *draft,
                            const float *weight, float scale, float *loss) {
   int base = blockIdx.x * V;
-  float a = -INFINITY, b = -INFINITY;
+  float a = -CUDART_INF_F, b = -CUDART_INF_F;
   for (int j = threadIdx.x; j < V; j += T) {
     a = fmaxf(a, to_float(teacher[base + j]));
     b = fmaxf(b, to_float(draft[base + j]));

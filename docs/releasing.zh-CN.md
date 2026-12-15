@@ -40,6 +40,7 @@ PR 只编译 SM 86，以缩小评审构建。主分支和手动构建编译 SM 7
 bundle/
 ├── README.md
 ├── README_zh.md
+├── RWKV-Infer4CUDA-LICENSE.txt
 ├── assets/
 ├── .agents/skills/rwkv-lightning-cuda/
 │   ├── SKILL.md
@@ -53,6 +54,7 @@ bundle/
 ├── router.config.example.toml
 ├── rwkv_lighting_cuda
 ├── rwkv_miss_tune
+├── rwkv_mtp_train
 ├── rwkv_nora_tune
 ├── rwkv_nora_tune_server
 ├── rwkv_miss_tune_server
@@ -110,9 +112,12 @@ C++ 程序在 CMake 配置时读取 `VERSION`；Go 启动器和路由器在打�
 ## CI 验证范围
 
 两个平台均运行路由器测试和 Go vet，编译全部 C++/CUDA 目标（包括 GPU 测试），并运行
-八组纯 CPU CTest：分词器、PTH 文件、量化文件、预填充准入、状态微调 API、上传 State 存储、前缀缓存索引和 checkpoint 配置。
-若运行时依赖无法解析，打包失败；还会执行移动后各 C++ CLI 的 `--help` 进行冒烟检查，
+九组纯 CPU CTest，覆盖分词器、PTH 文件、量化文件、预填充准入、状态微调 API、上传 State 存储、前缀缓存索引、checkpoint 配置和 MTP 训练滑窗。
+若运行时依赖无法解析，打包失败。CI 还会执行移动后各 C++ CLI 的 `--help` 进行冒烟检查，
 并检查每个打包的可执行文件的 `--version` 与 `-v` 输出恰好为 `<程序名> <版本号>`。
+
+四种 CUDA 发布包均包含 [MTP 训练器](../src/mtp_train/README.md)。CI 会从包外目录执行
+`rwkv_mtp_train --check-data`，使用程序旁的词表检查一条 JSONL 样本，无需模型或 GPU。
 
 托管运行器没有 CUDA GPU。算子正确性、推理、GPU 状态微调和性能仍需在发布前使用 GPU
 验证；CI 不声称这些测试已通过。即使失败，CTest 日志也会上传。

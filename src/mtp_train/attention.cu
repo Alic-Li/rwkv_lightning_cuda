@@ -1,5 +1,6 @@
 #include "mtp.hpp"
 #include <cub/block/block_reduce.cuh>
+#include <math_constants.h>
 
 namespace mtp_train {
 namespace {
@@ -49,7 +50,7 @@ __global__ void sliding_attention(int depth, Branch branch, Tensor q,
   }
   __syncthreads();
   if constexpr (!Backward) {
-    float mx = -INFINITY;
+    float mx = -CUDART_INF_F;
     for (int i = c; i < len; i += Threads)
       mx = fmaxf(mx, score[i]);
     mx = Reduce(tmp).Reduce(mx, [](float a, float b) { return fmaxf(a, b); });
@@ -80,7 +81,8 @@ __global__ void sliding_attention(int depth, Branch branch, Tensor q,
       score[i] = probs[i] * (score[i] - scalar) * rsqrtf(float(D));
   }
   __syncthreads();
-  float out = 0, dq = 0;
+  float out = 0;
+  [[maybe_unused]] float dq = 0;
   for (int i = 0; i < len; i++) {
     int pos = begin + i, d = max(0, pos - t), j = offset(t, pos, h) + c;
     float p = probs[i];
