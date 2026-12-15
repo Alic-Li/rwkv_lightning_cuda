@@ -1038,6 +1038,15 @@ public:
         step_ = load_state_training(dir);
       std::cout << "Resumed optimizer state at step " << step_ << std::endl;
     }
+#ifdef RWKV_NCCL_DP
+    if (dp_) {
+      // The actor consumes rank zero's snapshot. All learners must resolve it.
+      std::uint64_t id[8]{};
+      std::snprintf(reinterpret_cast<char *>(id), sizeof(id), "%s", run_id_.c_str());
+      dp_->broadcast_u64(id, 8, stream_.value);
+      run_id_ = reinterpret_cast<const char *>(id);
+    }
+#endif
     policies_.push_back(snapshot());
     reference_ = policies_.back();
     sync_active_policy_inplace();
@@ -1758,7 +1767,9 @@ public:
     std::vector<size_t> order(batch.size());
     std::iota(order.begin(), order.end(), size_t(0));
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-      return batch[a].temperature < batch[b].temperature;
+      if (batch[a].temperature != batch[b].temperature)
+        return batch[a].temperature < batch[b].temperature;
+      return batch[a].tokens.size() > batch[b].tokens.size();
     });
     const size_t lanes = size_t(learner_exec_->lanes());
     for (size_t first = 0; first < order.size();) {
@@ -1849,6 +1860,12 @@ public:
       require(r["policy_version"].isString(),
               "train requires policy_version from rollout");
       p = policy(r);
+      if (r.isMember("policy_step"))
+        require(r["policy_step"].isUInt64() && r["policy_step"].asUInt64() == p->step,
+                "policy_step disagrees with policy_version");
+      if (r.isMember("expected_step"))
+        require(r["expected_step"].isUInt64() && r["expected_step"].asUInt64() == step_,
+                "unexpected learner step");
       if (o_.max_policy_lag == 0) {
         if (p != policies_.back() || p->step != step_)
           throw HttpError(409, "stale rollout: publish the learner and collect a "
@@ -2000,6 +2017,11 @@ public:
         throw HttpError(
             400,
             "peer DP rank rejected /v1/train request; aborted before backward");
+      // Counts up to 2^24 are exact in the scalar FP32 collective.
+      const float total = dp_->sum_loss(float(kept), stream_.value);
+      const bool mismatch = total != float(global_kept) || global_kept > (1u << 24);
+      if (dp_->sum_loss(mismatch ? 1.f : 0.f, stream_.value))
+        throw HttpError(400, "global_trained_tokens inconsistent or exceeds 2^24");
       any_weight = dp_->sum_loss(any_weight ? 1.0f : 0.0f, stream_.value) > 0;
     }
 #endif
@@ -2071,6 +2093,20 @@ public:
     out["grad_norm"] = grad_norm;
     out["grad_norm_clipped"] =
         (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
+#ifdef RWKV_NCCL_DP
+    if (dp_) {
+      // Reduce sums and denominators, including ranks with no selected rows.
+      auto sum = [&](double v) { return dp_->sum_loss(float(v), stream_.value); };
+      rl_stats.is_ratio_sum = sum(rl_stats.is_ratio_sum);
+      rl_stats.kl_k3_sum = sum(rl_stats.kl_k3_sum);
+      rl_stats.is_tokens = sum(rl_stats.is_tokens);
+      rl_stats.kl_tokens = sum(rl_stats.kl_tokens);
+      rl_stats.clipped_tokens = sum(rl_stats.clipped_tokens);
+      rl_stats.tis_capped_tokens = sum(rl_stats.tis_capped_tokens);
+    }
+#endif
+    out["is_tokens"] = Json::UInt64(rl_stats.is_tokens);
+    out["kl_tokens"] = Json::UInt64(rl_stats.kl_tokens);
     if (rl_stats.is_tokens > 0) {
       out["mean_is_ratio"] = rl_stats.is_ratio_sum / double(rl_stats.is_tokens);
       out["clip_fraction"] =
@@ -2531,9 +2567,9 @@ int run(int argc, char **argv, bool miss, bool nora) {
           expect_continue = true;
         }
       }
-      if (content_len > 64ULL * 1024ULL * 1024ULL) {
+      if (content_len > 256ULL * 1024ULL * 1024ULL) {
         Json::Value err;
-        err["error"] = "request body exceeds 64 MiB";
+        err["error"] = "request body exceeds 256 MiB";
         send_json(cfd, err, 400);
         return;
       }
@@ -2837,7 +2873,7 @@ int run(int argc, char **argv, bool miss, bool nora) {
         // GPU jobs can run for minutes without socket traffic. Drogon's default
         // 60-second idle timeout otherwise closes a live training request.
         .setIdleConnectionTimeout(0)
-        .setClientMaxBodySize(64 * 1024 * 1024)
+        .setClientMaxBodySize(256 * 1024 * 1024)
         .setThreadNum(4)
         .addListener(o.host, o.port)
         .run();
