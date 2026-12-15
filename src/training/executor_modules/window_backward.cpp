@@ -87,13 +87,13 @@ Executor::Impl::plan_windows(const std::vector<ChunkSpec> &chunks_vec) {
 
 void Executor::Impl::checkpoint_windows(
     const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
-    const std::vector<Window> &windows) {
+    const std::vector<Window> &windows, bool advance_last) {
   const int num_win = int(windows.size());
   // Save the start of every window. Only advance through earlier windows.
   for (int g = 0; g < num_win; ++g) {
     copy(checkpoints[g].p, carried.p, states * sizeof(float));
     copy(shift_checkpoints[g].p, shifts.p, shift_count * sizeof(bf16));
-    if (g + 1 < num_win) {
+    if (advance_last || g + 1 < num_win) {
       for (int j = windows[g].begin; j < windows[g].end; ++j) {
         const auto &ch = chunks_vec[j];
         const int B_arg = ch.packed ? ch.active_lanes : 1;
@@ -355,9 +355,11 @@ float Executor::Impl::finish_backward(int steps, bool any_doc_start,
 float Executor::Impl::execute_windowed_backward(
     const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
     const float *initial, float temperature, const BackwardOptions &options,
-    RlBackwardStats *rl_stats) {
-  zero(state_gradient.p, states * sizeof(float));
-  zero(terminal_shift.p, shift_count * sizeof(bf16));
+    RlBackwardStats *rl_stats, bool continuation) {
+  if (!continuation) {
+    zero(state_gradient.p, states * sizeof(float));
+    zero(terminal_shift.p, shift_count * sizeof(bf16));
+  }
   if (chunks_vec.empty()) {
     if (B > 1)
       zero(reduced_gradient.p, size_t(L) * lane * sizeof(float));
@@ -365,7 +367,8 @@ float Executor::Impl::execute_windowed_backward(
     return 0;
   }
   const auto plan = plan_windows(chunks_vec);
-  reset(initial);
+  if (!continuation)
+    reset(initial);
   const bool any_doc_start =
       std::any_of(chunks_vec.begin(), chunks_vec.end(),
                   [](const ChunkSpec &ch) { return ch.has_doc_start; });

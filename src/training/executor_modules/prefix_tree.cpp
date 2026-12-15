@@ -1,0 +1,198 @@
+#include "executor_impl.hpp"
+#include "prefix_plan.hpp"
+#include <cmath>
+
+namespace rwkv_bf16_training {
+namespace {
+using executor_detail::PrefixNode;
+using executor_detail::PrefixPlan;
+
+// One slot per live fork, not per request. Never cache across model updates.
+struct Fork {
+  DeviceBuffer<float> state, grad;
+  DeviceBuffer<bf16> shift, shift_grad;
+  void allocate(size_t states, size_t shifts, bool training) {
+    state.resize(states, "prefix WKV");
+    shift.resize(shifts, "prefix shifts");
+    if (training) {
+      grad.resize(states, "prefix WKV adjoint");
+      shift_grad.resize(shifts, "prefix shift adjoint");
+    }
+  }
+};
+
+template <class T>
+std::vector<T> suffix(const std::vector<T> &v, size_t offset) {
+  return {v.begin() + offset, v.end()};
+}
+} // namespace
+
+std::vector<std::vector<float>> Executor::score_tree(
+    const FrozenModelView &m, const std::vector<std::vector<int>> &tokens,
+    const std::vector<size_t> &first, const float *initial, float temperature,
+    size_t &saved) {
+  auto &e = *impl_;
+  e.single_lane();
+  if (!std::isfinite(temperature) || temperature <= 0)
+    throw std::invalid_argument("invalid score temperature");
+  std::vector<const std::vector<int> *> rows;
+  for (const auto &row : tokens) {
+    for (int t : row)
+      if (t < 0 || t >= e.V)
+        throw std::invalid_argument("invalid token");
+    rows.push_back(&row);
+  }
+  PrefixPlan plan(rows, first, e.chunk);
+  saved = plan.saved;
+  std::vector<Fork> stack(plan.depth);
+  for (auto &f : stack)
+    f.allocate(e.states, e.shift_count, false);
+  std::vector<std::vector<float>> result(tokens.size());
+  DeviceBuffer<float> out;
+  out.resize(e.chunk, "suffix log probabilities");
+  auto visit = [&](auto &self, const PrefixNode &node, size_t start,
+                   size_t depth) -> void {
+    const auto &ids = tokens[node.row];
+    const size_t from = first[node.row] - 1;
+    const size_t aligned = from - from % size_t(e.chunk);
+    for (size_t pos = start; pos < std::min(aligned, node.end);) {
+      const int n = e.chunk;
+      prefill(m, ids.data() + pos, n, LogitsMode::None);
+      pos += n;
+    }
+    if (!node.children.empty()) {
+      auto &f = stack[depth];
+      e.copy(f.state.p, e.carried.p, e.states * sizeof(float));
+      e.copy(f.shift.p, e.shifts.p, e.shift_count * sizeof(bf16));
+      for (auto &child : node.children) {
+        e.copy(e.carried.p, f.state.p, e.states * sizeof(float));
+        e.copy(e.shifts.p, f.shift.p, e.shift_count * sizeof(bf16));
+        self(self, child, node.end, depth + 1);
+      }
+      return;
+    }
+    auto &scores = result[node.row];
+    scores.resize(node.end - from);
+    for (size_t pos = aligned; pos < node.end;) {
+      const int n = int(std::min<size_t>(e.chunk, node.end - pos));
+      prefill(m, ids.data() + pos, n, LogitsMode::All);
+      gpu_check(cudaMemcpyAsync(e.targets.p, ids.data() + pos + 1,
+                                n * sizeof(int), cudaMemcpyHostToDevice,
+                                e.stream), "upload suffix targets");
+      target_logprobs_bf16(e.stream, n, e.V, e.logits.p, e.targets.p, out.p,
+                            temperature);
+      const size_t skip = pos < from ? from - pos : 0;
+      gpu_check(cudaMemcpyAsync(scores.data() + (pos + skip - from), out.p + skip,
+                                (n - skip) * sizeof(float), cudaMemcpyDeviceToHost,
+                                e.stream), "download suffix scores");
+      pos += n;
+    }
+  };
+  for (auto &root : plan.roots) {
+    reset(initial);
+    visit(visit, root, 0, 0);
+  }
+  e.sync();
+  return result;
+}
+
+bool Executor::backward_tree(const FrozenModelView &m,
+                             const std::vector<RlSample> &batch,
+                             const float *initial, size_t normalizer,
+                             const BackwardOptions &options,
+                             RlBackwardStats *stats, float &loss, size_t &saved) {
+  auto &e = *impl_;
+  saved = 0;
+  if (batch.size() < 2 || e.layer_bwd_hook)
+    return false;
+  std::vector<const std::vector<int> *> rows;
+  std::vector<const RlSample *> active;
+  std::vector<size_t> first;
+  size_t total = 0;
+  for (const auto &s : batch) {
+    if (s.temperature != batch.front().temperature)
+      return false;
+    if (s.tokens.size() != s.weights.size() ||
+        (s.has_rl_meta && s.rl_meta.size() != s.tokens.size()))
+      throw std::invalid_argument("misaligned prefix batch");
+    size_t t = 1;
+    while (t < s.tokens.size() && s.weights[t] == 0 &&
+           !(s.has_rl_meta && options.kl_beta > 0 &&
+             std::isfinite(s.rl_meta[t].ref_logp)))
+      ++t;
+    if (t >= s.tokens.size())
+      continue;
+    active.push_back(&s);
+    rows.push_back(&s.tokens);
+    first.push_back(t);
+    total += s.tokens.size() - 1;
+  }
+  PrefixPlan plan(rows, first, e.chunk);
+  if (!plan.saved || plan.saved < total / 5)
+    return false;
+  saved = plan.saved;
+  std::vector<Fork> stack(plan.depth);
+  for (auto &f : stack)
+    f.allocate(e.states, e.shift_count, true);
+  const size_t state_bytes = e.states * sizeof(float);
+  const size_t shift_bytes = e.shift_count * sizeof(bf16);
+  const float temperature = batch.front().temperature;
+  auto visit = [&](auto &self, const PrefixNode &node, size_t start,
+                   size_t depth) -> void {
+    auto restore = [&] {
+      if (!depth) {
+        e.reset(initial);
+      } else {
+        e.copy(e.carried.p, stack[depth - 1].state.p, state_bytes);
+        e.copy(e.shifts.p, stack[depth - 1].shift.p, shift_bytes);
+      }
+    };
+    const auto &s = *active[node.row];
+    restore();
+    std::vector<Impl::ChunkSpec> chunks;
+    if (node.children.empty()) {
+      auto meta = s.has_rl_meta ? suffix(s.rl_meta, start)
+                                : std::vector<TokenRlMeta>{};
+      chunks = e.planner().single(suffix(s.tokens, start), suffix(s.weights, start),
+                                  normalizer, temperature, nullptr, nullptr,
+                                  options, s.has_rl_meta ? &meta : nullptr);
+      e.zero(e.state_gradient.p, state_bytes);
+      e.zero(e.terminal_shift.p, shift_bytes);
+    } else {
+      // These input rows only transmit state. No CE, PPO or KL target is
+      // removed: the last input predicting a scored token stays in its leaf.
+      for (size_t pos = start; pos < node.end;) {
+        const int n = int(std::min<size_t>(e.chunk, node.end - pos));
+        chunks.emplace_back();
+        auto &ch = chunks.back();
+        ch.rows = n;
+        ch.inputs.assign(s.tokens.begin() + pos, s.tokens.begin() + pos + n);
+        ch.targets.assign(n, 0);
+        ch.weights.assign(n, 0);
+        pos += n;
+      }
+      const auto windows = e.plan_windows(chunks);
+      e.checkpoint_windows(m, chunks, windows.windows, true);
+      auto &f = stack[depth];
+      e.copy(f.state.p, e.carried.p, state_bytes);
+      e.copy(f.shift.p, e.shifts.p, shift_bytes);
+      e.zero(f.grad.p, state_bytes);
+      e.zero(f.shift_grad.p, shift_bytes);
+      for (const auto &child : node.children) {
+        self(self, child, node.end, depth + 1);
+        reduce_state_gradient_f32(e.stream, 1, e.L * e.B * e.H, 64,
+                                  e.state_gradient.p, f.grad.p, true);
+        add_inplace_bf16(e.stream, f.shift_grad.p, e.shift_grad.p, e.shift_count);
+      }
+      restore();
+      e.copy(e.state_gradient.p, f.grad.p, state_bytes);
+      e.copy(e.terminal_shift.p, f.shift_grad.p, shift_bytes);
+    }
+    loss += e.execute_windowed_backward(m, chunks, initial, temperature, options,
+                                        stats, true);
+  };
+  for (const auto &root : plan.roots)
+    visit(visit, root, 0, 0);
+  return true;
+}
+} // namespace rwkv_bf16_training

@@ -357,13 +357,7 @@ struct WeightBlobHeader {
   uint64_t reserved = 0;
   char version_str[64]{};
 };
-struct Sample {
-  std::vector<int> tokens;
-  std::vector<float> weights;
-  std::vector<TokenRlMeta> rl_meta;
-  bool has_rl_meta = false;
-  float temperature;
-};
+using Sample = RlSample;
 // Stop conditions of one completions request. A row stops on the token that
 // completes a match; that token stays in tokens/logprobs and the cache.
 struct StopRules {
@@ -1126,6 +1120,7 @@ public:
     r["dp_world_size"] = 1;
 #endif
     r["max_batch"] = o_.batch;
+    r["prefix_tree"] = true;
     r["micro_bsz"] = o_.micro_bsz;
     r["default_max_tokens"] = o_.max_tokens;
     r["default_stop"] = Json::Value(Json::arrayValue);
@@ -1743,9 +1738,31 @@ public:
         use_active_mirror ? active_view_ : p->view;
     const float *score_init =
         use_active_mirror ? active_initial_.p : p->initial.p;
-    for (const auto &ids : batch) {
+    std::vector<std::vector<float>> suffixes;
+    if (r.isMember("score_from")) {
+      const auto &starts = r["score_from"];
+      require(starts.isArray() && starts.size() == batch.size(),
+              "score_from must align with sequences");
+      std::vector<size_t> first;
+      for (const auto &v : starts) {
+        require(v.isUInt() && v.asUInt() > 0 &&
+                    v.asUInt() < batch[first.size()].size(),
+                "score_from requires valid target indices");
+        first.push_back(v.asUInt());
+      }
+      size_t saved = 0;
+      suffixes = actor_exec_->score_tree(score_view, batch, first, score_init,
+                                          temperature, saved);
+      out["prefix_saved_tokens"] = Json::UInt64(saved);
+      out["score_from"] = starts;
+    }
+    for (size_t i = 0; i < batch.size(); ++i) {
       Json::Value row(Json::arrayValue);
-      for (float v : actor_exec_->score(score_view, ids, score_init, temperature))
+      if (suffixes.empty())
+        suffixes.resize(batch.size());
+      if (suffixes[i].empty())
+        suffixes[i] = actor_exec_->score(score_view, batch[i], score_init, temperature);
+      for (float v : suffixes[i])
         row.append(v);
       out["logprobs"].append(row);
     }
@@ -1755,13 +1772,17 @@ public:
   }
   float accumulate_gradients(const std::vector<Sample> &batch, size_t global_kept,
                              const BackwardOptions &bwd_opts,
-                             RlBackwardStats *rl_stats = nullptr) {
+                             RlBackwardStats *rl_stats, size_t *prefix_saved) {
     float loss = 0;
     if (trainer_)
       trainer_->zero_gradient();
     else
       gpu_check(cudaMemsetAsync(gradient_.p, 0, gradient_.n * sizeof(float),
                                 stream_.value), "clear state gradient");
+    if (prefix_saved && trainer_ &&
+        learner_exec_->backward_tree(learner_, batch, initial_.p, global_kept,
+                                     bwd_opts, rl_stats, loss, *prefix_saved))
+      return loss;
     // One CE temperature per packed pass: group equal temperatures, keeping
     // request order within each group.
     std::vector<size_t> order(batch.size());
@@ -1857,6 +1878,8 @@ public:
     size_t global_kept = 0;
     bool any_weight = false;
     try {
+      require(!r.isMember("prefix_tree") || r["prefix_tree"].isBool(),
+              "prefix_tree must be boolean");
       require(r["policy_version"].isString(),
               "train requires policy_version from rollout");
       p = policy(r);
@@ -2036,12 +2059,14 @@ public:
     float loss = 0;
     double grad_norm = 0;
     RlBackwardStats rl_stats;
+    size_t saved = 0;
+    size_t *prefix_saved = r["prefix_tree"].asBool() ? &saved : nullptr;
     if (any_weight) {
 #ifdef RWKV_NCCL_DP
       if (dp_) {
         std::exception_ptr failure;
         try {
-          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats);
+          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats, prefix_saved);
           sync();
         } catch (...) {
           // Peers must reach the same collective even if a local window OOMs.
@@ -2060,7 +2085,7 @@ public:
       } else
 #endif
       {
-        loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats);
+        loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats, prefix_saved);
         if (!std::isfinite(loss))
           throw std::runtime_error("nonfinite batch loss; optimizer not executed");
       }
@@ -2086,6 +2111,7 @@ public:
       sync();
       ++step_;
     }
+    out["prefix_saved_tokens"] = Json::UInt64(saved);
     out["updated"] = any_weight;
     out["publish_required"] = any_weight;
     out["step"] = Json::UInt64(step_);
