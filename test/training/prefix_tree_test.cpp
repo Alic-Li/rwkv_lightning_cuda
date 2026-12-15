@@ -122,6 +122,10 @@ void check(bool duplicates) {
   exec.score_tree(view, {changed}, {first[0]}, initial.p, 0.75f, saved, &cache);
   if (hits != 1)
     throw std::runtime_error("incorrect cross-request prefix match");
+  auto compact = exec.score_tree(view, rows, first, initial.p, 0.75f, saved,
+                                 nullptr, true);
+  if (compact != expected)
+    throw std::runtime_error("compact and full reference scores differ");
   BackwardOptions opts;
   opts.kl_beta = 0.03f;
   opts.ppo_clip_low = opts.ppo_clip_high = 0.2f;

@@ -119,7 +119,7 @@ struct Executor::Impl {
   // Forward, single/packed prefill and scoring.
   void forward(const FrozenModelView &m, const int *tokens, int T,
                LogitsMode mode, bool record_tape,
-               const ForwardFeatures *features = nullptr,
+               const ForwardFeatures *features = nullptr, int skip_logits = 0,
                const int *lane_offsets = nullptr);
 
   std::vector<float> last_logits();

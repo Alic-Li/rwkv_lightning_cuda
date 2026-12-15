@@ -124,7 +124,7 @@ struct Options {
   float alpha = 16;
   float max_grad_norm = 1.0f;
   bool rank_set = false, alpha_set = false, targets_set = false,
-       continuous_batching = false, aligned_prefixes = false;
+       continuous_batching = false, aligned_prefixes = false, cache_nora_b = false;
   float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, tis_cap = 0.0f;
   float kl_beta = 0.0f, kl_exp_cap = 10.0f;
 };
@@ -162,6 +162,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "  --max-policy-lag INT (allow stale rollouts up to N steps behind learner, default 0)\n"
              "  --weights-shm PATH (optional /dev/shm binary file for millisecond delta weight sync)\n"
              "  --cache-aligned-prefixes (split roles, VRAM-only chunk checkpoints)\n"
+             "  --cache-nora-b (pre-expand BF16 B for dedicated actors and references)\n"
              "  --continuous-batching (merge concurrent /v1/completions dynamically; auto-on in actor)\n"
              "  --ppo-clip-low FLOAT --ppo-clip-high FLOAT --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
              "  --kl-beta FLOAT --kl-exp-cap FLOAT (exact Schulman k3 KL penalty when ref_logprobs given)\n"
@@ -191,6 +192,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     if (key == "--lr")
       throw std::invalid_argument(
           "--lr was removed; send learning_rate in every POST /v1/train request");
+    if (key == "--cache-nora-b") {
+      o.cache_nora_b = true;
+      continue;
+    }
     if (key == "--cache-aligned-prefixes") {
       o.aligned_prefixes = true;
       continue;
@@ -484,6 +489,32 @@ class Runtime {
   DeviceBuffer<float> active_initial_;
   DeviceBuffer<bf16> active_adapter_;
   FrozenModelView active_view_;
+  // Dedicated roles own exactly one such view. Do not alias the trainer's
+  // repeated weights, which are updated in place after each optimizer step.
+  DeviceBuffer<bf16> repeated_b_;
+  void refresh_repeated_b(FrozenModelView &view) {
+    if (!o_.cache_nora_b || !nora_ || rwkv_bf16_nora::fast_bf16_enabled())
+      return;
+    const auto &targets = trainer_ ? trainer_->targets() : actor_adapter_targets_;
+    size_t count = 0;
+    for (const auto &t : targets)
+      count += 2 * size_t(t.out) * t.rank;
+    if (!count)
+      return;
+    if (!repeated_b_.p)
+      repeated_b_.resize(count, "RL frozen NoRA B expansion");
+    if (repeated_b_.n != count)
+      throw std::logic_error("NoRA snapshot layout changed");
+    size_t offset = 0;
+    for (const auto &t : targets) {
+      auto &w = view.blocks[t.layer].miss[t.target];
+      auto *dst = repeated_b_.p + offset;
+      rwkv_bf16_nora::refresh_weight_twice(stream_.value, t.out, t.rank,
+                                            true, w.d, dst);
+      w.d_twice = dst;
+      offset += 2 * size_t(t.out) * t.rank;
+    }
+  }
   std::vector<rwkv_bf16_miss::HostTensor> actor_adapter_targets_;
   size_t adapter_elems_ = 0;
   std::string layout_hash_;
@@ -661,6 +692,7 @@ class Runtime {
                                 adap_bytes, cudaMemcpyHostToDevice,
                                 stream_.value),
                 "H2D adapter weights from shm sync");
+      refresh_repeated_b(active_view_);
     }
     sync();
     std::string new_ver(hdr.version_str,
@@ -996,6 +1028,7 @@ public:
                               nullptr};
         }
       }
+      refresh_repeated_b(active_view_);
       actor_view_ = active_view_;
       actor_exec_ =
           std::make_unique<Executor>(actor_view_, o_.chunk, stream_.value);
@@ -1115,6 +1148,8 @@ public:
     identify_layout();
     policies_.push_back(snapshot());
     reference_ = policies_.back();
+    if (is_learner_only())
+      refresh_repeated_b(reference_->view);
 #ifdef RWKV_NCCL_DP
     if (dp_) {
       // Version strings alone cannot establish that independent ranks
@@ -1178,11 +1213,12 @@ public:
     r["reference_version"] = reference_->version;
     r["reference_step"] = Json::UInt64(reference_->step);
     r["reference_cache_enabled"] =
-        reference_->cache_enabled && cache_->capacity() > 0;
-    r["reference_cached_prefixes"] =
-        Json::UInt64(cache_->size(reference_->version));
-    r["reference_cache_bytes"] =
-        Json::UInt64(cache_->size(reference_->version) * cache_->entry_bytes());
+        (reference_->cache_enabled || (is_learner_only() && o_.aligned_prefixes)) &&
+        cache_->capacity() > 0;
+    const auto ref_slots = cache_->size("ref/" + reference_->version) +
+        cache_->size(reference_->version);
+    r["reference_cached_prefixes"] = Json::UInt64(ref_slots);
+    r["reference_cache_bytes"] = Json::UInt64(ref_slots * cache_->entry_bytes());
     auto &cache = r["cache"];
     cache["aligned_prefixes"] = o_.aligned_prefixes;
     cache["restored_tokens"] = Json::UInt64(restored_tokens_);
@@ -1218,6 +1254,9 @@ public:
     r["max_batch"] = o_.batch;
     r["policy_layout_sha256"] = layout_hash_;
     r["pre_update_gate"] = true;
+    r["nora_b_cache_bytes"] = Json::UInt64(repeated_b_.n * sizeof(bf16));
+    r["pinned_continuous"] = o_.continuous_batching && is_actor_only();
+    r["gradient_accumulation"] = is_learner_only() && bool(trainer_);
     r["prefix_tree"] = trainer_ && o_.micro_bsz == 1;
     r["micro_bsz"] = o_.micro_bsz;
     r["default_max_tokens"] = o_.max_tokens;
@@ -1435,7 +1474,9 @@ public:
     bool use_cache = true;
     int requested_max_new = 0;
     size_t remaining_rows = 0;
-    std::string policy_version;
+    bool refilled = false;
+    int peak_width = 0;
+    std::string expected_version, policy_version;
     uint64_t policy_step_start = 0;
     uint64_t policy_step_end = 0;
     Clock::time_point started = Clock::now();
@@ -1473,8 +1514,9 @@ public:
   bool can_continuous_batch(const Json::Value &r) const {
     if (!o_.continuous_batching || is_learner_only())
       return false;
-    if (r.isMember("policy_version"))
-      return false; // pinned historical policy uses legacy single-request path
+    if (r.isMember("policy_version") &&
+        !(is_actor_only() && r["continuous"].isBool() && r["continuous"].asBool()))
+      return false; // Historical policies still require the legacy path.
     const int req_max = r.isMember("max_tokens") && r["max_tokens"].isInt()
                             ? r["max_tokens"].asInt()
                             : o_.max_tokens;
@@ -1488,6 +1530,11 @@ public:
                 prompts.size() <= unsigned(o_.batch),
             "invalid prompts batch");
     auto req = std::make_shared<ContinuousReq>();
+    if (r.isMember("policy_version")) {
+      require(r["policy_version"].isString() && !r["policy_version"].asString().empty(),
+              "invalid pinned actor version");
+      req->expected_version = r["policy_version"].asString();
+    }
     req->requested_max_new = number(r, "max_tokens", o_.max_tokens, 0, 1048576);
     req->temperature = real(r, "temperature", 1.0f, 0.01f, 100.0f);
     req->use_cache = flag(r, "use_cache", true) && cache_->capacity() > 0;
@@ -1519,6 +1566,10 @@ public:
     std::shared_ptr<ContinuousReq> req;
     int row_idx = 0;
   };
+  bool matches_active(const ContinuousReq &req) const {
+    return req.expected_version.empty() ||
+           req.expected_version == policies_.back()->version;
+  }
   int max_batch() const { return o_.batch; }
   void continuous_admit_and_step(std::vector<ActiveSlot> &active_slots,
                                  std::deque<ActiveSlot> &pending_slots,
@@ -1542,12 +1593,18 @@ public:
     const int kept = int(next_active.size());
     if (kept == 0 && !pending_slots.empty())
       active_temp = pending_slots.front().req->temperature;
+    const int previous = int(active_slots.size());
+    // Make admitted rows visible to the worker's exception handler before
+    // allocating/compacting GPU buffers or running the first prefill.
+    active_slots = std::move(next_active);
     std::vector<ActiveSlot> admitted;
+    admitted.reserve(size_t(o_.batch));
     for (auto it = pending_slots.begin();
          it != pending_slots.end() &&
          kept + int(admitted.size()) < o_.batch;) {
       if (std::abs(it->req->temperature - active_temp) <= 1e-6f) {
         admitted.push_back(*it);
+        active_slots.push_back(*it);
         it = pending_slots.erase(it);
       } else {
         ++it;
@@ -1567,7 +1624,7 @@ public:
     // [kept..total_B) for newly admitted rows.
     if (kept == 0) {
       decoder_->reset_rows(total_B);
-    } else if (kept != int(active_slots.size()) || !admitted.empty()) {
+    } else if (kept != previous || !admitted.empty()) {
       decoder_->compact(keep_indices, total_B);
     }
     if (!admitted.empty()) {
@@ -1594,10 +1651,10 @@ public:
         std::tie(row.next, row.next_logprob) =
             sample(init_logits[a].data(), V, active_temp, row.rng);
       });
-      for (auto &a : admitted)
-        next_active.push_back(std::move(a));
+      if (kept)
+        for (auto &a : admitted)
+          a.req->refilled = true;
     }
-    active_slots = std::move(next_active);
 
     // 2. Run ONE decode step across all active_slots simultaneously (Full CUDA
     // Graph + fused GPU online-softmax sampler when sampling).
@@ -1614,6 +1671,7 @@ public:
     for (int s = 0; s < cur_slots; ++s) {
       auto &req = *active_slots[s].req;
       auto &row = req.rows[active_slots[s].row_idx];
+      req.peak_width = std::max(req.peak_width, cur_slots);
       row.generated.push_back(row.next);
       row.logprobs.push_back(row.next_logprob);
       row.prefix.push_back(row.next);
@@ -1657,9 +1715,13 @@ public:
     // decoding on the very next iteration!
     for (auto &req : completed_reqs) {
       try {
-        req->resolve(format_completions_response(
+        auto result = format_completions_response(
             req->policy_version, req->policy_step_start, req->policy_step_end,
-            req->temperature, req->requested_max_new, req->rows, req->started));
+            req->temperature, req->requested_max_new, req->rows, req->started);
+        result["continuous"] = true;
+        result["refilled"] = req->refilled;
+        result["peak_width"] = req->peak_width;
+        req->resolve(result);
       } catch (...) {
         req->reject(std::current_exception());
       }
@@ -1873,7 +1935,8 @@ public:
       }
       suffixes = actor_exec_->score_tree(score_view, batch, first, score_init,
                                           temperature, saved,
-                                          persistent ? &checkpoints : nullptr);
+                                          persistent ? &checkpoints : nullptr,
+                                          flag(r, "suffix_head", false));
       out["cached_prefix_tokens"] = Json::UInt64(restored_tokens_ - before);
       out["prefix_saved_tokens"] = Json::UInt64(saved);
       out["score_from"] = starts;
@@ -1891,13 +1954,25 @@ public:
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
   }
+  // Only one update may be in flight. A new first part discards any abandoned
+  // gradient. A failed continuation consumes the cursor, so it cannot commit.
+  struct Accumulation {
+    std::string signature;
+    int next = 0;
+    size_t global_seen = 0, local_seen = 0, positions = 0, saved = 0;
+    float loss = 0;
+    double seconds = 0;
+    RlBackwardStats stats;
+  } pending_update_;
   float accumulate_gradients(const std::vector<Sample> &batch, size_t global_kept,
                              const BackwardOptions &bwd_opts,
-                             RlBackwardStats *rl_stats, size_t *prefix_saved) {
+                             RlBackwardStats *rl_stats, size_t *prefix_saved,
+                             bool clear = true) {
     float loss = 0;
-    if (trainer_)
-      trainer_->zero_gradient();
-    else
+    if (trainer_) {
+      if (clear)
+        trainer_->zero_gradient();
+    } else
       gpu_check(cudaMemsetAsync(gradient_.p, 0, gradient_.n * sizeof(float),
                                 stream_.value), "clear state gradient");
     if (prefix_saved && trainer_ &&
@@ -1908,12 +1983,15 @@ public:
     // request order within each group.
     std::vector<size_t> order(batch.size());
     std::iota(order.begin(), order.end(), size_t(0));
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-      if (batch[a].temperature != batch[b].temperature)
-        return batch[a].temperature < batch[b].temperature;
-      return batch[a].tokens.size() > batch[b].tokens.size();
-    });
     const size_t lanes = size_t(learner_exec_->lanes());
+    // In a single lane, local length sorting changes FP32 summation order
+    // when the same update arrives in several transport parts.
+    if (lanes > 1)
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (batch[a].temperature != batch[b].temperature)
+          return batch[a].temperature < batch[b].temperature;
+        return batch[a].tokens.size() > batch[b].tokens.size();
+      });
     for (size_t first = 0; first < order.size();) {
       const float temperature = batch[order[first]].temperature;
       size_t last = first;
@@ -1982,6 +2060,8 @@ public:
 #else
     const bool dp_active = false;
 #endif
+    if (!dp_active && r.isMember("accumulation"))
+      throw HttpError(400, "accumulation requires DP");
     std::exception_ptr validation_error;
     std::shared_ptr<Policy> p;
     uint64_t policy_lag = 0;
@@ -1999,6 +2079,9 @@ public:
     size_t global_kept = 0;
     bool any_weight = false;
     bool enforce_rl_metrics = false;
+    Accumulation acc;
+    int part = 0, parts = 1;
+    std::string agreement;
     try {
       require(!r.isMember("enforce_rl_metrics") || r["enforce_rl_metrics"].isBool(),
               "enforce_rl_metrics must be boolean");
@@ -2146,7 +2229,41 @@ public:
                     r["global_trained_tokens"].isUInt64(),
                 "DP train requires global_trained_tokens");
         global_kept = r["global_trained_tokens"].asUInt64();
-        require(global_kept > 0, "global_trained_tokens must be > 0");
+        require(global_kept > 0 && global_kept <= (1u << 24),
+                "global_trained_tokens must be in [1, 2^24]");
+        std::string id;
+        if (r.isMember("accumulation")) {
+          const auto &a = r["accumulation"];
+          require(is_learner_only() && trainer_ && enforce_rl_metrics &&
+                      r.isMember("expected_step") && r.isMember("policy_step") &&
+                      a.isObject() && a["id"].isString() &&
+                      a["index"].isInt() && a["count"].isInt(),
+                  "accumulation needs pinned DP adapter training and RL gate");
+          id = a["id"].asString();
+          part = a["index"].asInt();
+          parts = a["count"].asInt();
+          require(id.size() == 32 && id.find_first_not_of("0123456789abcdef") ==
+                      std::string::npos && parts >= 2 && parts <= 65536 &&
+                      part >= 0 && part < parts, "invalid accumulation cursor");
+        }
+        // Compare optimizer controls as well as the cursor across ranks.
+        std::ostringstream key;
+        key << id << ':' << parts << ':' << step_ << ':' << p->version << ':'
+            << global_kept << ':' << enforce_rl_metrics << ':' << r["prefix_tree"].asBool()
+            << std::hexfloat << ':' << lr << ':' << max_grad_norm << ':' << temperature
+            << ':' << bwd_opts.ppo_clip_low << ':' << bwd_opts.ppo_clip_high
+            << ':' << bwd_opts.tis_cap << ':' << bwd_opts.kl_beta << ':' << bwd_opts.kl_exp_cap;
+        const auto spec = key.str();
+        const auto signature = digest(spec.data(), spec.size());
+        if (part) {
+          require(pending_update_.next == part &&
+                      pending_update_.signature == signature,
+                  "missing, reordered or incompatible accumulation part");
+          acc = pending_update_;
+        }
+        acc.signature = signature;
+        const auto cursor = signature + ":" + std::to_string(part);
+        agreement = digest(cursor.data(), cursor.size());
       } else {
         require(kept > 0, "batch has no selected prediction targets");
       }
@@ -2159,6 +2276,7 @@ public:
     if (dp_) {
       // Synchronize validation outcome across all DP ranks before entering
       // backward/AllReduce so a single-rank 400/409 can never deadlock NCCL.
+      pending_update_ = {};
       const float local_err = validation_error ? 1.0f : 0.0f;
       const float global_err = dp_->sum_loss(local_err, stream_.value);
       if (validation_error)
@@ -2167,25 +2285,37 @@ public:
         throw HttpError(
             400,
             "peer DP rank rejected /v1/train request; aborted before backward");
-      // Counts up to 2^24 are exact in the scalar FP32 collective.
-      const float total = dp_->sum_loss(float(kept), stream_.value);
-      const bool mismatch = total != float(global_kept) || global_kept > (1u << 24);
+      uint64_t root[8];
+      std::memcpy(root, agreement.data(), sizeof(root));
+      dp_->broadcast_u64(root, 8, stream_.value);
+      const bool mismatch = std::memcmp(root, agreement.data(), sizeof(root)) != 0;
       if (dp_->sum_loss(mismatch ? 1.f : 0.f, stream_.value))
-        throw HttpError(400, "global_trained_tokens inconsistent or exceeds 2^24");
+        throw HttpError(400, "DP update controls or accumulation cursor disagree");
+      // Counts up to 2^24 are exact in the scalar FP32 collective.
+      const auto total = size_t(dp_->sum_loss(float(kept), stream_.value));
+      acc.global_seen += total;
+      if (!total || (part + 1 == parts ? acc.global_seen != global_kept
+                                       : acc.global_seen >= global_kept))
+        throw HttpError(400, "global_trained_tokens inconsistent with accumulation");
       any_weight = dp_->sum_loss(any_weight ? 1.0f : 0.0f, stream_.value) > 0;
+      if (parts > 1 && !any_weight)
+        throw HttpError(400, "empty gradient part");
     }
 #endif
     Json::Value out;
     out["policy_version"] = p->version;
     out["policy_lag"] = Json::UInt64(policy_lag);
-    out["trained_tokens"] = Json::UInt64(kept);
-    out["total_tokens"] = Json::UInt64(positions);
+    acc.local_seen += kept;
+    acc.positions += positions;
+    out["trained_tokens"] = Json::UInt64(acc.local_seen);
+    out["total_tokens"] = Json::UInt64(acc.positions);
+    out["accumulation_parts"] = parts;
     out["learning_rate"] = lr;
     out["max_grad_norm"] = max_grad_norm;
     auto started = Clock::now();
     float loss = 0;
     double grad_norm = 0;
-    RlBackwardStats rl_stats;
+    auto &rl_stats = acc.stats;
     size_t saved = 0;
     size_t *prefix_saved = r["prefix_tree"].asBool() ? &saved : nullptr;
     if (any_weight) {
@@ -2193,18 +2323,32 @@ public:
       if (dp_) {
         std::exception_ptr failure;
         try {
-          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats, prefix_saved);
+          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats,
+                                      prefix_saved, part == 0);
           sync();
         } catch (...) {
           // Peers must reach the same collective even if a local window OOMs.
           failure = std::current_exception();
           loss = std::numeric_limits<float>::quiet_NaN();
         }
-        loss = dp_->sum_loss(loss, stream_.value);
+        loss = dp_->sum_loss(loss, stream_.value) + acc.loss;
         if (failure)
           std::rethrow_exception(failure);
         if (!std::isfinite(loss))
           throw std::runtime_error("DP backward failed or produced nonfinite loss; optimizer not executed");
+        saved += acc.saved;
+        if (part + 1 < parts) {
+          acc.loss = loss;
+          acc.saved = saved;
+          acc.next = part + 1;
+          acc.seconds += std::chrono::duration<double>(Clock::now() - started).count();
+          out["accumulated_tokens"] = Json::UInt64(acc.global_seen);
+          out["updated"] = false;
+          out["publish_required"] = false;
+          out["step"] = Json::UInt64(step_);
+          pending_update_ = std::move(acc);
+          return out;
+        }
         if (trainer_)
           dp_->sum(trainer_->gradient_data(), trainer_->gradient_size(), stream_.value);
         else
@@ -2290,7 +2434,7 @@ public:
     if (rl_stats.kl_tokens > 0) {
       out["mean_kl_k3"] = rl_stats.kl_k3_sum / double(rl_stats.kl_tokens);
     }
-    out["seconds"] =
+    out["seconds"] = acc.seconds +
         std::chrono::duration<double>(Clock::now() - started).count();
     return out;
   }
@@ -2476,6 +2620,12 @@ public:
         while (!new_reqs.empty()) {
           auto req = std::move(new_reqs.front());
           new_reqs.pop_front();
+          // Only the decoder thread can validate against the active snapshot.
+          // Control jobs drain all admitted rows before any subsequent swap.
+          if (!runtime_->matches_active(*req)) {
+            req->reject(std::make_exception_ptr(HttpError(409, "actor version changed")));
+            continue;
+          }
           if (req->remaining_rows == 0) {
             try {
               const auto h = runtime_->health();
@@ -2501,15 +2651,20 @@ public:
           } catch (...) {
             auto err = std::current_exception();
             std::set<Runtime::ContinuousReq *> failed;
-            for (auto &s : active_slots) {
-              if (failed.insert(s.req.get()).second) {
+            auto reject = [&](const auto &slot) {
+              if (failed.insert(slot.req.get()).second) {
                 try {
-                  s.req->reject(err);
+                  slot.req->reject(err);
                 } catch (...) {
                 }
               }
-            }
+            };
+            for (auto &s : active_slots)
+              reject(s);
+            for (auto &s : pending_slots)
+              reject(s);
             active_slots.clear();
+            pending_slots.clear();
           }
         }
       }

@@ -42,7 +42,7 @@ void Executor::prefill_packed(const FrozenModelView &m, const int *tokens,
     if (offsets[i + 1] < offsets[i] ||
         offsets[i + 1] - offsets[i] > impl_->chunk)
       throw std::invalid_argument("invalid packed prefill lane length");
-  impl_->forward(m, tokens, offsets.back(), LogitsMode::None, false, features,
+  impl_->forward(m, tokens, offsets.back(), LogitsMode::None, false, features, 0,
                  impl_->B == 1 ? nullptr : offsets.data());
 }
 std::vector<float> Executor::last_logits() const {

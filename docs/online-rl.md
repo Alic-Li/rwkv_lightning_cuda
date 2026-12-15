@@ -237,7 +237,7 @@ All POST bodies are JSON. Use the opaque `policy_version` returned by the server
 | `POST /v1/tokenize`, `/v1/detokenize` | Convert text to/from token IDs |
 | `POST /v1/completions` | Batch prompts; return generated token IDs and aligned FP32 logprobs |
 | `POST /v1/logprobs` | Teacher-forced logprobs of token sequences under a policy |
-| `POST /v1/train` | One Adam step with required `learning_rate`, tokens/turns, loss masks and signed advantages |
+| `POST /v1/train` | One update or one DP part with required `learning_rate`, tokens/turns, loss masks and signed advantages |
 | `POST /v1/publish` | Publish the updated actor; optionally export files or a full checkpoint |
 
 Sampling uses plain softmax(logits / temperature); logprobs reflect that temperature.
@@ -294,6 +294,37 @@ Masked observations still carry gradients across chunks and turns. Training neve
 uses inference prefix snapshots. Collect rollouts, judge, train once, publish,
 then collect fresh rollouts. A second update before publication is rejected (409).
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
+
+## Split actors and DP adapter learners
+
+A dedicated actor accepts a pinned `policy_version` together with
+`continuous: true` for live refill. Check `pinned_continuous` in health first.
+Send one prompt per request and use a stable per-generation seed. The decoder
+checks the expected version on admission and drains admitted requests before
+swapping weights. The response includes `continuous`, `refilled` and
+`peak_width`. Historical versions still use the serialized path.
+
+For a logical update spanning multiple DP requests, require
+`gradient_accumulation` on all learners. Every rank sends every part in order,
+including `samples: []` for empty peers. In addition to regular training fields,
+set `policy_step`, `expected_step`, `enforce_rl_metrics: true` and the same
+`global_trained_tokens` for the whole update. A two-part example uses
+`"accumulation": {"id":"2e2727c1f0174ad28933845f9f071aca","index":0,"count":2}`
+followed by index 1. Generate a fresh 32-character lowercase hex ID per update.
+Keep all optimizer controls fixed. Normalize advantages before partitioning.
+
+Only the final part reduces gradients, checks the aggregate RL statistics,
+clips gradients and runs Adam. Earlier parts report `updated: false` and
+`accumulated_tokens`. A fresh first part clears any abandoned gradient.
+After a rejected part restart the whole update. On transport failure check all
+ranks and the current step before retrying. A missing peer can stall collectives.
+Checkpoints store completed updates only.
+
+`--cache-nora-b` pre-expands the BF16 B factors on dedicated NoRA actors and
+frozen references. Memory overhead is four bytes per B element.
+`--cache-aligned-prefixes` stores complete recurrent blocks.
+For reference scoring, `suffix_head: true` with `score_from` omits output
+projection before the first target. Check numeric drift when changing GEMM shapes.
 
 ## Save and recover
 

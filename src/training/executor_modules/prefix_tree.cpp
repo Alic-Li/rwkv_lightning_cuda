@@ -32,7 +32,7 @@ std::vector<T> suffix(const std::vector<T> &v, size_t offset) {
 std::vector<std::vector<float>> Executor::score_tree(
     const FrozenModelView &m, const std::vector<std::vector<int>> &tokens,
     const std::vector<size_t> &first, const float *initial, float temperature,
-    size_t &saved, const ScoreCheckpoints *cache) {
+    size_t &saved, const ScoreCheckpoints *cache, bool suffix_head) {
   auto &e = *impl_;
   e.single_lane();
   if (!std::isfinite(temperature) || temperature <= 0)
@@ -86,14 +86,15 @@ std::vector<std::vector<float>> Executor::score_tree(
     scores.resize(node.end - from);
     for (size_t pos = aligned; pos < node.end;) {
       const int n = int(std::min<size_t>(e.chunk, node.end - pos));
-      prefill(m, ids.data() + pos, n, LogitsMode::All);
-      gpu_check(cudaMemcpyAsync(e.targets.p, ids.data() + pos + 1,
-                                n * sizeof(int), cudaMemcpyHostToDevice,
-                                e.stream), "upload suffix targets");
-      target_logprobs_bf16(e.stream, n, e.V, e.logits.p, e.targets.p, out.p,
-                            temperature);
       const size_t skip = pos < from ? from - pos : 0;
-      gpu_check(cudaMemcpyAsync(scores.data() + (pos + skip - from), out.p + skip,
+      const int offset = suffix_head ? int(skip) : 0;
+      e.forward(m, ids.data() + pos, n, LogitsMode::All, false, nullptr, offset);
+      gpu_check(cudaMemcpyAsync(e.targets.p, ids.data() + pos + 1 + offset,
+                                (n - offset) * sizeof(int), cudaMemcpyHostToDevice,
+                                e.stream), "upload suffix targets");
+      target_logprobs_bf16(e.stream, n - offset, e.V, e.logits.p, e.targets.p, out.p,
+                            temperature);
+      gpu_check(cudaMemcpyAsync(scores.data() + (pos + skip - from), out.p + skip - offset,
                                 (n - skip) * sizeof(float), cudaMemcpyDeviceToHost,
                                 e.stream), "download suffix scores");
       pos += n;

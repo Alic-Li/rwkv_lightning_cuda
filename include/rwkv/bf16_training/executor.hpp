@@ -103,7 +103,8 @@ public:
   std::vector<std::vector<float>> score_tree(
       const FrozenModelView &, const std::vector<std::vector<int>> &tokens,
       const std::vector<size_t> &first, const float *initial, float temperature,
-      size_t &saved, const ScoreCheckpoints *cache = nullptr);
+      size_t &saved, const ScoreCheckpoints *cache = nullptr,
+      bool suffix_head = false);
   // Adapter-only: accumulate into the model's parameter gradients. Returns
   // false without touching gradients when ordinary packed execution is better.
   bool backward_tree(const FrozenModelView &, const std::vector<RlSample> &,

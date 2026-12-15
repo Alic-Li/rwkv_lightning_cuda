@@ -203,7 +203,7 @@ Prefix Cache 在 CPU 上，每条包含完整 State、BF16 shifts 和末尾 logi
 矩阵乘法和 FP32 累加。保留固定 32 行分块以减少数值漂移，但不再使用慢速 pedantic 累加。
 不同 batch/chunk 形状仍允许 BF16 舍入差异，
 `rwkv_online_rl_forward_test ... bf16` 检查 logits、分布 KL 和教师强制 logprob 偏差。
-提前结束的行留在批次里空转，直到整批结束或达到 `max_tokens`；不做跨请求的 continuous batching。
+同一 HTTP 请求在所有行结束后返回。独立 Actor 可用单行请求跨请求补位，见下文。
 `seed` 决定每条 prompt 的随机流：第 `i` 条使用 `(seed, i)`；不提供 `seed` 时随机选择。
 BF16 模式下改变 batch/chunk 形状可能因舍入差异改变采样结果；固定 seed 不代表跨形状逐位一致。
 
@@ -336,7 +336,7 @@ loss = - sum(mask[t] * advantage[t] * log softmax(logits[t-1]/temperature)[token
 
 正 Advantage 增大动作概率，负 Advantage 减小动作概率。分母不使用有符号权重之和。
 复用原 CE Kernel，加入逐行 signed weight 和 temperature 的链式导数；没有 PPO clipping、KL 项或重要性修正。
-GRPO / Dr.GRPO 的组内 Reward 归一化在 Python 中完成（见客户端 `--algorithm`）。服务每次执行一次 Adam 更新，跨请求保持 FP32 master、梯度和 Adam m/v。
+GRPO / Dr.GRPO 的组内 Reward 归一化在 Python 中完成（见客户端 `--algorithm`）。普通训练请求执行一次 Adam 更新。分片请求在末片才更新，跨请求保持 FP32 master、累积梯度和 Adam m/v。
 
 返回 `loss`、`grad_norm`（FP32 梯度的 L2）、本次实际使用的 `learning_rate`、`step`、`trained_tokens`、`total_tokens`、`seconds`、`updated` 和 `publish_required`。
 全零 Advantage 返回 `updated:false`，不推进 Adam。全零 Loss Mask 返回 400。
@@ -374,6 +374,29 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 当前采用有界单 GPU worker（最多 32 个排队请求），按请求串行调度。
 采样请求内的 prompt 合批解码；训练请求内的样本仍逐条前向/反向、累积整批梯度后更新一次，与现有 CLI 一致。
 采样和训练共用同一个 worker，一步的耗时是两者之和；暂未把 Actor 和 Learner 拆到并行的 worker 或 GPU 上。
+
+## 独立 Actor 与多卡适配器训练
+
+独立 Actor 的健康接口报告 `pinned_continuous` 时，可同时传入 `policy_version` 和
+`continuous: true`。建议一条请求只发一行，按轨迹和生成步确定随机种子。
+解码线程接纳请求时核对版本，切换权重前排空在途请求。回执中的 `refilled` 表示加入了
+已有活动行的批次，`peak_width` 记录该请求经历的最大解码批宽。
+
+大批次分片训练要求各 Learner 报告 `gradient_accumulation`。先按完整更新计算优势和全局
+有效预测位置数。所有 rank 顺序发送相同数量的请求，空闲 rank 也须发送 `samples: []`。
+每片指定相同的 `policy_step`、`expected_step`、`global_trained_tokens`、优化器参数和
+`enforce_rl_metrics: true`。每次更新新建一个 32 位小写十六进制 ID。
+例如首片传 `"accumulation": {"id":"2e2727c1f0174ad28933845f9f071aca","index":0,"count":2}`，
+第二片只将 index 改为 1，并替换样本。
+
+中间片返回 `updated: false` 和累计有效位置数 `accumulated_tokens`。末片统一归并梯度、
+检查全局指标、裁剪梯度和执行一次 Adam。首片会清除未完成的梯度。分片校验失败后需从头
+提交整个更新。传输故障可能使其他 rank 阻塞在集合通信中，重试前核对所有进程和步数。
+检查点只记录已完成的更新。
+
+独立 NoRA Actor 和冻结参考可用 `--cache-nora-b` 预展开 B，每个 B 元素增加 4 字节。
+`--cache-aligned-prefixes` 保存完整分块的循环状态。参考打分传入 `score_from` 时，
+`suffix_head: true` 只投影目标起点及之后的行。GEMM 形状变化需在目标设备上复核精度。
 
 ## Python 闭环示例
 
