@@ -81,6 +81,47 @@ void check(bool duplicates) {
   auto actual = exec.score_tree(view, rows, first, initial.p, 0.75f, saved);
   if (actual != expected || saved != (duplicates ? 144 : 128))
     throw std::runtime_error("suffix scores or fork plan mismatch");
+  // Persist the first request's recurrent checkpoint and restore it into
+  // another request with a different suffix and a different first target.
+  DeviceBuffer<float> state;
+  DeviceBuffer<bf16> shift;
+  state.resize(exec.state().n, "test WKV cache");
+  shift.resize(exec.shifts().n, "test shift cache");
+  std::vector<int> key;
+  size_t hits = 0;
+  ScoreCheckpoints cache;
+  cache.save = [&](const auto &ids, size_t n) {
+    if (n != 32 || !key.empty())
+      return;
+    key.assign(ids.begin(), ids.begin() + n);
+    gpu_check(cudaMemcpy(state.p, exec.state().p, state.n * sizeof(float),
+                         cudaMemcpyDeviceToDevice), "save WKV");
+    gpu_check(cudaMemcpy(shift.p, exec.shifts().p, shift.n * sizeof(bf16),
+                         cudaMemcpyDeviceToDevice), "save shifts");
+  };
+  cache.restore = [&](const auto &ids, size_t start, size_t end) {
+    if (key.size() <= start || key.size() > end ||
+        !std::equal(key.begin(), key.end(), ids.begin()))
+      return start;
+    ++hits;
+    gpu_check(cudaMemcpy(exec.state().p, state.p, state.n * sizeof(float),
+                         cudaMemcpyDeviceToDevice), "restore WKV");
+    gpu_check(cudaMemcpy(exec.shifts().p, shift.p, shift.n * sizeof(bf16),
+                         cudaMemcpyDeviceToDevice), "restore shifts");
+    return key.size();
+  };
+  for (size_t i : {0, 3}) {
+    auto reply = exec.score_tree(view, {rows[i]}, {first[i]}, initial.p, 0.75f,
+                                 saved, &cache);
+    if (reply[0] != expected[i] || saved != 0)
+      throw std::runtime_error("warm and cold reference scores differ");
+  }
+  exec.score_tree(view, {rows[0]}, {32}, initial.p, 0.75f, saved, &cache);
+  auto changed = rows[0];
+  changed[0] ^= 1;
+  exec.score_tree(view, {changed}, {first[0]}, initial.p, 0.75f, saved, &cache);
+  if (hits != 1)
+    throw std::runtime_error("incorrect cross-request prefix match");
   BackwardOptions opts;
   opts.kl_beta = 0.03f;
   opts.ppo_clip_low = opts.ppo_clip_high = 0.2f;

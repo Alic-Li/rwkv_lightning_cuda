@@ -124,7 +124,7 @@ struct Options {
   float alpha = 16;
   float max_grad_norm = 1.0f;
   bool rank_set = false, alpha_set = false, targets_set = false,
-       continuous_batching = false;
+       continuous_batching = false, aligned_prefixes = false;
   float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, tis_cap = 0.0f;
   float kl_beta = 0.0f, kl_exp_cap = 10.0f;
 };
@@ -161,6 +161,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "  --role colocated|actor|learner (default: colocated; actor/learner splits GPUs)\n"
              "  --max-policy-lag INT (allow stale rollouts up to N steps behind learner, default 0)\n"
              "  --weights-shm PATH (optional /dev/shm binary file for millisecond delta weight sync)\n"
+             "  --cache-aligned-prefixes (split roles, VRAM-only chunk checkpoints)\n"
              "  --continuous-batching (merge concurrent /v1/completions dynamically; auto-on in actor)\n"
              "  --ppo-clip-low FLOAT --ppo-clip-high FLOAT --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
              "  --kl-beta FLOAT --kl-exp-cap FLOAT (exact Schulman k3 KL penalty when ref_logprobs given)\n"
@@ -190,6 +191,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     if (key == "--lr")
       throw std::invalid_argument(
           "--lr was removed; send learning_rate in every POST /v1/train request");
+    if (key == "--cache-aligned-prefixes") {
+      o.aligned_prefixes = true;
+      continue;
+    }
     if (key == "--continuous-batching") {
       o.continuous_batching = true;
       continue;
@@ -308,6 +313,9 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/role/lag/max-tokens/max-grad-norm");
+  if (o.aligned_prefixes && (o.role == "colocated" || !o.cache_capacity.vram ||
+                             o.cache_capacity.ram))
+    throw std::invalid_argument("aligned prefixes need a dedicated role and VRAM-only cache");
   if (!o.alpha_set)
     o.alpha = float(o.rank);
   if (nora && o.alpha_set &&
@@ -543,6 +551,34 @@ class Runtime {
            adapter_elems_ * sizeof(bf16));
     sync();
   }
+  // The frozen reference can outlive the corresponding rollout version.
+  uint64_t restored_tokens_ = 0;
+  size_t restore_block(const std::string &id, const std::vector<int> &tokens,
+                       size_t start, size_t end) {
+    if (end <= start)
+      return start;
+    const auto hit = cache_->find(id, {tokens.begin(), tokens.begin() + end});
+    const auto n = cache_->length(hit);
+    if (n <= start)
+      return start;
+    auto *slot = cache_->data(hit);
+    const auto &state = actor_exec_->state();
+    const auto &shifts = actor_exec_->shifts();
+    copy(state.p, slot, state.n * sizeof(float));
+    copy(shifts.p, slot + state.n * sizeof(float), shifts.n * sizeof(bf16));
+    restored_tokens_ += n - start;
+    return n;
+  }
+  void save_block(const std::string &id, const std::vector<int> &tokens, size_t n) {
+    // Reads, eviction and writes are ordered on the same worker stream.
+    cache_->put(id, {tokens.begin(), tokens.begin() + n},
+                [&](unsigned char *slot, bool) {
+      const auto &state = actor_exec_->state();
+      const auto &shifts = actor_exec_->shifts();
+      copy(slot, state.p, state.n * sizeof(float));
+      copy(slot + state.n * sizeof(float), shifts.p, shifts.n * sizeof(bf16));
+    });
+  }
   size_t write_weights_shm_file(const std::string &path) {
     const auto &cur = *policies_.back();
     const size_t init_bytes = initial_.n * sizeof(float);
@@ -633,7 +669,7 @@ class Runtime {
       new_ver = run_id_ + ":" + std::to_string(hdr.version_seq);
     const std::string prev_ver =
         policies_.empty() ? std::string{} : policies_.back()->version;
-    if (!prev_ver.empty() && prev_ver != new_ver) {
+    if (!prev_ver.empty()) {
       cache_->erase_identity(prev_ver);
     }
     step_ = hdr.step;
@@ -1148,6 +1184,9 @@ public:
     r["reference_cache_bytes"] =
         Json::UInt64(cache_->size(reference_->version) * cache_->entry_bytes());
     auto &cache = r["cache"];
+    cache["aligned_prefixes"] = o_.aligned_prefixes;
+    cache["restored_tokens"] = Json::UInt64(restored_tokens_);
+    cache["reference_blocks"] = Json::UInt64(cache_->size("ref/" + reference_->version));
     cache["scope"] = "global";
     cache["eviction_policy"] = "lru";
     cache["capacity"] = Json::UInt64(cache_->capacity());
@@ -1237,7 +1276,8 @@ public:
       }
       auto &lead = *items[i].second;
       lead.prefix.assign(lead.prompt.begin(), lead.prompt.end());
-      auto hit = use_cache ? cache_->find(p.version, lead.prefix)
+      const bool blocks = use_cache && o_.aligned_prefixes;
+      auto hit = use_cache && !blocks ? cache_->find(p.version, lead.prefix)
                            : rwkv7_server::PrefixCachePool::none;
       size_t cached = cache_->length(hit);
       std::vector<float> last;
@@ -1262,6 +1302,10 @@ public:
         });
       } else {
         actor_exec_->reset(init_ptr);
+        // Keep the final prediction in its original chunk. Decoder states
+        // can have different BF16 rounding and must not be substituted.
+        if (blocks)
+          cached = restore_block(p.version, lead.prompt, 0, lead.prompt.size() - 1);
       }
       for (size_t off = cached; off < lead.prompt.size(); off += o_.chunk) {
         actor_exec_->prefill(
@@ -1269,10 +1313,12 @@ public:
             int(std::min(size_t(o_.chunk), lead.prompt.size() - off)),
             off + o_.chunk >= lead.prompt.size() ? LogitsMode::Last
                                                  : LogitsMode::None);
+        if (blocks && off + o_.chunk <= lead.prompt.size())
+          save_block(p.version, lead.prompt, off + o_.chunk);
       }
       if (cached < lead.prompt.size()) {
         last = actor_exec_->last_logits();
-        if (use_cache)
+        if (use_cache && !blocks)
           cache_put(p, lead.prefix, last.data());
       }
       for (size_t idx : group) {
@@ -1334,6 +1380,8 @@ public:
     return out;
   }
   Json::Value weights_export(const Json::Value &r) {
+    if (step_ != policies_.back()->step)
+      throw HttpError(409, "publish before exporting learner weights");
     if (is_actor_only())
       throw HttpError(400, "weights/export is disabled in actor role");
     std::string path = o_.weights_shm;
@@ -1525,7 +1573,7 @@ public:
     if (!admitted.empty()) {
       std::vector<std::pair<int, Rollout *>> prefill_items;
       prefill_items.reserve(admitted.size());
-      bool any_cache = false;
+      bool all_cache = true;
       for (size_t a = 0; a < admitted.size(); ++a) {
         auto &req = *admitted[a].req;
         if (req.policy_version.empty()) {
@@ -1533,12 +1581,12 @@ public:
           req.policy_step_start = p.step;
           req.policy_step_end = p.step;
         }
-        any_cache |= (req.use_cache && p.cache_enabled && cache_->capacity() > 0);
+        all_cache &= (req.use_cache && p.cache_enabled && cache_->capacity() > 0);
         prefill_items.push_back(
             {kept + int(a), &req.rows[admitted[a].row_idx]});
       }
       std::vector<std::vector<float>> init_logits;
-      prefill_dedup_into_decoder(p, view, init_ptr, any_cache, prefill_items,
+      prefill_dedup_into_decoder(p, view, init_ptr, all_cache, prefill_items,
                                  init_logits, true);
       sync();
       parallel_for(admitted.size(), [&](size_t a) {
@@ -1576,7 +1624,7 @@ public:
       if (stop || int(row.generated.size()) == row.limit) {
         row.active = false;
         req.policy_step_end = p.step;
-        if (req.use_cache && p.cache_enabled && cache_->capacity() > 0)
+        if (!o_.aligned_prefixes && req.use_cache && p.cache_enabled && cache_->capacity() > 0)
           finished_cache_slots.push_back(s);
         if (--req.remaining_rows == 0)
           completed_reqs.push_back(active_slots[s].req);
@@ -1720,7 +1768,7 @@ public:
         if (stop || int(row.generated.size()) == row.limit) {
           row.active = false;
           --next_active;
-          if (use_cache)
+          if (use_cache && !o_.aligned_prefixes)
             finished_slots.push_back(s);
         } else if (j + 1 < max_new) {
           u01[s] = unif(row.rng);
@@ -1730,7 +1778,7 @@ public:
       const bool need_sample = (j + 1 < max_new && active > 0);
       // Advance through the FINAL generated token too when caching or still
       // decoding so cached state & logits describe the entire returned history.
-      if (need_sample || !finished_slots.empty() || use_cache) {
+      if (need_sample || !finished_slots.empty()) {
         decoder_->forward_and_sample(run_view, feed.data(), temperature,
                                      u01.data(), next_tok.data(),
                                      next_lp.data(), need_sample);
@@ -1810,8 +1858,23 @@ public:
         first.push_back(v.asUInt());
       }
       size_t saved = 0;
+      ScoreCheckpoints checkpoints;
+      const bool persistent = o_.aligned_prefixes && is_learner_only() &&
+                              p == reference_ && flag(r, "use_cache", true);
+      const auto before = restored_tokens_;
+      const auto id = "ref/" + p->version;
+      if (persistent) {
+        checkpoints.restore = [&](const auto &ids, size_t start, size_t end) {
+          return restore_block(id, ids, start, end);
+        };
+        checkpoints.save = [&](const auto &ids, size_t end) {
+          save_block(id, ids, end);
+        };
+      }
       suffixes = actor_exec_->score_tree(score_view, batch, first, score_init,
-                                          temperature, saved);
+                                          temperature, saved,
+                                          persistent ? &checkpoints : nullptr);
+      out["cached_prefix_tokens"] = Json::UInt64(restored_tokens_ - before);
       out["prefix_saved_tokens"] = Json::UInt64(saved);
       out["score_from"] = starts;
     }
@@ -2245,9 +2308,7 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
-      // Update fixed-address rollout mirror in-place: CUDA Graphs keyed on
-      // active_view_ survive across publish() without re-capture.
-      sync_active_policy_inplace();
+
       if (decoder_ && policies_.size() >= size_t(o_.versions))
         decoder_->invalidate_graphs();
     } else
@@ -2314,8 +2375,10 @@ public:
     // Retained versions share one bounded cache. Reference weights survive
     // retirement for KL scoring, but their rollout prefixes must not survive
     // or repopulate an otherwise retired namespace.
-    if (changed)
+    if (changed) {
+      sync_active_policy_inplace();
       policies_.push_back(std::move(next));
+    }
     while (policies_.size() > size_t(o_.versions)) {
       auto &retired = policies_.front();
       retired->cache_enabled = false;
@@ -2395,8 +2458,12 @@ public:
           if (stop_ && queue_.empty() && comp_queue_.empty() &&
               active_slots.empty() && pending_slots.empty())
             return;
-          ctrl_jobs.swap(queue_);
-          new_reqs.swap(comp_queue_);
+          // Drain admitted requests, including pending rows, before
+          // switching policy or reusing decoder slots in control jobs.
+          if (active_slots.empty() && pending_slots.empty())
+            ctrl_jobs.swap(queue_);
+          if (queue_.empty())
+            new_reqs.swap(comp_queue_);
         }
         // 1. Run high-priority control jobs (e.g. /v1/weights/sync, /health,
         // /v1/logprobs, /v1/train, /v1/publish) cleanly between decode steps.

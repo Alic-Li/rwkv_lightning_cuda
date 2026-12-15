@@ -32,7 +32,7 @@ std::vector<T> suffix(const std::vector<T> &v, size_t offset) {
 std::vector<std::vector<float>> Executor::score_tree(
     const FrozenModelView &m, const std::vector<std::vector<int>> &tokens,
     const std::vector<size_t> &first, const float *initial, float temperature,
-    size_t &saved) {
+    size_t &saved, const ScoreCheckpoints *cache) {
   auto &e = *impl_;
   e.single_lane();
   if (!std::isfinite(temperature) || temperature <= 0)
@@ -57,10 +57,19 @@ std::vector<std::vector<float>> Executor::score_tree(
     const auto &ids = tokens[node.row];
     const size_t from = first[node.row] - 1;
     const size_t aligned = from - from % size_t(e.chunk);
-    for (size_t pos = start; pos < std::min(aligned, node.end);) {
+    const size_t limit = std::min(aligned, node.end);
+    if (cache && start < limit) {
+      const size_t resume = cache->restore(ids, start, limit);
+      if (resume < start || resume > limit || resume % e.chunk)
+        throw std::logic_error("unsafe score checkpoint");
+      start = resume;
+    }
+    for (size_t pos = start; pos < limit;) {
       const int n = e.chunk;
       prefill(m, ids.data() + pos, n, LogitsMode::None);
       pos += n;
+      if (cache)
+        cache->save(ids, pos);
     }
     if (!node.children.empty()) {
       auto &f = stack[depth];

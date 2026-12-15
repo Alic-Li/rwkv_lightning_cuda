@@ -13,6 +13,12 @@ struct RlSample {
   float temperature = 1;
 };
 
+// Callbacks use the executor stream and exact, policy-scoped token prefixes.
+struct ScoreCheckpoints {
+  std::function<size_t(const std::vector<int> &, size_t, size_t)> restore;
+  std::function<void(const std::vector<int> &, size_t)> save;
+};
+
 enum class LogitsMode { All, Last, None };
 // Shared CLI/server execution workspace. Only recurrent boundary checkpoints
 // survive a forward sweep; backward replays each chunk and propagates BOTH WKV
@@ -97,7 +103,7 @@ public:
   std::vector<std::vector<float>> score_tree(
       const FrozenModelView &, const std::vector<std::vector<int>> &tokens,
       const std::vector<size_t> &first, const float *initial, float temperature,
-      size_t &saved);
+      size_t &saved, const ScoreCheckpoints *cache = nullptr);
   // Adapter-only: accumulate into the model's parameter gradients. Returns
   // false without touching gradients when ordinary packed execution is better.
   bool backward_tree(const FrozenModelView &, const std::vector<RlSample> &,
