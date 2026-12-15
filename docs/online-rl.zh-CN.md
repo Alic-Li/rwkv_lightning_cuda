@@ -398,6 +398,17 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 `--cache-aligned-prefixes` 保存完整分块的循环状态。参考打分传入 `score_from` 时，
 `suffix_head: true` 只投影目标起点及之后的行。GEMM 形状变化需在目标设备上复核精度。
 
+### RL 多分块激活缓存
+
+在 Learner 启动前设置环境变量 `RWKV_RL_TAIL_CACHE_CHUNKS`。默认 0 沿用原来的单块缓存。
+设为 1 会在符合条件的回放窗口中复用原有缓存保留末块。设为 2 会额外保存倒数第二块，
+为其单独存储每层激活、NoRA 中间值、输入 shift、WKV 初态和 v_first。
+
+仅在记录 RL 指标、单路未打包、无文档边界、步幅为 1 且全部层可缓存时生效。
+其他窗口沿用原来的重算逻辑。若第二份缓存会挤占显存预留量，就只保留末块。
+日志出现 `RL penultimate cache ready` 表示第二份已分配。7.2B、rank 64、chunk 1024
+下每个 Learner 额外需要约 7.1 GiB，更改模型或块长后需重新检查余量。该选项保持原有梯度归并顺序与优化器精度。
+
 ### HIP NoRA 解码
 
 独立 NoRA Actor 用 `--model` 指定训练底模 PTH。可加 `--decode-model PATH`，

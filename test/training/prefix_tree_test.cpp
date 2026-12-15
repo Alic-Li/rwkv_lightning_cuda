@@ -2,6 +2,7 @@
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 using namespace rwkv_bf16_training;
 
@@ -158,6 +159,32 @@ void check(bool duplicates) {
                 << " saved=" << saved << " relative_l2=" << rel << '\n';
       if (!std::isfinite(rel) || rel > (duplicates ? 1e-5 : 0.01))
         throw std::runtime_error("NoRA gradient mismatch");
+    }
+  }
+  // Compare the same fork order with and without the RL metrics path.
+  // Disabling metrics bypasses tail caching, keeping all loss terms intact.
+  if (std::getenv("RWKV_RL_TAIL_CACHE_CHUNKS")) {
+    const auto cached_a = gradients(view, true);
+    const auto cached_b = gradients(view, false);
+    const auto cached_saved = saved;
+    trainer.zero_gradient();
+    float replay = 0;
+    if (!exec.backward_tree(view, batch, initial.p, count, opts, nullptr,
+                            replay, saved) ||
+        saved != cached_saved || !std::isfinite(replay) ||
+        std::abs(replay - tree) > 1e-5)
+      throw std::runtime_error("tail replay loss mismatch");
+    for (bool factor_a : {true, false}) {
+      const auto &cached = factor_a ? cached_a : cached_b;
+      auto direct = gradients(view, factor_a);
+      double diff = 0, norm = 0;
+      for (size_t i = 0; i < direct.size(); ++i) {
+        double delta = double(direct[i]) - cached[i];
+        diff += delta * delta;
+        norm += double(direct[i]) * direct[i];
+      }
+      if (!std::isfinite(diff) || !(norm > 0) || diff > norm * 1e-10)
+        throw std::runtime_error("tail replay gradient mismatch");
     }
   }
 }

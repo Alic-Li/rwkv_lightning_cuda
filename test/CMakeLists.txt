@@ -158,6 +158,12 @@ if(RWKV7_STATE_TUNING)
   target_include_directories(rwkv_prefix_tree_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME rwkv_prefix_tree_test COMMAND rwkv_prefix_tree_test)
   set_tests_properties(rwkv_prefix_tree_test PROPERTIES SKIP_RETURN_CODE 77)
+  foreach(tail IN ITEMS 1 2)
+    add_test(NAME rwkv_prefix_tree_tail_${tail}_test COMMAND rwkv_prefix_tree_test)
+    set_tests_properties(rwkv_prefix_tree_tail_${tail}_test PROPERTIES
+      ENVIRONMENT "RWKV_RL_TAIL_CACHE_CHUNKS=${tail};RWKV_SELECTIVE_CACHE_LAYERS=auto"
+      SKIP_RETURN_CODE 77)
+  endforeach()
   add_executable(rwkv_nora_test training/nora_test.cpp)
   target_link_libraries(rwkv_nora_test PRIVATE rwkv_bf16_training rwkv::backend)
   target_include_directories(rwkv_nora_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

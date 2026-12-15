@@ -221,6 +221,57 @@ void Executor::Impl::ensure_selective_cache(int rows) {
   }
 }
 
+// Keep the penultimate chunk independent of the final chunk. The WKV
+// replay workspace and NoRA backward scratch are consumed serially.
+void Executor::Impl::ensure_previous_cache(const FrozenModelView &m) {
+  if (previous_attempted)
+    return;
+  previous_attempted = true;
+  size_t free_b = 0, total_b = 0;
+  gpu_check(cudaMemGetInfo(&free_b, &total_b), "query RL tail cache headroom");
+  size_t reserve = std::max<size_t>(6ULL << 30, total_b / 10);
+  if (const char *v = std::getenv("RWKV_VRAM_RESERVE_MIB"); v && *v)
+    reserve = std::max(reserve, size_t(std::stoull(v)) << 20);
+  const size_t rows = size_t(selective_row_cap);
+  size_t bytes = rows * C * sizeof(bf16);
+  for (const auto &block : m.blocks) {
+    bytes += ((24 * size_t(C) + block.ffn + block.rank_w + block.rank_g) *
+                  rows + 2 * C) * sizeof(bf16) + lane * sizeof(float);
+    for (const auto &a : block.miss)
+      if (a.d)
+        bytes += rows * a.rank * sizeof(float);
+  }
+  if (free_b < reserve || free_b - reserve < bytes) {
+    std::fprintf(stderr, "RL penultimate cache skipped: VRAM reserve\n");
+    return;
+  }
+  try {
+    DeviceBuffer<bf16> v;
+    v.resize(rows * C, "RL penultimate v_first");
+    std::vector<OwnedTape> pending(L);
+    for (int l = 0; l < L; ++l) {
+      auto &t = pending[l];
+      const auto &block = m.blocks[l];
+      t.allocate(selective_row_cap, block, v.p, shared_tape.p, shared_tape.n,
+                 true, shared_final.p, 1);
+      t.view.nora_input = tapes[l].nora_input;
+      t.view.nora_ds = tapes[l].nora_ds;
+      for (int i = 0; i < rwkv_bf16_miss::TargetCount; ++i)
+        if (block.miss[i].d) {
+          t.miss_reduced[i].resize(rows * block.miss[i].rank,
+                                   "RL penultimate adapter latent");
+          t.view.miss_reduced[i] = t.miss_reduced[i].p;
+        }
+    }
+    previous_first = std::move(v);
+    previous_tapes.swap(pending);
+    std::fprintf(stderr, "RL penultimate cache ready (~%.2f GiB)\n",
+                 double(bytes) / (1ULL << 30));
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "RL penultimate cache unavailable: %s\n", e.what());
+  }
+}
+
 void Executor::Impl::ensure_full_tapes(const FrozenModelView &m) {
   if (full_owned.empty()) {
     std::vector<OwnedTape> pending(L);

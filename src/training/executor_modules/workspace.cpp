@@ -1,5 +1,6 @@
 #include "executor_impl.hpp"
 #include <algorithm>
+#include <cstdlib>
 
 namespace rwkv_bf16_training {
 
@@ -12,6 +13,9 @@ Executor::Impl::Impl(const FrozenModelView &m, int time, cudaStream_t s,
   if (time <= 0 || lanes <= 0 || L <= 0 || H <= 0 || C != H * 64 || V <= 0 ||
       size_t(time) * lanes > 65535)
     throw std::invalid_argument("invalid BF16 executor dimensions/chunk");
+  if (const char *v = std::getenv("RWKV_RL_TAIL_CACHE_CHUNKS"))
+    if (B == 1 && (v[0] == '1' || v[0] == '2') && !v[1])
+      tail_chunks = v[0] - '0';
   const size_t rows = size_t(capacity) * C;
   for (auto *b :
        {&input, &ping, &pong, &norm, &gping, &gpong, &first, &first_grad})

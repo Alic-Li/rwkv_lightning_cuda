@@ -39,6 +39,12 @@ struct Executor::Impl {
   int selective_layers = 0;
   int selective_row_cap = 0;
   bool selective_initialized = false;
+  // Optional RL replay cache. The final chunk uses selective_tapes.
+  int tail_chunks = 0;
+  bool previous_attempted = false;
+  std::vector<OwnedTape> previous_tapes;
+  DeviceBuffer<bf16> previous_first;
+  void ensure_previous_cache(const FrozenModelView &m);
   std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;

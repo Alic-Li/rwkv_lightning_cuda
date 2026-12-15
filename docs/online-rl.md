@@ -326,6 +326,22 @@ frozen references. Memory overhead is four bytes per B element.
 For reference scoring, `suffix_head: true` with `score_from` omits output
 projection before the first target. Check numeric drift when changing GEMM shapes.
 
+### Retain activations across RL chunks
+
+Set `RWKV_RL_TAIL_CACHE_CHUNKS` in the learner environment before startup.
+The default (0) keeps the original single-chunk cache. Value 1 reuses that
+cache for the last chunk of each eligible replay window. Value 2 also saves
+the previous chunk in a separate set of per-layer buffers, including NoRA
+latents, incoming shifts, WKV initial states and a separate v_first.
+
+This path needs RL metrics, one unpacked lane, no document boundaries,
+stride 1 and a full set of cached layers. Other windows use normal replay.
+If the second allocation would breach the VRAM reserve the executor keeps
+only the last chunk. Check for `RL penultimate cache ready` in the log.
+The extra allocation is about 7.1 GiB per learner on the 7.2B rank-64 model
+at chunk 1024. Recheck memory headroom when changing the model or chunk size.
+The adapter gradient reduction order and optimizer precision are unchanged.
+
 ### HIP NoRA continuation decoding
 
 On a dedicated NoRA actor, keep the training PTH in `--model` and optionally add
