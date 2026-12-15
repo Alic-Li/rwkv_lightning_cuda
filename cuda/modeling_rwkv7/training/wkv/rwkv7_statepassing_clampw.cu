@@ -155,7 +155,11 @@ __global__ __launch_bounds__(kN, 1) void exact_backward_kernel(
 #pragma unroll
   for (int key = 0; key < kN; ++key) {
     dstate[key] = ds_final ? ds_final[state_base + key * kN + value] : 0.0f;
-    doc_accum[key] = 0.0f;
+    // Continue the caller's FP32 sum in reverse document order. Adding a
+    // chunk subtotal at the end changes rounding at every chunk boundary.
+    doc_accum[key] = ds_doc_accum
+                         ? ds_doc_accum[state_base + key * kN + value]
+                         : 0.0f;
   }
 
   __shared__ float r[kN], w[kN], w_sig[kN], k[kN], v[kN], a[kN], b[kN], dy[kN];
@@ -292,7 +296,7 @@ __global__ __launch_bounds__(kN, 1) void exact_backward_kernel(
   for (int key = 0; key < kN; ++key) {
     ds_initial[state_base + key * kN + value] = dstate[key];
     if (ds_doc_accum)
-      ds_doc_accum[state_base + key * kN + value] += doc_accum[key];
+      ds_doc_accum[state_base + key * kN + value] = doc_accum[key];
   }
 }
 

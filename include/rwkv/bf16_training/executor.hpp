@@ -15,6 +15,7 @@ enum class LogitsMode { All, Last, None };
 // require lanes == 1.
 class Executor {
 public:
+  static constexpr int kOutputTileRows = 2048;
   Executor(const FrozenModelView &, int chunk, cudaStream_t, int lanes = 1);
   ~Executor();
   Executor(const Executor &) = delete;
@@ -45,6 +46,9 @@ public:
                LogitsMode = LogitsMode::All);
   // Advance the actor with the same inference path as score() and BatchDecoder.
   void prefill(const FrozenModelView &, const int *tokens, int count, LogitsMode);
+  // Same state advancement as prefill(None), without the output head.
+  void prefill_features(const FrozenModelView &, const int *tokens, int count,
+                        const ForwardFeatures &features);
   std::vector<float> last_logits() const;
   // weights[i] applies to tokens[i], predicted from tokens[i-1]. weights[0]
   // is unused. Normalizer is the batch count of selected targets, never the

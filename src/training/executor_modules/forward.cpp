@@ -5,7 +5,8 @@
 namespace rwkv_bf16_training {
 
 void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
-                             LogitsMode mode, bool record_tape) {
+                             LogitsMode mode, bool record_tape,
+                             const ForwardFeatures *features) {
   single_lane();
   if (T <= 0 || T > chunk)
     throw std::invalid_argument("forward chunk length");
@@ -29,7 +30,8 @@ void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
       stream, L, 1, T, m.blocks.data(), tapes.data(), input.p, carried.p,
       shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
       pong.p, state_batch.p, state_final.p, workspace.p, workspace.n, norm.p,
-      logits.p, carried.p, mode == LogitsMode::All, nullptr, record_tape);
+      logits.p, carried.p, mode == LogitsMode::All, nullptr, record_tape,
+      nullptr, features);
   if (mode == LogitsMode::Last) {
     rwkv7_v3a_layer_norm_bf16_launch(
         stream, 1, C, final_block + size_t(T - 1) * C, m.ln_out_weight,

@@ -219,14 +219,15 @@ void check(int layers, const std::string &method, bool residual_only,
             << " method=" << method << " identity=" << residual_only << '\n';
 }
 
-void check_tiled_head_and_grad_norm(cudaStream_t stream) {
+constexpr int kHeadLanes = 8;
+void check_packed_head(cudaStream_t stream, int chunk) {
   set_consistent_forward(true, true);
   Bf16ModelFixture fixture(2, false);
   auto view = fixture.view;
   Json::Value config;
   config["method"] = "nora";
   config["initialization"] = "nora_init";
-  constexpr int chunk = 256, lanes = 8;
+  constexpr int lanes = kHeadLanes;
   rwkv_bf16_miss::Trainer trainer(view, 16, 16, "all", chunk * lanes, config,
                                   stream);
   Executor single(view, chunk, stream), packed(view, chunk, stream, lanes);
@@ -247,7 +248,8 @@ void check_tiled_head_and_grad_norm(cudaStream_t stream) {
         normalizer += 1;
     }
   }
-  require(normalizer > 1024, "tiled head test must exceed kOutputTileRows");
+  require(normalizer == size_t(lanes) * (chunk - 1),
+          "unexpected number of supervised rows");
 
   trainer.bind_tapes(single.tapes());
   trainer.zero_gradient();
@@ -275,7 +277,11 @@ void check_tiled_head_and_grad_norm(cudaStream_t stream) {
     err += d * d;
     norm += double(expected_adapter[i]) * expected_adapter[i];
   }
-  require(norm > 0.0 && std::sqrt(err / norm) <= 1e-5,
+  require(norm > 0.0, "missing reference adapter gradient");
+  const double relative_error = std::sqrt(err / norm);
+  std::cout << "packed head supervised=" << normalizer
+            << " adapter gradient relL2=" << relative_error << '\n';
+  require(relative_error <= 1e-5,
           "tiled cross-entropy adapter gradient mismatch");
   // Verify Trainer::update honors max_grad_norm while returning pre-clip norm.
   const double expected_preclip = std::sqrt(norm);
@@ -284,7 +290,9 @@ void check_tiled_head_and_grad_norm(cudaStream_t stream) {
               std::abs(reported_norm - expected_preclip) <=
                   1e-5 * expected_preclip,
           "Trainer::update clipped pre-clip grad_norm mismatch");
+}
 
+void check_device_grad_norm(cudaStream_t stream) {
   // Exercise device-side gradient_norm_and_check_f32 finite & NaN paths.
   DeviceBuffer<float> gbuf;
   DeviceBuffer<double> d_norm_sq;
@@ -317,8 +325,7 @@ void check_tiled_head_and_grad_norm(cudaStream_t stream) {
   gradient_norm_and_check_f32(stream, gbuf.p, gbuf.n, d_norm_sq.p, d_bad.p);
   gpu_check(cudaStreamSynchronize(stream), "sync nan grad norm");
   require(read(d_bad.p, 1)[0] != 0, "NaN gradient was not flagged on device");
-  std::cout << "tiled head & device grad norm verified (supervised="
-            << normalizer << ")\n";
+  std::cout << "device grad norm verified\n";
 }
 } // namespace
 int main() {
@@ -336,7 +343,10 @@ int main() {
         for (const char *method : {"state", "miss", "nora"})
           check(layers, method, false, stream);
     }
-    check_tiled_head_and_grad_norm(stream);
+    check_packed_head(stream, 256); // Original 8 x 255 GEMM regression.
+    // One masked token per lane. Force a partial second output tile.
+    check_packed_head(stream, Executor::kOutputTileRows / kHeadLanes + 2);
+    check_device_grad_norm(stream);
     gpu_check(cudaStreamDestroy(stream), "destroy regression stream");
   } catch (const std::exception &e) {
     if (stream)

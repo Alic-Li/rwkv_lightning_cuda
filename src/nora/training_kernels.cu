@@ -71,11 +71,17 @@ struct Blas {
   rwkv_bf16_training::DeviceBuffer<float> latent, grad_pair;
   rwkv_bf16_training::DeviceBuffer<bf16> pair, twice;
   Blas() {
+    ws.resize(32 * 1024 * 1024, "NoRA cuBLAS workspace");
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS)
       throw std::runtime_error("NoRA cublasCreate");
-    ws.resize(32 * 1024 * 1024, "NoRA cuBLAS workspace");
-    if (cublasSetWorkspace(h, ws.p, ws.n) != CUBLAS_STATUS_SUCCESS)
-      throw std::runtime_error("NoRA cublasSetWorkspace");
+    // Keep split-K partial sums in FP32 before rounding the latent adjoint.
+    // A reduced-precision reduction here also perturbs dA = ds^T x.
+    if (cublasSetMathMode(h, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION) !=
+        CUBLAS_STATUS_SUCCESS) {
+      cublasDestroy(h);
+      throw std::runtime_error("NoRA cublasSetMathMode");
+    }
+    // blas() binds the workspace after setting the stream on first use.
   }
   ~Blas() { cublasDestroy(h); }
   cudaStream_t last_stream = reinterpret_cast<cudaStream_t>(~uintptr_t(0));

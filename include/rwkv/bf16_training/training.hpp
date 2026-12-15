@@ -307,6 +307,13 @@ void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
                         const float *u01, int *out_tokens, float *out_logprobs,
                         int *bad_flag);
 
+// Optional device destinations, each [rows, channels]. Block indices are
+// zero-based. Outputs are copied before the next layer reuses the activation.
+struct ForwardFeatures {
+  int first_layer, second_layer;
+  bf16 *first, *second, *normalized, *embedding;
+};
+
 // Short-context model forward. input is the existing emb+ln0 BF16 table
 // result [B,T,C]. time_state is FP32 [L,H,K,V] and is broadcast across B.
 // Without carried_states, shifts is zeroed and time_state is broadcast.
@@ -324,7 +331,8 @@ const bf16 *model_forward_state_tuning_bf16(
     std::size_t block_workspace_elements, bf16 *final_normalized, bf16 *logits,
     float *carried_states = nullptr, bool compute_logits = true,
     const int *offsets = nullptr, bool record_tape = true,
-    const std::uint8_t *doc_start = nullptr);
+    const std::uint8_t *doc_start = nullptr,
+    const ForwardFeatures *features = nullptr);
 
 void add_last_shift_gradient(cudaStream_t stream, int batch, int time,
                              int channels, bf16 *dx, const bf16 *dshift,

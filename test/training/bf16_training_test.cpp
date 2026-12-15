@@ -67,6 +67,54 @@ template <class T> bool same_bits(const std::vector<T> &a, const std::vector<T> 
          std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
 }
 
+#ifndef RWKV_USE_HIP
+// Splitting packed rows must not move an input to a different rounding path.
+// In particular, a fixed cuBLASLt algorithm can still vary within one tile.
+void check_pinned_bf16_rows() {
+  constexpr int K = 128, N = 64, lane = 255, M = 8 * lane;
+  DeviceBuffer<bf16> x, w, y;
+  upload(x, std::vector<bf16>(M * K, to_bf16(1.f)));
+  for (bool orig : {false, true}) {
+    // Whether the small term survives cancellation depends on K order.
+    std::vector<bf16> weights(K * N, to_bf16(0.f));
+    for (int n = 0; n < N; ++n) {
+      auto at = [&](int k) -> bf16 & {
+        return weights[orig ? n * K + k : k * N + n];
+      };
+      at(0) = to_bf16(1.f);
+      at(16) = to_bf16(-1.f);
+      at(96) = to_bf16(0x1p-26f);
+    }
+    upload(w, weights);
+    for (bool accum : {false, true}) {
+      const auto linear =
+          orig ? (accum ? rwkv7_v3a_linear_bf16_orig_accumulate_launch
+                        : rwkv7_v3a_linear_bf16_orig_launch)
+               : (accum ? rwkv7_v3a_linear_bf16_accumulate_launch
+                        : rwkv7_v3a_linear_bf16_launch);
+      auto run = [&](int rows) {
+        upload(y, std::vector<bf16>(M * N, to_bf16(0x1p-26f)));
+        for (int offset = 0; offset < M; offset += rows)
+          linear(nullptr, rows, K, N, x.p + offset * K, w.p, y.p + offset * N);
+        return download(y);
+      };
+      for (int pin : {64, 512, 2048}) {
+        set_consistent_forward(true, true, pin);
+        const auto packed = run(M);
+        for (int r = 1; r < M; ++r)
+          if (std::memcmp(packed.data(), packed.data() + r * N,
+                          N * sizeof(bf16)))
+            throw std::runtime_error(
+                "pinned BF16 GEMM depends on row position");
+        if (!same_bits(packed, run(lane)))
+          throw std::runtime_error("pinned BF16 GEMM depends on packing");
+      }
+    }
+  }
+  set_consistent_forward(false);
+}
+#endif
+
 int main() {
   try {
     int devices = 0;
@@ -946,6 +994,9 @@ int main() {
                                  std::to_string(max_diff));
     }
 
+#ifndef RWKV_USE_HIP
+    check_pinned_bf16_rows();
+#endif
     // Regression test for BF16 linear GEMMs with unaligned row counts (M > 64,
     // M % 8 != 0) across orig/transposed weights and overwrite/accumulate modes.
     {

@@ -29,6 +29,10 @@ void Executor::prefill(const FrozenModelView &m, const int *tokens, int count,
                        LogitsMode mode) {
   impl_->forward(m, tokens, count, mode, /*record_tape=*/false);
 }
+void Executor::prefill_features(const FrozenModelView &m, const int *tokens,
+                                int count, const ForwardFeatures &features) {
+  impl_->forward(m, tokens, count, LogitsMode::None, false, &features);
+}
 std::vector<float> Executor::last_logits() const {
   return impl_->last_logits();
 }

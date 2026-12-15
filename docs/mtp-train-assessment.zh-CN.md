@@ -2,6 +2,8 @@
 
 基于本仓库 `ec2495f` 和 [OpenMOSE b22a905 的架构与训练说明](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)。以下目录、接口和参数为设计建议。实测使用已有二进制和临时检测程序，未进行参数更新。
 
+> 后续已实现单卡 CUDA 训练。最新命令、数据清洗和导出规则见 [rwkv_mtp_train 使用说明](../src/mtp_train/README.md)。以下为实现前的评估记录。
+
 ## 建议范围
 
 新增 `src/mtp_train/` 和可执行程序 `rwkv_mtp_train`，先做单卡 CUDA、BF16 冻结主模型、从已有 sidecar 继续训练。每个训练进程加载一份主模型，共用归一化 embedding 和输出头。独立启动的推理服务仍有自己的显存分配。首版不涉及跨进程 GPU 权重共享、HTTP、Launcher、多卡或 HIP 训练。
@@ -88,7 +90,7 @@ BF16 探针基于训练库 Executor::prefill，按 512 分块，读取每个标�
 - 阶段三展开 K=3，验证窗口 511/512/513、不同长度、跨块、同一锚点的分支可见性和后续损失回传。比较连续训练与中断恢复。原版、导出版权重均跑现有三项 MTP 测试。
 - 阶段四在固定提示和相同采样条件下比较无 MTP、原版、换表和续训版本。分别报告每深度命中、tokens/sweep、真实 decode tok/s、首 token 延迟和峰值显存。先固定稠密 FFN，再测线上设置。
 
-拟议命令仅用于说明接口，当前仓库还没有此目标。
+最初拟议的接口如下。
 
 ```bash
 ./build/rwkv_mtp_train --model "$MODEL" --mtp-init "$MTP" \

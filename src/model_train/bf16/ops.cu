@@ -274,10 +274,8 @@ void gemm_raw(cudaStream_t st, int M, int K, int N, const bf16 *x,
     throw std::runtime_error("BF16 cublasGemmEx");
 }
 // Consistent policies pin one cuBLASLt algorithm per (K, N, layout, compute):
-// chosen once at pin_rows rows, without workspace, split-K or any reduction
-// scheme. Each output row is then computed by the same kernel with the same
-// K order whatever M is, so prefill, decode, teacher forcing and packed lanes
-// agree bit for bit, and a GEMM reads its weights once instead of per tile.
+// chosen once at pin_rows rows, without split-K reductions. A fixed algorithm
+// alone doesn't ensure that moving a row to a different lane preserves its sum.
 // An algorithm that cannot run is an error, never a silent fallback.
 struct LtCheck {
   void operator()(cublasStatus_t status, const char *what) const {
@@ -372,6 +370,14 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
         status = cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction,
             sizeof reduction);
+      if (status == CUBLAS_STATUS_SUCCESS && tensor_forward) {
+        // On SM120 some kernels advertising both FP16 and BF16 inputs round
+        // identical rows differently within a tile (even with split-K off).
+        // Exclude that family without hard-coding toolkit-specific algo IDs.
+        const uint64_t impl = ~CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_16F;
+        status = cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_IMPL_MASK, &impl, sizeof impl);
+      }
       if (status == CUBLAS_STATUS_SUCCESS) {
         LtLayouts l(pin_rows, K, N, orig);
         status = cublasLtMatmulAlgoGetHeuristic(h.h, g.desc, l.a, l.b, l.c,

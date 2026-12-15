@@ -53,7 +53,8 @@ const bf16 *model_forward_state_tuning_bf16(
     float *state_final, bf16 *block_workspace,
     std::size_t block_workspace_elements, bf16 *final_normalized, bf16 *logits,
     float *carried_states, bool compute_logits, const int *offsets,
-    bool record_tape, const std::uint8_t *doc_start) {
+    bool record_tape, const std::uint8_t *doc_start,
+    const ForwardFeatures *features) {
   if (layers <= 0 || B <= 0 || T <= 0 || vocab <= 0 || !weights || !tapes ||
       !input || !time_state || !shifts || !ln_out_weight || !ln_out_bias ||
       !head_weight_orig || !activation_ping || !activation_pong ||
@@ -71,6 +72,15 @@ const bf16 *model_forward_state_tuning_bf16(
   const int rows = (offsets ? 1 : B) * T;
   const std::size_t row_elements = static_cast<std::size_t>(rows) * C;
   const std::size_t state_lane = static_cast<std::size_t>(H) * N * N;
+  if (features) {
+    if (features->first_layer < 0 || features->first_layer >= layers ||
+        features->second_layer < 0 || features->second_layer >= layers ||
+        !features->first || !features->second || !features->normalized ||
+        !features->embedding)
+      throw std::invalid_argument("invalid forward feature destinations");
+    check(hipMemcpyAsync(features->embedding, input, row_elements * sizeof(bf16),
+                          hipMemcpyDeviceToDevice, stream));
+  }
   if (!carried_states)
     check(hipMemsetAsync(
         shifts, 0, static_cast<std::size_t>(layers) * 2 * B * C * sizeof(bf16),
@@ -117,9 +127,20 @@ const bf16 *model_forward_state_tuning_bf16(
         stream, B, T, current, att_shift, ffn_shift, initial, final_out,
         tapes[0].v_first, next, weights[layer], tapes[layer], block_workspace,
         block_workspace_elements, layer == 0, offsets, record_tape, doc_start);
+    if (features) {
+      if (layer == features->first_layer)
+        check(hipMemcpyAsync(features->first, next, row_elements * sizeof(bf16),
+                              hipMemcpyDeviceToDevice, stream));
+      if (layer == features->second_layer)
+        check(hipMemcpyAsync(features->second, next, row_elements * sizeof(bf16),
+                              hipMemcpyDeviceToDevice, stream));
+    }
     current = next;
     next = next == activation_ping ? activation_pong : activation_ping;
   }
+  if (features)
+    rwkv7_v3a_layer_norm_bf16_launch(stream, rows, C, current, ln_out_weight,
+                                    ln_out_bias, features->normalized, kLnEps);
   if (compute_logits) {
     rwkv7_v3a_layer_norm_bf16_launch(stream, rows, C, current, ln_out_weight,
                                     ln_out_bias, final_normalized, kLnEps);

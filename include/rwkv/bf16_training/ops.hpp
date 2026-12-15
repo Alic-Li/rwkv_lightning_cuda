@@ -7,8 +7,8 @@ namespace rwkv_bf16_training {
 // with FP32 reductions; tensor_cores selects BF16 Tensor Cores, otherwise
 // pedantic FP32 accumulation (strict, bitwise comparison mode). Disabled, the
 // default policy, lets cuBLAS choose a kernel per call. pin_rows is the row
-// count each shape's kernel is chosen for: decode-heavy callers keep 64, the
-// offline trainer uses 256. Results are consistent only among GEMMs made under
+// count each shape's kernel is chosen for: the default is 64, the online RL
+// server uses 512 and offline tuning uses 2048. Compare GEMMs only under
 // the same pin_rows.
 void set_consistent_forward(bool enabled, bool tensor_cores = false,
                             int pin_rows = 64);

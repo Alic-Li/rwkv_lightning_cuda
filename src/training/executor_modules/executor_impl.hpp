@@ -14,7 +14,6 @@ struct Executor::Impl {
   };
 
   using OwnedTape = executor_detail::OwnedTape;
-  static constexpr int kOutputTileRows = 2048;
   int L, C, H, V, chunk, B, capacity, last_time = 0;
   size_t lane, states, shift_count;
   cudaStream_t stream;
@@ -119,7 +118,8 @@ struct Executor::Impl {
 
   // Single-lane forward, prefill and scoring.
   void forward(const FrozenModelView &m, const int *tokens, int T,
-               LogitsMode mode, bool record_tape);
+               LogitsMode mode, bool record_tape,
+               const ForwardFeatures *features = nullptr);
 
   std::vector<float> last_logits();
   std::vector<float> score(const FrozenModelView &m,
