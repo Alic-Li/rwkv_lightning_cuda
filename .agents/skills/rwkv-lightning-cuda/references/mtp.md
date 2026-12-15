@@ -13,7 +13,7 @@
 1. 使用同版本 RWKV7-G1l-7.2B-20261031 基模和 OpenMOSE sidecar。基模为 PTH 或 W8A16，启动参数 `--mtp-path` 指向单个 safetensors 文件。形状一致不能证明版本匹配。动态加载共享同一份启动配置，给不同模型做测试时隔离进程。
 2. 保留 GPU embedding（CUDA 用 `RWKV_GPU_EMBEDDING=1`，HIP 用 `RWKV_HIP_GPU_EMB=1`）、FP16 WKV 和默认混合调度。加载日志应含 `[mtp]`、目标名、`taps=9,19` 和期望的 K。检查[加载入口](../../../../cuda/modeling_rwkv7/backend/lifecycle.cu)和[张量校验](../../../../cuda/modeling_rwkv7/mtp/weights.cu)定位启动失败。
 3. 省略 `--mtp-path` 关闭。仅传阈值、K 或日志开关不会启用。旧的三个 MTP 环境变量已停用。检查[启动配置](../../../../include/rwkv/runtime/mtp_options.hpp)，`--mtp-k` 取 1–8，默认 3。HTTP 无覆盖参数。
-4. `--mtp-max-batch-size` 取 1–128，默认 32，含上限。检查[调度器](../../../../src/inference/rwkv_inference_engine.cpp)的 `step_hybrid` 和后端 `speculative_decoder`。按当前纯解码组行数判断，独立于 `--decode-batch-size`。超过阈值、混合 prefill 或 adapter 走普通路径。成员变化、恢复会话或回落到阈值后草稿重新开始。测 128 行要将两个上限都设为 128，K=3 时仅 WKV 前缀就需 8 GiB。
+4. `--mtp-max-batch-size` 取 1–128，默认 32，含上限。检查 [step_hybrid](../../../../src/inference/engine_modules/hybrid.cpp) 和后端 `speculative_decoder`，沿 [sample_decode_rows](../../../../src/inference/engine_modules/decode.cpp) 核对采样与提交。组成员变化查 [slots.cpp](../../../../src/inference/engine_modules/slots.cpp) 的 `discard_draft` 调用。按当前纯解码组行数判断，独立于 `--decode-batch-size`。超过阈值、混合 prefill 或 adapter 走普通路径。成员变化、恢复会话或回落到阈值后草稿重新开始。测 128 行要将两个上限都设为 128，K=3 时仅 WKV 前缀就需 8 GiB。
 5. 用 `--mtp-stats` 查看每段 `batch` 和 `hits_by_depth`，排除预热短记录。加载日志仅证明权重已加载。核对启动日志中的 `mtp`、`mtp_max_batch_size`、`mtp_k`、`mtp_stats`。
 
 ## 审查架构和实现

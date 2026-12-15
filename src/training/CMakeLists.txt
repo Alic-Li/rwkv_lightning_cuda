@@ -32,6 +32,15 @@ endif()
 add_library(rwkv_bf16_training STATIC
   ${RWKV_TRAINING_GPU_SOURCES}
   executor.cpp
+  executor_modules/activation_cache.cpp
+  executor_modules/batch_decoder.cpp
+  executor_modules/chunk_plan.cpp
+  executor_modules/forward.cpp
+  executor_modules/output_head.cpp
+  executor_modules/profile.cpp
+  executor_modules/tape.cpp
+  executor_modules/window_backward.cpp
+  executor_modules/workspace.cpp
   adapter_trainer.cpp
   adapter_checkpoint.cpp
   ${RWKV_MODEL_TRAIN_DIR}/model_backward.cpp

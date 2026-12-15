@@ -51,7 +51,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 ## 4. 验证、拒绝与状态提交
 
-[调度器](../src/inference/rwkv_inference_engine.cpp)在 `step_hybrid` 的纯解码分支为无 adapter 的 CUDA 或 HIP 组（活动行数 ≤ `--mtp-max-batch-size`，默认 32，可设 1–128）创建批量解码器。命中的行提交状态并继续采样，未命中的行保留已采样的 token，下一轮一起验证。组成员变化或混合 prefill 会丢弃草稿上下文，prompt 和恢复的会话状态不会预填草稿 KV。
+[调度器](../src/inference/engine_modules/hybrid.cpp)在 `step_hybrid` 的纯解码分支为无 adapter 的 CUDA 或 HIP 组（活动行数 ≤ `--mtp-max-batch-size`，默认 32，可设 1–128）创建批量解码器。命中的行提交状态并继续采样，未命中的行保留已采样的 token，下一轮一起验证。组成员变化或混合 prefill 会丢弃草稿上下文，prompt 和恢复的会话状态不会预填草稿 KV。
 
 [解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，并行验证 B 条长度 T=K+1 的序列。验证保留 B×T 行 logits、每层两路 shift、WKV 矩阵及 `elapsed[t]=原值+t+1`。对每次实际采样，解码器只向活动槽复制对应的一行状态和下一步 logits，并同步验证流。
 

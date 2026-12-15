@@ -16,6 +16,15 @@ set(RWKV_CORE_HOST_SOURCES
   utils/tokenizer.cpp
   inference/rwkv_sampler.cpp
   inference/rwkv_inference_engine.cpp
+  inference/engine_modules/decode.cpp
+  inference/engine_modules/generation.cpp
+  inference/engine_modules/hybrid.cpp
+  inference/engine_modules/prefill.cpp
+  inference/engine_modules/prompt.cpp
+  inference/engine_modules/prompt_cache.cpp
+  inference/engine_modules/request.cpp
+  inference/engine_modules/scheduler.cpp
+  inference/engine_modules/slots.cpp
   server/rwkv_prefill_admission.cpp
   server/rwkv_state_cache.cpp
   server/rwkv_uploaded_state_store.cpp

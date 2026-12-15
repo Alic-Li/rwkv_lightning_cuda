@@ -51,7 +51,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 ## 4. Verification, rejection and state commits
 
-In the pure decode branch of `step_hybrid`, the [scheduler](../src/inference/rwkv_inference_engine.cpp) creates a CUDA or HIP decoder for active groups within `--mtp-max-batch-size` (inclusive, default 32, range 1–128) without adapters. Matching rows commit and sample again. Each miss retains its sampled token until the next joint verification. Membership changes and mixed prefill discard draft context. Prompts and restored session states do not prefill draft KV.
+In the pure decode branch of `step_hybrid`, the [scheduler](../src/inference/engine_modules/hybrid.cpp) creates a CUDA or HIP decoder for active groups within `--mtp-max-batch-size` (inclusive, default 32, range 1–128) without adapters. Matching rows commit and sample again. Each miss retains its sampled token until the next joint verification. Membership changes and mixed prefill discard draft context. Prompts and restored session states do not prefill draft KV.
 
 On the first step the [decoder](../cuda/modeling_rwkv7/mtp/speculative_decode.cu) processes only the sampled token to collect features. Subsequent sweeps copy the active slot into private working state and verify B sequences of length T=K+1 together. Verification saves B×T rows of logits, both shifts per layer, WKV matrices and `elapsed[t]=initial+t+1`. For each sample the decoder copies one corresponding state and next-token logits into the active slot and synchronizes the verification stream.
 

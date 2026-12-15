@@ -10,6 +10,42 @@ checkpoints directly, while accepting BF16 state files. The legacy FP16 training
 implementations preserve its execution order; the linear, normalization, mixing and activation primitives
 implement the same RWKV ordering with BF16 inputs and outputs.
 
+## CLI and resume
+
+The [CLI module map](../README.en.md#training-cli) covers the single-device and
+data-parallel binaries. [Session](../app/tune_modules/session.cpp) owns the
+epoch loop. While one batch trains, [BatchReader](../app/tune_modules/batch.cpp)
+may already be reading the next one. [Checkpoint](../app/tune_modules/checkpoint.cpp)
+saves the consumed batch's `end_row`, including skipped JSONL records. Resuming
+from the reader's live cursor would skip prefetched samples. The
+[batch test](../../test/training/tune_batch_test.cpp) checks this boundary,
+EOS and RKL alignment, context limits and micro-batch grouping.
+
+## Executor layout
+
+The [public API](../../include/rwkv/bf16_training/executor.hpp) is shared by
+offline training and online RL. [executor.cpp](executor.cpp) routes calls
+through a private [workspace](executor_modules/executor_impl.hpp). Each module
+is compiled separately into `rwkv::training`.
+
+| Module | Responsibility |
+| --- | --- |
+| [workspace](executor_modules/workspace.cpp) | Own device buffers and pinned staging slots, synchronize transfers and reset recurrent state |
+| [tape](executor_modules/tape.cpp) | Allocate storage behind the block tape views shared by training and decoding |
+| [activation_cache](executor_modules/activation_cache.cpp) | Size the window pool and bind full, selective or replay tapes |
+| [forward](executor_modules/forward.cpp) | Run single-lane forward, prefill without recording a tape, read logits and score tokens |
+| [chunk_plan](executor_modules/chunk_plan.cpp) | Validate inputs, align targets and metadata, and pack samples into lanes without updating device state |
+| [window_backward](executor_modules/window_backward.cpp) | Plan windows, save boundaries, replay in reverse window order and reduce state gradients |
+| [output_head](executor_modules/output_head.cpp) | Select active rows, tile the output head and compute CE, span RKL and RL gradients |
+| [batch_decoder](executor_modules/batch_decoder.cpp) | Manage rollout rows, snapshots, sampling and CUDA Graphs independently of the training workspace |
+| [profile](executor_modules/profile.cpp) | Aggregate window and span counters for `RWKV_PROFILE_SUMMARY` |
+
+Both backward entry points feed the same replay path. A chunk's targets,
+weights and optional metadata refer to the next token, while its document
+start flags refer to the input token. The
+[chunk planner test](../../test/training/executor_chunk_plan_test.cpp)
+checks this alignment without loading a model.
+
 ## Precision
 
 - Frozen model weights, embeddings, activations, shifts, dLogits, dX, MiSS

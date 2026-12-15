@@ -1,0 +1,85 @@
+#include "executor_impl.hpp"
+#include "rwkv/bf16_training/ops.hpp"
+#include <algorithm>
+
+namespace rwkv_bf16_training {
+
+void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
+                             LogitsMode mode, bool record_tape) {
+  single_lane();
+  if (T <= 0 || T > chunk)
+    throw std::invalid_argument("forward chunk length");
+  upload_embeddings_and_offsets(m, tokens, T, nullptr, 0, nullptr);
+  if (record_tape) {
+    ensure_full_tapes(m);
+    for (auto &t : tapes) {
+      t.time = T;
+      t.doc_initial_state = nullptr;
+    }
+  } else {
+    for (auto &t : tapes) {
+      t.x = shared_owned.x.p;
+      t.time = T;
+      t.doc_initial_state = nullptr;
+    }
+  }
+  if (mode == LogitsMode::All && logits.n < size_t(T) * V)
+    logits.resize(size_t(T) * V, "executor forward logits");
+  const bf16 *final_block = model_forward_state_tuning_bf16(
+      stream, L, 1, T, m.blocks.data(), tapes.data(), input.p, carried.p,
+      shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
+      pong.p, state_batch.p, state_final.p, workspace.p, workspace.n, norm.p,
+      logits.p, carried.p, mode == LogitsMode::All, nullptr, record_tape);
+  if (mode == LogitsMode::Last) {
+    rwkv7_v3a_layer_norm_bf16_launch(
+        stream, 1, C, final_block + size_t(T - 1) * C, m.ln_out_weight,
+        m.ln_out_bias, norm.p, 1.0e-5f);
+    rwkv7_v3a_linear_bf16_orig_launch(stream, 1, C, V, norm.p,
+                                      m.head_weight_orig, logits.p);
+  }
+  last_time = mode == LogitsMode::None ? 0 : mode == LogitsMode::Last ? 1 : T;
+  sync();
+}
+
+std::vector<float> Executor::Impl::last_logits() {
+  if (!last_time)
+    throw std::logic_error("no forward logits");
+  std::vector<bf16> bits(V);
+  gpu_check(cudaMemcpyAsync(bits.data(), logits.p + size_t(last_time - 1) * V,
+                            size_t(V) * 2, cudaMemcpyDeviceToHost, stream),
+            "download logits");
+  sync();
+  std::vector<float> result(V);
+  for (int i = 0; i < V; ++i)
+    result[i] = to_float(bits[i]);
+  return result;
+}
+
+std::vector<float> Executor::Impl::score(const FrozenModelView &m,
+                                         const std::vector<int> &tokens,
+                                         const float *initial,
+                                         float temperature) {
+  single_lane();
+  if (tokens.size() < 2)
+    throw std::invalid_argument("score needs at least two tokens");
+  const int length = int(tokens.size()) - 1;
+  std::vector<float> result(length);
+  DeviceBuffer<float> out;
+  out.resize(chunk, "teacher-forced log probabilities");
+  reset(initial);
+  for (int off = 0; off < length; off += chunk) {
+    const int T = std::min(chunk, length - off);
+    forward(m, tokens.data() + off, T, LogitsMode::All, /*record_tape=*/false);
+    gpu_check(cudaMemcpyAsync(targets.p, tokens.data() + off + 1,
+                              T * sizeof(int), cudaMemcpyHostToDevice, stream),
+              "upload score targets");
+    target_logprobs_bf16(stream, T, V, logits.p, targets.p, out.p, temperature);
+    gpu_check(cudaMemcpyAsync(result.data() + off, out.p, T * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream),
+              "download log probabilities");
+    sync();
+  }
+  return result;
+}
+
+} // namespace rwkv_bf16_training

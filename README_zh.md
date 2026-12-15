@@ -24,7 +24,7 @@
 
 **PEFT 与在线 RL 服务**（`rwkv_miss_tune_server`、`rwkv_state_tune_server`、`rwkv_nora_tune_server`）让 rollout 和梯度更新共用一套独立的 BF16 模型后端。每个进程在自己的 GPU worker 内完成这两步，并发布版本化 actor 快照，各版本共享前缀缓存池。进程内发布省去跨进程 NCCL 或 CUDA IPC 权重传输。BF16 模型执行在需要的位置保留 FP32 累加、WKV 循环状态和优化器状态。可选的 Python 客户端计算 GRPO 或 Dr.GRPO advantage，再把带符号的 advantage 提交给服务。[训练后端](src/training/README.md) · [在线 RL 指南](docs/online-rl.zh-CN.md)
 
-MiSS 和 NoRA 的训练 CLI 与在线 RL 服务均提供 `--rank` 和 `--alpha`。新训练默认 rank 为 16，alpha 默认等于 rank。MiSS 的 alpha 可独立设置。NoRA-init 要求 alpha 等于 rank，推理加载器也会校验 NoRA 包的这一约束。在线 RL 服务从已有适配器初始化时，可以从包元数据推断未显式传入的设置。[训练 CLI](src/app/rwkv_tune.cpp) · [在线 RL 服务](src/online_rl/server.cpp) · [适配器加载](src/miss/adapter.cpp)
+MiSS 和 NoRA 的训练 CLI 与在线 RL 服务均提供 `--rank` 和 `--alpha`。新训练默认 rank 为 16，alpha 默认等于 rank。MiSS 的 alpha 可独立设置。NoRA-init 要求 alpha 等于 rank，推理加载器也会校验 NoRA 包的这一约束。在线 RL 服务从已有适配器初始化时，可以从包元数据推断未显式传入的设置。[训练 CLI](src/app/tune_modules/options.cpp) · [在线 RL 服务](src/online_rl/server.cpp) · [适配器加载](src/miss/adapter.cpp)
 
 ## 前缀缓存与会话状态
 

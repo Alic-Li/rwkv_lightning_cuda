@@ -1,12 +1,25 @@
-# The three training CLIs share argument parsing and the training loop.
-foreach(mode IN ITEMS state miss nora)
-  set(target_name rwkv_${mode}_tune)
-  add_executable(${target_name}
-    rwkv_tune.cpp
-    ${PROJECT_SOURCE_DIR}/src/state_tuning/dataset.cpp
-  )
-  target_include_directories(${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/src/state_tuning)
-  target_link_libraries(${target_name} PRIVATE rwkv::training rwkv::version)
+# Data preparation is identical for all methods and both launch modes.
+add_library(rwkv_tune_data STATIC
+  tune_modules/batch.cpp
+  tune_modules/micro_batches.cpp
+  ${PROJECT_SOURCE_DIR}/src/state_tuning/dataset.cpp
+)
+target_include_directories(rwkv_tune_data PUBLIC ${PROJECT_SOURCE_DIR}/src/state_tuning)
+target_link_libraries(rwkv_tune_data PUBLIC rwkv::training)
+rwkv_optimize_target(rwkv_tune_data)
+
+set(RWKV_TUNE_SOURCES
+  rwkv_tune.cpp
+  tune_modules/options.cpp
+  tune_modules/session.cpp
+  tune_modules/step.cpp
+  tune_modules/checkpoint.cpp
+  tune_modules/metrics.cpp
+)
+
+function(rwkv_add_tune_cli target_name mode)
+  add_executable(${target_name} ${RWKV_TUNE_SOURCES})
+  target_link_libraries(${target_name} PRIVATE rwkv_tune_data rwkv::version)
   target_compile_definitions(${target_name} PRIVATE
     RWKV_STATE_TUNE_DEFAULT_VOCAB="${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt"
   )
@@ -19,6 +32,10 @@ foreach(mode IN ITEMS state miss nora)
   rwkv_configure_runtime_bundle(${target_name}
     ASSETS ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt
   )
+endfunction()
+
+foreach(mode IN ITEMS state miss nora)
+  rwkv_add_tune_cli(rwkv_${mode}_tune ${mode})
 endforeach()
 
 set(RWKV_NCCL_DP "AUTO" CACHE STRING "Build NCCL (CUDA) or RCCL (HIP) training targets: AUTO, ON, OFF")
@@ -52,18 +69,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT RWKV_NCCL_DP STREQUAL "OFF")
     target_link_libraries(rwkv_nccl_dp PUBLIC rwkv::training ${dp_library})
     foreach(mode IN ITEMS state miss nora)
       set(target_name rwkv_${mode}_tune_dp)
-      add_executable(${target_name} rwkv_tune.cpp ${PROJECT_SOURCE_DIR}/src/state_tuning/dataset.cpp)
-      target_include_directories(${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/src/state_tuning)
-      target_link_libraries(${target_name} PRIVATE rwkv_nccl_dp rwkv::version)
-      target_compile_definitions(${target_name} PRIVATE RWKV_NCCL_DP
-        RWKV_STATE_TUNE_DEFAULT_VOCAB="${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt")
-      if(mode STREQUAL "miss")
-        target_compile_definitions(${target_name} PRIVATE RWKV_MISS_TUNE)
-      elseif(mode STREQUAL "nora")
-        target_compile_definitions(${target_name} PRIVATE RWKV_NORA_TUNE)
-      endif()
-      rwkv_optimize_target(${target_name})
-      rwkv_configure_runtime_bundle(${target_name} ASSETS ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt)
+      rwkv_add_tune_cli(${target_name} ${mode})
+      target_sources(${target_name} PRIVATE tune_modules/distributed.cpp)
+      target_link_libraries(${target_name} PRIVATE rwkv_nccl_dp)
+      target_compile_definitions(${target_name} PRIVATE RWKV_NCCL_DP)
     endforeach()
   elseif(RWKV_NCCL_DP STREQUAL "ON")
     message(FATAL_ERROR "Multi-GPU training requires ${dp_dependency}")

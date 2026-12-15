@@ -16,7 +16,8 @@ ctest --test-dir "$BUILD_DIR" -C Release -R '^rwkv_prefill_admission_test$' --ou
 | Tokenizer、采样、模板、停止 | [tokenizer、sampler 和引擎测试](../../../../test/inference/) | [HTTP SSE 与字符串停止](../../../../test/e2e/string_stop_http_test.py)、[有状态非流式停止](../../../../test/e2e/state_nonstream_stop_test.py)。 |
 | Prefill、decode 调度、缓存和显存 | [prefill admission、continuous batching、varlen parity、缓存测试](../../../../test/inference/) | [HTTP 并发压力](../../../../test/e2e/continuous_http_stress_test.py)、真实长 prompt 和连续多轮的空闲显存观测。 |
 | HTTP、动态模型、state、adapter | [通用 HTTP 验收](../../../../test/e2e/http_e2e_test.py)、[动态模型验收](../../../../test/e2e/dynamic_http_e2e_test.py) | 用真实权重和对应 state/adapter 覆盖注册、版本切换、并发生成与资源删除后的引用行为。跨组件改动用 [Router/Launcher 联调](../../../../test/e2e/router_launcher_e2e_test.py)。 |
-| BF16 训练、dataset、恢复、在线 RL | [训练测试目录](../../../../test/training/)，优先选 dataset、packed batch、BF16 backward 或 checkpoint 对应用例 | [训练参考页](training.md) 指向 PyTorch 对照、多卡和 HTTP RL 闭环。验证导出件能走对应部署入口。 |
+| 训练 CLI、预取和分组 | [rwkv_tune_batch_test](../../../../test/training/tune_batch_test.cpp)、`rwkv_token_partition_test`、`rwkv_checkpoint_config_test` | 用同一小模型跑 State、MiSS、NoRA，对照导出权重及指标。MiSS、NoRA 从 epoch 中途恢复，与连续运行比较。启用 DP 时区分单 rank 和真实多卡覆盖。 |
+| BF16 训练、dataset、恢复、在线 RL | [训练测试目录](../../../../test/training/)，优先选 `rwkv_executor_chunk_plan_test`、dataset、packed batch、BF16 backward 或 checkpoint 对应用例 | [训练参考页](training.md) 指向 PyTorch 对照、多卡和 HTTP RL 闭环。验证导出件能走对应部署入口。 |
 | 算子、权重 IO、量化、合模 | [kernel/档案测试](../../../../test/kernels/) 与该后端目标 | 用 [量化验证](quantization.md) 或前向对照确认真实模型路径，覆盖与改动相关的矩阵形状、短尾、dtype、设备架构和 adapter 组合。 |
 | Launcher、Router、发布 | [各模块开发验证](deployment.md) 与 [CI 脚本测试](../../../../tools/ci/) | 对打包运行实际包里二进制的 `--help` 和目标功能。状态、鉴权与转发改动用完整调用链。 |
 

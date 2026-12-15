@@ -41,6 +41,10 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 
 ## 调度、显存和数值定位
 
+- 生成入口在 [generation.cpp](../../../../src/inference/engine_modules/generation.cpp)，模板和分词在 [prompt.cpp](../../../../src/inference/engine_modules/prompt.cpp)。前缀命中与状态拷贝查 [prompt_cache.cpp](../../../../src/inference/engine_modules/prompt_cache.cpp)。
+- SSE、取消与背压查 [request.cpp](../../../../src/inference/engine_modules/request.cpp)。回调在请求线程执行。GPU 工作线程的接纳和主循环查 [scheduler.cpp](../../../../src/inference/engine_modules/scheduler.cpp)，分块与工作区回收查 [prefill.cpp](../../../../src/inference/engine_modules/prefill.cpp)。
+- 行状态错位先查 [slots.cpp](../../../../src/inference/engine_modules/slots.cpp) 的物理槽位与状态迁移。混合调度查 [hybrid.cpp](../../../../src/inference/engine_modules/hybrid.cpp)，采样、停止和传统解码查 [decode.cpp](../../../../src/inference/engine_modules/decode.cpp)。
+
 - `--decode-batch-size` 是服务活动解码槽位，`--chunk-size` 是服务 prefill 分块，HTTP `chunk_size` 是 SSE 刷新粒度。查 [连续批处理](../../../../docs/continuous-batching.zh-CN.md) 和 [InferenceEngine](../../../../src/inference/rwkv_inference_engine.cpp)。
 - 排队或显存错误先读 status 的 `prefill_queue`、`active_requests` 和服务日志。启动 `hard_max_bsz` 是默认分块下的参考值。当前 [准入实现](../../../../src/server/rwkv_prefill_admission.cpp) 按请求长度、实时空闲显存、保留字节和可复用 workspace 估算。用同一请求形状复现，记录活跃时与回到空闲后的指标。
 - 字符串差异先确认 prompt 模板或原始字符串、精确 token 化、停止设置、采样与状态来源。再分别检查单条、混合 batch、长 prefill、SSE、缓存冷/热和跨会话隔离。查 [tokenizer](../../../../src/inference/rwkv_tokenizer.cpp)、[sampler](../../../../src/inference/rwkv_sampler.cpp) 和 [验证手册](validation.md)。

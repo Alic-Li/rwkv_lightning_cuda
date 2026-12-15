@@ -1,0 +1,134 @@
+#include "session.hpp"
+#include "rwkv/bf16_training/opt_in.hpp"
+#include <algorithm>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#ifdef RWKV_NORA_TUNE
+#include "rwkv/bf16_training/nora.hpp"
+#endif
+
+namespace rwkv_tune {
+
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+Json::Value
+TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
+  Json::Value config;
+  config["base_fingerprint"] = model.base_fingerprint();
+  config["data_fingerprint"] = rwkv7_miss::fingerprint_file(options.data);
+  config["vocab_fingerprint"] = rwkv7_miss::fingerprint_file(options.vocab);
+  config["state_fingerprint"] =
+      options.state.empty() ? "zero"
+                            : rwkv7_miss::fingerprint_file(options.state);
+  config["rank"] = options.rank;
+  config["alpha"] = options.alpha;
+  config["targets"] = options.targets;
+  config["ctx"] = options.ctx;
+  config["chunk"] = options.chunk;
+  config["batch_size"] = options.batch_size;
+  config["epochs"] = options.epochs;
+  config["lr"] = options.lr;
+  config["lr_final"] = options.lr_final;
+  config["warmup_steps"] = Json::UInt64(options.warmup_steps);
+  config["planned_steps"] = Json::UInt64(planned);
+  config["seed"] = Json::UInt64(options.seed);
+  config["training_dtype"] = "bfloat16";
+  config["max_grad_norm"] = options.max_grad_norm;
+  if (options.rkl_clip != 2.0f)
+    config["rkl_clip"] = options.rkl_clip;
+#ifdef RWKV_NCCL_DP
+  config["dp_world_size"] = rwkv_dp::size();
+  config["dp_micro_bsz"] = micro_bsz;
+  config["dp_partition"] = options.dp_partition;
+  config["gemm_mode"] = options.gemm_mode;
+  if (dp.bf16_allreduce())
+    config["dp_bf16_allreduce"] = true;
+#endif
+#ifdef RWKV_NORA_TUNE
+  config["method"] = "nora";
+  config["initialization"] = "nora_init";
+  bool fast_nora = options.nora_fast_bf16;
+  if (!fast_nora)
+    fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
+  rwkv_bf16_nora::set_fast_bf16(fast_nora);
+  if (fast_nora)
+    config["nora_fast_bf16"] = true;
+#endif
+  return config;
+}
+#else
+namespace {
+std::string checkpoint_name(const std::filesystem::path &directory,
+                            std::uint64_t step) {
+  std::ostringstream name;
+  name << "state-step-" << std::setw(8) << std::setfill('0') << step << ".pth";
+  return (directory / name.str()).string();
+}
+} // namespace
+#endif
+
+void TrainingSession::resume(std::size_t dataset_rows) {
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+  if (!options.resume.empty()) {
+    miss.resume(options.resume, global_step, resume_epoch, resume_row,
+                buffers.time_state.p, state_count);
+    if (dataset_rows >= resume_row) {
+      const std::uint64_t rem_cur =
+          (dataset_rows - resume_row + options.batch_size - 1) /
+          options.batch_size;
+      const std::uint64_t rem_eps =
+          static_cast<std::uint64_t>(
+              std::max(0, options.epochs - resume_epoch)) *
+          ((dataset_rows + options.batch_size - 1) / options.batch_size);
+      planned = global_step + rem_cur + rem_eps;
+    }
+  }
+#endif
+}
+
+void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
+  if (primary) {
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+    const auto path = (std::filesystem::path(options.output) /
+                       ("checkpoint-" + std::to_string(global_step)))
+                          .string();
+    miss.checkpoint(path, global_step, epoch, data_row, buffers.time_state.p,
+                    state_count);
+#else
+    const auto path = checkpoint_name(options.output, global_step);
+    rwkv_bf16_training::save_state_checkpoint_pth(path, stream.value, L, H, N,
+                                                  buffers.time_state.p);
+#endif
+    std::cout << "\nsaved: " << path << '\n';
+  }
+#ifdef RWKV_NCCL_DP
+  dp.barrier(stream.value);
+#endif
+}
+
+void TrainingSession::export_final() {
+  if (primary) {
+    std::cout << '\n';
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+    const std::string final_path =
+        (std::filesystem::path(options.output) / "adapter-final.pth").string();
+    miss.export_adapter(final_path);
+#else
+    const std::string final_path =
+        (std::filesystem::path(options.output) / "state-final.pth").string();
+    rwkv_bf16_training::save_state_checkpoint_pth(final_path, stream.value, L,
+                                                  H, N, buffers.time_state.p);
+#endif
+    std::cout << "saved: " << std::filesystem::absolute(final_path).string()
+              << '\n';
+    std::cout << "complete: steps=" << global_step
+              << " skipped_short_samples=" << skipped
+              << " seed=" << options.seed << '\n';
+  }
+#ifdef RWKV_NCCL_DP
+  dp.barrier(stream.value);
+#endif
+}
+
+} // namespace rwkv_tune

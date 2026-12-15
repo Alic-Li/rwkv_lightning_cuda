@@ -1,0 +1,3 @@
+{"segments":[{"text":"a","train":false}]}
+{"segments":[{"text":"b","train":false},{"text":"c","train":false},{"text":"d","train":true,"teacher_logp":-2.5,"end_target":0},{"text":"e","train":false},{"text":"f","train":false}]}
+{"segments":[{"text":"g","train":false},{"text":"h","train":true,"weight":-0.5}]}

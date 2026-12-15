@@ -18,6 +18,12 @@ description: Help agents operate and develop the RWKV Lightning CUDA repository.
 | CUDA/HIP PR 审查、冲突合并、远程 A/B、Graph 重放、GEMM 缓存和精度排查 | [后端开发与回归排查](references/backend-review.md) |
 | 修改后选测试、查失败、7.2B 字符串对齐、吞吐和显存压测 | [验证、回归与基准](references/validation.md) |
 
+## 源码导航
+
+- 从[推理引擎模块表](../../../src/README.md#推理引擎)定位调度、缓存和解码。对外接口在 `include/rwkv/inference/`，调度器私有实现放在 `src/inference/engine_modules/`。
+- 离线训练从[训练 CLI 模块表](../../../src/README.md#训练-cli)定位数据、训练步和续训。离线与在线共用的 BF16 执行逻辑查 [Executor 模块表](../../../src/training/README.md#executor-layout)。
+- 新增实现文件时更新对应的 [推理](../../../src/CMakeLists.txt)、[训练 CLI](../../../src/app/CMakeLists.txt) 或 [训练库](../../../src/training/CMakeLists.txt) 构建清单。按[验证参考](references/validation.md)覆盖受影响的入口。
+
 ## 先确认这些设置
 
 - 确认实际二进制、源码版本、平台、CUDA/HIP 后端、权重与词表。CLI 参数查该构建的 `--help`，API 参数查对应服务的文档和实际路由。原生推理 API、在线 RL API 和 Launcher 控制面各有自己的请求契约。

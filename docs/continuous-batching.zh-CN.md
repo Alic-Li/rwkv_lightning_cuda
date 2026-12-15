@@ -27,6 +27,8 @@
 
 控制回调在调度线程的步边界执行，应保持快速且不阻塞。流式回调返回 false 或抛异常后，调度器会先移除请求的所有行，再让调用线程返回或抛出异常。正常文本停止和原有 HTTP `finish_reason`、`matched_stop` 语义保持兼容。
 
+调度实现见[推理引擎模块表](../src/README.md#推理引擎)。从 [Scheduler::loop](../src/inference/engine_modules/scheduler.cpp) 跟踪请求接纳和调度，再到 [slots.cpp](../src/inference/engine_modules/slots.cpp) 检查槽位归属，或到 [hybrid.cpp](../src/inference/engine_modules/hybrid.cpp) 检查变长混批。
+
 ## 验证与性能比较
 
 ```sh

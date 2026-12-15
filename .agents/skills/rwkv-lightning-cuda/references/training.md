@@ -24,7 +24,13 @@ OUT_DIR=$(mktemp -d)
   --lr 0.0005 --lr-final 0.0005 --warmup-steps 0
 ```
 
-开发从 [共享 CLI](../../../../src/app/rwkv_tune.cpp) 和 [dataset.cpp](../../../../src/state_tuning/dataset.cpp) 进入。[Executor](../../../../src/training/executor.cpp) 管理执行，适配器训练和恢复在 [src/training/](../../../../src/training/)，模型前后向在 [CUDA BF16](../../../../src/model_train/bf16/)、[HIP BF16](../../../../hip/model_train/bf16/) 及 [HIP 基础算子](../../../../hip/bf16/)。训练 WKV 接口见 [rwkv_training_wkv.hpp](../../../../include/rwkv/runtime/rwkv_training_wkv.hpp)，训练公开接口见 [include/rwkv/bf16_training/](../../../../include/rwkv/bf16_training/)。模型加载、state 导出和 adapter 编码在 [src/io/](../../../../src/io/)。
+### 代码定位
+
+- [共享入口](../../../../src/app/rwkv_tune.cpp) 在创建 GPU 资源前启动 DP rank。参数和默认值查 [options.cpp](../../../../src/app/tune_modules/options.cpp) 与 [options.hpp](../../../../src/app/tune_modules/options.hpp)，训练生命周期查 [session.cpp](../../../../src/app/tune_modules/session.cpp)。
+- JSONL 字段解析查 [dataset.cpp](../../../../src/state_tuning/dataset.cpp)，分段、mask、EOS、RKL 和恢复行号查 [batch.cpp](../../../../src/app/tune_modules/batch.cpp)。预取会提前推进 reader，保存进度使用已消费批次的 `end_row`。分组查 [micro_batches.cpp](../../../../src/app/tune_modules/micro_batches.cpp)。
+- 学习率、反向和更新查 [step.cpp](../../../../src/app/tune_modules/step.cpp)，分片和归约查 [distributed.cpp](../../../../src/app/tune_modules/distributed.cpp)。保持全局监督 token 归一化，空 rank 也要参加归约。续训与导出查 [checkpoint.cpp](../../../../src/app/tune_modules/checkpoint.cpp)，日志字段查 [metrics.cpp](../../../../src/app/tune_modules/metrics.cpp)。
+
+[Executor](../../../../src/training/executor.cpp) 调用[执行模块](../../../../src/training/README.md#executor-layout)。适配器训练和恢复在 [src/training/](../../../../src/training/)，模型前后向在 [CUDA BF16](../../../../src/model_train/bf16/)、[HIP BF16](../../../../hip/model_train/bf16/) 及 [HIP 基础算子](../../../../hip/bf16/)。训练 WKV 接口见 [rwkv_training_wkv.hpp](../../../../include/rwkv/runtime/rwkv_training_wkv.hpp)，训练公开接口见 [include/rwkv/bf16_training/](../../../../include/rwkv/bf16_training/)。模型加载、state 导出和 adapter 编码在 [src/io/](../../../../src/io/)。
 
 ## 在线 RL
 

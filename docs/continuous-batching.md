@@ -22,6 +22,8 @@ The inference server runs one persistent scheduler for the loaded model on its C
 - EOS is excluded from saved recurrent state. The final emitted token, including one that completes a stop string or reaches the length limit, advances state before export.
 - Request workers run network callbacks. A slow SSE consumer can yield its slot and later resume from saved recurrent and sampling state. Cancellation removes the request's rows at a scheduler step boundary.
 
+See the [engine module map](../src/README.en.md#inference-engine). Follow [Scheduler::loop](../src/inference/engine_modules/scheduler.cpp) for admission and scheduling, [slots.cpp](../src/inference/engine_modules/slots.cpp) for slot ownership and [hybrid.cpp](../src/inference/engine_modules/hybrid.cpp) for mixed batches.
+
 ## Verify and benchmark
 
 ```bash
