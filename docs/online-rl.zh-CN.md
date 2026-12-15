@@ -398,6 +398,22 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 `--cache-aligned-prefixes` 保存完整分块的循环状态。参考打分传入 `score_from` 时，
 `suffix_head: true` 只投影目标起点及之后的行。GEMM 形状变化需在目标设备上复核精度。
 
+### HIP NoRA 解码
+
+独立 NoRA Actor 用 `--model` 指定训练底模 PTH。可加 `--decode-model PATH`，
+传同一 PTH 启用 FP16 解码，或传带来源哈希文件的 W8A16 量化权重。两份底模需同时放入显存。
+开启 `--cache-aligned-prefixes` 并只用显存缓存。BF16 负责预填、首个预测和全部缓存块。
+解码器导入 FP32 WKV，并将每层两个 shift 向量转为 FP16。解码状态不会回写前缀缓存。
+
+先同步 Learner 快照，逐个核对健康接口的 `decode_ready`、`decode_model` 和 `policy_version`。
+所有 Actor 使用同一解码配置。该模式只支持连续组批生成，指定策略版本、`continuous: true`
+及正数生成上限。保留实际采样的 token ID 和行为 logprob。BF16 评分对应另一分布，
+需要在目标温度和并发下检查偏差。
+
+MI250 上 7.2B、rank 64 的测试使用 `RWKV_HIP_ADAPTER_OPT=1`、
+`RWKV_ADAPTER_STAGING_MIB=1024` 和 `RWKV_ADAPTER_GPU_MIB=1600`。
+切换时需为新旧两份适配器留出空间。省略 `--decode-model` 即沿用 BF16 解码。
+
 ## Python 闭环示例
 
 仅依赖 `tqdm`，HTTP 使用 Python 标准库。读取提供的 `segments` 数据，每个 `train:true` 段作为待采样的 Assistant 轮次。

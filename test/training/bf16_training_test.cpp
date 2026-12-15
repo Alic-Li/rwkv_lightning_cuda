@@ -115,11 +115,78 @@ void check_pinned_bf16_rows() {
 }
 #endif
 
+#ifdef RWKV_USE_HIP
+void test_actor_decode() {
+  // Import a nonzero slot in a padded batch. The other slots must not change.
+  constexpr int L = 2, C = 320, B = 5;
+  std::vector<bf16> x(2 * L * C);
+  for (int i = 0; i < int(x.size()); ++i)
+    x[i] = to_bf16(i % 2 ? 1.5f : -2.f);
+  DeviceBuffer<bf16> src;
+  DeviceBuffer<uint16_t> dst;
+  DeviceBuffer<int> time;
+  upload(src, x);
+  upload(dst, std::vector<uint16_t>(x.size() * B, 0));
+  upload(time, std::vector<int>(B, 0));
+  import_decode_shift(nullptr, L, C, B, 2, src.p, dst.p, 1791, time.p);
+  const auto shifted = download(dst);
+  const auto elapsed = download(time);
+  for (int i = 0; i < B; ++i) {
+    near(elapsed[i], i == 2 ? 1791 : 0, 0, "elapsed");
+    for (int l = 0; l < 2 * L; ++l)
+      for (int j = 0; j < C; ++j)
+        near(shifted[(l * B + i) * C + j],
+             i == 2 ? (j % 2 ? 0x3e00 : 0xc000) : 0, 0, "shift");
+  }
+
+  // Verify the sampled IDs and logprob against a double precision CDF.
+  constexpr int V = 65536;
+  std::vector<float> logits(B * V);
+  for (int i = 0; i < B * V; ++i)
+    logits[i] = 3.f * std::sin(i * .0043);
+  for (int i = 0; i < B; ++i)
+    logits[i * V + 9973 * (i + 1)] = 10.05f;
+  DeviceBuffer<float> values, draws, lp;
+  DeviceBuffer<int> ids, bad;
+  const std::vector<float> u{1.f / .6f, .22f, .35f, .48f, .61f, .74f};
+  upload(draws, u);
+  lp.resize(B, "test lp");
+  ids.resize(B, "test ids");
+  bad.resize(1, "test flag");
+  auto run = [&] {
+    upload(values, logits);
+    sample_logits_f32(nullptr, B, V, values.p, draws.p, draws.p + 1,
+                      ids.p, lp.p, bad.p);
+    return download(bad)[0];
+  };
+  near(run(), 0, 0, "finite logits");
+  auto tokens = download(ids);
+  auto probs = download(lp);
+  for (int b = 0; b < B; ++b) {
+    double sum = 0;
+    std::vector<double> cdf;
+    for (int j = 0; j < V; ++j) {
+      sum += std::exp(double(logits[b * V + j]) * u[0]);
+      cdf.push_back(sum);
+    }
+    int token = std::lower_bound(cdf.begin(), cdf.end(), sum * u[b + 1]) - cdf.begin();
+    near(tokens[b], token, 0, "actor token");
+    near(probs[b], double(logits[b * V + token]) * u[0] - std::log(sum),
+         1.e-5, "actor logprob");
+  }
+  logits.back() = std::numeric_limits<float>::quiet_NaN();
+  near(run(), 1, 0, "nonfinite logits");
+}
+#endif
+
 int main() {
   try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
       return 77;
+#ifdef RWKV_USE_HIP
+    test_actor_decode();
+#endif
     constexpr int N = 64, T = 5, E = T * N, S = N * N;
     std::array<std::vector<double>, 6> x;
     std::array<DeviceBuffer<bf16>, 6> gpu, grad;
@@ -509,8 +576,10 @@ int main() {
         h.resize(DE);
       for (size_t i = 0; i < DE; i += N) {
         float kk[N], norm = 0;
-        for (float &x : kk)
-          norm += (x = normal(rng)) * x;
+        for (float &x : kk) {
+          x = normal(rng);
+          norm += x * x;
+        }
         norm = std::sqrt(norm);
         for (int j = 0; j < N; ++j) {
           // r w k v a b dy, with a = -kk and b = kk * alpha as in the model.

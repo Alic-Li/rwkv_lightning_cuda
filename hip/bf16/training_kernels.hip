@@ -3,6 +3,7 @@
 
 #include "rwkv/bf16_training/runtime.hpp"
 
+#include <hip/hip_fp16.h>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -467,9 +468,33 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     atomicAdd(loss, row_loss);
 }
 
+__device__ __forceinline__ float sample_value(bf16 x) { return to_float(x); }
+__device__ __forceinline__ float sample_value(float x) { return x; }
+struct alignas(16) Float8Tk { float v[8]; };
+__device__ __forceinline__ Float8Tk ld8_tk(const float *p) {
+  Float8Tk out;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    out.v[i] = p[i];
+  return out;
+}
+
+__global__ void import_shift(int channels, int stride, int row,
+                             const bf16 *src, half *dst, int elapsed,
+                             int *time) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  int l = blockIdx.y;
+  if (c < channels)
+    dst[(size_t(l) * stride + row) * channels + c] =
+        __float2half(to_float(src[l * channels + c]));
+  if (!c && !l)
+    time[row] = elapsed;
+}
+
 // Wave64/Wave32-portable fused GPU online-softmax inverse-CDF sampler.
-__global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
-    int vocab, const bf16 *__restrict__ logits,
+template <typename T>
+__global__ __launch_bounds__(kThreads) void sample_logits_kernel_v8(
+    int vocab, const T *__restrict__ logits,
     const float *__restrict__ inv_temperature_ptr,
     const float *__restrict__ u01_ptr, int *__restrict__ out_tokens,
     float *__restrict__ out_logprobs, int *__restrict__ bad_flag) {
@@ -497,13 +522,13 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
   OnlineSoftmax acc{-FLT_MAX, 0.0f};
   int local_bad = 0;
   for (int v = tid; v < vocab8; v += kThreads) {
-    const Bf16x8Tk pack =
+    const auto pack =
         ld8_tk(logits + base + (static_cast<long long>(v) << 3));
     float vals[8];
     float m8 = -FLT_MAX;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      const float x = to_float(pack.v[k]) * inv_temp;
+      const float x = sample_value(pack.v[k]) * inv_temp;
       if (!isfinite(x))
         local_bad = 1;
       vals[k] = x;
@@ -544,11 +569,11 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
     float p[8];
     float t_sum = 0.0f;
     if (v < vocab8) {
-      const Bf16x8Tk pack =
+      const auto pack =
           ld8_tk(logits + base + (static_cast<long long>(v) << 3));
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        p[k] = expf(to_float(pack.v[k]) * inv_temp - max_logit);
+        p[k] = expf(sample_value(pack.v[k]) * inv_temp - max_logit);
         t_sum += p[k];
       }
     }
@@ -605,7 +630,7 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
     const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
     out_tokens[row] = tok;
     out_logprobs[row] =
-        to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
+        sample_value(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
   }
 }
 
@@ -1051,6 +1076,25 @@ void target_logprobs_bf16(hipStream_t stream, int rows, int vocab,
                                                        out, temperature);
 }
 
+void import_decode_shift(hipStream_t stream, int layers, int channels, int stride,
+                         int row, const bf16 *src, void *dst, int elapsed, int *time) {
+  import_shift<<<dim3((channels + 255) / 256, 2 * layers), 256, 0, stream>>>(
+      channels, stride, row, src, static_cast<half *>(dst), elapsed, time);
+  gpu_check(hipGetLastError(), "import decode shifts");
+}
+
+void sample_logits_f32(hipStream_t stream, int rows, int vocab,
+                       const float *logits, const float *inv_temperature,
+                       const float *u01, int *tokens, float *lp, int *bad) {
+  if (rows <= 0 || vocab <= 0 || vocab % 8 || !logits || !inv_temperature ||
+      !u01 || !tokens || !lp || !bad)
+    throw std::invalid_argument("invalid FP32 sampling arguments");
+  gpu_check(hipMemsetAsync(bad, 0, sizeof(int), stream), "clear bad logits");
+  sample_logits_kernel_v8<float><<<rows, kThreads, 0, stream>>>(
+      vocab, logits, inv_temperature, u01, tokens, lp, bad);
+  gpu_check(hipGetLastError(), "sample FP32 decode logits");
+}
+
 void sample_logits_bf16(hipStream_t stream, int rows, int vocab,
                         const bf16 *logits, const float *inv_temperature,
                         const float *u01, int *out_tokens, float *out_logprobs,
@@ -1062,7 +1106,7 @@ void sample_logits_bf16(hipStream_t stream, int rows, int vocab,
   gpu_check(hipMemsetAsync(bad_flag, 0, sizeof(int), stream),
             "zero sample bad_flag");
   if ((vocab & 7) == 0 && aligned16_tk(logits)) {
-    sample_logits_bf16_kernel_v8<<<rows, kThreads, 0, stream>>>(
+    sample_logits_kernel_v8<bf16><<<rows, kThreads, 0, stream>>>(
         vocab, logits, inv_temperature, u01, out_tokens, out_logprobs,
         bad_flag);
   } else {

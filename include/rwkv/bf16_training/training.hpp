@@ -307,6 +307,14 @@ void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
                         const float *u01, int *out_tokens, float *out_logprobs,
                         int *bad_flag);
 
+#ifdef RWKV_USE_HIP
+void import_decode_shift(cudaStream_t stream, int layers, int channels, int stride,
+                         int row, const bf16 *src, void *dst, int elapsed, int *time);
+void sample_logits_f32(cudaStream_t stream, int rows, int vocab,
+                       const float *logits, const float *inv_temperature,
+                       const float *u01, int *tokens, float *lp, int *bad);
+#endif
+
 // Optional device destinations, each [rows, channels]. Block indices are
 // zero-based. Outputs are copied before the next layer reuses the activation.
 struct ForwardFeatures {

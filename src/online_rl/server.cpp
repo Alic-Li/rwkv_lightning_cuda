@@ -1,4 +1,7 @@
 #include "server.hpp"
+#ifdef RWKV_USE_HIP
+#include "hip_actor_decode.hpp"
+#endif
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/nora.hpp"
@@ -111,6 +114,7 @@ struct Options {
   std::string model, adapter, state, resume, host = "127.0.0.1",
                                              output = "online-rl-output";
   std::string role = "colocated"; // colocated | actor | learner
+  std::string decode_model;
   std::string weights_shm;        // optional /dev/shm path for fast delta sync
 #ifdef RWKV_NCCL_DP
   std::string devices;
@@ -160,6 +164,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
              "  --role colocated|actor|learner (default: colocated; actor/learner splits GPUs)\n"
              "  --max-policy-lag INT (allow stale rollouts up to N steps behind learner, default 0)\n"
+             "  --decode-model PATH (HIP NoRA actor only, BF16 prefill + FP16/W8 continuation)\n"
              "  --weights-shm PATH (optional /dev/shm binary file for millisecond delta weight sync)\n"
              "  --cache-aligned-prefixes (split roles, VRAM-only chunk checkpoints)\n"
              "  --cache-nora-b (pre-expand BF16 B for dedicated actors and references)\n"
@@ -243,6 +248,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.gemm_mode = v;
     else if (key == "--role")
       o.role = v;
+    else if (key == "--decode-model")
+      o.decode_model = v;
     else if (key == "--weights-shm")
       o.weights_shm = v;
     else if (key == "--max-policy-lag")
@@ -321,6 +328,13 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
   if (o.aligned_prefixes && (o.role == "colocated" || !o.cache_capacity.vram ||
                              o.cache_capacity.ram))
     throw std::invalid_argument("aligned prefixes need a dedicated role and VRAM-only cache");
+  if (!o.decode_model.empty()) {
+#ifndef RWKV_USE_HIP
+    throw std::invalid_argument("--decode-model requires HIP");
+#endif
+    if (!miss || !nora || o.role != "actor" || !o.aligned_prefixes)
+      throw std::invalid_argument("--decode-model requires an aligned NoRA actor");
+  }
   if (!o.alpha_set)
     o.alpha = float(o.rank);
   if (nora && o.alpha_set &&
@@ -549,6 +563,9 @@ class Runtime {
   uint8_t *pinned_weights_ = nullptr;
   size_t pinned_weights_bytes_ = 0;
   std::unique_ptr<BatchDecoder> decoder_;
+#ifdef RWKV_USE_HIP
+  std::unique_ptr<HipActorDecode> fast_;
+#endif
   rwkv7_server::TrieTokenizer tokenizer_;
   std::unique_ptr<rwkv7_server::PrefixCachePool> cache_;
   std::deque<std::shared_ptr<Policy>> policies_;
@@ -681,6 +698,11 @@ class Runtime {
     const size_t adap_bytes = adapter_elems_ * sizeof(bf16);
     if (total_bytes != sizeof(hdr) + init_bytes + adap_bytes)
       throw HttpError(400, "weight shm payload length mismatch");
+#ifdef RWKV_USE_HIP
+    if (fast_)
+      fast_->install(model_.base_fingerprint(), actor_adapter_targets_,
+                     pinned_weights_ + sizeof(hdr) + init_bytes, adapter_elems_);
+#endif
     // In-place H2D copy into fixed GPU addresses: CUDA Graphs stay 100% valid!
     gpu_check(cudaMemcpyAsync(active_initial_.p, pinned_weights_ + sizeof(hdr),
                               init_bytes, cudaMemcpyHostToDevice,
@@ -1032,8 +1054,15 @@ public:
       actor_view_ = active_view_;
       actor_exec_ =
           std::make_unique<Executor>(actor_view_, o_.chunk, stream_.value);
-      decoder_ =
-          std::make_unique<BatchDecoder>(active_view_, o_.batch, stream_.value);
+#ifdef RWKV_USE_HIP
+      if (!o_.decode_model.empty()) {
+        if (o_.alpha != o_.rank)
+          throw std::invalid_argument("HIP decode requires unit NoRA scale");
+        fast_ = std::make_unique<HipActorDecode>(o_.decode_model, o_.batch,
+            learner_.layers, learner_.channels, learner_.vocab);
+      } else
+#endif
+        decoder_ = std::make_unique<BatchDecoder>(active_view_, o_.batch, stream_.value);
       auto p = std::make_shared<Policy>();
       p->version = run_id_ + ":0";
       p->step = 0;
@@ -1199,6 +1228,10 @@ public:
     r["wkv_io_dtype"] = "bfloat16";
     r["wkv_state_dtype"] = "float32";
     r["gemm_mode"] = o_.gemm_mode;
+    r["decode_model"] = o_.decode_model;
+#ifdef RWKV_USE_HIP
+    r["decode_ready"] = !fast_ || fast_->ready();
+#endif
     r["max_grad_norm"] = o_.max_grad_norm;
 #ifdef RWKV_USE_HIP
     r["gemm_tile_rows"] = 32;
@@ -1366,8 +1399,13 @@ public:
         r.cached = cached;
         out_logits[idx] = last;
         if (load_decoder) {
-          decoder_->load(items[idx].first, actor_exec_->state().p,
-                         actor_exec_->shifts().p);
+#ifdef RWKV_USE_HIP
+          if (fast_)
+            fast_->load(items[idx].first, actor_exec_->state().p, actor_exec_->shifts().p,
+                        int(lead.prompt.size()), stream_.value);
+          else
+#endif
+            decoder_->load(items[idx].first, actor_exec_->state().p, actor_exec_->shifts().p);
         }
       }
     }
@@ -1615,17 +1653,28 @@ public:
       active_slots.clear();
       return;
     }
-    if (!decoder_ || decoder_->capacity() < o_.batch) {
-      decoder_.reset();
-      decoder_ = std::make_unique<BatchDecoder>(active_view_, o_.batch,
-                                                stream_.value);
-    }
-    // Single compact/resize pass: keeps surviving rows in [0..kept) and opens
-    // [kept..total_B) for newly admitted rows.
-    if (kept == 0) {
-      decoder_->reset_rows(total_B);
-    } else if (kept != previous || !admitted.empty()) {
-      decoder_->compact(keep_indices, total_B);
+#ifdef RWKV_USE_HIP
+    if (fast_) {
+      if (!kept || kept != previous || !admitted.empty()) {
+        fast_->resize(keep_indices, total_B, stream_.value);
+        if (admitted.empty())
+          sync();
+      }
+    } else
+#endif
+    {
+      if (!decoder_ || decoder_->capacity() < o_.batch) {
+        decoder_.reset();
+        decoder_ = std::make_unique<BatchDecoder>(active_view_, o_.batch,
+                                                  stream_.value);
+      }
+      // Single compact/resize pass: keeps surviving rows in [0..kept) and opens
+      // [kept..total_B) for newly admitted rows.
+      if (kept == 0) {
+        decoder_->reset_rows(total_B);
+      } else if (kept != previous || !admitted.empty()) {
+        decoder_->compact(keep_indices, total_B);
+      }
     }
     if (!admitted.empty()) {
       std::vector<std::pair<int, Rollout *>> prefill_items;
@@ -1693,9 +1742,13 @@ public:
     }
     const bool need_sample = (still_active > 0);
     if (need_sample || !finished_cache_slots.empty()) {
-      decoder_->forward_and_sample(view, feed.data(), active_temp, u01.data(),
-                                   next_tok.data(), next_lp.data(),
-                                   need_sample);
+#ifdef RWKV_USE_HIP
+      if (fast_)
+        fast_->sample(feed, active_temp, u01.data(), next_tok.data(), next_lp.data());
+      else
+#endif
+        decoder_->forward_and_sample(view, feed.data(), active_temp, u01.data(),
+                                     next_tok.data(), next_lp.data(), need_sample);
       for (int s : finished_cache_slots) {
         auto &row = active_slots[s].req->rows[active_slots[s].row_idx];
         decoder_->row_logits_f32(s, cache_logits_f32);
@@ -1728,6 +1781,8 @@ public:
     }
   }
   Json::Value completions(const Json::Value &r) {
+    if (!o_.decode_model.empty())
+      throw HttpError(400, "HIP decode requires continuous completions");
     if (is_learner_only())
       throw HttpError(400, "completions disabled in learner role");
     auto p = policy(r);

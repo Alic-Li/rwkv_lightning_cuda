@@ -326,6 +326,28 @@ frozen references. Memory overhead is four bytes per B element.
 For reference scoring, `suffix_head: true` with `score_from` omits output
 projection before the first target. Check numeric drift when changing GEMM shapes.
 
+### HIP NoRA continuation decoding
+
+On a dedicated NoRA actor, keep the training PTH in `--model` and optionally add
+`--decode-model PATH` with the same PTH for FP16 inference or its W8A16 archive
+and source fingerprint sidecar. Use `--cache-aligned-prefixes` with a VRAM-only
+cache. Both backbones must fit. BF16 prefill supplies the first prediction
+and every cached block. The decoder imports FP32 WKV and converts the two
+shift vectors per layer to FP16. It never writes continuation state back
+to the prefix cache.
+
+Sync the learner snapshot before sampling. Check `decode_ready`, `decode_model`
+and `policy_version` in health on each actor. Use the same decode configuration
+across actors. Send pinned continuous requests with positive generation limits.
+This path only serves continuous generation. Keep the returned token IDs
+and behavior log probabilities together. The BF16 scoring endpoint measures
+a different distribution. Validate drift at the intended temperature and width.
+
+For the 7.2B rank-64 MI250 test we used `RWKV_HIP_ADAPTER_OPT=1`,
+`RWKV_ADAPTER_STAGING_MIB=1024` and `RWKV_ADAPTER_GPU_MIB=1600`.
+Budget for the incoming adapter and the previous lease during publication.
+Omit `--decode-model` to keep the original BF16 path.
+
 ## Save and recover
 
 `--save` in the Python client requests exports on publication. A returned directory
