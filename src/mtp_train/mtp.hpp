@@ -1,7 +1,9 @@
 #pragma once
 #include "mtp_config.hpp"
 #include "rwkv/bf16_training/training.hpp"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <vector>
@@ -12,6 +14,26 @@ using rwkv_bf16_training::DeviceBuffer;
 constexpr int K =
     3; // trained depths in v1, independent of the inference default
 using Counts = std::array<size_t, K>;
+
+// One-based AdamW updates, independent of sample count and epoch boundaries.
+struct LearningRateSchedule {
+  float peak, final_lr;
+  uint64_t warmup_steps, total_steps;
+
+  uint64_t peak_step() const { return warmup_steps ? warmup_steps : 1; }
+
+  float operator()(uint64_t step) const {
+    if (step < warmup_steps)
+      return peak * (float(step) / float(warmup_steps));
+    if (step <= peak_step() || peak == final_lr)
+      return peak;
+    if (step >= total_steps)
+      return final_lr;
+    constexpr double pi = 3.14159265358979323846;
+    const double t = double(step - peak_step()) / double(total_steps - peak_step());
+    return float(final_lr + (double(peak) - final_lr) * 0.5 * (1 + std::cos(pi * t)));
+  }
+};
 
 struct Tensor {
   bf16 *x;
@@ -43,8 +65,22 @@ struct Weights {
 struct Branch {
   Tensor key[K], value[K];
 };
+struct PackedRow {
+  int begin, position;
+};
 void attend(bool backward, int rows, int depth, Branch branch, Tensor query,
-            Tensor gate, Tensor output, float *probs);
+            Tensor gate, Tensor output, float *probs, const PackedRow *layout);
+
+// One independent window per active lane. The first skip rows are history.
+struct DraftTile {
+  rwkv_bf16_training::ForwardFeatures features;
+  int rows, skip, available;
+  const float *weights;
+  int position;
+  int valid_rows(int depth) const {
+    return std::max(0, std::min(rows, available - 2 - depth));
+  }
+};
 
 struct Drafter {
   struct Impl;
@@ -52,10 +88,8 @@ struct Drafter {
   Drafter(Weights &weights, const bf16 *frozen_head);
   ~Drafter();
   void reset();
-  // Input contains available tokens. The first skip anchors supply window
-  // history only. Counts normalize over the entire optimizer batch.
-  void train(rwkv_bf16_training::ForwardFeatures features, int rows, int skip,
-             int available, const float *weights, Counts counts, int position);
+  // Counts normalize over the entire optimizer batch across all micro-batches.
+  void train(const std::vector<DraftTile> &tiles, Counts counts);
   std::array<float, K> losses();
 };
 } // namespace mtp_train

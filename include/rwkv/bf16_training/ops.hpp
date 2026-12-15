@@ -65,6 +65,13 @@ void rwkv7_add_layer_norm_bf16_launch(cudaStream_t stream, int rows, int C,
                                       const bf16 *a, const bf16 *b,
                                       bf16 *sum_out, const bf16 *weight,
                                       const bf16 *bias, bf16 *y, float eps);
+#ifndef RWKV_USE_HIP
+// CUDA packed backward: dx += dy @ W, BF16 inputs and FP32 accumulation.
+// Pin the reduction algorithm independently of the packed row count.
+void linear_backward_input_accumulate_pinned(cudaStream_t stream, int rows,
+                                             int in, int out, const bf16 *dy,
+                                             const bf16 *weight, float *dx);
+#endif
 void rwkv7_v3a_linear_bf16_launch(cudaStream_t stream, int M, int K, int N,
                                   const bf16 *x, const bf16 *weight, bf16 *y);
 void rwkv7_v3a_linear_bf16_accumulate_launch(cudaStream_t stream, int M, int K,

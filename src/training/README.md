@@ -33,7 +33,7 @@ is compiled separately into `rwkv::training`.
 | [workspace](executor_modules/workspace.cpp) | Own device buffers and pinned staging slots, synchronize transfers and reset recurrent state |
 | [tape](executor_modules/tape.cpp) | Allocate storage behind the block tape views shared by training and decoding |
 | [activation_cache](executor_modules/activation_cache.cpp) | Size the window pool and bind full, selective or replay tapes |
-| [forward](executor_modules/forward.cpp) | Run single-lane forward, prefill without recording a tape, read logits and score tokens |
+| [forward](executor_modules/forward.cpp) | Run single-lane forward, prefill single or packed lanes with optional frozen features, read logits and score tokens |
 | [chunk_plan](executor_modules/chunk_plan.cpp) | Validate inputs, align targets and metadata, and pack samples into lanes without updating device state |
 | [window_backward](executor_modules/window_backward.cpp) | Plan windows, save boundaries, replay in reverse window order and reduce state gradients |
 | [output_head](executor_modules/output_head.cpp) | Select active rows, tile the output head and compute CE, span RKL and RL gradients |

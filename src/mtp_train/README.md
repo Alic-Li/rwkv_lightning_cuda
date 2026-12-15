@@ -1,6 +1,23 @@
-# RWKV7-G1l 7.2B 的 MTP 续训
+# RWKV7 7.2B 的 MTP 续训与微调
 
-`rwkv_mtp_train` 是单卡 CUDA 训练程序，链接现有的 `rwkv_tune_data` 和 `rwkv::training`。输入为匹配的浮点 PTH 和 [OpenMOSE v1 草稿权重](../../docs/mtp.zh-CN.md)。主模型全程冻结，训练深度固定为 3，滑窗为 512。训练和部署使用相同的词表排列、embedding 和输出头。运行二进制无需 Python、LibTorch 或推理服务。
+**`rwkv_mtp_train` 只支持从已有 MTP 权重继续训练。** `--mtp-init` 加载 [OpenMOSE v1 草稿权重](../../docs/mtp.zh-CN.md) 或本程序导出的 `mtp.safetensors`。`--model` 指定部署时使用的浮点 PTH，作为冻结的 BF16 教师。只更新草稿模型，训练深度固定为 3，滑窗为 512。单卡 CUDA 即可运行，无需 Python、LibTorch 或推理服务。
+
+例如，加载 G1l 的 MTP 权重，用 G1n 7.2B 作为教师，属于**跨基模迁移微调**。先确认模型结构和词表兼容，再用目标基模比较微调前后的草稿接受率与实际吞吐。
+
+## 如何选择学习率
+
+| 场景 | 峰值学习率 | 最终学习率 | 预热步数 | 适用范围 |
+|---|---:|---:|---:|---|
+| 已有 MTP 权重续训或迁移微调 | `2e-5` | `2e-6` | `10` | 本页示例，参考 [NoRA 微调示例](../nora/README.md#build-and-training) 的起止学习率和预热步数 |
+| 从随机初始化开始训练 MTP | `1e-3` | — | `200` | 参考 [OpenMOSE 训练配方](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)，当前程序不提供随机初始化入口 |
+
+微调示例使用 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10`。第 1 步使用 `2e-6`，第 10 步线性预热至 `2e-5`，随后按余弦曲线衰减，最后一步达到 `2e-6`。NoRA 使用指数衰减。建议用独立验证集选择检查点。
+
+- `--lr` 指定峰值。设置 `--warmup-steps N` 时，前 N 步的学习率为 `lr × step / N`。关闭预热时，第 1 步直接使用峰值。
+- `--lr-final` 指定最终学习率，要求 `0 < lr_final ≤ lr`。省略时预热结束后保持峰值。默认参数为 `--lr 1e-5 --warmup-steps 0`，学习率全程恒定。
+- 整次训练共用一条曲线，跨 epoch 不重启。总步数为每轮有效更新数乘以 `--epochs`，若指定正数 `--max-steps`，则取两者中较小值。若计划在达到峰值时或之前结束，训练器会保留预热计划并提示没有剩余步数用于退火。
+
+重新加载导出权重时，AdamW 动量、更新步数、学习率调度进度和数据游标都会重置。程序不会从上次中断的位置自动恢复。
 
 ## 构建和运行
 
@@ -15,17 +32,34 @@ cmake --build build --target rwkv_mtp_train -j4
 MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
 MTP=/path/to/7.2B_mtp.safetensors
 DATA=/path/to/baton_g1m_r1_clean.jsonl
-OUT=out/mtp-k3
-./build/rwkv_mtp_train --check-data --data "$DATA" --ctx 32768
+OUT=out/mtp-finetune-k3
+./build/rwkv_mtp_train --check-data --data "$DATA" --ctx 34304 --batch-size 8 --micro-bsz 2
 ./build/rwkv_mtp_train --model "$MODEL" --mtp-init "$MTP" \
   --data "$DATA" \
-  --ctx 32768 --chunk 512 --batch-size 2 --depth 3 \
-  --epochs 1 --lr 1e-5 --max-grad-norm 1 --save-every 50 --output "$OUT"
+  --ctx 34304 --chunk 512 --batch-size 8 --micro-bsz 2 --depth 3 \
+  --epochs 1 --lr 2e-5 --lr-final 2e-6 --warmup-steps 10 --max-grad-norm 1 \
+  --save-every 50 --output "$OUT"
 ```
 
-- 加 `--max-steps 2` 可做两次更新的小规模验证。每个 batch 依次执行各样本，FP32 梯度累加后更新一次。数据按文件顺序加载。默认 AdamW β=(0.9,0.99)，无权重衰减，恒定学习率。
-- 训练结束写入 `$OUT/mtp.safetensors` 和 `$OUT/mtp.json`。中间导出位于 `$OUT/step-N/`。请使用新目录。已有导出可作为下一次 `--mtp-init`，优化器和数据游标会重新初始化。
+- 使用 AdamW，β=(0.9,0.99)，权重衰减为 0，默认全局梯度裁剪阈值为 1。
+- `--check-data` 输出的 `updates_per_epoch` 按指定 batch size 统计每轮有效更新数。数据按文件顺序加载。没有有效目标的 batch 不计步。加 `--max-steps 2` 可做两次更新的小规模验证。
+- 训练结束写入 `$OUT/mtp.safetensors` 和 `$OUT/mtp.json`。中间导出位于 `$OUT/step-N/`。请使用新目录。
 - 部署给原基模传 `--mtp-path "$OUT/mtp.safetensors" --mtp-k 3`。导出保留 31 个 BF16 张量及 I64 全词表排列，`dep` 形状仍为 [8,4096]，只训练前 3 行。头部的 `mtp_meta` 包含深度、层号和基模 SHA-256。模型尺寸一致仍需核对实际版本。
+
+## 单卡微批与梯度累积
+
+- `--batch-size` 是每次 AdamW 更新的总样本数，默认 1。它决定每轮更新次数和学习率曲线的长度。
+- `--micro-bsz`（别名 `--micro-batch-size`）沿用 NoRA 的微批分组逻辑，指定单卡一次合批的样本数上限，默认 1，超过总 batch 时按总 batch 处理。有效微批大小乘以 `min(chunk, ctx)` 不能超过 65535。
+- 例如 `--batch-size 8 --micro-bsz 2` 每次合批 2 条，完整批次累积 4 次。若总 batch 为 5，则按 2、2、1 分组。每轮末尾不足总 batch 的样本也会更新一次，只要有有效目标。
+- 各深度按整个总 batch 的有效目标数归一化。所有微批累加 FP32 梯度后统一裁剪、更新 AdamW、推进学习率和记录日志。`--save-every` 也按 AdamW 更新次数计算。
+
+冻结的 BF16 教师将不同长度的样本按块紧凑排列，分别维护 WKV 和 shift 状态。草稿模型合并各样本的窗口做前后向，按窗口隔离注意力、位置编码和 FFN 历史。显存主要随微批大小和样本长度增长。显存不足时先减小微批，保持总 batch 不变。与 NoRA 一样，训练器固定 BF16 前向矩阵乘法的算法。浮点梯度累加顺序仍可能带来细微差异。
+
+## 训练进度与日志
+
+加载权重时，训练器并行扫描训练集以统计有效更新步数。交互终端每次更新后原地刷新两行。第一行显示进度条、步数、轮次、平均处理速度和预计剩余时间。第二行显示 loss、三个深度的 KL、裁剪前的梯度范数和当前学习率。宽度足够时也显示各深度目标数与本轮数据行号。速度按含掩码上下文的输入位置计算。重定向或管道输出保留逐步纯文本格式。
+
+每次更新后，训练器立即向 `$OUT/train.log` 追加并刷新一条完整记录。可在另一终端执行 `tail -f "$OUT/train.log"`。按 Ctrl+C 中断时，已写入的日志会保留。保存权重的频率仍由 `--save-every` 控制。
 
 ## 数据和目标对齐
 

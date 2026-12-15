@@ -2,7 +2,7 @@
 
 基于本仓库 `ec2495f` 和 [OpenMOSE b22a905 的架构与训练说明](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)。以下目录、接口和参数为设计建议。实测使用已有二进制和临时检测程序，未进行参数更新。
 
-> 后续已实现单卡 CUDA 训练。最新命令、数据清洗和导出规则见 [rwkv_mtp_train 使用说明](../src/mtp_train/README.md)。以下为实现前的评估记录。
+> 后续已实现单卡 CUDA 续训。当前程序需要已有 MTP 权重，微调可从 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` 开始。最新命令、数据清洗和导出规则见 [rwkv_mtp_train 使用说明](../src/mtp_train/README.md)。以下为实现前的评估记录。
 
 ## 建议范围
 
@@ -65,7 +65,7 @@
 2. 本地 [verify_batch](../cuda/modeling_rwkv7/mtp/speculative_decode.cu) 首轮只跑主模型，下一轮才提案。若把每个 train=true 连续区间模拟为一次冷启动生成，首 token 为锚点，第三个 token 才是深度 1 的首个目标。按此策略，三层分别有 316,250、313,408、310,566 个有效位置。上游可以预填草稿 KV，本仓库当前纯解码路径不这样做。真实会话边界若与 train 标记不同，应允许显式指定。切 chunk 时保留最多 K 个待补目标，确保长段中间不丢标签、不重复算 loss。跨块保留 KV 和 shift，首版可在边界截断历史梯度，并用整段参考测差异。
 3. 建议先用全 65,536 词表做正向 KL(P_teacher ∥ Q_draft)，每个深度按有效位置归一化后等权。温度 1 时 d_logits 为 Q−P，再乘掩码与归一化系数。冻结主模型的输入特征和目标分布。教师同一位置可跨深度复用，按 128 或 256 行投影，避免持有长序列全词表 logits。部署评估再按 draft_vocab 前 16,384 行计算候选。若训练时也只算候选行，需双侧同表重归一化并报告遗漏概率质量，所得目标与全词表 KL 有差异。
 4. 单卡预算按 BF16 主模型全权重约 13.41 GiB，当前加载器把归一化 embedding 的 512 MiB 放在主存。草稿 BF16 副本及 FP32 主权重、梯度、Adam 一二阶矩共约 4.15 GiB。以上不含激活、工作区、CUDA 上下文和缓存，不能当作峰值。主模型无需保存整网反向激活。以每行 3×4096×2 字节计，全量特征约 79.31 GiB，仅保存上述连续监督区间的三路特征约 7.37 GiB。后者适用于冷启动方案，另存 token、边界及指纹。反复试验时可省去大部分主模型重算。
-5. [上游训练摘要](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)给出的约十亿 token 配方为 AdamW、β=(0.9,0.99)、无衰减、裁剪 1、学习率 1e-3 和 200 步预热。这个样本只有约 32 万标注 token，适合做接入、过拟合小批和领域续训验证。可先比较 1e-5、3e-5 的小步更新，按实际步数设预热，保留未训练基线和通用验证集。
+5. 从头训练可参考[上游训练摘要](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)的约十亿 token 配方，使用 AdamW、β=(0.9,0.99)、无权重衰减、裁剪 1、学习率 `1e-3` 和 200 步预热。加载已有权重时，参考 [NoRA 微调示例](../src/nora/README.md#build-and-training)，先试 10 步预热至 `2e-5`，再按余弦曲线衰减至 `2e-6`。保留微调前的基线和通用验证集。
 
 ## 训练前的候选表对照实验
 

@@ -213,7 +213,7 @@ def main():
         sample = Path(work) / "train.jsonl"
         sample.write_text('{"text":"One two three four five six seven eight."}\n', encoding="utf-8")
         run(bundle / ("rwkv_mtp_train" + SUFFIX), "--check-data", "--data", sample,
-            cwd=work, env=smoke_env)
+            "--batch-size", "4", "--micro-batch-size", "2", cwd=work, env=smoke_env)
     # Every shipped binary answers -v/--version with exactly "<name> <version>".
     # The C++ binaries take the version from VERSION at configure time; the Go
     # ones only know it when stamped above.

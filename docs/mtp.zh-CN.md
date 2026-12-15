@@ -4,6 +4,10 @@
 
 MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理当前 token 和这 K 个候选，保存每个位置的状态及全词表 logits。原采样器每次仍只选一个 token。只要采样结果与下一候选一致，就能直接取出已算好的结果，省去一次主模型前向。
 
+**已有草稿权重的微调。** [CUDA 训练器](../src/mtp_train/README.md)要求通过 `--mtp-init` 加载已有权重，优化器重新初始化。可参考 [NoRA 示例](../src/nora/README.md#build-and-training)的起止学习率和预热步数，从 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` 开始。MTP 预热后按余弦曲线衰减，省略 `--lr-final` 时保持峰值。[OpenMOSE 配方](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary)中的 `1e-3` 和 200 步预热供从头训练参考，当前程序没有随机初始化模式。
+
+`--batch-size 8 --micro-bsz 2` 表示单卡每次合批最多 2 条样本，完整批次累积 4 次后更新一次 AdamW。`--micro-bsz` 也可以写成 `--micro-batch-size`。
+
 ## 1. 权重和张量布局
 
 [配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)固定为 G1l-7.2B-20261031。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。 启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，只有传入 `--mtp-path` 才启用。

@@ -69,7 +69,9 @@ double Weights::update(float lr, uint64_t step, float clip) {
   double magnitude = std::sqrt(sq);
   AdamConfig cfg;
   cfg.learning_rate = lr;
+  cfg.beta1 = 0.9f;
   cfg.beta2 = 0.99f;
+  cfg.weight_decay = 0.f;
   if (clip > 0 && magnitude > clip)
     cfg.grad_scale = float(clip / magnitude);
   adam_update_state_f32(nullptr, master.p, grad.p, m.p, v.p, grad.n, step, cfg,

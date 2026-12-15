@@ -33,6 +33,18 @@ void Executor::prefill_features(const FrozenModelView &m, const int *tokens,
                                 int count, const ForwardFeatures &features) {
   impl_->forward(m, tokens, count, LogitsMode::None, false, &features);
 }
+void Executor::prefill_packed(const FrozenModelView &m, const int *tokens,
+                              const std::vector<int> &offsets,
+                              const ForwardFeatures *features) {
+  if (!tokens || offsets.size() != size_t(impl_->B + 1) || offsets.front() != 0)
+    throw std::invalid_argument("invalid packed prefill inputs");
+  for (int i = 0; i < impl_->B; ++i)
+    if (offsets[i + 1] < offsets[i] ||
+        offsets[i + 1] - offsets[i] > impl_->chunk)
+      throw std::invalid_argument("invalid packed prefill lane length");
+  impl_->forward(m, tokens, offsets.back(), LogitsMode::None, false, features,
+                 impl_->B == 1 ? nullptr : offsets.data());
+}
 std::vector<float> Executor::last_logits() const {
   return impl_->last_logits();
 }

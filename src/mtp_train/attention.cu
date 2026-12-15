@@ -21,10 +21,12 @@ __device__ int offset(int anchor, int pos, int h) {
 
 template <bool Backward>
 __global__ void sliding_attention(int depth, Branch branch, Tensor q,
-                                  Tensor gate, Tensor y, float *probs) {
+                                  Tensor gate, Tensor y, float *probs,
+                                  const PackedRow *layout) {
   const int t = blockIdx.x / H, h = blockIdx.x % H;
   const int c = threadIdx.x, lane = c % 32, warp = c / 32;
-  const int begin = max(0, t + depth + 1 - Window), len = t + depth + 1 - begin;
+  const int begin = max(layout ? layout[t].begin : 0, t + depth + 1 - Window);
+  const int len = t + depth + 1 - begin;
   const int base = blockIdx.x * D;
   probs += blockIdx.x * Window;
   __shared__ float score[Window], dy[D], scalar;
@@ -102,12 +104,12 @@ __global__ void sliding_attention(int depth, Branch branch, Tensor q,
 } // namespace
 
 void attend(bool backward, int rows, int depth, Branch branch, Tensor query,
-            Tensor gate, Tensor output, float *probs) {
+            Tensor gate, Tensor output, float *probs, const PackedRow *layout) {
   if (backward)
     sliding_attention<true>
-        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs);
+        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs, layout);
   else
     sliding_attention<false>
-        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs);
+        <<<rows * H, Threads>>>(depth, branch, query, gate, output, probs, layout);
 }
 } // namespace mtp_train

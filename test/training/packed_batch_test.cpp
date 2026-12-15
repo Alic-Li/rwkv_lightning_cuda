@@ -13,6 +13,53 @@
 #include <string>
 using namespace rwkv_bf16_training;
 namespace {
+// Compare all four feature planes after an unrecorded prefix. An idle middle
+// lane resumes on the last chunk while the first lane becomes empty.
+void check_packed_prefill(const FrozenModelView &m) {
+  Executor packed(m, 4, nullptr, 3), single(m, 4, nullptr);
+  DeviceBuffer<float> initial;
+  initial.resize(size_t(m.layers) * m.heads * 4096, "prefill initial state");
+  initial.zero("prefill initial state");
+  packed.reset(initial.p);
+  const int prompt[] = {1, 2, 3, 4, 5, 6};
+  packed.prefill_packed(m, prompt, {0, 3, 4, 6});
+  const int middle[] = {7, 8, 9};
+  packed.prefill_packed(m, middle, {0, 1, 1, 3});
+  const int tail[] = {10, 11, 12, 13, 14};
+  const size_t width = m.channels;
+  DeviceBuffer<bf16> features;
+  features.resize(4 * 5 * width, "prefill features");
+  auto capture = [&](int rows) {
+    auto p = features.p;
+    const size_t n = rows * width;
+    return ForwardFeatures{0, m.layers - 1, p, p + n, p + 2 * n, p + 3 * n};
+  };
+  auto read_features = [&](int rows) {
+    std::vector<uint16_t> out(4 * rows * width);
+    gpu_check(cudaMemcpy(out.data(), features.p, out.size() * sizeof(bf16),
+                         cudaMemcpyDeviceToHost),
+              "read prefill features");
+    return out;
+  };
+  auto dst = capture(5);
+  packed.prefill_packed(m, tail, {0, 0, 2, 5}, &dst);
+  auto actual = read_features(5);
+  for (int b = 1; b <= 2; ++b) {
+    single.reset(initial.p);
+    single.prefill(m, prompt + (b == 1 ? 3 : 4), b, LogitsMode::None);
+    if (b == 2)
+      single.prefill(m, middle + 1, 2, LogitsMode::None);
+    int start = b == 1 ? 0 : 2, n = b + 1;
+    single.prefill_features(m, tail + start, n, capture(n));
+    auto expected = read_features(n);
+    for (int i = 0; i < 4; ++i)
+      if (!std::equal(expected.begin() + i * n * width,
+                      expected.begin() + (i + 1) * n * width,
+                      actual.begin() + (i * 5 + start) * width))
+        throw std::runtime_error("packed prefill feature mismatch");
+  }
+}
+
 std::vector<float> read(const float *p, size_t n) {
   std::vector<float> out(n);
   gpu_check(cudaMemcpy(out.data(), p, n * 4, cudaMemcpyDeviceToHost),
@@ -166,6 +213,7 @@ int main(int argc, char **argv) {
     // sizes of backward()), so it is not compared here.
     for (bool tensor_cores : {false, true}) {
       set_consistent_forward(true, tensor_cores);
+      check_packed_prefill(view);
       for (const char *method : {"state", "miss", "nora"})
         check(view, method, 1e-5);
     }

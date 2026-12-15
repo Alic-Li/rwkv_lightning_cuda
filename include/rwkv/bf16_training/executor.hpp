@@ -10,7 +10,7 @@ enum class LogitsMode { All, Last, None };
 // survive a forward sweep; backward replays each chunk and propagates BOTH WKV
 // and attention/FFN shift adjoints, including through masked prompt tokens.
 //
-// lanes > 1 reserves room for backward_packed() only: chunk * lanes rows of
+// lanes > 1 supports prefill_packed() and backward_packed(): chunk * lanes rows of
 // activations/logits and per-lane states. The single-sequence calls below
 // require lanes == 1.
 class Executor {
@@ -49,6 +49,12 @@ public:
   // Same state advancement as prefill(None), without the output head.
   void prefill_features(const FrozenModelView &, const int *tokens, int count,
                         const ForwardFeatures &features);
+  // Host offsets [lanes + 1] delimit consecutive chunks of at most chunk
+  // tokens each. Empty lanes keep their state. Optional feature outputs
+  // follow the packed token order. No logits or backward tape are produced.
+  void prefill_packed(const FrozenModelView &, const int *tokens,
+                      const std::vector<int> &offsets,
+                      const ForwardFeatures *features = nullptr);
   std::vector<float> last_logits() const;
   // weights[i] applies to tokens[i], predicted from tokens[i-1]. weights[0]
   // is unused. Normalizer is the batch count of selected targets, never the

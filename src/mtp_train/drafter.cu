@@ -68,15 +68,16 @@ __global__ void ln_backward(Tensor x, Tensor w, Tensor b, Tensor y) {
 // RMSNorm is per head. The first 32 channels rotate in pairs (j,j+16).
 template <bool Backward>
 __global__ void rms_rope(Tensor x, Tensor w, Tensor y, int heads,
-                         int position) {
+                         int position, const PackedRow *layout) {
   int c = threadIdx.x, i = blockIdx.x * D + c;
   float v = to_float(x.x[i]);
   float inv = rsqrtf(reduce<D>(v * v) / D + 1e-6f);
   float scale = to_float(w.x[c]);
   float u = Backward ? y.g[i] : v * inv * scale;
   if (c < 32) {
-    float angle =
-        (position + int(blockIdx.x) / heads) * powf(1e6f, -float(c % 16) / 16);
+    const int row = int(blockIdx.x) / heads;
+    const int pos = layout ? layout[row].position : row;
+    float angle = (position + pos) * powf(1e6f, -float(c % 16) / 16);
     float s, co;
     sincosf(angle, &s, &co);
     float other = __shfl_xor_sync(0xffffffff, u, 16);
@@ -107,13 +108,15 @@ __global__ void relu_grad(int n, Tensor x, Tensor y) {
     x.g[i] += 2 * fmaxf(0.f, to_float(x.x[i])) * y.g[i];
 }
 template <bool Backward>
-__global__ void mix(int n, Tensor x, Tensor prev, Tensor w, Tensor y) {
+__global__ void mix(int n, Tensor x, Tensor prev, Tensor w, Tensor y,
+                    const PackedRow *layout) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
   // At depth 0, previous is the preceding committed row. Later
   // depths see the preceding draft at the same anchor.
-  int j = prev.x ? i : i - C;
+  const bool first = layout && layout[i / C].begin == i / C;
+  int j = prev.x ? i : (first ? -1 : i - C);
   Tensor p = prev.x ? prev : x;
   float a = to_float(x.x[i]), b = j < 0 ? 0 : to_float(p.x[j]),
         k = to_float(w.x[i % C]);
@@ -178,10 +181,12 @@ struct Drafter::Impl {
   Weights &params;
   const bf16 *head;
   cublasHandle_t handle;
-  Pool<bf16> act;
+  Pool<bf16> act, inputs;
   Pool<float> adj;
   DeviceBuffer<bf16> teacher, draft, dy;
   DeviceBuffer<float> loss;
+  DeviceBuffer<PackedRow> packed_rows;
+  const PackedRow *layout = nullptr;
   std::vector<std::function<void()>> tape;
   static constexpr int tile = 128;
   int rows = 0;
@@ -216,10 +221,14 @@ struct Drafter::Impl {
                         CUDA_R_16BF, in, dy.p, CUDA_R_16BF, out, &one, w.g,
                         CUDA_R_32F, in, CUBLAS_COMPUTE_32F,
                         CUBLAS_GEMM_DEFAULT));
-      blas(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, in, m, out, &one, w.x,
-                        CUDA_R_16BF, in, dy.p, CUDA_R_16BF, out, &one, x.g,
-                        CUDA_R_32F, in, CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT));
+      if (consistent_forward_enabled())
+        linear_backward_input_accumulate_pinned(nullptr, m, in, out, dy.p, w.x,
+                                                x.g);
+      else
+        blas(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, in, m, out, &one,
+                          w.x, CUDA_R_16BF, in, dy.p, CUDA_R_16BF, out, &one,
+                          x.g, CUDA_R_32F, in, CUBLAS_COMPUTE_32F,
+                          CUBLAS_GEMM_DEFAULT));
     });
     return y;
   }
@@ -235,8 +244,9 @@ struct Drafter::Impl {
   Tensor rope(Tensor x, const std::string &name, int heads, int pos) {
     int m = rows * heads;
     auto y = tensor(heads * D), w = params[name + ".weight"];
-    rms_rope<false><<<m, D>>>(x, w, y, heads, pos);
-    tape.emplace_back([=] { rms_rope<true><<<m, D>>>(x, w, y, heads, pos); });
+    rms_rope<false><<<m, D>>>(x, w, y, heads, pos, layout);
+    tape.emplace_back(
+        [=] { rms_rope<true><<<m, D>>>(x, w, y, heads, pos, layout); });
     return y;
   }
   Tensor concat(std::initializer_list<Tensor> inputs) {
@@ -281,12 +291,14 @@ struct Drafter::Impl {
     branch.value[d] = linear(z, "attn.v");
     auto g = linear(z, "attn.g"), y = tensor(H * D);
     float *probs = adj.take(m * H * Window);
-    attend(false, m, d, branch, q, g, y, probs);
-    tape.emplace_back([=] { attend(true, m, d, branch, q, g, y, probs); });
+    attend(false, m, d, branch, q, g, y, probs, layout);
+    tape.emplace_back(
+        [=] { attend(true, m, d, branch, q, g, y, probs, layout); });
     auto r = residual(x, linear(y, "attn.o"));
     auto b = norm(r, "blk.ln2"), w = params["blk.ffn.x_k"], mixed = tensor(C);
-    mix<false><<<grid(n), T>>>(n, b, prev, w, mixed);
-    tape.emplace_back([=] { mix<true><<<grid(n), T>>>(n, b, prev, w, mixed); });
+    mix<false><<<grid(n), T>>>(n, b, prev, w, mixed, layout);
+    tape.emplace_back(
+        [=] { mix<true><<<grid(n), T>>>(n, b, prev, w, mixed, layout); });
     prev = b;
     auto key = linear(mixed, "blk.ffn.key"), ff = tensor(4 * C);
     rwkv7_relu_square_launch(nullptr, key.x, ff.x, 4 * n);
@@ -294,10 +306,35 @@ struct Drafter::Impl {
     return norm(residual(r, linear(ff, "blk.ffn.value")), "lo");
   }
 
-  void kl(Tensor o, const bf16 *h, int skip, int d, const float *weights,
-          size_t count) {
-    for (int t = skip; t < rows; t += tile) {
-      int n = std::min(tile, rows - t);
+  // Keep the same anchor indices through all depths so temporary keys and
+  // FFN predecessors stay aligned. A lane can lose up to two trailing targets.
+  // Never read past the lane while gathering its shifted embeddings.
+  Tensor gather(const std::vector<DraftTile> &tiles,
+                bf16 *ForwardFeatures::*field, int shift = 0) {
+    if (tiles.size() == 1)
+      return {tiles.front().features.*field + shift * C, nullptr};
+    bf16 *out = inputs.take(size_t(rows) * C);
+    int base = 0;
+    for (const auto &t : tiles) {
+      const int valid = shift ? t.valid_rows(shift - 1) : t.rows;
+      if (valid)
+        gpu_check(cudaMemcpyAsync(out + base * C, t.features.*field + shift * C,
+                                  size_t(valid) * C * sizeof(bf16),
+                                  cudaMemcpyDeviceToDevice),
+                  "pack MTP inputs");
+      if (valid < t.rows)
+        gpu_check(cudaMemsetAsync(out + (base + valid) * C, 0,
+                                  size_t(t.rows - valid) * C * sizeof(bf16)),
+                  "clear unused MTP inputs");
+      base += t.rows;
+    }
+    return {out, nullptr};
+  }
+
+  void kl(Tensor o, const bf16 *h, int skip, int end, int d,
+          const float *weights, size_t count) {
+    for (int t = skip; t < end; t += tile) {
+      int n = std::min(tile, end - t);
       rwkv7_v3a_linear_bf16_orig_launch(nullptr, n, C, V, h + t * C, head,
                                         teacher.p);
       rwkv7_v3a_linear_bf16_orig_launch(nullptr, n, C, V, o.x + t * C, head,
@@ -324,32 +361,71 @@ std::array<float, K> Drafter::losses() {
   return out;
 }
 
-void Drafter::train(ForwardFeatures f, int rows, int skip, int available,
-                    const float *weights, Counts counts, int position) {
-  if (skip < 0 || rows <= skip || rows > Window * 2 || available < rows + 2 ||
-      position < 0 || !weights)
-    throw std::invalid_argument("invalid MTP tile");
+void Drafter::train(const std::vector<DraftTile> &tiles, Counts counts) {
+  if (tiles.empty())
+    throw std::invalid_argument("empty MTP tile batch");
+  // A replay window may be wider than a teacher chunk. Split oversized
+  // groups at lane boundaries while retaining the optimizer normalizers.
+  if (tiles.size() > 65535 / (2 * Window)) {
+    const auto middle = tiles.begin() + tiles.size() / 2;
+    train({tiles.begin(), middle}, counts);
+    train({middle, tiles.end()}, counts);
+    return;
+  }
   auto &g = *impl;
-  g.act.cursor = g.adj.cursor = 0;
+  g.inputs.cursor = g.act.cursor = g.adj.cursor = 0;
   g.tape.clear();
-  g.rows = rows;
-  auto u = g.linear(g.concat({g.norm({f.normalized, nullptr}, "lh"),
-                              g.norm({f.first, nullptr}, "lf.0"),
-                              g.norm({f.second, nullptr}, "lf.1")}),
-                    "fproj");
+  g.rows = 0;
+  g.layout = nullptr;
+  std::vector<PackedRow> layout;
+  for (const auto &t : tiles) {
+    if (t.skip < 0 || t.rows <= t.skip || t.rows > Window * 2 ||
+        t.available < t.rows + 2 || t.position < 0 || !t.weights ||
+        g.rows + t.rows > 65535)
+      throw std::invalid_argument("invalid MTP tile batch");
+    if (tiles.size() > 1)
+      for (int i = 0; i < t.rows; ++i)
+        layout.push_back({g.rows, t.position + i});
+    g.rows += t.rows;
+  }
+  if (!layout.empty()) {
+    if (g.packed_rows.n < layout.size())
+      g.packed_rows.resize(layout.size(), "MTP row layout");
+    gpu_check(cudaMemcpyAsync(g.packed_rows.p, layout.data(),
+                              layout.size() * sizeof(PackedRow),
+                              cudaMemcpyHostToDevice),
+              "upload MTP row layout");
+    g.layout = g.packed_rows.p;
+  }
+  auto u = g.linear(
+      g.concat({g.norm(g.gather(tiles, &ForwardFeatures::normalized), "lh"),
+                g.norm(g.gather(tiles, &ForwardFeatures::first), "lf.0"),
+                g.norm(g.gather(tiles, &ForwardFeatures::second), "lf.1")}),
+      "fproj");
   Branch branch{};
   Tensor prev{}, o{};
   for (int d = 0; d < K; ++d) {
-    g.rows = std::min(rows, available - 2 - d);
-    if (g.rows <= skip)
+    if (std::none_of(tiles.begin(), tiles.end(), [d](const DraftTile &t) {
+          return t.valid_rows(d) > t.skip;
+        }))
       break;
     if (!counts[d])
       throw std::invalid_argument("missing MTP normalizer");
+    if (!g.layout)
+      g.rows = tiles.front().valid_rows(d);
     if (d)
       u = g.norm(o, "lhd");
-    o = g.block(u, {f.embedding + (d + 1) * C, nullptr}, d, position + d,
-                branch, prev);
-    g.kl(o, f.normalized + (d + 1) * C, skip, d, weights + d + 2, counts[d]);
+    const int position = g.layout ? d : tiles.front().position + d;
+    o = g.block(u, g.gather(tiles, &ForwardFeatures::embedding, d + 1), d,
+                position, branch, prev);
+    int base = 0;
+    for (const auto &t : tiles) {
+      if (t.valid_rows(d) > t.skip)
+        g.kl({o.x + base * C, o.g + base * C},
+             t.features.normalized + (d + 1) * C, t.skip, t.valid_rows(d), d,
+             t.weights + d + 2, counts[d]);
+      base += t.rows;
+    }
   }
   for (auto it = g.tape.rbegin(); it != g.tape.rend(); ++it)
     (*it)();

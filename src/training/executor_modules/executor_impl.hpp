@@ -116,10 +116,11 @@ struct Executor::Impl {
     return win_offsets.p + size_t(slot) * (B + 1);
   }
 
-  // Single-lane forward, prefill and scoring.
+  // Forward, single/packed prefill and scoring.
   void forward(const FrozenModelView &m, const int *tokens, int T,
                LogitsMode mode, bool record_tape,
-               const ForwardFeatures *features = nullptr);
+               const ForwardFeatures *features = nullptr,
+               const int *lane_offsets = nullptr);
 
   std::vector<float> last_logits();
   std::vector<float> score(const FrozenModelView &m,

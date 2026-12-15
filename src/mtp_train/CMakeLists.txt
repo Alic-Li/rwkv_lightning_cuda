@@ -1,4 +1,4 @@
-add_library(rwkv_mtp_training STATIC weights.cpp drafter.cu attention.cu)
+add_library(rwkv_mtp_training STATIC weights.cpp drafter.cu attention.cu progress.cpp)
 target_include_directories(rwkv_mtp_training PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/cuda/modeling_rwkv7/include)

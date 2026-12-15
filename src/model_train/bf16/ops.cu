@@ -287,13 +287,13 @@ struct LtCheck {
 struct LtLayouts {
   cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
   // Row-major y[M,N] = x[M,K] W as column-major y^T = W^T x^T.
-  LtLayouts(int M, int K, int N, bool orig) {
+  LtLayouts(int M, int K, int N, bool orig, cudaDataType_t output) {
     lt_check(cublasLtMatrixLayoutCreate(&a, CUDA_R_16BF, orig ? K : N,
                                         orig ? N : K, orig ? K : N),
              "weight layout");
     lt_check(cublasLtMatrixLayoutCreate(&b, CUDA_R_16BF, K, M, K),
              "input layout");
-    lt_check(cublasLtMatrixLayoutCreate(&c, CUDA_R_16BF, N, M, N),
+    lt_check(cublasLtMatrixLayoutCreate(&c, output, N, M, N),
              "output layout");
   }
   ~LtLayouts() {
@@ -307,7 +307,8 @@ struct LtGemm {
   cublasLtMatmulAlgo_t algo{};
 };
 void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
-                 const bf16 *w, bf16 *y, bool orig, bool accumulate = false) {
+                 const bf16 *w, void *y, bool orig, bool accumulate,
+                 cudaDataType_t output = CUDA_R_16BF) {
   // Pinned algorithms assume 16-byte aligned rows (every model width is a
   // multiple of 8 BF16 values).
   if (K % 8 || N % 8 ||
@@ -317,7 +318,8 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
   struct Handle {
     cublasLtHandle_t h = nullptr;
     DeviceBuffer<unsigned char> ws;
-    std::map<std::tuple<int, int, bool, bool, int>, LtGemm> pinned;
+    std::map<std::tuple<int, int, bool, bool, int, cudaDataType_t>, LtGemm>
+        pinned;
     Handle() {
       lt_check(cublasLtCreate(&h), "create");
       ws.resize(32ULL << 20, "cuBLASLt pinned workspace");
@@ -329,8 +331,8 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
     }
   };
   static thread_local Handle h;
-  auto [it, fresh] =
-      h.pinned.try_emplace(std::make_tuple(K, N, orig, tensor_forward, pin_rows));
+  auto [it, fresh] = h.pinned.try_emplace(
+      std::make_tuple(K, N, orig, tensor_forward, pin_rows, output));
   LtGemm &g = it->second;
   if (fresh) {
     try {
@@ -379,7 +381,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
             pref, CUBLASLT_MATMUL_PREF_IMPL_MASK, &impl, sizeof impl);
       }
       if (status == CUBLAS_STATUS_SUCCESS) {
-        LtLayouts l(pin_rows, K, N, orig);
+        LtLayouts l(pin_rows, K, N, orig, output);
         status = cublasLtMatmulAlgoGetHeuristic(h.h, g.desc, l.a, l.b, l.c,
                                                 l.c, pref, 1, &result, &found);
       }
@@ -396,7 +398,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
     }
   }
   const float one = 1, beta = accumulate ? 1.0f : 0.0f;
-  LtLayouts l(M, K, N, orig);
+  LtLayouts l(M, K, N, orig, output);
   lt_check(cublasLtMatmul(h.h, g.desc, &one, w, l.a, x, l.b, &beta, y, l.c, y,
                           l.c, &g.algo, h.ws.p, h.ws.n, st),
            "pinned BF16 matmul");
@@ -422,6 +424,11 @@ void set_consistent_forward(bool enabled, bool tensor_cores, int rows) {
   pin_rows = rows;
 }
 bool consistent_forward_enabled() { return consistent_forward; }
+void linear_backward_input_accumulate_pinned(cudaStream_t st, int rows, int in,
+                                             int out, const bf16 *dy,
+                                             const bf16 *weight, float *dx) {
+  gemm_pinned(st, rows, out, in, dy, weight, dx, false, true, CUDA_R_32F);
+}
 void rwkv7_v3a_linear_bf16_launch(cudaStream_t s, int M, int K, int N,
                                   const bf16 *x, const bf16 *w, bf16 *y) {
   gemm(s, M, K, N, x, w, y, false, false);

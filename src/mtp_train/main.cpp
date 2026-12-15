@@ -1,11 +1,14 @@
 #include "batch.hpp"
+#include "progress.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/version.hpp"
 #include "windows.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #ifdef _WIN32
 #include <windows.h>
@@ -37,26 +40,36 @@ std::string default_vocab(const char *argv0) {
 
 struct Options {
   std::string model, mtp, data, output, vocab;
-  int ctx = 32768, chunk = 512, batch = 1, epochs = 1, max_steps = 0,
-      save_every = 0;
-  float lr = 1e-5f, clip = 1.f;
+  int ctx = 32768, chunk = 512, batch = 1, micro = 1, epochs = 1, max_steps = 0,
+      save_every = 0, warmup_steps = 0;
+  float lr = 1e-5f, lr_final = -1.f, clip = 1.f;
   bool check = false;
 };
 
 void usage() {
   std::cout
       << R"(rwkv_mtp_train --model BASE.pth --mtp-init MTP.safetensors --data TRAIN.jsonl --output DIR
-  Frozen G1l 7.2B BF16 teacher, shared OpenMOSE v1 drafter, fixed K=3 and window=512.
+  Fine-tune an existing OpenMOSE v1 drafter with a frozen 7.2B BF16 teacher.
+  --mtp-init PATH        required for training, loads weights only (no random init)
+                         optimizer, warm-up and data position restart each run
+  Fine-tuning example    --lr 2e-5 --lr-final 2e-6 --warmup-steps 10
+  The OpenMOSE 1e-3 / 200-step recipe is a reference for training from scratch.
   --vocab PATH           RWKV vocabulary (defaults to the bundled file)
   --version, -v          print the version and exit
   --ctx N                maximum positions per JSONL row (32768)
-  --chunk N              backbone prefill rows per call (512)
-  --batch-size N         samples accumulated per AdamW update (1)
-  --lr X                 constant learning rate (1e-5)
+  --chunk N              backbone prefill rows per lane (512)
+  --batch-size N         total samples accumulated per AdamW update (1)
+  --micro-bsz N          samples packed together on GPU (1, alias --micro-batch-size)
+                         capped at batch-size, micro * min(chunk, ctx) <= 65535
+  --lr X                 peak rate, used on step 1 without warm-up (1e-5)
+  --lr-final X           cosine decay to X on the last update (0 < X <= lr)
+                         omit to hold the peak after warm-up
+  --warmup-steps N       linear warm-up in AdamW updates, 0 disables (0)
   --max-grad-norm X      global gradient clipping, 0 disables (1)
   --epochs N             dataset passes (1)
   --max-steps N          stop after N updates, 0 for all (0)
   --save-every N         export step-N/ every N updates (0)
+  --output DIR           exports and full per-update history in DIR/train.log
   --check-data           validate/tokenize --data without a GPU or weights
   --depth 3              fixed trained depth (alias --mtp-k)
   --window 512           fixed attention window
@@ -111,6 +124,8 @@ Options parse(int argc, char **argv) {
       o.chunk = integer();
     else if (arg == "--batch-size")
       o.batch = integer();
+    else if (arg == "--micro-batch-size" || arg == "--micro-bsz")
+      o.micro = integer();
     else if (arg == "--epochs")
       o.epochs = integer();
     else if (arg == "--max-steps")
@@ -119,6 +134,10 @@ Options parse(int argc, char **argv) {
       o.save_every = integer();
     else if (arg == "--lr")
       o.lr = number();
+    else if (arg == "--lr-final")
+      o.lr_final = number();
+    else if (arg == "--warmup-steps")
+      o.warmup_steps = integer();
     else if (arg == "--max-grad-norm")
       o.clip = number();
     else if (arg == "--depth" || arg == "--mtp-k") {
@@ -139,6 +158,15 @@ Options parse(int argc, char **argv) {
   if (!o.ctx || !o.chunk || o.chunk > 65535 || !o.batch || !o.epochs || !o.lr)
     throw std::invalid_argument(
         "positive ctx, chunk (<=65535), batch-size, epochs and lr required");
+  if (!o.micro)
+    throw std::invalid_argument("--micro-bsz / --micro-batch-size must be positive");
+  o.micro = std::min(o.micro, o.batch);
+  if (int64_t(o.micro) * std::min(o.chunk, o.ctx) > 65535)
+    throw std::invalid_argument("micro-bsz * min(chunk, ctx) exceeds 65535");
+  if (o.lr_final < 0)
+    o.lr_final = o.lr;
+  if (o.lr_final == 0 || o.lr_final > o.lr)
+    throw std::invalid_argument("expected 0 < --lr-final <= --lr");
   if (o.vocab.empty())
     o.vocab = default_vocab(argv[0]);
   return o;
@@ -154,75 +182,165 @@ Counts validate(const rwkv_tune::Sample &s) {
         "MTP needs original tokens, end_target overrides unsupported");
   return targets(s.weights);
 }
-void check_data(const Options &o,
-                const rwkv7_server::TrieTokenizer &tokenizer) {
+uint64_t scan_data(const Options &o, const rwkv7_server::TrieTokenizer &tokenizer) {
   rwkv_tune::BatchReader reader(o.data, tokenizer, o.batch, o.ctx, 0);
   Counts total{};
+  uint64_t updates = 0;
   size_t longest = 0, trained = 0, rows = 0, rkl = 0, skipped = 0;
   while (true) {
     auto batch = reader.next();
     skipped += batch.skipped_rows;
+    Counts counts{};
     for (const auto &s : batch.batch) {
-      add(total, validate(s));
+      add(counts, validate(s));
       ++rows;
       rkl += s.has_rkl;
       longest = std::max(longest, s.tokens.size());
     }
+    add(total, counts);
+    if (counts[0])
+      ++updates;
+    // A capped training run does not need to read beyond its last update.
+    if (!o.check && o.max_steps && updates >= o.max_steps)
+      return updates;
     trained += batch.batch_tokens;
     if (batch.exhausted)
       break;
   }
-  std::cout << "rows=" << rows << " skipped=" << skipped
-            << " longest_after_trim=" << longest << " trained=" << trained
-            << " rows_with_ignored_teacher_logp=" << rkl
-            << " targets=" << total[0] << "," << total[1] << "," << total[2]
-            << std::endl;
+  if (o.check)
+    std::cout << "rows=" << rows << " skipped=" << skipped
+              << " batch_size=" << o.batch << " micro_batch_size=" << o.micro
+              << " updates_per_epoch=" << updates
+              << " longest_after_trim=" << longest << " trained=" << trained
+              << " rows_with_ignored_teacher_logp=" << rkl
+              << " targets=" << total[0] << "," << total[1] << "," << total[2]
+              << std::endl;
   if (!total[0])
     throw std::runtime_error("no MTP training targets");
+  return updates;
 }
 
 struct Teacher {
   FrozenModelView view;
   Executor executor;
   DeviceBuffer<float> initial, mask;
-  DeviceBuffer<bf16> features;
+  DeviceBuffer<bf16> features, packed;
   int chunk;
-  Teacher(const FrozenModelView &m, int time)
-      : view(m), executor(m, time, nullptr), chunk(time) {
+  Teacher(const FrozenModelView &m, int time, int micro)
+      : view(m), executor(m, time, nullptr, micro), chunk(time) {
     initial.resize(size_t(Layers) * C * HeadSize, "teacher WKV");
     initial.zero("reset WKV");
   }
-  void train(const rwkv_tune::Sample &s, Drafter &drafter, Counts counts) {
-    const int n = int(s.tokens.size()) - 1;
-    const size_t plane = size_t(n) * C;
-    if (features.n < plane * 4)
-      features.resize(plane * 4, "frozen teacher features");
-    if (mask.n < s.weights.size())
-      mask.resize(s.weights.size(), "KL weights");
-    gpu_check(cudaMemcpy(mask.p, s.weights.data(),
-                         s.weights.size() * sizeof(float),
-                         cudaMemcpyHostToDevice),
-              "upload mask");
-    auto at = [&](int i) {
-      bf16 *base = features.p + size_t(i) * C;
-      return ForwardFeatures{FirstTap,     SecondTap,        base,
-                             base + plane, base + 2 * plane, base + 3 * plane};
-    };
+
+  static ForwardFeatures at(bf16 *base, size_t plane) {
+    return {FirstTap,     SecondTap,        base,
+            base + plane, base + 2 * plane, base + 3 * plane};
+  }
+
+  struct Lane {
+    const rwkv_tune::Sample &sample;
+    size_t base;
+  };
+
+  void prefill(const std::vector<Lane> &lanes, size_t plane) {
+    // Pack the next chunk of each lane without padding. Offsets for finished
+    // and unused lanes repeat, keeping the WKV/shift slot indices stable.
     executor.reset(initial.p);
-    for (int i = 0; i < n; i += chunk) {
-      int size = std::min(chunk, n - i);
-      if (std::any_of(s.weights.begin() + i, s.weights.begin() + i + size,
-                      [](float w) { return w > 0; }))
-        executor.prefill_features(view, s.tokens.data() + i, size, at(i));
-      else
-        executor.prefill(view, s.tokens.data() + i, size, LogitsMode::None);
+    std::vector<int> input, offsets(executor.lanes() + 1);
+    for (size_t pos = 0;; pos += chunk) {
+      input.clear();
+      bool capture = false;
+      for (int b = 0; b < executor.lanes(); ++b) {
+        if (size_t(b) < lanes.size() &&
+            pos < lanes[b].sample.tokens.size() - 1) {
+          const auto &s = lanes[b].sample;
+          size_t end = std::min(pos + chunk, s.tokens.size() - 1);
+          input.insert(input.end(), s.tokens.begin() + pos,
+                       s.tokens.begin() + end);
+          capture |=
+              std::any_of(s.weights.begin() + pos, s.weights.begin() + end,
+                          [](float w) { return w > 0; });
+        }
+        offsets[b + 1] = int(input.size());
+      }
+      if (input.empty())
+        break;
+      if (!capture) {
+        executor.prefill_packed(view, input.data(), offsets);
+        continue;
+      }
+      if (lanes.size() == 1) {
+        auto dst = at(features.p + pos * C, plane);
+        executor.prefill_packed(view, input.data(), offsets, &dst);
+        continue;
+      }
+      const size_t stride = input.size() * C;
+      if (packed.n < 4 * stride)
+        packed.resize(4 * stride, "packed teacher features");
+      auto dst = at(packed.p, stride);
+      executor.prefill_packed(view, input.data(), offsets, &dst);
+      // Restore contiguous per-sequence history for MTP windows spanning
+      // chunks.
+      for (size_t b = 0; b < lanes.size(); ++b) {
+        const size_t width = size_t(offsets[b + 1] - offsets[b]) * C;
+        if (!width)
+          continue;
+        // A plane can exceed the CUDA 2D pitch limit for long micro-batches.
+        for (size_t i = 0; i < 4; ++i)
+          gpu_check(cudaMemcpyAsync(
+                        features.p + i * plane + (lanes[b].base + pos) * C,
+                        packed.p + i * stride + size_t(offsets[b]) * C,
+                        width * sizeof(bf16), cudaMemcpyDeviceToDevice),
+                    "unpack teacher features");
+      }
     }
-    runs(s.weights, [&](int start, int end) {
-      tiles(start, end, [&](int first, int rows, int skip, int available) {
-        drafter.train(at(first), rows, skip, available, mask.p + first, counts,
-                      first - start);
+  }
+
+  void train(const std::vector<rwkv_tune::Sample> &batch,
+             const std::vector<size_t> &group, Drafter &drafter,
+             Counts counts) {
+    std::vector<Lane> lanes;
+    size_t tokens = 0;
+    for (size_t idx : group) {
+      const auto &s = batch[idx];
+      if (!targets(s.weights)[0])
+        continue;
+      lanes.push_back({s, tokens});
+      tokens += s.tokens.size();
+    }
+    if (lanes.empty())
+      return;
+
+    const size_t plane = tokens * C;
+    if (features.n < 4 * plane)
+      features.resize(4 * plane, "frozen teacher features");
+    if (mask.n < tokens)
+      mask.resize(tokens, "KL weights");
+
+    // Each wave contains at most one independent draft window per lane.
+    std::vector<std::vector<DraftTile>> waves;
+    for (const auto &lane : lanes) {
+      const auto &s = lane.sample;
+      const size_t base = lane.base;
+      gpu_check(cudaMemcpyAsync(mask.p + base, s.weights.data(),
+                                s.weights.size() * sizeof(float),
+                                cudaMemcpyHostToDevice),
+                "upload mask");
+      size_t wave = 0;
+      runs(s.weights, [&](int start, int end) {
+        tiles(start, end, [&](int first, int rows, int skip, int available) {
+          if (waves.size() == wave)
+            waves.emplace_back();
+          size_t i = base + first;
+          waves[wave++].push_back({at(features.p + i * C, plane), rows, skip,
+                                   available, mask.p + i, first - start});
+        });
       });
-    });
+    }
+
+    prefill(lanes, plane);
+    for (const auto &wave : waves)
+      drafter.train(wave, counts);
   }
 };
 
@@ -231,7 +349,7 @@ void run(const Options &o) {
   if (tokenizer.load(o.vocab) != rwkv7_server::kTokenizerSuccess)
     throw std::runtime_error("cannot load vocabulary: " + o.vocab);
   if (o.check) {
-    check_data(o, tokenizer);
+    scan_data(o, tokenizer);
     return;
   }
   if (fs::exists(fs::path(o.output) / "mtp.safetensors") ||
@@ -239,18 +357,41 @@ void run(const Options &o) {
     throw std::runtime_error(
         "output contains an MTP export, choose a new directory");
   fs::create_directories(o.output);
+  // Count actual updates (including partial batches and masked samples) while
+  // loading the weights. The tokenizer is only used here until get() returns.
+  auto scan = std::async(std::launch::async, [&] { return scan_data(o, tokenizer); });
+  // Use the offline NoRA BF16 policy so changing packed row counts does not
+  // change the GEMM algorithm used for teacher and draft activations.
+  set_consistent_forward(true, true, 2048);
   Weights params(o.mtp);
   Model model(o.model);
   auto m = model.state_tuning_model_view();
   if (m.channels != C || m.vocab != V || m.layers != Layers ||
       m.heads * HeadSize != C)
     throw std::invalid_argument("expected G1l 7.2B backbone");
-  Teacher teacher(m, std::min(o.chunk, o.ctx));
+  Teacher teacher(m, std::min(o.chunk, o.ctx), o.micro);
   Drafter drafter(params, m.head_weight_orig);
+  uint64_t planned = scan.get() * o.epochs;
+  if (o.max_steps)
+    planned = std::min<uint64_t>(planned, o.max_steps);
+  const LearningRateSchedule schedule{o.lr, o.lr_final, uint64_t(o.warmup_steps),
+                                      planned};
+  if (o.lr_final < o.lr && planned <= schedule.peak_step())
+    std::cerr << "Warning: no steps for cosine decay after the scheduled peak"
+              << " at step " << schedule.peak_step() << std::endl;
+  std::cout << "MTP fine-tuning from " << o.mtp
+            << " (weights only, fresh optimizer)" << std::endl;
   std::cout << "BF16 frozen backbone K=" << K << " taps=" << FirstTap << ","
             << SecondTap << " window=" << Window << " params=" << params.value.n
+            << " batch_size=" << o.batch << " micro_batch_size=" << o.micro
             << " loss=teacher-kl"
-            << " scalar_teacher_logp=ignored" << std::endl;
+            << " lr_schedule=" << (o.lr_final < o.lr ? "cosine" : "constant")
+            << " peak_lr=" << o.lr << " lr_final=" << o.lr_final
+            << " warmup_steps=" << o.warmup_steps
+            << " max_grad_norm=" << o.clip
+            << " scalar_teacher_logp=ignored"
+            << " steps=" << planned << " log=" << o.output << "/train.log" << std::endl;
+  Progress progress(o.output, planned, o.epochs);
   uint64_t step = 0;
   size_t tokens = 0;
   for (int e = 0; e < o.epochs; ++e) {
@@ -262,21 +403,21 @@ void run(const Options &o) {
         add(counts, validate(s));
       if (counts[0]) {
         drafter.reset();
-        for (auto &s : batch.batch)
-          if (targets(s.weights)[0])
-            teacher.train(s, drafter, counts);
+        const auto groups = rwkv_tune::adapter_groups(
+            batch.batch, o.micro, teacher.executor.stride1_row_capacity(),
+            consistent_forward_enabled());
+        for (const auto &group : groups)
+          teacher.train(batch.batch, group, drafter, counts);
         auto kl = drafter.losses();
         for (float x : kl)
           if (!std::isfinite(x))
             throw std::runtime_error("nonfinite MTP loss");
-        double norm = params.update(o.lr, ++step, o.clip);
+        ++step;
+        const float lr = schedule(step);
+        double norm = params.update(lr, step, o.clip);
         tokens += batch.batch_tokens;
-        std::cout << "step=" << step << " epoch=" << e + 1
-                  << " row=" << batch.end_row << " targets=" << counts[0] << ","
-                  << counts[1] << "," << counts[2] << " kl=" << kl[0] << ","
-                  << kl[1] << "," << kl[2]
-                  << " loss=" << (kl[0] + kl[1] + kl[2]) / K
-                  << " grad_norm=" << norm << std::endl;
+        progress.record({step, e + 1, batch.end_row, counts, kl, norm, lr},
+                        batch.batch_positions);
         if (o.save_every && step % o.save_every == 0)
           params.save(
               (fs::path(o.output) / ("step-" + std::to_string(step))).string(),

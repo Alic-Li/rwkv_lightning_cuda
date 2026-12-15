@@ -4,6 +4,10 @@
 
 A shared draft block predicts K candidates in sequence. The main model processes the current token and all K candidates in one pass, saving the state and full logits at each position. The original sampler still selects one token at a time. Whenever its selection matches the next candidate, the decoder reuses the saved result and skips a main forward pass.
 
+**Fine-tuning an existing drafter.** The [CUDA trainer](../src/mtp_train/README.md) requires `--mtp-init` and starts a fresh optimizer. Try `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` for fine-tuning. These rates and warm-up steps match the [NoRA example](../src/nora/README.md#build-and-training). MTP uses cosine decay after warm-up. Omit `--lr-final` to hold the peak instead. The [OpenMOSE recipe](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md#7-training-a-sidecar-summary) of `1e-3` with 200 warm-up steps is a reference for training from scratch. This CLI has no random initialization mode.
+
+`--batch-size 8 --micro-bsz 2` packs up to two samples on one GPU and accumulates four micro-batches per full AdamW update. `--micro-batch-size` is an alias for `--micro-bsz`.
+
 ## 1. Weights and tensor layout
 
 The [configuration](../cuda/modeling_rwkv7/include/mtp_config.hpp) targets G1l-7.2B-20261031 with 32 layers, C=4096 channels, WKV head size 64 and vocabulary V=65536. Draft attention has its own head dimensions. Runtime depth K ranges from 1 to 8 and defaults to 3. All depths share block weights and index separate rows of the depth bias. Only the first three depths were trained. [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) holds the startup settings. Only `--mtp-path` enables MTP.
