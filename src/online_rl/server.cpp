@@ -14,6 +14,8 @@
 #include "rwkv/version.hpp"
 #include <algorithm>
 #include <atomic>
+#include <openssl/sha.h>
+#include <iomanip>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -354,7 +356,7 @@ struct WeightBlobHeader {
   uint64_t step = 0;
   uint64_t initial_elems = 0;
   uint64_t adapter_elems = 0;
-  uint64_t reserved = 0;
+  uint64_t layout_tag = 0;
   char version_str[64]{};
 };
 using Sample = RlSample;
@@ -476,6 +478,35 @@ class Runtime {
   FrozenModelView active_view_;
   std::vector<rwkv_bf16_miss::HostTensor> actor_adapter_targets_;
   size_t adapter_elems_ = 0;
+  std::string layout_hash_;
+  uint64_t layout_tag_ = 0;
+
+  static std::string digest(const void *data, size_t size) {
+    unsigned char bytes[SHA256_DIGEST_LENGTH];
+    if (!SHA256(static_cast<const unsigned char *>(data), size, bytes))
+      throw std::runtime_error("SHA256 failed");
+    std::ostringstream out;
+    for (auto byte : bytes)
+      out << std::hex << std::setw(2) << std::setfill('0') << int(byte);
+    return out.str();
+  }
+  void identify_layout() {
+    std::ostringstream spec;
+    spec << model_.base_fingerprint() << ':' << rwkv_bf16_miss::fingerprint_file(o_.vocab)
+         << ':' << nora_ << ':' << miss_;
+    if (miss_) {
+      spec << ':' << o_.rank << ':' << std::hexfloat << o_.alpha;
+      for (const auto &t : trainer_ ? trainer_->targets() : actor_adapter_targets_)
+        spec << ':' << t.layer << ',' << t.target << ',' << t.in << ',' << t.out
+             << ',' << t.rank << ',' << t.offset << ',' << t.a_offset;
+    } else if (!o_.adapter.empty()) {
+      spec << ':' << rwkv_bf16_miss::fingerprint_file(o_.adapter);
+    }
+    const auto text = spec.str();
+    layout_hash_ = digest(text.data(), text.size());
+    layout_tag_ = std::stoull(layout_hash_.substr(0, 16), nullptr, 16);
+  }
+
   uint8_t *pinned_weights_ = nullptr;
   size_t pinned_weights_bytes_ = 0;
   std::unique_ptr<BatchDecoder> decoder_;
@@ -524,6 +555,7 @@ class Runtime {
     hdr.step = step_;
     hdr.initial_elems = initial_.n;
     hdr.adapter_elems = adapter_elems_;
+    hdr.layout_tag = layout_tag_;
     std::snprintf(hdr.version_str, sizeof(hdr.version_str), "%s",
                   cur.version.c_str());
     std::memcpy(pinned_weights_, &hdr, sizeof(hdr));
@@ -573,6 +605,8 @@ class Runtime {
     std::memcpy(&hdr, pinned_weights_, sizeof(hdr));
     if (hdr.magic != WeightBlobHeader::kMagic)
       throw HttpError(400, "invalid weight shm magic");
+    if (hdr.layout_tag != layout_tag_)
+      throw HttpError(400, "weight snapshot model, vocabulary or adapter layout mismatch");
     if (hdr.initial_elems != active_initial_.n ||
         hdr.adapter_elems != adapter_elems_)
       throw HttpError(400, "weight shm tensor shape mismatch");
@@ -940,6 +974,7 @@ public:
       sync();
       policies_.push_back(p);
       reference_ = p;
+      identify_layout();
       if (!o_.weights_shm.empty() && std::filesystem::exists(o_.weights_shm)) {
         read_weights_shm_file(o_.weights_shm);
       }
@@ -1041,8 +1076,30 @@ public:
       run_id_ = reinterpret_cast<const char *>(id);
     }
 #endif
+    identify_layout();
     policies_.push_back(snapshot());
     reference_ = policies_.back();
+#ifdef RWKV_NCCL_DP
+    if (dp_) {
+      // Version strings alone cannot establish that independent ranks
+      // actually loaded the same starting policy.
+      auto fingerprint = [&](const auto &buffer) {
+        if (!buffer.n)
+          return std::string();
+        auto values = download(buffer, stream_.value);
+        return digest(values.data(), values.size() * sizeof(values[0]));
+      };
+      const auto spec = layout_hash_ + ":" + std::to_string(step_) + ":" +
+                        fingerprint(reference_->initial) + ":" + fingerprint(reference_->adapter);
+      const auto local = digest(spec.data(), spec.size());
+      uint64_t primary[8];
+      std::memcpy(primary, local.data(), sizeof(primary));
+      dp_->broadcast_u64(primary, 8, stream_.value);
+      const bool mismatch = std::memcmp(primary, local.data(), sizeof(primary)) != 0;
+      if (dp_->sum_loss(mismatch ? 1.f : 0.f, stream_.value))
+        throw std::runtime_error("DP starting policy mismatch");
+    }
+#endif
     sync_active_policy_inplace();
     if (!o_.weights_shm.empty()) {
 #ifdef RWKV_NCCL_DP
@@ -1120,6 +1177,8 @@ public:
     r["dp_world_size"] = 1;
 #endif
     r["max_batch"] = o_.batch;
+    r["policy_layout_sha256"] = layout_hash_;
+    r["pre_update_gate"] = true;
     r["prefix_tree"] = trainer_ && o_.micro_bsz == 1;
     r["micro_bsz"] = o_.micro_bsz;
     r["default_max_tokens"] = o_.max_tokens;
@@ -1876,7 +1935,11 @@ public:
     size_t kept = 0, positions = 0;
     size_t global_kept = 0;
     bool any_weight = false;
+    bool enforce_rl_metrics = false;
     try {
+      require(!r.isMember("enforce_rl_metrics") || r["enforce_rl_metrics"].isBool(),
+              "enforce_rl_metrics must be boolean");
+      enforce_rl_metrics = r["enforce_rl_metrics"].asBool();
       require(!r.isMember("prefix_tree") || r["prefix_tree"].isBool(),
               "prefix_tree must be boolean");
       require(!r["prefix_tree"].asBool() || (trainer_ && o_.micro_bsz == 1),
@@ -2090,6 +2153,38 @@ public:
         if (!std::isfinite(loss))
           throw std::runtime_error("nonfinite batch loss; optimizer not executed");
       }
+    }
+#ifdef RWKV_NCCL_DP
+    if (dp_) {
+      // Reduce sums and denominators, including ranks with no selected rows.
+      auto sum = [&](double v) { return dp_->sum_loss(float(v), stream_.value); };
+      rl_stats.is_ratio_sum = sum(rl_stats.is_ratio_sum);
+      rl_stats.kl_k3_sum = sum(rl_stats.kl_k3_sum);
+      rl_stats.is_tokens = sum(rl_stats.is_tokens);
+      rl_stats.kl_tokens = sum(rl_stats.kl_tokens);
+      rl_stats.clipped_tokens = sum(rl_stats.clipped_tokens);
+      rl_stats.tis_capped_tokens = sum(rl_stats.tis_capped_tokens);
+    }
+#endif
+    // All peers must agree before modifying weights, moments or step.
+    bool reject = enforce_rl_metrics &&
+        (!any_weight || rl_stats.is_tokens != global_kept ||
+         !std::isfinite(rl_stats.is_ratio_sum) ||
+         rl_stats.clipped_tokens > 0.3 * global_kept ||
+         (bwd_opts.kl_beta > 0 &&
+          (rl_stats.kl_tokens != global_kept || !std::isfinite(rl_stats.kl_k3_sum) ||
+           rl_stats.kl_k3_sum > 0.2 * global_kept)));
+#ifdef RWKV_NCCL_DP
+    if (dp_)
+      reject = dp_->sum_loss(reject ? 1.f : 0.f, stream_.value) > 0;
+#endif
+    if (reject)
+      throw HttpError(409, "RL gate rejected before optimizer: expected=" +
+          std::to_string(global_kept) + " is=" + std::to_string(rl_stats.is_tokens) +
+          " kl=" + std::to_string(rl_stats.kl_tokens) +
+          " clipped=" + std::to_string(rl_stats.clipped_tokens) +
+          " k3_sum=" + std::to_string(rl_stats.kl_k3_sum));
+    if (any_weight) {
       if (trainer_)
         grad_norm = trainer_->update(lr, step_ + 1, max_grad_norm);
       else {
@@ -2120,18 +2215,6 @@ public:
     out["grad_norm"] = grad_norm;
     out["grad_norm_clipped"] =
         (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
-#ifdef RWKV_NCCL_DP
-    if (dp_) {
-      // Reduce sums and denominators, including ranks with no selected rows.
-      auto sum = [&](double v) { return dp_->sum_loss(float(v), stream_.value); };
-      rl_stats.is_ratio_sum = sum(rl_stats.is_ratio_sum);
-      rl_stats.kl_k3_sum = sum(rl_stats.kl_k3_sum);
-      rl_stats.is_tokens = sum(rl_stats.is_tokens);
-      rl_stats.kl_tokens = sum(rl_stats.kl_tokens);
-      rl_stats.clipped_tokens = sum(rl_stats.clipped_tokens);
-      rl_stats.tis_capped_tokens = sum(rl_stats.tis_capped_tokens);
-    }
-#endif
     out["is_tokens"] = Json::UInt64(rl_stats.is_tokens);
     out["kl_tokens"] = Json::UInt64(rl_stats.kl_tokens);
     if (rl_stats.is_tokens > 0) {

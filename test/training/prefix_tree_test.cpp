@@ -6,7 +6,7 @@
 using namespace rwkv_bf16_training;
 
 namespace {
-std::vector<float> gradients(const FrozenModelView &view) {
+std::vector<float> gradients(const FrozenModelView &view, bool factor_a) {
   std::vector<float> out;
   auto append = [&](const float *p, size_t n) {
     if (!p)
@@ -18,8 +18,10 @@ std::vector<float> gradients(const FrozenModelView &view) {
   };
   for (const auto &b : view.blocks)
     for (const auto &w : b.miss) {
-      append(w.gradient, size_t(w.out) * w.rank);
-      append(w.gradient_a, size_t(w.rank) * w.in);
+      if (factor_a)
+        append(w.gradient_a, size_t(w.rank) * w.in);
+      else
+        append(w.gradient, size_t(w.out) * w.rank);
     }
   return out;
 }
@@ -35,7 +37,19 @@ void check(bool duplicates) {
   DeviceBuffer<float> initial;
   const size_t states = size_t(view.layers) * view.heads * 4096;
   initial.resize(states, "initial state");
-  gpu_check(cudaMemset(initial.p, 0, states * sizeof(float)), "zero initial");
+  std::vector<float> host(states);
+  for (size_t i = 0; i < states; ++i)
+    host[i] = 0.02f * std::sin(0.07f * i);
+  gpu_check(cudaMemcpy(initial.p, host.data(), states * sizeof(float),
+                       cudaMemcpyHostToDevice), "nonzero initial");
+  // NoRA initializes B to zero. Move off that point so both dA and dB
+  // (and the adapter contribution to the input adjoint) are exercised.
+  std::vector<float> seed(trainer.gradient_size());
+  for (size_t i = 0; i < seed.size(); ++i)
+    seed[i] = std::sin(0.03f * i);
+  gpu_check(cudaMemcpy(trainer.gradient_data(), seed.data(), seed.size() * sizeof(float),
+                       cudaMemcpyHostToDevice), "seed adapter gradients");
+  trainer.update(0.002f, 1);
   trainer.bind_tapes(exec.tapes());
   std::vector<RlSample> batch(4);
   std::vector<std::vector<int>> rows;
@@ -76,24 +90,31 @@ void check(bool duplicates) {
   for (const auto &s : batch)
     base += exec.backward(view, s.tokens, s.weights, initial.p, count,
                           s.temperature, nullptr, nullptr, opts, &s.rl_meta, &a);
-  auto ref = gradients(view);
+  auto ref_a = gradients(view, true), ref_b = gradients(view, false);
   trainer.zero_gradient();
   if (!exec.backward_tree(view, batch, initial.p, count, opts, &b, tree, saved) ||
       !std::isfinite(tree) || std::abs(base - tree) > 1e-5 ||
       a.is_tokens != count || a.kl_tokens != count || b.is_tokens != count ||
       b.kl_tokens != count || !a.clipped_tokens || b.clipped_tokens != a.clipped_tokens)
     throw std::runtime_error("masked loss or RL statistics mismatch");
-  auto got = gradients(view);
-  double norm = 0, diff = 0;
-  for (size_t i = 0; i < ref.size(); ++i) {
-    norm += double(ref[i]) * ref[i];
-    diff += std::pow(double(ref[i]) - got[i], 2);
+  for (bool factor_a : {true, false}) {
+    auto got = gradients(view, factor_a);
+    const auto &ref = factor_a ? ref_a : ref_b;
+    for (int layer = 0; layer < view.layers; ++layer) {
+      double norm = 0, diff = 0;
+      for (size_t i = layer * ref.size() / view.layers;
+           i < (layer + 1) * ref.size() / view.layers; ++i) {
+        norm += double(ref[i]) * ref[i];
+        diff += std::pow(double(ref[i]) - got[i], 2);
+      }
+      double rel = std::sqrt(diff / norm);
+      std::cout << std::scientific << "duplicates=" << duplicates << " layer=" << layer
+                << (factor_a ? " dA" : " dB") << " loss=" << tree
+                << " saved=" << saved << " relative_l2=" << rel << '\n';
+      if (!std::isfinite(rel) || rel > (duplicates ? 1e-5 : 0.01))
+        throw std::runtime_error("NoRA gradient mismatch");
+    }
   }
-  double rel = std::sqrt(diff / norm);
-  std::cout << std::scientific << "duplicates=" << duplicates << " loss=" << tree
-            << " saved=" << saved << " relative_l2=" << rel << '\n';
-  if (!std::isfinite(rel) || rel > (duplicates ? 1e-5 : 0.02))
-    throw std::runtime_error("NoRA gradient mismatch");
 }
 } // namespace
 
