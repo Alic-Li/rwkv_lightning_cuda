@@ -34,6 +34,7 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
   set(RWKV_CORE_GPU_SOURCES
     ${PROJECT_SOURCE_DIR}/hip/rwkv7_fast_v4.hip
     ${PROJECT_SOURCE_DIR}/hip/quant/rwkv_quantized.hip
+    ${PROJECT_SOURCE_DIR}/hip/quant/rwkv_asym_a16.hip
     ${PROJECT_SOURCE_DIR}/hip/sampling.hip
   )
 else()
@@ -61,7 +62,7 @@ target_include_directories(rwkv7_fast_backend_core
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/src/utils
     ${PROJECT_SOURCE_DIR}/quant/modeling
-    ${PROJECT_SOURCE_DIR}/quant/gemmv
+    ${RWKV_QUANT_KERNEL_DIR}
 )
 target_compile_definitions(rwkv7_fast_backend_core PRIVATE
   _IO_FP16_

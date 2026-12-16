@@ -32,7 +32,7 @@ cmake --build ./build -j --config Release --target bundle_all
 运行时依赖统一放在 `build/bundle/lib/`，由全部程序共用。
 单独的 `bundle_<target>` 目标依然可用。
 
-## CUDA W8A16 与 SB6 W4/W6 量化
+## CUDA / HIP W8A16 与 SB6 W4/W6 量化
 
 原始 W8 导出不需要校准，保留双位置参数用法：
 
@@ -42,8 +42,7 @@ cmake --build ./build -j --config Release --target bundle_all
 
 SB6 W4/W6 使用 Python 离线 AW/最小二乘校准，再由 C++ 验证并打包。
 参考[量化指南](../quant/README.zh-CN.md)的完整命令。Python 校准需要 PyTorch；
-C++ 导出与推理不依赖 PyTorch。CUDA 自动识别 `.rwkvq` 中的 W8/SB6 权重。
-HIP 仅支持 W8 量化推理，详见 [HIP 支持说明](../hip/doc/quantization/w8a16.zh-CN.md)。
+C++ 导出与推理不依赖 PyTorch。CUDA 和 HIP 自动识别 `.rwkvq` 中的 W8/SB6 权重，详见 [HIP 支持说明](../hip/doc/quantization/w8a16.zh-CN.md)。
 旧对称 W4 与 SB6 W5 文件不再支持，需从来源 PTH 重新导出。
 
 ## Windows

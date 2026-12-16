@@ -2,7 +2,7 @@
 
 ## 启动和接入
 
-G1l 7.2B 的草稿权重、批量推测解码、活动行数阈值及回退条件见 [OpenMOSE MTP](mtp.md)。
+G1l、G1m、G1n 7.2B 的基模与草稿权重匹配、批量推测解码、活动行数阈值及回退条件见 [OpenMOSE MTP](mtp.md)。
 
 先查 [运行指南](../../../../docs/run.zh-CN.md)、[HTTP 示例](../../../../docs/http-api.zh-CN.md) 和 [接口参考](../../../../rwkv_lightning_api_doc.md)。英文见 [Run](../../../../docs/run.md)、[HTTP examples](../../../../docs/http-api.md)、[API reference](../../../../rwkv_lightning_api_doc.en.md)。
 

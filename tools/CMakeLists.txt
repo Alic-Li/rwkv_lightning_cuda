@@ -6,7 +6,7 @@ function(rwkv_add_tool target_name source_file)
     ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
-    ${PROJECT_SOURCE_DIR}/quant/gemmv
+    ${RWKV_QUANT_KERNEL_DIR}
   )
   target_link_libraries(${target_name} PRIVATE rwkv::backend)
   rwkv_optimize_target(${target_name})

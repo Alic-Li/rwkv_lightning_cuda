@@ -2,6 +2,7 @@
 // https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md
 #include "drafter.cuh"
 #include "rwkv7_fast_v4_kernels.cuh"
+#include "rwkv_asym_a16.cuh"
 #include "rwkv/io/mtp_sidecar.hpp"
 #include <iostream>
 
@@ -32,7 +33,7 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const CudaWeight
   const auto& path = options.path;
   if (main.dims.layers != Layers || main.dims.channels != C || main.dims.vocab != V ||
       main.dims.head_size != HeadSize || !main.gpu_emb_ln0_f16.p)
-    throw std::runtime_error("MTP requires G1l 7.2B and RWKV_GPU_EMBEDDING=1");
+    throw std::runtime_error("MTP requires RWKV7 7.2B dimensions and RWKV_GPU_EMBEDDING=1");
   auto m = std::make_shared<MtpWeights>();
   m->depth = options.depth;
   m->stats = options.stats;
@@ -47,9 +48,16 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const CudaWeight
   m->head.resize(DraftVocab * C, "MTP head");
   if (!head.is_quantized()) {
     rwkv7_v4_gather_emb_f16_launch(nullptr, DraftVocab, C, m->ids.p, hp(&head), m->head.p);
+  } else if (head.is_asym()) {
+    constexpr std::size_t groups = V * (C / 32);
+    if (head.quant_group_size != 32 || (head.quant_bits != 4 && head.quant_bits != 6) ||
+        head.planes.n != groups * (4 * head.quant_bits) || head.scale.n != groups * 2)
+      throw std::runtime_error("invalid SB6 main head for MTP");
+    rwkv7_asym_gather_rows_launch(nullptr, DraftVocab, C, m->ids.p, head.planes.p,
+                                 reinterpret_cast<const half2*>(head.scale.p), m->head.p, head.quant_bits);
   } else {
     if (!head.is_int8() || head.i8_transposed || head.scale.n != V)
-      throw std::runtime_error("MTP needs an FP16 or W8A16 main head");
+      throw std::runtime_error("invalid W8A16 main head for MTP");
     gather_head<<<DraftVocab, 256>>>(m->ids.p, head.i8.p, head.i8_packed,
                                      reinterpret_cast<const half*>(head.scale.p), m->head.p);
   }
@@ -90,7 +98,9 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const CudaWeight
   load(m->key, "blk.ffn.key.weight", {4 * C, C});
   load(m->value, "blk.ffn.value.weight", {C, 4 * C});
   check_cuda(cudaDeviceSynchronize(), "initialize MTP");
-  std::cerr << "[mtp] " << path << " K=" << m->depth << " taps=9,19 target=G1l-7.2B-20261031\n";
+  std::cerr << "[mtp] " << path << " K=" << m->depth << " taps=" << FirstTap << ',' << SecondTap
+            << " head=" << (head.is_asym() ? (head.quant_bits == 4 ? "SB6-W4" : "SB6-W6")
+                                            : (head.is_int8() ? "W8A16" : "FP16")) << '\n';
   return m;
 }
 

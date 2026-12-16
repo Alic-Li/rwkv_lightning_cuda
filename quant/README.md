@@ -9,8 +9,8 @@ See the [unified performance and accuracy report](VALIDATION.md).
 | Format / CLI name | CUDA | HIP | Aligned quantized weights: disk / device bpw |
 |---|---|---|---|
 | W8A16 / `w8a16` | Yes | Yes | `8 + 16/K` / `8 + 16/K` |
-| SB6 W4 / `w4a16_asym` | Yes | No | 4.5 / 5 |
-| SB6 W6 / `w6a16_asym` | Yes | No | 6.5 / 7 |
+| SB6 W4 / `w4a16_asym` | Yes | Yes | 4.5 / 5 |
+| SB6 W6 / `w6a16_asym` | Yes | Yes | 6.5 / 7 |
 
 These bit counts exclude floating tensors, headers and padding. SB6 expands its
 compact metadata to one FP16 `(scale, offset)` pair per 32 weights on load.
@@ -39,7 +39,7 @@ build/rwkv_lighting_cuda --model-path model.sb6_w4.rwkvq \
 
 The backend detects the archive format automatically and retains packed weights
 on device. CUDA W8 uses its existing tuning cache; SB6 uses deterministic shape
-selection. HIP accepts W8 only; see [HIP support](../hip/doc/quantization/w8a16.md).
+selection. See [HIP support](../hip/doc/quantization/w8a16.md).
 Keep the generated `.rwkvq.source.json` beside each model for adapter identity.
 The Launcher exposes the three formats; SB6 export requires an already prepared
 `manifest.json`. Offline calibration is described in the
@@ -85,8 +85,10 @@ This project uses its own archive format; external RWKVQ files are not compatibl
 
 ## Validation and local artifacts
 
+The example uses a CUDA build in `build`. For HIP, point CTest at `build-hip`. For output head changes, also run the [W4/W6/W8 MTP tests](../hip/doc/quantization/w8a16.md#mtp-quant).
+
 ```bash
-ctest --test-dir build -R 'rwkv_(quantized_archive|quantized_model|sb6_kernels|w8a16_kernels)_test' --output-on-failure
+ctest --test-dir build --no-tests=error -R '^rwkv_(quantized_archive|quantized_model|sb6_kernels|w8a16_kernels|w8a16_hip)_test$' --output-on-failure
 python test/kernels/calibration_test.py
 python test/kernels/sb6_calibration_test.py
 python tools/validate_quantization.py config.json --output artifacts/quantization/validation

@@ -3,7 +3,7 @@
 ## 按目标选择文档
 
 - CUDA/Linux 的依赖、架构和打包见 [构建指南](../../../../docs/build.zh-CN.md)。Windows 查看 [VS、vcpkg、配置和运行环境](../../../../docs/windows-build-run.zh-CN.md)。
-- AMD 查看 [HIP 文档索引](../../../../hip/doc/README.zh-CN.md)、[后端实现说明](../../../../hip/doc/backend/README.zh-CN.md) 和 [HIP W8A16 限制](../../../../hip/doc/quantization/w8a16.zh-CN.md)。CUDA 和 HIP 用各自的构建目录。
+- AMD 查看 [HIP 文档索引](../../../../hip/doc/README.zh-CN.md)、[后端实现说明](../../../../hip/doc/backend/README.zh-CN.md) 和 [HIP W4/W6/W8 算子与测试](../../../../hip/doc/quantization/w8a16.zh-CN.md)。CUDA 和 HIP 用各自的构建目录。
 - 单机多卡训练按 [NCCL/RCCL 指南](../../../../src/training/NCCL_DP.md) 安装后端依赖并配置 `RWKV_NCCL_DP`。`AUTO` 允许缺依赖时跳过目标，`ON` 要求当前环境能生成目标。
 
 ## 常用目标

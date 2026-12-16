@@ -55,6 +55,11 @@ include(RwkvVersion)
 
 string(TOLOWER "${RWKV_GPU_BACKEND}" rwkv_backend_folder)
 set(RWKV_MODELING_DIR "${PROJECT_SOURCE_DIR}/${rwkv_backend_folder}/modeling_rwkv7")
+if(RWKV_GPU_BACKEND STREQUAL "HIP")
+  set(RWKV_QUANT_KERNEL_DIR "${PROJECT_SOURCE_DIR}/hip/quant")
+else()
+  set(RWKV_QUANT_KERNEL_DIR "${PROJECT_SOURCE_DIR}/quant/gemmv")
+endif()
 
 add_subdirectory(src)
 add_subdirectory(tools)

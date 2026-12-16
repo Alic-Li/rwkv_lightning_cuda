@@ -1,6 +1,6 @@
 ---
 name: rwkv-lightning-cuda
-description: Help agents operate and develop the RWKV Lightning CUDA repository. Use for CUDA/HIP backend PR review, numerical parity, builds, serving and integrating inference, OpenMOSE MTP speculative decoding, State/MiSS/NoRA or online RL, quantization, Launcher and Router, GPU debugging, text/accuracy alignment, benchmarks, testing, packaging and releases.
+description: Develop, review, build and test RWKV Lightning CUDA on CUDA and ROCm/HIP. Use for inference and serving, OpenMOSE MTP, SB6 W4/W6 and W8A16, State/MiSS/NoRA training, online RL, GPU debugging, numerical parity, benchmarks, Launcher, Router and releases.
 ---
 
 # RWKV Lightning CUDA
@@ -11,9 +11,9 @@ description: Help agents operate and develop the RWKV Lightning CUDA repository.
 | --- | --- |
 | 安装、源码编译、CUDA/HIP、Windows、缺失 target、CPU 工具、打包和 CI | [构建与发布](references/build-and-release.md) |
 | 启动服务、API 接入、原始续写、SSE、停止和恢复、动态模型、state/adapter、调度和显存 | [推理服务与后端](references/inference.md) |
-| OpenMOSE MTP、草稿模型架构、原生滑窗注意力、前缀验证、批量阈值、K 调参与加速比 | [MTP 推测解码](references/mtp.md) |
+| G1l/G1m/G1n 7.2B 的 OpenMOSE MTP、草稿模型架构、原生滑窗注意力、前缀验证、批量阈值、K 调参与加速比 | [MTP 推测解码](references/mtp.md) |
 | JSONL、State/MiSS/NoRA、BF16 前后向、续训、分布式训练、在线 RL | [训练与在线 RL](references/training.md) |
-| W8A16、SB6 W4/W6、校准、合模、量化格式或算子 | [量化与合模](references/quantization.md) |
+| CUDA/HIP W8A16、SB6 W4/W6、量化输出头、校准、合模、量化格式或算子 | [量化与合模](references/quantization.md) |
 | Launcher、远程 Agent/Client、Web UI、Router、模型与资源分发 | [Launcher 与 Router](references/deployment.md) |
 | CUDA/HIP PR 审查、冲突合并、远程 A/B、Graph 重放、GEMM 缓存和精度排查 | [后端开发与回归排查](references/backend-review.md) |
 | 修改后选测试、查失败、7.2B 字符串对齐、吞吐和显存压测 | [验证、回归与基准](references/validation.md) |
@@ -22,6 +22,7 @@ description: Help agents operate and develop the RWKV Lightning CUDA repository.
 
 - 从[推理引擎模块表](../../../src/README.md#推理引擎)定位调度、缓存和解码。对外接口在 `include/rwkv/inference/`，调度器私有实现放在 `src/inference/engine_modules/`。
 - 离线训练从[训练 CLI 模块表](../../../src/README.md#训练-cli)定位数据、训练步和续训。离线与在线共用的 BF16 执行逻辑查 [Executor 模块表](../../../src/training/README.md#executor-layout)。
+- 量化投影按后端定位到 [CUDA](../../../quant/gemmv/) 或 [HIP](../../../hip/quant/)。修改 MTP 草稿头取行时，同时检查[权重匹配](references/mtp.md)和[量化回归](references/quantization.md)。
 - 新增实现文件时更新对应的 [推理](../../../src/CMakeLists.txt)、[训练 CLI](../../../src/app/CMakeLists.txt) 或 [训练库](../../../src/training/CMakeLists.txt) 构建清单。按[验证参考](references/validation.md)覆盖受影响的入口。
 
 ## 先确认这些设置

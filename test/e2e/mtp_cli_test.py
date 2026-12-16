@@ -17,7 +17,7 @@ def exercise(args, root, name, limit, sizes):
     if dynamic:
         model = root / "models"
         model.mkdir()
-        (model / "base.pth").symlink_to(args.model)
+        (model / ("base" + args.model.suffix)).symlink_to(args.model)
         extra += ["--enable-dynamic-loading", "--initial-model", "base",
                   "--mtp-max-batch-size", str(limit), "--mtp-k", "3"]
     if limit:

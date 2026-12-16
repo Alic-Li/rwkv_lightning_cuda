@@ -13,9 +13,9 @@
 
 原生 C++17 GPU 后端，提供 RWKV-7 推理和参数高效微调。推理服务可直接读取受支持的 BlinkDL `.pth` 权重，提供 OpenAI 兼容聊天接口、原生批量接口及 SSE 流式输出。发布包附带 Go 路由器和带 Web UI 的启动器。
 
-- **推理服务**支持 CUDA 和 HIP 上的 FP16、W8A16，以及 CUDA 上的 SB6 W4/W6。调度器合并并发请求，交错执行分块 prefill 和 decode，并按可用显存控制 prefill 准入。基模与挂载 MiSS/NoRA 的请求可共用一个 decode batch。[调度说明](docs/continuous-batching.zh-CN.md)
+- **推理服务**支持 CUDA 和 HIP 上的 FP16、W8A16 和 SB6 W4/W6。调度器合并并发请求，交错执行分块 prefill 和 decode，并按可用显存控制 prefill 准入。基模与挂载 MiSS/NoRA 的请求可共用一个 decode batch。[调度说明](docs/continuous-batching.zh-CN.md)
 - **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](cuda/modeling_rwkv7/forward/forward.cu)
-- **OpenMOSE MTP** 支持 RWKV7-G1l-7.2B-20261031 的 CUDA 和 [ROCm/HIP](docs/run.zh-CN.md#mtp-hip) 批量推测解码（1–128 行）。启动传 `--mtp-path` 启用，`--mtp-max-batch-size` 默认 32，`--mtp-k` 默认 3。[启动与测速](docs/run.zh-CN.md#mtp) · [模型架构与实现](docs/mtp.zh-CN.md)
+- **OpenMOSE MTP** 在 CUDA 和 [ROCm/HIP](docs/run.zh-CN.md#mtp-hip) 上支持 G1l、G1m、G1n 7.2B 架构的批量推测解码（1–128 行）。PTH、W4、W6 和 W8 均需搭配对应基模训练的草稿权重。启动传 `--mtp-path` 启用，`--mtp-max-batch-size` 默认 32，`--mtp-k` 默认 3。[启动与测速](docs/run.zh-CN.md#mtp) · [模型架构与实现](docs/mtp.zh-CN.md)
 - **[CUDA 独立 MTP 续训](src/mtp_train/README.md)** 通过 `--mtp-init` 加载已有草稿权重，冻结主模型。微调可从 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` 开始。
 - **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/doc/README.zh-CN.md)
 
@@ -70,7 +70,7 @@ MiSS 和 NoRA 的训练 CLI 与在线 RL 服务均提供 `--rank` 和 `--alpha`�
 | --- | --- | --- | --- | --- |
 | 运行时与部署 | C++17 GPU 服务，提供可直接运行的预编译独立二进制包，随包附带所需运行库和 Web UI 启动器。开发流程按需使用 Python 或 PyTorch。**基于 Albatross 核心推理实现开发**。 | Python、vLLM、锁定版本的 PyTorch 和 FlashRWKV2。源码安装，可选 Rust 前端。 | PyTorch/CUDA 实现及独立 C++/CUDA 版本。 | 基于 Transformers 和 PyTorch 的训推模型库。 |
 | 实测吞吐 | bsz=1 的 HTTP 吞吐最高提升 **44.4%**。bsz=256 达到 **11,492 tok/s 端到端**和 **13,376 tok/s 纯 Decode**。 | 已发布的基线，bsz=256 时端到端 **8,462 tok/s**。 | 项目提供固定 batch 与序列长度的独立跑分。 | 模型参考执行。 |
-| 量化与显存 | CUDA/HIP 原生 W8A16，CUDA 原生 SB6 W4/W6。 | 文档中的 RWKV 路径使用 BF16 权重，循环状态精度可配置。 | 浮点 CUDA 优化示例。 | 精度与设备由 PyTorch 配置。 |
+| 量化与显存 | CUDA/HIP 原生 W8A16 和 SB6 W4/W6。 | 文档中的 RWKV 路径使用 BF16 权重，循环状态精度可配置。 | 浮点 CUDA 优化示例。 | 精度与设备由 PyTorch 配置。 |
 | 权重格式 | 直读 BlinkDL `.pth` 和原生 `.rwkvq`。 | 规范的 Transformers safetensors、词表和配置。 | 官方 `.pth`。 | Transformers 检查点和 safetensors。 |
 | 硬件与系统 | Linux/Windows CUDA 发布目标为 `sm_75`、`80`、`86`、`87`、`89`、`90`、`100`、`120`。Linux/Windows 可通过对应的 AMD ROCm/HIP 工具链从源码构建。当前文档实测覆盖 Linux。ROCm 运行库体积较大，HIP 采用源码构建的交付方式。 | 文档提供 NVIDIA CUDA 部署方式，仅覆盖 Linux。 | NVIDIA CUDA 实现。 | 采用 PyTorch 设备接口，加速算子取决于所选后端。 |
 | 调度与执行 | 连续批处理、交错分块 prefill、显存自适应准入、符合条件的 Decode CUDA Graph，以及 NoRA/Miss 推理请求级缓存动态热加载 | vLLM 连续批处理、分块 prefill、CUDA Graph，以及 xgrammar、llguidance 等语法约束后端。 | 显式批处理、融合算子和 CUDA Graph 实现。 | Transformers 生成接口，由调用方管理批处理。 |
@@ -131,7 +131,7 @@ cmake --build build -j --config Release --target bundle_all
 | 安装并启动推理 | [源码构建](docs/build.zh-CN.md) · [Windows 构建与运行](docs/windows-build-run.zh-CN.md) · [AMD ROCm/HIP](hip/doc/README.zh-CN.md) · [运行服务端](docs/run.zh-CN.md) |
 | 接入 API | [HTTP 示例](docs/http-api.zh-CN.md) · [接口参考](rwkv_lightning_api_doc.md) |
 | 多后端部署 | [桌面启动器](RWKV_Lightning_CUDA_Launcher/README.md) · [多后端路由器](RWKV_Lightning_CUDA_router/README.zh-CN.md) · [连续批处理](docs/continuous-batching.zh-CN.md) |
-| 量化与评测 | [W8A16 和 SB6 W4/W6](quant/README.zh-CN.md) · [性能评测](docs/benchmark.zh-CN.md) |
+| 量化与评测 | [W8A16 和 SB6 W4/W6](quant/README.zh-CN.md) · [G1n 量化 MTP 实测](docs/benchmark.zh-CN.md#mtp-g1n) · [性能评测](docs/benchmark.zh-CN.md) |
 | 微调与部署 | [State](src/state_tuning/README.zh-CN.md) · [MiSS](src/miss/README.zh-CN.md) · [NoRA（英文）](src/nora/README.md) · [合并适配器](docs/peft-weight-merge.zh-CN.md) |
 | 多卡训练与在线 RL | [NCCL/RCCL 单机多卡](src/training/NCCL_DP.md) · [在线 RL](docs/online-rl.zh-CN.md) |
 | 开发与发布 | [源码目录（英文）](src/README.md) · [BF16 训练后端和数据格式（英文）](src/training/README.md) · [发布流程](docs/releasing.zh-CN.md) |
@@ -144,7 +144,7 @@ cmake --build build -j --config Release --target bundle_all
 - `src/io/`：PTH 与张量读写。
 - `src/server/`：HTTP API、模型路由、准入和 state 存储。
 - `src/miss/`：MiSS 训练、推理包和动态 adapter 文档。
-- `quant/`：W8A16 / SB6 W4/W6 量化工具。
+- [量化格式与导出](quant/modeling/)由两个后端共用。W4、W6、W8 投影分别在 [CUDA](quant/gemmv/) 和 [HIP](hip/quant/) 中实现。
 - `RWKV_Lightning_CUDA_router/`：多后端负载均衡路由器。
 - `RWKV_Lightning_CUDA_Launcher`： 带 Web UI 的桌面启动器。
 
