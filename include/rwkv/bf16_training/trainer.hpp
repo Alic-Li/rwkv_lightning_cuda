@@ -54,6 +54,15 @@ public:
   void print_adapter_health(const std::string &tag);
 
 private:
+  struct Native {
+    std::string name;
+    int channels, rank;
+    size_t offset;
+    const bf16 **first, **second;
+    float **grad;
+  };
+  std::vector<Native> native_;
+  float mult_b_ = 1.0f, mult_gate_ = 1.0f;
   void sync_forward_weights();
   cudaStream_t stream_;
   // Missing optional-key reads must not change later checkpoint configs.

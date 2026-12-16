@@ -50,8 +50,18 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
   config["initialization"] = "nora_init";
   if (options.lora_init != "paper")
     config["lora_init"] = options.lora_init;
+  if (!options.native_gates.empty()) {
+#ifdef RWKV_NCCL_DP
+    if (dp.async_allreduce())
+      throw std::invalid_argument("native gates require synchronous DP reduction");
+#endif
+    config["native_gates"] = options.native_gates;
+    config["lr_gate_mult"] = options.lr_gate_mult;
+  }
   if (options.lr_a_mult != 1.0f)
     config["lr_a_mult"] = options.lr_a_mult;
+  if (options.lr_b_mult != 1.0f)
+    config["lr_b_mult"] = options.lr_b_mult;
   if (options.adam_eps != 1.0e-8f)
     config["adam_eps"] = options.adam_eps;
   bool fast_nora = options.nora_fast_bf16;

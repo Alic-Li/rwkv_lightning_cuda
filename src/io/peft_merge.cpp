@@ -271,6 +271,8 @@ Adapter load_adapter(fs::path path, const std::string& requested_method) {
   std::istringstream stream(metadata);
   require(Json::parseFromStream(reader, stream, &m, &errors),
           "invalid Adapter JSON: " + errors);
+  require(!m.isMember("native_sha256"),
+          "merge native gates into the base before applying the adapter");
 
   if (method.empty()) {
     require(m["method"].isString() &&

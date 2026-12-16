@@ -36,6 +36,8 @@ struct Options {
   std::string optimizer = "adam";
   std::string gemm_mode = "bf16";
   bool chunk_load = false;
+  std::string native_gates;
+  float lr_b_mult = 1.0f, lr_gate_mult = 1.0f;
   bool nora_fast_bf16 = false;
 #ifdef RWKV_NORA_TUNE
   std::string lora_init = "paper";

@@ -352,6 +352,36 @@ void refresh_weight_twice(cudaStream_t stream, int rows, int cols, bool side,
       total, rows, cols, side, src, dst);
   checked();
 }
+// Native matrices are [in, out]. Replay X once and accumulate X^T dH and H^T dY.
+void gate_backward(cudaStream_t stream, const rwkv_bf16_training::BlockTapeView &t,
+                   int C, int r, const bf16 *mix, const bf16 *first,
+                   const bf16 *hidden, const bf16 *dh, const bf16 *dy,
+                   bf16 *scratch, float *grad) {
+  using namespace rwkv_bf16_training;
+  const int rows = tape_rows(t);
+  if (!t.nora_input || !t.nora_att_shift || !grad)
+    throw std::invalid_argument("missing native gate scratch");
+  auto *x = t.nora_input;
+  if ((C & 7) == 0 && t.ln1 != x && t.nora_att_shift != x &&
+      is_aligned16(t.ln1) && is_aligned16(t.nora_att_shift) &&
+      is_aligned16(mix) && is_aligned16(x)) {
+    replay_mix_row_vec8<<<rows, 256, 0, stream>>>(
+        t.batch, t.time, C, C >> 3, t.offsets, t.doc_start, t.ln1,
+        t.nora_att_shift, mix, x);
+  } else {
+    replay_mix_row_scalar<<<rows, 256, 0, stream>>>(
+        t.batch, t.time, C, t.offsets, t.doc_start, t.ln1, t.nora_att_shift,
+        mix, x);
+  }
+  checked();
+  if (!hidden) {
+    rwkv7_v3a_linear_bf16_launch(stream, rows, C, r, x, first, scratch);
+    hidden = scratch;
+  }
+  product(blas(stream).h, true,false,C,r,rows,1.f,x,C,dh,r,1.f,grad);
+  product(blas(stream).h, true,false,r,C,rows,1.f,hidden,r,dy,C,1.f,grad+size_t(C)*r);
+}
+
 void backward_target(cudaStream_t stream,
                      const rwkv_bf16_training::FrozenBlockWeights &w,
                      const rwkv_bf16_training::BlockTapeView &t, int target,
