@@ -59,6 +59,9 @@ namespace rwkv_online_rl {
 namespace {
 using namespace rwkv_bf16_training;
 using Clock = std::chrono::steady_clock;
+double elapsed_ms(Clock::time_point a, Clock::time_point b) {
+  return double(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / 1e6;
+}
 struct HttpError : std::runtime_error {
   int status;
   HttpError(int code, const std::string &s)
@@ -396,6 +399,7 @@ struct StopRules {
 };
 // One prompt of a completions request, decoded in its own BatchDecoder row.
 struct Rollout {
+  Clock::time_point prefill_start{}, decode_start{};
   std::vector<int> prompt, generated;
   std::vector<int64_t> prefix;
   std::vector<float> logprobs;
@@ -1422,6 +1426,7 @@ public:
     out["temperature"] = temperature;
     out["max_tokens"] = requested_max_new;
     out["completions"] = Json::Value(Json::arrayValue);
+    const auto response_ready = Clock::now();
     size_t cached = 0, prefilled = 0, generated = 0;
     for (const auto &row : rows) {
       Json::Value item;
@@ -1430,6 +1435,11 @@ public:
       for (size_t k = 0; k < row.generated.size(); ++k) {
         item["tokens"].append(row.generated[k]);
         item["logprobs"].append(row.logprobs[k]);
+      }
+      if (row.decode_start != Clock::time_point{}) {
+        item["actor_queue_ms"] = elapsed_ms(started, row.prefill_start);
+        item["prefill_ms"] = elapsed_ms(row.prefill_start, row.decode_start);
+        item["decode_ms"] = elapsed_ms(row.decode_start, response_ready);
       }
       item["cached_prompt_tokens"] = Json::UInt64(row.cached);
       item["prefill_tokens"] = Json::UInt64(row.prompt.size() - row.cached);
@@ -1692,9 +1702,16 @@ public:
             {kept + int(a), &req.rows[admitted[a].row_idx]});
       }
       std::vector<std::vector<float>> init_logits;
+      const auto prefill_start = Clock::now();
       prefill_dedup_into_decoder(p, view, init_ptr, all_cache, prefill_items,
                                  init_logits, true);
       sync();
+      const auto decode_start = Clock::now();
+      for (const auto &slot : admitted) {
+        auto &row = slot.req->rows[slot.row_idx];
+        row.prefill_start = prefill_start;
+        row.decode_start = decode_start;
+      }
       parallel_for(admitted.size(), [&](size_t a) {
         auto &row = admitted[a].req->rows[admitted[a].row_idx];
         std::tie(row.next, row.next_logprob) =
@@ -2370,6 +2387,7 @@ public:
     auto started = Clock::now();
     float loss = 0;
     double grad_norm = 0;
+    auto collective_start = started;
     auto &rl_stats = acc.stats;
     size_t saved = 0;
     size_t *prefix_saved = r["prefix_tree"].asBool() ? &saved : nullptr;
@@ -2386,6 +2404,8 @@ public:
           failure = std::current_exception();
           loss = std::numeric_limits<float>::quiet_NaN();
         }
+        collective_start = Clock::now();
+        out["fwd_bwd_ms"] = elapsed_ms(started, collective_start);
         loss = dp_->sum_loss(loss, stream_.value) + acc.loss;
         if (failure)
           std::rethrow_exception(failure);
@@ -2401,6 +2421,7 @@ public:
           out["updated"] = false;
           out["publish_required"] = false;
           out["step"] = Json::UInt64(step_);
+          out["allreduce_optim_ms"] = elapsed_ms(collective_start, Clock::now());
           pending_update_ = std::move(acc);
           return out;
         }
@@ -2470,6 +2491,8 @@ public:
       ++step_;
     }
     out["prefix_saved_tokens"] = Json::UInt64(saved);
+    if (out.isMember("fwd_bwd_ms"))
+      out["allreduce_optim_ms"] = elapsed_ms(collective_start, Clock::now());
     out["updated"] = any_weight;
     out["publish_required"] = any_weight;
     out["step"] = Json::UInt64(step_);
