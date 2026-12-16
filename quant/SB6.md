@@ -3,7 +3,7 @@
 [English](SB6.en.md)
 
 本实现参考 [RafaelUI/rwkv-quant](https://github.com/RafaelUI/rwkv-quant)
-的非对称分组量化思路，在本项目的 RWKVQ 容器和 CUDA 后端中独立实现。
+的非对称分组量化思路，在本项目中采用 RWKVQ 容器，分别实现 CUDA 和 HIP 算子。
 它不是外部项目的文件格式适配器；推理不依赖 Python 或参考仓库。
 逐行 W8 保持原有格式和算子。
 
@@ -75,8 +75,11 @@ split partials 的最低容量；额外的 `M*ceil(K/32)*sizeof(float)` 可启�
 所有 kernel 在调用方 stream 上提交，无设备分配、同步或运行时调优，
 支持 CUDA Graph。FFN value 保持 NK 排列，在 ReLU² 之后进入该分发。
 MMA 将反量化值舍入至 FP16；GEMV 使用 FP32 分组恒等式，两者有正常的
-舍入差异。Python 校准使用展开参数的 FP32 权重，最终质量应以原生 CUDA
-评测为准。
+舍入差异。Python 校准使用展开参数的 FP32 权重，最终质量应以目标后端的原生评测为准。
+
+## ROCm / HIP 执行
+
+[HIP 实现](../hip/quant/rwkv_asym_a16.hip)通过[独立接口](../hip/quant/rwkv_asym_a16.hip.hpp)提供 W4/W6 线性投影和 MTP 草稿头取行。两个入口共用 NK 解包逻辑。投影默认使用一个 split，显式指定多个 split 时为每条并发流分配独立的 FP32 工作区。草稿头取行要求输入宽度能被 32 整除，调用方预先校验词表 ID。详见 [HIP 算子和验证](../hip/doc/quantization/w8a16.zh-CN.md)。
 
 ## 导出与验证
 
@@ -86,7 +89,7 @@ Python 负责 AW/LS 参数搜索，C++ `rwkv_quantize --format w4a16_asym` 或
 没有第二套 C++ 参数搜索器。默认 W4 保护 layer 0 的 attention output 为 BF16，
 W6 默认量化全部目标投影；Embedding 和 LoRA 保持浮点。
 
-`rwkv_sb6_kernels_test` 覆盖位平面、元数据、GEMV、寄存器 MMA、不规则尺寸、split-K、
+`rwkv_sb6_kernels_test` 覆盖位平面、元数据、取行、投影、CUDA MMA、不规则尺寸、split-K、
 双流和 Graph；`rwkv_quantized_model_test` 使用非零两层模型，将实际压缩推理与
 独立展开的 FP16 模型比较。Python 测试覆盖加权最小二乘、投影后误差、尾部、
-原生归档往返及退役格式拒绝。HIP 尚未实现 SB6，并在加载时明确报错。
+原生归档往返及退役格式拒绝。

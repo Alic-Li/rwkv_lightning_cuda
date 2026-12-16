@@ -824,6 +824,19 @@ void load_quantized_tensor(
   std::vector<std::uint8_t> data;
   require_result(archive.read_data(rec, &data).ok_status(), "read quantized tensor " + rec.name);
 
+  if (tensor->is_asym()) {
+    std::vector<std::uint16_t> metadata;
+    require_result(archive.read_scales(rec, &metadata).ok_status(), "read SB6 metadata " + rec.name);
+    auto params = llm_infer::expand_asym_metadata(rec, metadata);
+    require_result(params.ok(), "invalid SB6 metadata for " + rec.name);
+    tensor->planes.resize(data.size(), "alloc SB6 bit planes");
+    tensor->scale.resize(params.value().size(), "alloc SB6 group parameters");
+    copy_guarded(tensor->planes.p, data.data(), data.size(), hipMemcpyHostToDevice, "copy SB6 planes");
+    copy_guarded(tensor->scale.p, params.value().data(), params.value().size() * sizeof(std::uint16_t),
+                 hipMemcpyHostToDevice, "copy SB6 group parameters");
+    return;
+  }
+
   if (rec.dtype == llm_infer::QuantizedDType::kInt8) {
     tensor->dtype = GpuTensor::DType::I8;
     tensor->i8.resize(static_cast<std::size_t>(rec.numel), "alloc int8 weight");
@@ -876,8 +889,9 @@ HipWeights load_quantized_model_weights(
       return;
     }
     const auto& rec = *it->second;
-    require_result(!llm_infer::asym_bits(rec.dtype), "SB6 inference requires CUDA");
-    if (rec.dtype == llm_infer::QuantizedDType::kInt8) {
+    const int bits = llm_infer::asym_bits(rec.dtype);
+    const bool int8 = rec.dtype == llm_infer::QuantizedDType::kInt8;
+    if (bits || int8) {
       const bool linear = key == "head.weight" ||
           ends_with(key, "att.receptance.weight") || ends_with(key, "att.key.weight") ||
           ends_with(key, "att.value.weight") || ends_with(key, "att.output.weight") ||
@@ -888,17 +902,14 @@ HipWeights load_quantized_model_weights(
     auto tensor = std::make_unique<GpuTensor>();
     tensor->name = rec.name;
     tensor->shape = rec.shape;
-    if (rec.dtype != llm_infer::QuantizedDType::kInt8 && should_transpose_like_v3a(rec.name)) {
+    // Keep quantized projections in NK order, including FFN value. The
+    // upload step allocates the buffers for each representation.
+    if (bits) {
+      tensor->dtype = GpuTensor::DType::Asym;
+      tensor->quant_bits = bits;
+      tensor->quant_group_size = rec.quant_group_size;
+    } else if (!int8 && should_transpose_like_v3a(rec.name)) {
       tensor->shape = {rec.shape[1], rec.shape[0]};
-    }
-    tensor->dtype = rec.dtype == llm_infer::QuantizedDType::kInt8
-                        ? GpuTensor::DType::I8
-                        : GpuTensor::DType::F16;
-    if (tensor->is_int8()) {
-      tensor->i8.resize(static_cast<std::size_t>(rec.numel), "alloc int8 tensor");
-      tensor->scale.resize(static_cast<std::size_t>(rec.scale_count), "alloc int8 tensor scales");
-    } else {
-      tensor->f16.resize(static_cast<std::size_t>(rec.numel), "alloc quantized f16 tensor");
     }
     weights.tensors.emplace(key, std::move(tensor));
   };

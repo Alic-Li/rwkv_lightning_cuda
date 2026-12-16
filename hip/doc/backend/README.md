@@ -166,8 +166,8 @@ normalization backward and cross-entropy gradients. It uses HIP in a HIP build;
 CUDA results do not establish HIP correctness. The legacy FP16 training sidecar
 and `rwkv_state_tuning_cuda_test` have been removed.
 
-HIP inference now accepts W8A16 `.rwkvq` archives as well as BF16 PTH
-weights. Quantized projection weights remain compressed on device; gfx1100
+HIP inference accepts W8A16 and SB6 W4/W6 `.rwkvq` archives as well as BF16 PTH
+weights. Quantized projection weights remain compressed on device. W8A16 on gfx1100
 uses vectorized GEMV and native RDNA3 WMMA with FP32 accumulation. See
 [quantized inference support](../quantization/w8a16.md) for formats, tests,
 commands and measured limitations. State tuning still requires FP16/BF16 frozen

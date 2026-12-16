@@ -2,7 +2,7 @@
 
 [简体中文](SB6.md) · [Quantization guide](README.md) · [Measured results](VALIDATION.md)
 
-SB6 uses asymmetric group quantization inspired by [RafaelUI/rwkv-quant](https://github.com/RafaelUI/rwkv-quant). RWKV Lightning implements its own RWKVQ archive encoding and CUDA kernels. Existing row-wise W8 archives use their original encoding.
+SB6 uses asymmetric group quantization inspired by [RafaelUI/rwkv-quant](https://github.com/RafaelUI/rwkv-quant). RWKV Lightning uses its own RWKVQ archive encoding and separate CUDA and HIP kernels. Existing row-wise W8 archives use their original encoding.
 
 ## Archive format
 
@@ -39,8 +39,12 @@ The input weight is measured activation `E[x²]`. The scorer normalizes the enti
 
 For M ≤ 4, GEMV accumulates `s*sum(q*x)+m*sum(x)` per group in FP32. With K divisible by 256 and enough workspace, input-group sums are reused across output rows. The minimum workspace covers split-K partials. An extra `M*ceil(K/32)*sizeof(float)` enables the group-sum cache. Use separate workspace per concurrent stream. Kernels enqueue on the caller's stream and support CUDA Graph. MMA rounds dequantized values to FP16, while GEMV uses the FP32 grouped expression.
 
+## ROCm / HIP execution
+
+The [HIP implementation](../hip/quant/rwkv_asym_a16.hip) exposes W4/W6 projections and MTP draft head gathering through a [dedicated interface](../hip/quant/rwkv_asym_a16.hip.hpp). Both operations share NK unpacking. Projections default to one split. For multiple splits, allocate separate FP32 workspace per concurrent stream. Row gathering requires an input width divisible by 32 and prevalidated vocabulary IDs. See [HIP kernels and tests](../hip/doc/quantization/w8a16.md).
+
 ## Export and tests
 
-Run the [calibration tools](../tools/calibration/README.md), then export through `rwkv_quantize --format w4a16_asym` or `--format w6a16_asym` with `--calibrated manifest.json`. The default W4 policy leaves layer 0 attention output in BF16. W6 quantizes every target projection by default. Embedding and low-rank weights remain floating point. HIP supports W8A16 and rejects SB6 archives.
+Run the [calibration tools](../tools/calibration/README.md), then export through `rwkv_quantize --format w4a16_asym` or `--format w6a16_asym` with `--calibrated manifest.json`. The default W4 policy leaves layer 0 attention output in BF16. W6 quantizes every target projection by default. Embedding and low-rank weights remain floating point.
 
-`rwkv_sb6_kernels_test` tests packing, metadata, GEMV, MMA, irregular dimensions, split-K, multiple streams and graph capture. `rwkv_quantized_model_test` compares a nonzero two-layer model with independently expanded FP16 weights. Python tests cover least-squares fitting, projected error, tails and archive compatibility.
+`rwkv_sb6_kernels_test` tests packing, metadata, row gathering, projections, CUDA MMA, irregular dimensions, split-K, multiple streams and graph capture. `rwkv_quantized_model_test` compares a nonzero two-layer model with independently expanded FP16 weights. Python tests cover least-squares fitting, projected error, tails and archive compatibility.

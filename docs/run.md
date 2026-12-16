@@ -19,7 +19,7 @@ For online training, use the separate [MiSS, State and NoRA online RL servers](o
 `--chunk-size` controls prompt prefill chunking and defaults to `128` when omitted.
 `--decode-batch-size` caps active continuous decode rows (default `64`). See [continuous batching](continuous-batching.md).
 `--state-db-path` defaults to `rwkv_sessions.db` in the current working directory.
-The W8A16 tuning cache is per-service-instance local state: unless `--tune-cache`
+Each CUDA service instance keeps its own W8A16 tuning cache. Unless `--tune-cache`
 is provided, it is stored alongside the state database (also in the current working
 directory by default). Keep the cache and state database together when deploying a
 service, or set an explicit cache path.
@@ -43,9 +43,11 @@ you intentionally want to listen on all IPv4 interfaces.
 
 For AMD GPUs, see [ROCm / HIP setup](#mtp-hip).
 
+CUDA and HIP support PTH, W8A16 and SB6 W4/W6 base models, including quantized output heads.
 Pair the [OpenMOSE 7.2B sidecar](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
-with RWKV7-G1l-7.2B-20261031 in PTH or W8A16 format. Check the release yourself since a standalone sidecar
-can lack base model metadata.
+with RWKV7-G1l-7.2B-20261031. For G1m and G1n 7.2B, use a sidecar trained on the matching checkpoint.
+For local exports, compare `base_sha256` in `mtp.json` with `source_sha256` in `.rwkvq.source.json`.
+The loader checks shapes but cannot establish a release match.
 
 The CUDA server includes native MTP without LibTorch or a separate build flag. See [model architecture, CUDA implementation and state commits](mtp.md).
 
@@ -81,7 +83,7 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 Look for the load message and segment statistics in the server log. Counts below are illustrative and depend on the input.
 
 ```text
-[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
+[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 head=FP16
 [mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36 batch=1
 ```
 
@@ -110,6 +112,8 @@ python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$
 
 This example targets MI250 (gfx90a). Adjust the GPU index, architecture and ROCm paths for your device. Use the same G1l weights and HTTP protocol as CUDA. Set `RWKV_HIP_GPU_EMB=1` and keep `RWKV_HIP_VARLEN` and `RWKV_HYBRID_VARLEN` enabled.
 
+To test a quantized model, set `MODEL` to the corresponding W8A16 or SB6 W4/W6 `.rwkvq` archive. The MTP load log reports the main head format, for example `head=SB6-W4`. Quantized FFN value projections run dense. See the [regression commands for all three formats](../hip/doc/quantization/w8a16.md#mtp-quant).
+
 ```bash
 MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
 MTP=/path/to/7.2-mtp.safetensors
@@ -119,9 +123,10 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test -j 8
+cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test \
+  rwkv_sb6_kernels_test rwkv_quantized_model_test -j 8
 RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" \
-  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
+  ctest --test-dir build-hip -R '^rwkv_(mtp(_attention|_batch)?|sb6_kernels|quantized_model)_test$' --no-tests=error --output-on-failure
 ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse off \
   --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \

@@ -13,7 +13,7 @@ function(rwkv_add_unit_test target_name source_file)
     ${RWKV_MODELING_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/quant/modeling
-    ${PROJECT_SOURCE_DIR}/quant/gemmv
+    ${RWKV_QUANT_KERNEL_DIR}
   )
   target_compile_definitions(${target_name} PRIVATE RWKV_TEST_REPO_ROOT="${PROJECT_SOURCE_DIR}")
   if(MSVC)
@@ -174,10 +174,8 @@ if(RWKV7_STATE_TUNING)
   set_tests_properties(rwkv_nora_training_gemm_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-if(RWKV_GPU_BACKEND STREQUAL "CUDA")
-  rwkv_add_unit_test(rwkv_sb6_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/sb6_kernels_test.cpp)
-  set_tests_properties(rwkv_sb6_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
-endif()
+rwkv_add_unit_test(rwkv_sb6_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/sb6_kernels_test.cpp)
+set_tests_properties(rwkv_sb6_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
 
 rwkv_add_unit_test(rwkv_quantized_model_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/quantized_model_test.cpp)
 set_tests_properties(rwkv_quantized_model_test PROPERTIES SKIP_RETURN_CODE 77)

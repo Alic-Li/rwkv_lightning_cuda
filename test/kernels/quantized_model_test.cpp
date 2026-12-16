@@ -184,11 +184,7 @@ int main() {
       std::filesystem::remove(b, e);
     }
   } cleanup{quant, ref};
-#ifdef RWKV_USE_HIP
-  const std::vector<int> bitwidths{8};
-#else
   const std::vector<int> bitwidths{4, 6, 8};
-#endif
   for (int bits : bitwidths) {
     const int G = 32;
     const auto specs = model_tensors();

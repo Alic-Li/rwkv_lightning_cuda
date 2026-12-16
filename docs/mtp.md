@@ -1,4 +1,4 @@
-# Native CUDA / HIP MTP for RWKV7-G1l 7.2B
+# Native CUDA / HIP MTP for RWKV7 7.2B
 
 [Run and test](run.md#mtp) · [中文](mtp.zh-CN.md) · [OpenMOSE weights](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031) · [Upstream design](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md)
 
@@ -10,7 +10,7 @@ A shared draft block predicts K candidates in sequence. The main model processes
 
 ## 1. Weights and tensor layout
 
-The [configuration](../cuda/modeling_rwkv7/include/mtp_config.hpp) targets G1l-7.2B-20261031 with 32 layers, C=4096 channels, WKV head size 64 and vocabulary V=65536. Draft attention has its own head dimensions. Runtime depth K ranges from 1 to 8 and defaults to 3. All depths share block weights and index separate rows of the depth bias. Only the first three depths were trained. [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) holds the startup settings. Only `--mtp-path` enables MTP.
+The [configuration](../cuda/modeling_rwkv7/include/mtp_config.hpp) uses the architecture shared by G1l, G1m and G1n 7.2B with 32 layers, C=4096 channels, WKV head size 64 and vocabulary V=65536. Draft attention has its own head dimensions. Runtime depth K ranges from 1 to 8 and defaults to 3. All depths share block weights and index separate rows of the depth bias. Only the first three depths were trained. [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) holds the startup settings. Only `--mtp-path` enables MTP.
 
 The [loader](../cuda/modeling_rwkv7/mtp/weights.cu) reads safetensors directly and checks each required tensor's type, shape, offsets and byte count. It converts BF16 weights to FP16 on the GPU. The vocabulary uses I64. Linear weights below follow [output, input] order. Shape checks alone cannot distinguish releases of the same architecture when base model metadata is absent.
 
@@ -23,7 +23,7 @@ The [loader](../cuda/modeling_rwkv7/mtp/weights.cu) reads safetensors directly a
 | `attn.{q_norm,k_norm}.weight` | [128] each | Per-head RMSNorm scales |
 | `blk.ffn.x_k`, `blk.ffn.{key,value}.weight` | [1,1,4096], [16384,4096], [4096,16384] | ChannelMix time mixing, expansion and contraction |
 
-The drafter shares the main model's GPU embedding after ln0. At load time it gathers selected rows of the main head into a [16384,4096] FP16 draft head (128 MiB). FP16 rows are copied directly. W8A16 requires a non-transposed head with per-row scales. The loader reverses packing when needed and dequantizes selected rows. The main sampler retains access to all 65536 tokens.
+The drafter shares the main model's GPU embedding after ln0. At load time it gathers selected rows of the main head into a [16384,4096] FP16 draft head (128 MiB). FP16 rows are copied directly. W8A16 requires a non-transposed head with per-row scales. The loader reverses packing when needed and dequantizes selected rows. CUDA and HIP decode SB6 W4/W6 heads with per-group scales and signed offsets, rounding to FP16. Only the selected rows are dequantized at load time. The main sampler retains access to all 65536 tokens.
 
 ## 2. From main features to K candidates
 
@@ -78,7 +78,7 @@ The [main forward](../cuda/modeling_rwkv7/forward/forward.cu) preserves every fi
 The [HIP build](../hip/modeling_rwkv7/CMakeLists.txt) compiles its own [loader](../hip/modeling_rwkv7/mtp/weights.hip), [drafter](../hip/modeling_rwkv7/mtp/drafter.hip), [attention](../hip/modeling_rwkv7/mtp/attention.hip) and [verifier](../hip/modeling_rwkv7/mtp/speculative_decode.hip). Sources and headers live under `hip/modeling_rwkv7/`. Building this path requires no `cuda/` directory. See [MI250 build and validation](run.md#mtp-hip).
 
 - [Model loading](../hip/modeling_rwkv7/backend/lifecycle.hip) requires FP16 WKV and resident GPU embeddings. Set `RWKV_HIP_GPU_EMB=1` and check `gpu_emb_mib`. Low VRAM can prevent residency.
-- HIP stores W8A16 head rows in signed INT8 [N,K] order. The loader applies each selected row's FP16 scale. The verifier's `copy_prefix` kernel copies both shifts and WKV per layer in 16-byte vectors on the verification stream and updates the slot's elapsed count.
+- HIP stores W8A16 head rows in signed INT8 [N,K] order. The loader applies each selected row's FP16 scale. For SB6 W4/W6, [the HIP kernels](../hip/quant/rwkv_asym_a16.hip) share the same unpacker between the drafter and main projections. The verifier's `copy_prefix` kernel copies both shifts and WKV per layer in 16-byte vectors on the verification stream and updates the slot's elapsed count.
 - On MI250 wave64, RoPE exchanges channels 16 apart within the low 32 lanes using a width-32 shuffle. hipCUB reduces softmax maxima and candidate argmax. [hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) performs QKᵀ and PV with two `hipblasGemmStridedBatchedEx` calls batched across four KV groups.
 - The [HIP forward](../hip/modeling_rwkv7/forward/forward.hip) uses a private workspace. Multi-row verification writes both LayerNorm outputs directly into each layer's shift prefixes. [FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) saves every step via `SavePrefixes`. Only the selected prefix is committed.
 - On gfx90a, single-row draft projections reuse wave64 kernels. Two waves split each 16384-element dot product in the draft FFN down projection and accumulate in FP32 before rounding to FP16.

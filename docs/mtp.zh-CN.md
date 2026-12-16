@@ -1,4 +1,4 @@
-# RWKV7-G1l 7.2B 的原生 CUDA / HIP MTP
+# RWKV7 7.2B 的原生 CUDA / HIP MTP
 
 [启动与测试](run.zh-CN.md#mtp) · [English](mtp.md) · [OpenMOSE 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031) · [上游设计](https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md)
 
@@ -10,7 +10,7 @@ MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理�
 
 ## 1. 权重和张量布局
 
-[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)固定为 G1l-7.2B-20261031。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。 启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，只有传入 `--mtp-path` 才启用。
+[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)适用于 G1l、G1m 和 G1n 7.2B 的共同架构。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。 启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，只有传入 `--mtp-path` 才启用。
 
 [加载器](../cuda/modeling_rwkv7/mtp/weights.cu)直接读取 safetensors，校验所需张量的类型、形状、偏移和字节数。除 I64 的 `draft_vocab` 外，下表权重均由 BF16 转为 GPU FP16。线性层形状按 `[输出, 输入]` 列出。单文件不一定带基模标识，形状检查无法区分相同架构的不同版本。
 
@@ -23,7 +23,7 @@ MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理�
 | `attn.{q_norm,k_norm}.weight` | 各 [128] | 逐头 RMSNorm 的缩放参数 |
 | `blk.ffn.x_k`, `blk.ffn.{key,value}.weight` | [1,1,4096], [16384,4096], [4096,16384] | ChannelMix 的时间混合、升维与降维 |
 
-草稿复用基模经过 ln0 的 GPU embedding。加载时从基模输出头抽取候选表对应的行，生成 [16384,4096] 的 FP16 草稿头（128 MiB）。FP16 直接取行。W8A16 需要非转置、按行缩放的输出头，加载器按需还原打包布局并反量化选中行。该表只限制草稿，主模型仍可采样任意词表 ID。
+草稿复用基模经过 ln0 的 GPU embedding。加载时从基模输出头抽取候选表对应的行，生成 [16384,4096] 的 FP16 草稿头（128 MiB）。FP16 直接取行。W8A16 需要非转置、按行缩放的输出头，加载器按需还原打包布局并反量化选中行。CUDA 和 HIP 对 SB6 W4/W6 输出头使用分组缩放、带符号偏移和 FP16 舍入，仅在加载时反量化选中行。该表只限制草稿，主模型仍可采样任意词表 ID。
 
 ## 2. 从主模型特征到 K 个候选
 
@@ -78,7 +78,7 @@ d > 0     u = lhd(previous_draft_hidden)
 [HIP 构建](../hip/modeling_rwkv7/CMakeLists.txt)直接编译 [HIP 权重加载器](../hip/modeling_rwkv7/mtp/weights.hip)、[草稿块](../hip/modeling_rwkv7/mtp/drafter.hip)、[滑窗注意力](../hip/modeling_rwkv7/mtp/attention.hip)和[验证器](../hip/modeling_rwkv7/mtp/speculative_decode.hip)。源码和头文件独立存放在 `hip/modeling_rwkv7/`，构建无需 `cuda/` 目录。参阅 [MI250 构建与验证](run.zh-CN.md#mtp-hip)。
 
 - [模型加载](../hip/modeling_rwkv7/backend/lifecycle.hip)要求 FP16 WKV 和 GPU embedding。使用 `RWKV_HIP_GPU_EMB=1`，检查实际的 `gpu_emb_mib`。显存不足时 embedding 可能无法驻留。
-- HIP 的 W8A16 输出头按 [N,K] 存储有符号 INT8 数据，提取候选行时乘对应的 FP16 缩放因子。验证器的 `copy_prefix` 内核在同一条 HIP 流上按 16 字节复制每层的两路 shift 与 WKV，单独更新当前槽的 elapsed。
+- HIP 的 W8A16 输出头按 [N,K] 存储有符号 INT8 数据，提取候选行时乘对应的 FP16 缩放因子。SB6 W4/W6 的主模型投影与草稿头取行共用 [HIP 解包逻辑](../hip/quant/rwkv_asym_a16.hip)。验证器的 `copy_prefix` 内核在同一条 HIP 流上按 16 字节复制每层的两路 shift 与 WKV，单独更新当前槽的 elapsed。
 - MI250 使用 wave64。RoPE 用宽度 32 的 shuffle 在低半波内交换相距 16 的通道。hipCUB 负责 softmax 最大值与候选 argmax。[hipBLAS](../hip/modeling_rwkv7/kernels/linear/projection.hip) 用两次 `hipblasGemmStridedBatchedEx` 分别计算 QKᵀ 和 PV，沿四个 KV 组批处理。
 - [HIP 前向](../hip/modeling_rwkv7/forward/forward.hip)使用独立工作区。多行验证将两次 LayerNorm 的输出直接写入每层对应的 shift 前缀，[FP16 WKV](../hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip) 用 `SavePrefixes` 保存每个时间步。验证结束后只提交选定的前缀。
 - 在 gfx90a 上，单行草稿投影复用 wave64 内核。草稿 FFN 下投影每个输出通道由两个 wave 分摊 16384 项点积，FP32 累加后转回 FP16。

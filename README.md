@@ -15,9 +15,9 @@
 
 RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. The inference server loads supported BlinkDL `.pth` checkpoints directly and provides OpenAI-compatible chat, native batch generation, and SSE streaming. The release includes a Go router and a launcher with a Web UI.
 
-- **Serving** — FP16 and W8A16 inference on CUDA and HIP, plus SB6 W4/W6 on CUDA. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.md)
+- **Serving** — FP16, W8A16 and SB6 W4/W6 inference on CUDA and HIP. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.md)
 - **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](cuda/modeling_rwkv7/forward/forward.cu)
-- **OpenMOSE MTP** supports batched decode (1–128 active rows) on CUDA and [ROCm/HIP](docs/run.md#mtp-hip) for RWKV7-G1l-7.2B-20261031. Enable with `--mtp-path`. Defaults are `--mtp-max-batch-size 32 --mtp-k 3`. [Run and benchmark](docs/run.md#mtp) · [Architecture and implementation](docs/mtp.md)
+- **OpenMOSE MTP** supports batched decode (1–128 active rows) on CUDA and [ROCm/HIP](docs/run.md#mtp-hip) for the shared G1l, G1m and G1n 7.2B architecture. Pair PTH, W4, W6 or W8 with draft weights trained on the matching base checkpoint. Enable with `--mtp-path`. Defaults are `--mtp-max-batch-size 32 --mtp-k 3`. [Run and benchmark](docs/run.md#mtp) · [Architecture and implementation](docs/mtp.md)
 - **[MTP fine-tuning on CUDA](src/mtp_train/README.md)** loads existing draft weights with `--mtp-init` and freezes the main model. A starting point for fine-tuning is `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10`.
 - **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/doc/README.md)
 
@@ -72,7 +72,7 @@ The throughput row compares the CUDA retest on 2026-12-15 with the published irw
 | --- | --- | --- | --- | --- |
 | Runtime and deployment | C++17 GPU server with ready-to-run standalone binaries, bundled runtime libraries, and a Web UI launcher. Development workflows can use Python or PyTorch as needed. **Built on the core Albatross inference implementation**. | Python, vLLM, pinned PyTorch and FlashRWKV2 dependencies. Source installation and an optional Rust frontend. | PyTorch/CUDA implementations and a standalone C++/CUDA variant. | Transformers and PyTorch model library for inference and training. |
 | Measured throughput | Up to **+44.4%** HTTP throughput at batch 1. At batch 256, **11,492 tok/s end to end** and **13,376 tok/s decode**. | Published baseline, **8,462 tok/s end to end** at batch 256. | Project microbenchmarks at fixed batch and sequence sizes. | Reference model execution. |
-| Quantization and VRAM | Native W8A16 on CUDA/HIP and SB6 W4/W6 on CUDA. | The documented RWKV path uses BF16 weights with configurable recurrent-state precision. | Optimized floating-point CUDA examples. | PyTorch dtype and device selection. |
+| Quantization and VRAM | Native W8A16 and SB6 W4/W6 on CUDA and HIP. | The documented RWKV path uses BF16 weights with configurable recurrent-state precision. | Optimized floating-point CUDA examples. | PyTorch dtype and device selection. |
 | Weight format | Direct BlinkDL `.pth` loading and native `.rwkvq` archives. | Canonical Transformers safetensors, tokenizer, and configs. | Official `.pth`. | Transformers checkpoints and safetensors. |
 | Hardware and OS | NVIDIA CUDA release targets `sm_75`, `80`, `86`, `87`, `89`, `90`, `100`, `120` on Linux/Windows. AMD ROCm/HIP source builds on Linux and Windows with the corresponding toolchain. The repository documents runtime validation on Linux. HIP is distributed as source because the ROCm runtime bundle is large. | Documented NVIDIA CUDA deployment on Linux only. | NVIDIA CUDA implementations. | PyTorch devices, with accelerated kernels dependent on the selected backend. |
 | Scheduling and execution | Continuous batching, interleaved chunked prefill, VRAM-adaptive admission, eligible CUDA Graph decode, and requst level cache/loading mixed base/adapter batches. | vLLM continuous batching, chunked prefill, CUDA Graphs, and structured outputs with grammar backends such as xgrammar and llguidance. | Explicit batch execution, fused kernels, and CUDA Graph variants. | Transformers generation and caller-managed batching. |
@@ -133,7 +133,7 @@ For a walkthrough from installation to inference and fine-tuning, see the [RWKV 
 | Install and serve | [Build](docs/build.md) · [Windows setup](docs/windows-build-run.md) · [AMD ROCm/HIP](hip/doc/README.md) · [Run the server](docs/run.md) |
 | Use the API | [HTTP examples](docs/http-api.md) · [Endpoint reference](rwkv_lightning_api_doc.en.md) |
 | Deploy multiple backends | [Launcher](RWKV_Lightning_CUDA_Launcher/README.en.md) · [Router](RWKV_Lightning_CUDA_router/README.md) · [Continuous batching](docs/continuous-batching.md) |
-| Quantize and benchmark | [W8A16 and SB6 W4/W6](quant/README.md) · [Benchmarks](docs/benchmark.md) |
+| Quantize and benchmark | [W8A16 and SB6 W4/W6](quant/README.md) · [G1n quantized MTP results](docs/benchmark.md#mtp-g1n) · [Benchmarks](docs/benchmark.md) |
 | Fine-tune and deploy | [State](src/state_tuning/README.md) · [MiSS](src/miss/README.md) · [NoRA](src/nora/README.md) · [Merge adapters](docs/peft-weight-merge.md) |
 | Train with multiple GPUs or online RL | [NCCL/RCCL data parallelism](src/training/NCCL_DP.en.md) · [Online RL](docs/online-rl.md) |
 | Develop and release | [Source layout](src/README.en.md) · [BF16 training backend and dataset format](src/training/README.md) · [Release workflow](docs/releasing.md) |
@@ -151,6 +151,7 @@ publish a new Release with Linux/Windows binaries and SHA-256 checksums; see
 - `cuda/rwkv7_fast_v4.cu` and `hip/rwkv7_fast_v4.hip` are the model backend entry points. Each uses the modules in its sibling `modeling_rwkv7/` directory.
 - `src/inference/`: tokenization, sampling, and generation orchestration.
 - `src/io/`: PTH archive and tensor readers.
+- Both backends share [quantized formats and export](quant/modeling/). [CUDA](quant/gemmv/) and [HIP](hip/quant/) provide separate W4, W6 and W8 projections.
 - `src/server/`: HTTP API, model routing, admission control, and state storage.
 - `src/app/`: executable entry points.
 - `assets/`: runtime data files such as the tokenizer vocabulary, plus the README banner image.

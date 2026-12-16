@@ -1,14 +1,23 @@
+#include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#ifdef RWKV_USE_HIP
+#include "rwkv_asym_a16.hip.hpp"
+using rwkv::hip::rwkv7_asym_gather_rows_launch;
+using rwkv::hip::rwkv7_asym_linear_launch;
+using rwkv::hip::rwkv7_asym_workspace_bytes;
+#else
 #include "rwkv_asym_a16.cuh"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
 void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void require(bool v,const char* m){if(!v)throw std::runtime_error(m);}
-template<class T>struct Buffer{T* p=nullptr;explicit Buffer(std::size_t n){check(cudaMalloc(&p,n*sizeof(T)));}~Buffer(){cudaFree(p);}Buffer(const Buffer&)=delete;};
+template<class T>struct Buffer{T* p=nullptr;explicit Buffer(std::size_t n){check(cudaMalloc(&p,n*sizeof(T)));}~Buffer(){rwkv_gpu::check_cleanup(cudaFree(p), "free SB6 test buffer");}Buffer(const Buffer&)=delete;};
 void run(int bits,int M,int K,int N){
   const int groups=(K+31)/32,stride=16+4*(bits-4);
   std::mt19937 gen(1234+K+M);std::uniform_real_distribution<float>d(-1,1);
@@ -41,6 +50,21 @@ void run(int bits,int M,int K,int N){
   // inherit the default stream dependency. Publish inputs before both readers.
   check(cudaDeviceSynchronize());
   cudaStream_t streams[2];for(auto& s:streams)check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+  // The MTP shortlist is a permutation of vocab rows, not a contiguous prefix.
+  if (M == 16 && K == 4096) {
+    const std::int32_t ids[] = {N - 1, 0, N / 2};
+    Buffer<std::int32_t> indices(3);
+    Buffer<half> selected(3 * K);
+    std::vector<half> actual(3 * K);
+    check(cudaMemcpyAsync(indices.p, ids, sizeof(ids), cudaMemcpyHostToDevice, streams[0]));
+    rwkv7_asym_gather_rows_launch(streams[0], 3, K, indices.p, dq.p, ds.p, selected.p, bits);
+    check(cudaMemcpyAsync(actual.data(), selected.p, actual.size() * sizeof(half),
+                          cudaMemcpyDeviceToHost, streams[0]));
+    check(cudaStreamSynchronize(streams[0]));
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < K; ++k)
+        require(__half2float(actual[i * K + k]) == w[ids[i] * K + k], "SB6 row gather mismatch");
+  }
   int current_split=-1;
   auto verify=[&](half* p){std::vector<half>v(ref.size());check(cudaMemcpy(v.data(),p,v.size()*2,cudaMemcpyDeviceToHost));
     for(std::size_t i=0;i<v.size();++i)if(std::fabs(__half2float(v[i])-ref[i])>.0006*std::fabs(ref[i])+2e-6*mag[i]+.002){
@@ -75,5 +99,5 @@ try{if(argc>1){for(int j=0;j<20;++j)for(int b:{4,6})run(b,129,4096,64);return 0;
   for(int k:{1,2,31,32,33,63,64,128,255,256,300}){run(b,1,k,3);run(b,17,k,65);}
   run(b,4,16384,64);run(b,16,16384,64);
 }
-std::cout<<"SB6 4/6-bit codes, GEMV, register MMA, tails, split-K, streams and graphs passed\n";
+std::cout<<"SB6 4/6-bit row gather, linear projections, tails, split-K, streams and graphs passed\n";
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

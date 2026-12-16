@@ -57,6 +57,22 @@ python3 test/benchmark/src/benchmark_mtp.py \
   --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
 ```
 
+<a id="mtp-g1n"></a>
+
+## G1n 7.2B 量化基模的单路 MTP 吞吐（CUDA）
+
+2026-12-16 在 RTX PRO 6000 Blackwell、CUDA 13.5 上测量。三个归档和草稿权重均对应 G1n 7.2B 20261212。单位为 tok/s，粗体表示该行最快配置。加速比以同一归档关闭 MTP 为基线。
+
+| 输出头 | 关闭 MTP | K=1 | K=2 | K=3 | 最快配置加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SB6 W4 | 255.0 | **320.2** | 296.2 | 286.9 | 1.256× |
+| SB6 W6 | 195.1 | 250.7 | **266.4** | 243.7 | 1.365× |
+| W8A16 | 182.4 | 254.8 | **276.8** | 268.6 | 1.518× |
+
+每个配置单独启动，预热 128 token，再依次对中文科普、英文指南和 Python 编程三条提示各生成 1024 token。吞吐为 3072 除以三次 `[decode-request]` 的总秒数，排除预热和预填充。固定 batch=1、chunk=128、GPU embedding、FP16 WKV、`--cmix-sparse off`，关闭前缀缓存。使用 `top_k=1`、`alpha_presence=alpha_frequency=0.2` 和空停止列表。W8 复用调优缓存。
+
+这组提示下 W4 在 K=1 最快，W6 和 W8 在 K=2 最快。不同硬件、批量或提示会影响命中率和吞吐。复测时按[运行指南](run.zh-CN.md#mtp)逐个切换归档和 K，ROCm 可先做[量化 MTP 回归](../hip/doc/quantization/w8a16.zh-CN.md#mtp-quant)。
+
 ## RTX 4060 Ti 16 GB（甜品卡参考）
 
 同一模型、同一套脚本在消费级显卡上的参考成绩。

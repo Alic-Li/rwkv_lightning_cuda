@@ -57,6 +57,22 @@ python3 test/benchmark/src/benchmark_mtp.py \
   --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
 ```
 
+<a id="mtp-g1n"></a>
+
+## Single-stream MTP on quantized G1n 7.2B models (CUDA)
+
+Measured on 2026-12-16 with an RTX PRO 6000 Blackwell and CUDA 13.5. All three archives and the draft weights came from G1n 7.2B 20261212. Rates are in tok/s. Each row highlights its fastest setting and compares it with MTP disabled on the same archive.
+
+| Head | MTP off | K=1 | K=2 | K=3 | Best speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SB6 W4 | 255.0 | **320.2** | 296.2 | 286.9 | 1.256× |
+| SB6 W6 | 195.1 | 250.7 | **266.4** | 243.7 | 1.365× |
+| W8A16 | 182.4 | 254.8 | **276.8** | 268.6 | 1.518× |
+
+Each configuration started in a fresh process and warmed up for 128 tokens. Three sequential prompts on science in Chinese, an English field guide and Python programming generated 1024 tokens each. Throughput divides 3072 by the sum of the three `[decode-request]` times, excluding warmup and prefill. Settings were batch 1, chunk 128, GPU embeddings, FP16 WKV, `--cmix-sparse off`, prefix caching disabled, `top_k=1`, `alpha_presence=alpha_frequency=0.2` and an empty stop list. W8 reused the tuning cache.
+
+On these prompts W4 peaked at K=1 and W6 and W8 at K=2. Hardware, batch size and prompts affect acceptance and throughput. Follow the [run guide](run.md#mtp) to vary the archive and K. For ROCm, start with the [quantized MTP tests](../hip/doc/quantization/w8a16.md#mtp-quant).
+
 ## RTX 4060 Ti 16 GB (mainstream card reference)
 
 A consumer-card reference point with the same model and scripts.

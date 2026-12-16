@@ -31,6 +31,18 @@ __device__ __forceinline__ half2 pair(const unsigned char* group, int k, half2 s
   return __hfma2(q, __half2half2(__low2half(sm)), __half2half2(__high2half(sm)));
 }
 
+// Reuse the MMA unpacking and FP16 rounding for the selected MTP head rows.
+template<int Bits>
+__global__ void gather_rows(int K, const std::int32_t* ids, const unsigned char* q,
+                            const half2* sm, half2* out) {
+  const auto base = std::size_t(ids[blockIdx.x]) * (K / 32);
+  for (int k = 2 * threadIdx.x; k < K; k += 2 * blockDim.x) {
+    const auto g = base + k / 32;
+    out[std::size_t(blockIdx.x) * (K / 2) + k / 2] =
+        pair<Bits>(q + g * (16 + 4 * (Bits - 4)), k % 32, sm[g]);
+  }
+}
+
 template<int Bits, int R>
 __global__ void gemv(int M, int K, int N, const half* x, const unsigned char* q,
                      const half2* sm, half* y, float* partial, int splits) {
@@ -293,6 +305,17 @@ void launch(cudaStream_t stream,int M,int K,int N,const half* x,const unsigned c
   if(splits>1)reduce<<<(std::size_t(M)*N+255)/256,256,0,stream>>>(p,y,std::size_t(M)*N,splits);
 }
 }
+void rwkv7_asym_gather_rows_launch(cudaStream_t stream, int rows, int K,
+    const std::int32_t* ids, const std::uint8_t* q, const half2* sm, half* out, int bits) {
+  if ((bits != 4 && bits != 6) || K <= 0 || K % 32 || rows <= 0 || !ids || !q || !sm || !out)
+    throw std::invalid_argument("invalid SB6 row gather");
+  auto* dst = reinterpret_cast<half2*>(out);
+  if (bits == 4)
+    gather_rows<4><<<rows, 256, 0, stream>>>(K, ids, q, sm, dst);
+  else
+    gather_rows<6><<<rows, 256, 0, stream>>>(K, ids, q, sm, dst);
+}
+
 std::size_t rwkv7_asym_workspace_bytes(int M,int N,int splits) {
   if(M<=0||N<=0||splits<=1)return 0;
   if(std::size_t(M)>SIZE_MAX/std::size_t(N)/sizeof(float)/std::size_t(splits))throw std::invalid_argument("SB6 workspace overflow");

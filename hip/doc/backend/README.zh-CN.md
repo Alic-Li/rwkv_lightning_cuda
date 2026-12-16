@@ -160,8 +160,8 @@ State、MiSS 和 NoRA 训练 CLI 均使用独立的 [BF16 backbone](../../../src
 HIP 构建会使用 HIP 算子；CUDA 验证结果不能代替 HIP 验证。
 旧 FP16 训练 sidecar 和 `rwkv_state_tuning_cuda_test` 已移除。
 
-HIP 推理目前支持 W8A16 `.rwkvq` 文件和 BF16 PTH 权重。
-量化投影权重在设备上保持压缩；gfx1100 使用向量化 GEMV 和原生 RDNA3 WMMA，
+HIP 推理支持 W8A16、SB6 W4/W6 `.rwkvq` 文件和 BF16 PTH 权重。
+量化投影权重在设备上保持压缩。gfx1100 的 W8A16 使用向量化 GEMV 和原生 RDNA3 WMMA，
 以 FP32 累加。格式、测试、命令和实测限制见 [量化推理支持](../quantization/w8a16.zh-CN.md)。
 状态微调使用冻结的浮点权重。
 

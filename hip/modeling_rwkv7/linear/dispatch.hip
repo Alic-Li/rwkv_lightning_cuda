@@ -1,6 +1,7 @@
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "rwkv/hip/w8a16.hpp"
+#include "rwkv_asym_a16.hip.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -403,10 +404,14 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
                           const ProjectionAdapter* adapter) {
   if (w->is_quantized() && (w->shape.size() != 2 || w->shape[0] != N || w->shape[1] != K))
     throw std::runtime_error("quantized projection shape mismatch: " + w->name);
-  if (w->is_int8()) {
-    if (adapter != nullptr)
-      throw std::invalid_argument(
-          "adapter latent producer is not implemented for W8A16 weights");
+  if (w->is_quantized() && adapter != nullptr)
+    throw std::invalid_argument("adapter latent producer is not implemented for quantized weights");
+  if (w->is_asym()) {
+    if (profile_summary_enabled())
+      record_dispatch_profile("sb6_fused_linear", M, K, N);
+    rwkv::hip::rwkv7_asym_linear_launch(stream, M, K, N, x, w->planes.p,
+                                        reinterpret_cast<const half2*>(w->scale.p), y, w->quant_bits);
+  } else if (w->is_int8()) {
     workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
     const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
     if (gfx90a && M >= w8a16_dequant_min_m(K, N) && (K & 15) == 0 && fp16_bytes <= workspace.n) {

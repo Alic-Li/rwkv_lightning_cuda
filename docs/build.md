@@ -28,7 +28,7 @@ cmake --build ./build -j --config Release --target bundle_all
 
 `bundle_all` assembles every available runtime target below `build/bundle/`. Executables and `rwkv_vocab_v20230424.txt` sit directly in that directory; all executables share a single `build/bundle/lib/` directory for runtime libraries. Individual `bundle_<target>` targets remain available.
 
-## CUDA W8A16 and SB6 W4/W6 quantization
+## CUDA / HIP W8A16 and SB6 W4/W6 quantization
 
 Original W8 export requires no calibration and retains the two-argument command:
 
@@ -39,8 +39,7 @@ Original W8 export requires no calibration and retains the two-argument command:
 SB6 W4/W6 uses offline Python AW/least-squares calibration followed by the C++
 archive writer. See the [quantization guide](../quant/README.md) for commands.
 Only offline calibration needs PyTorch; the C++ exporter and runtime do not.
-CUDA detects W8/SB6 tensors automatically. HIP quantized inference supports W8
-only; see [HIP support](../hip/doc/quantization/w8a16.md). Retired symmetric W4 and SB6 W5
+CUDA and HIP detect W8/SB6 tensors automatically. See [HIP support](../hip/doc/quantization/w8a16.md). Retired symmetric W4 and SB6 W5
 archives must be exported again from the source checkpoint.
 
 ## Windows

@@ -19,7 +19,7 @@
 `--chunk-size` 控制 prompt prefill 的分块大小，缺省为 `128`。
 `--decode-batch-size` 控制连续批处理的活动解码行数，默认 `64`。详见[连续批处理](continuous-batching.zh-CN.md)。
 `--state-db-path` 缺省为当前工作目录下的 `rwkv_sessions.db`。
-W8A16 调优缓存属于服务实例本地的状态：除非显式传入 `--tune-cache`，否则它默认与
+CUDA 的 W8A16 调优缓存由各服务实例单独保存。除非显式传入 `--tune-cache`，否则它默认与
 state 数据库存放在同一目录（同样是当前工作目录）。部署时请把缓存和 state 数据库放在
 一起，或显式指定缓存路径。
 `--chunk-load` 避免在 CUDA 上传前把完整 `.pth` 文件或完整大张量一次性读进主机内存。
@@ -40,9 +40,11 @@ state 数据库存放在同一目录（同样是当前工作目录）。部署�
 
 AMD GPU 请参阅 [ROCm / HIP 启动示例](#mtp-hip)。
 
-使用 [OpenMOSE 7.2B 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
-和对应的 RWKV7-G1l-7.2B-20261031 基模（`.pth` 或 W8A16 `.rwkvq`）。
-单文件缺少基模标识时，加载器只能校验张量和架构，需自行确认基模版本。
+CUDA 和 HIP 支持 PTH、W8A16 和 SB6 W4/W6 基模，输出头可保持量化格式。
+[OpenMOSE 7.2B 权重](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp/tree/main/RWKV7-G1l-7.2B-20261031)
+搭配 RWKV7-G1l-7.2B-20261031。G1m 和 G1n 7.2B 请使用对应版本基模训练的 MTP 权重。
+本地导出时可核对 `mtp.json` 的 `base_sha256` 与 `.rwkvq.source.json` 的 `source_sha256`。
+加载器的形状检查无法确认基模版本。
 
 CUDA 服务已内置原生 MTP，无需 LibTorch 或单独的编译开关。详见[模型架构、CUDA 实现与状态提交](mtp.zh-CN.md)。
 
@@ -78,7 +80,7 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 在服务端查看加载日志和请求结束时的统计。以下为示例，实际命中次数随输入变化。
 
 ```text
-[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 target=G1l-7.2B-20261031
+[mtp] /path/to/7.2B_mtp.safetensors K=3 taps=9,19 head=FP16
 [mtp] sweeps=93 accepted=163 tokens=256 hits_by_depth=77,50,36 batch=1
 ```
 
@@ -107,6 +109,8 @@ python3 test/e2e/mtp_cli_test.py --server "$BUILD/rwkv_lighting_cuda" --model "$
 
 以下配置面向 MI250（gfx90a）。按实际设备修改 GPU 编号、架构和 ROCm 路径。与 CUDA 共用同一份 G1l 权重和 HTTP 协议。HIP 需要 `RWKV_HIP_GPU_EMB=1`，并保持 `RWKV_HIP_VARLEN` 和 `RWKV_HYBRID_VARLEN` 开启。
 
+验证量化模型时，将 `MODEL` 指向同一基模导出的 W8A16 或 SB6 W4/W6 `.rwkvq`。MTP 加载日志会显示输出头格式，例如 `head=SB6-W4`。量化 FFN value 使用稠密投影。完整的[三档量化回归](../hip/doc/quantization/w8a16.zh-CN.md#mtp-quant)覆盖 W4、W6 和 W8。
+
 ```bash
 MODEL=/path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth
 MTP=/path/to/7.2-mtp.safetensors
@@ -116,9 +120,10 @@ cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Relea
   -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx90a \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DRWKV7_FAST_BUILD_TESTS=ON
-cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test -j 8
+cmake --build build-hip --target rwkv_lighting_cuda rwkv_mtp_attention_test rwkv_mtp_test rwkv_mtp_batch_test \
+  rwkv_sb6_kernels_test rwkv_quantized_model_test -j 8
 RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" \
-  ctest --test-dir build-hip -R '^rwkv_mtp(_attention|_batch)?_test$' --no-tests=error --output-on-failure
+  ctest --test-dir build-hip -R '^rwkv_(mtp(_attention|_batch)?|sb6_kernels|quantized_model)_test$' --no-tests=error --output-on-failure
 ./build-hip/rwkv_lighting_cuda --model-path "$MODEL" --chunk-load --cmix-sparse off \
   --mtp-path "$MTP" --mtp-max-batch-size 32 --mtp-k 3 --mtp-stats \
   --vocab-path assets/rwkv_vocab_v20230424.txt --host 127.0.0.1 --port 18000 \
