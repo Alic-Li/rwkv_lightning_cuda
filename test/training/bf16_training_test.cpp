@@ -115,7 +115,6 @@ void check_pinned_bf16_rows() {
 }
 #endif
 
-#ifdef RWKV_USE_HIP
 void test_actor_decode() {
   // Import a nonzero slot in a padded batch. The other slots must not change.
   constexpr int L = 2, C = 320, B = 5;
@@ -177,16 +176,13 @@ void test_actor_decode() {
   logits.back() = std::numeric_limits<float>::quiet_NaN();
   near(run(), 1, 0, "nonfinite logits");
 }
-#endif
 
 int main() {
   try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
       return 77;
-#ifdef RWKV_USE_HIP
     test_actor_decode();
-#endif
     constexpr int N = 64, T = 5, E = T * N, S = N * N;
     std::array<std::vector<double>, 6> x;
     std::array<DeviceBuffer<bf16>, 6> gpu, grad;

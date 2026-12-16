@@ -38,7 +38,7 @@ def server(args, mode, label, adapter=None, state=None, resume=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
     log_path = args.work / (label + ".log")
-    command = [str(args.build / f"rwkv_{mode}_tune_server"), "--model", str(args.model),
+    command = [str(args.build / (f"rwkv_{mode}_tune_server" + getattr(args, "binary_suffix", ""))), "--model", str(args.model),
                "--vocab", str(args.vocab), "--port", str(port), "--chunk", str(args.chunk),
                "--ctx", str(getattr(args, "ctx", 512)),
                "--output", str(args.work / label),
@@ -49,6 +49,7 @@ def server(args, mode, label, adapter=None, state=None, resume=None):
         command += ["--stop", json.dumps(args.default_stop)]
     if getattr(args, "default_max_tokens", None) is not None:
         command += ["--max-tokens", str(args.default_max_tokens)]
+    command += getattr(args, "extra_args", [])
     if adapter: command += ["--adapter", str(adapter)]
     if state: command += ["--state", str(state)]
     if resume: command += ["--resume", str(resume)]
