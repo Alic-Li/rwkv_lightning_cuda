@@ -1,5 +1,5 @@
 #include "session.hpp"
-#include "token_partition.hpp"
+#include "dp_batch.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -49,27 +49,8 @@ void TrainingSession::enqueue_buckets(int layer) {
 TrainingSession::RankStep TrainingSession::partition(std::vector<Sample> &batch,
                                                      StepMetrics &step) {
   RankStep rank_step;
-  std::vector<size_t> lengths;
-  for (const auto &sample : batch)
-    lengths.push_back(sample.tokens.size() - 1);
-  auto &rank_loads = rank_step.loads;
-  const bool balance_tokens = options.dp_partition != "packed_cost_v1";
-  const auto owners =
-      balance_tokens ? rwkv_dp::assign_by_tokens(lengths, rwkv_dp::size(),
-                                                 options.dp_partition ==
-                                                     "balanced_count_v1")
-                     : rwkv_dp::assign(lengths, rwkv_dp::size(), micro_bsz,
-                                       dp_ema_ready ? &dp_inv_speeds : nullptr,
-                                       &rank_loads);
-  std::vector<Sample> local;
-  for (size_t i = 0; i < batch.size(); ++i)
-    if (owners[i] == rwkv_dp::rank())
-      local.push_back(std::move(batch[i]));
-  std::stable_sort(local.begin(), local.end(),
-                   [](const Sample &a, const Sample &b) {
-                     return a.tokens.size() > b.tokens.size();
-                   });
-  batch = std::move(local);
+  partition_batch(batch, options.dp_partition, micro_bsz,
+                  dp_ema_ready ? &dp_inv_speeds : nullptr, rank_step.loads);
   step.local_samples = batch.size();
   const bool collect_rank_metrics = metrics.profile_rank();
   for (const auto &sample : batch) {

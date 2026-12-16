@@ -4,12 +4,14 @@
 
 Linux builds can provide `rwkv_state_tune_dp` (Adam or Muon), `rwkv_miss_tune_dp` (Adam) and `rwkv_nora_tune_dp` (Adam). The backends use NCCL on CUDA and RCCL on HIP.
 
+Linux CUDA also supports [`rwkv_mtp_train_dp`](../mtp_train/README.md#多卡数据并行) for fine-tuning an MTP drafter with a frozen teacher. Each depth uses its own global target count.
+
 ## Build
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=89 -DRWKV_NCCL_DP=ON
-cmake --build build -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp
+cmake --build build -j --target rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp rwkv_mtp_train_dp
 
 cmake -S . -B build-hip -G Ninja -DRWKV_GPU_BACKEND=HIP \
   -DCMAKE_BUILD_TYPE=Release -DRWKV_NCCL_DP=ON

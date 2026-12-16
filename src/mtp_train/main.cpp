@@ -10,6 +10,10 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <optional>
+#ifdef RWKV_NCCL_DP
+#include "distributed.hpp"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -38,7 +42,17 @@ std::string default_vocab(const char *argv0) {
   return fs::is_regular_file(vocab, ec) ? vocab.string() : RWKV_MTP_DEFAULT_VOCAB;
 }
 
+#ifdef RWKV_NCCL_DP
+constexpr const char *program_name = "rwkv_mtp_train_dp";
+#else
+constexpr const char *program_name = "rwkv_mtp_train";
+#endif
+
 struct Options {
+#ifdef RWKV_NCCL_DP
+  std::string devices = "0", dp_partition = "packed_cost_v1";
+  bool dp_profile = false;
+#endif
   std::string model, mtp, data, output, vocab;
   int ctx = 32768, chunk = 512, batch = 1, micro = 1, epochs = 1, max_steps = 0,
       save_every = 0, warmup_steps = 0;
@@ -48,7 +62,7 @@ struct Options {
 
 void usage() {
   std::cout
-      << R"(rwkv_mtp_train --model BASE.pth --mtp-init MTP.safetensors --data TRAIN.jsonl --output DIR
+      << program_name << R"( --model BASE.pth --mtp-init MTP.safetensors --data TRAIN.jsonl --output DIR
   Fine-tune an existing OpenMOSE v1 drafter with a frozen 7.2B BF16 teacher.
   --mtp-init PATH        required for training, loads weights only (no random init)
                          optimizer, warm-up and data position restart each run
@@ -61,7 +75,15 @@ void usage() {
   --batch-size N         total samples accumulated per AdamW update (1)
   --micro-bsz N          samples packed together on GPU (1, alias --micro-batch-size)
                          capped at batch-size, micro * min(chunk, ctx) <= 65535
-  --lr X                 peak rate, used on step 1 without warm-up (1e-5)
+)"
+#ifdef RWKV_NCCL_DP
+      << R"(  --devices 0,1,...      one worker per GPU (default 0)
+                         batch-size is global, micro-bsz is per GPU
+  --dp-partition MODE    packed_cost_v1 (default), balanced_tokens_v1 or balanced_count_v1
+  --dp-profile           write per-rank metrics in DIR/rank_metrics/
+)"
+#endif
+      << R"(  --lr X                 peak rate, used on step 1 without warm-up (1e-5)
   --lr-final X           cosine decay to X on the last update (0 < X <= lr)
                          omit to hold the peak after warm-up
   --warmup-steps N       linear warm-up in AdamW updates, 0 disables (0)
@@ -82,7 +104,7 @@ Options parse(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (rwkv::is_version_flag(arg))
-      std::exit(rwkv::print_version("rwkv_mtp_train"));
+      std::exit(rwkv::print_version(program_name));
     if (arg == "--help" || arg == "-h") {
       usage();
       std::exit(0);
@@ -91,6 +113,12 @@ Options parse(int argc, char **argv) {
       o.check = true;
       continue;
     }
+#ifdef RWKV_NCCL_DP
+    if (arg == "--dp-profile") {
+      o.dp_profile = true;
+      continue;
+    }
+#endif
     if (++i == argc)
       throw std::invalid_argument("missing value for " + arg);
     std::string val = argv[i];
@@ -118,6 +146,16 @@ Options parse(int argc, char **argv) {
       o.vocab = val;
     else if (arg == "--output")
       o.output = val;
+#ifdef RWKV_NCCL_DP
+    else if (arg == "--devices")
+      o.devices = val;
+    else if (arg == "--dp-partition") {
+      if (val != "packed_cost_v1" && val != "balanced_tokens_v1" &&
+          val != "balanced_count_v1")
+        throw std::invalid_argument("invalid --dp-partition");
+      o.dp_partition = val;
+    }
+#endif
     else if (arg == "--ctx")
       o.ctx = integer();
     else if (arg == "--chunk")
@@ -352,14 +390,22 @@ void run(const Options &o) {
     scan_data(o, tokenizer);
     return;
   }
-  if (fs::exists(fs::path(o.output) / "mtp.safetensors") ||
-      fs::exists(fs::path(o.output) / "mtp.json"))
-    throw std::runtime_error(
-        "output contains an MTP export, choose a new directory");
-  fs::create_directories(o.output);
-  // Count actual updates (including partial batches and masked samples) while
-  // loading the weights. The tokenizer is only used here until get() returns.
-  auto scan = std::async(std::launch::async, [&] { return scan_data(o, tokenizer); });
+#ifdef RWKV_NCCL_DP
+  DataParallel dp(o.output, o.dp_profile);
+  const bool primary = dp.primary;
+#else
+  constexpr bool primary = true;
+#endif
+  // Only rank 0 scans the dataset for the schedule while loading weights.
+  std::future<uint64_t> scan;
+  if (primary) {
+    if (fs::exists(fs::path(o.output) / "mtp.safetensors") ||
+        fs::exists(fs::path(o.output) / "mtp.json"))
+      throw std::runtime_error(
+          "output contains an MTP export, choose a new directory");
+    fs::create_directories(o.output);
+    scan = std::async(std::launch::async, [&] { return scan_data(o, tokenizer); });
+  }
   // Use the offline NoRA BF16 policy so changing packed row counts does not
   // change the GEMM algorithm used for teacher and draft activations.
   set_consistent_forward(true, true, 2048);
@@ -371,27 +417,43 @@ void run(const Options &o) {
     throw std::invalid_argument("expected G1l 7.2B backbone");
   Teacher teacher(m, std::min(o.chunk, o.ctx), o.micro);
   Drafter drafter(params, m.head_weight_orig);
-  uint64_t planned = scan.get() * o.epochs;
+  uint64_t planned = primary ? scan.get() * o.epochs : 0;
+#ifdef RWKV_NCCL_DP
+  dp.broadcast(planned);
+#endif
   if (o.max_steps)
     planned = std::min<uint64_t>(planned, o.max_steps);
   const LearningRateSchedule schedule{o.lr, o.lr_final, uint64_t(o.warmup_steps),
                                       planned};
-  if (o.lr_final < o.lr && planned <= schedule.peak_step())
-    std::cerr << "Warning: no steps for cosine decay after the scheduled peak"
-              << " at step " << schedule.peak_step() << std::endl;
-  std::cout << "MTP fine-tuning from " << o.mtp
-            << " (weights only, fresh optimizer)" << std::endl;
-  std::cout << "BF16 frozen backbone K=" << K << " taps=" << FirstTap << ","
-            << SecondTap << " window=" << Window << " params=" << params.value.n
-            << " batch_size=" << o.batch << " micro_batch_size=" << o.micro
-            << " loss=teacher-kl"
-            << " lr_schedule=" << (o.lr_final < o.lr ? "cosine" : "constant")
-            << " peak_lr=" << o.lr << " lr_final=" << o.lr_final
-            << " warmup_steps=" << o.warmup_steps
-            << " max_grad_norm=" << o.clip
-            << " scalar_teacher_logp=ignored"
-            << " steps=" << planned << " log=" << o.output << "/train.log" << std::endl;
-  Progress progress(o.output, planned, o.epochs);
+  std::optional<Progress> progress;
+  if (primary) {
+    if (o.lr_final < o.lr && planned <= schedule.peak_step())
+      std::cerr << "Warning: no steps for cosine decay after the scheduled peak"
+                << " at step " << schedule.peak_step() << std::endl;
+    std::cout << "MTP fine-tuning from " << o.mtp
+              << " (weights only, fresh optimizer)" << std::endl;
+    std::cout << "BF16 frozen backbone K=" << K << " taps=" << FirstTap << ","
+              << SecondTap << " window=" << Window << " params=" << params.value.n
+              << " batch_size=" << o.batch << " micro_batch_size=" << o.micro
+#ifdef RWKV_NCCL_DP
+              << " world_size=" << rwkv_dp::size() << " dp_partition=" << o.dp_partition
+#endif
+              << " loss=teacher-kl"
+              << " lr_schedule=" << (o.lr_final < o.lr ? "cosine" : "constant")
+              << " peak_lr=" << o.lr << " lr_final=" << o.lr_final
+              << " warmup_steps=" << o.warmup_steps
+              << " max_grad_norm=" << o.clip
+              << " scalar_teacher_logp=ignored"
+              << " steps=" << planned << " log=" << o.output << "/train.log" << std::endl;
+    progress.emplace(o.output, planned, o.epochs);
+  }
+  auto save = [&](const fs::path &dir, uint64_t step, size_t tokens) {
+    if (primary)
+      params.save(dir.string(), model.base_fingerprint(), step, tokens);
+#ifdef RWKV_NCCL_DP
+    dp.barrier();
+#endif
+  };
   uint64_t step = 0;
   size_t tokens = 0;
   for (int e = 0; e < o.epochs; ++e) {
@@ -402,6 +464,10 @@ void run(const Options &o) {
       for (auto &s : batch.batch)
         add(counts, validate(s));
       if (counts[0]) {
+#ifdef RWKV_NCCL_DP
+        // Keep the three global normalizers, including for partial batches.
+        dp.partition(batch.batch, o.dp_partition, o.micro);
+#endif
         drafter.reset();
         const auto groups = rwkv_tune::adapter_groups(
             batch.batch, o.micro, teacher.executor.stride1_row_capacity(),
@@ -409,6 +475,9 @@ void run(const Options &o) {
         for (const auto &group : groups)
           teacher.train(batch.batch, group, drafter, counts);
         auto kl = drafter.losses();
+#ifdef RWKV_NCCL_DP
+        dp.reduce(params, kl, batch.batch, step + 1);
+#endif
         for (float x : kl)
           if (!std::isfinite(x))
             throw std::runtime_error("nonfinite MTP loss");
@@ -416,12 +485,11 @@ void run(const Options &o) {
         const float lr = schedule(step);
         double norm = params.update(lr, step, o.clip);
         tokens += batch.batch_tokens;
-        progress.record({step, e + 1, batch.end_row, counts, kl, norm, lr},
-                        batch.batch_positions);
+        if (progress)
+          progress->record({step, e + 1, batch.end_row, counts, kl, norm, lr},
+                           batch.batch_positions);
         if (o.save_every && step % o.save_every == 0)
-          params.save(
-              (fs::path(o.output) / ("step-" + std::to_string(step))).string(),
-              model.base_fingerprint(), step, tokens);
+          save(fs::path(o.output) / ("step-" + std::to_string(step)), step, tokens);
       }
       if (batch.exhausted || (o.max_steps && step >= o.max_steps))
         break;
@@ -431,17 +499,27 @@ void run(const Options &o) {
   }
   if (!step)
     throw std::runtime_error("no MTP training targets");
-  params.save(o.output, model.base_fingerprint(), step, tokens);
-  std::cout << "saved " << o.output << "/mtp.safetensors" << std::endl;
+  save(o.output, step, tokens);
+  if (primary)
+    std::cout << "saved " << o.output << "/mtp.safetensors" << std::endl;
 }
 } // namespace mtp_train
 
 int main(int argc, char **argv) {
   try {
-    mtp_train::run(mtp_train::parse(argc, argv));
+    const auto options = mtp_train::parse(argc, argv);
+#ifdef RWKV_NCCL_DP
+    // --check-data remains a single CPU-only pass, even in the DP binary.
+    if (!options.check) {
+      const int status = rwkv_dp::launch(options.devices);
+      if (status >= 0)
+        return status;
+    }
+#endif
+    mtp_train::run(options);
     return 0;
   } catch (const std::exception &e) {
-    std::cerr << "rwkv_mtp_train: " << e.what() << '\n';
+    std::cerr << mtp_train::program_name << ": " << e.what() << '\n';
     return 1;
   }
 }

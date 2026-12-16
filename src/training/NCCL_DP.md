@@ -8,6 +8,8 @@
 - `rwkv_miss_tune_dp`：MiSS D 参数，支持 Adam。
 - `rwkv_nora_tune_dp`：NoRA A/B 参数，支持 Adam。
 
+Linux CUDA 还提供 [`rwkv_mtp_train_dp`](../mtp_train/README.md#多卡数据并行)，用于冻结教师的 MTP 续训。三个深度各自按全局有效目标数归一化。
+
 Linux 上的 CUDA 多卡目标链接 NCCL，HIP 多卡目标链接 RCCL。两种后端使用相同的训练命令和 `--devices` 参数。
 
 ## 编译
@@ -20,7 +22,7 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_CUDA_ARCHITECTURES=89 \
   -DRWKV_NCCL_DP=ON
 cmake --build build --target \
-  rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp -j 12
+  rwkv_state_tune_dp rwkv_miss_tune_dp rwkv_nora_tune_dp rwkv_mtp_train_dp -j 12
 ```
 
 `89` 适用于 RTX 4090。其他 GPU 按实际架构设置。非系统安装的 NCCL 可以传 `-DNCCL_ROOT=/path/to/nccl`，或显式设置 `NCCL_INCLUDE_DIR`、`NCCL_LIBRARY`。

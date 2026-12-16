@@ -1,6 +1,6 @@
 # RWKV7 7.2B 的 MTP 续训与微调
 
-**`rwkv_mtp_train` 只支持从已有 MTP 权重继续训练。** `--mtp-init` 加载 [OpenMOSE v1 草稿权重](../../docs/mtp.zh-CN.md) 或本程序导出的 `mtp.safetensors`。`--model` 指定部署时使用的浮点 PTH，作为冻结的 BF16 教师。只更新草稿模型，训练深度固定为 3，滑窗为 512。单卡 CUDA 即可运行，无需 Python、LibTorch 或推理服务。
+**`rwkv_mtp_train` 只支持从已有 MTP 权重继续训练。** `--mtp-init` 加载 [OpenMOSE v1 草稿权重](../../docs/mtp.zh-CN.md) 或本程序导出的 `mtp.safetensors`。`--model` 指定部署时使用的浮点 PTH，作为冻结的 BF16 教师。只更新草稿模型，训练深度固定为 3，滑窗为 512。支持单卡 CUDA 和 Linux CUDA 上的 [NCCL 多卡数据并行](#多卡数据并行)，训练无需 Python、LibTorch 或推理服务。
 
 例如，加载 G1l 的 MTP 权重，用 G1n 7.2B 作为教师，属于**跨基模迁移微调**。先确认模型结构和词表兼容，再用目标基模比较微调前后的草稿接受率与实际吞吐。
 
@@ -55,6 +55,26 @@ OUT=out/mtp-finetune-k3
 
 冻结的 BF16 教师将不同长度的样本按块紧凑排列，分别维护 WKV 和 shift 状态。草稿模型合并各样本的窗口做前后向，按窗口隔离注意力、位置编码和 FFN 历史。显存主要随微批大小和样本长度增长。显存不足时先减小微批，保持总 batch 不变。与 NoRA 一样，训练器固定 BF16 前向矩阵乘法的算法。浮点梯度累加顺序仍可能带来细微差异。
 
+## 多卡数据并行
+
+Linux CUDA 发布包提供 `rwkv_mtp_train_dp`。源码构建时使用与 State、MiSS、NoRA 一致的 [NCCL 配置](../training/NCCL_DP.md)。下面的架构号 89 用于 RTX 4090，模型、MTP 权重和数据路径沿用上面的变量。
+
+```bash
+cmake -S . -B build -DRWKV_GPU_BACKEND=CUDA -DRWKV7_STATE_TUNING=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DRWKV_NCCL_DP=ON
+cmake --build build --target rwkv_mtp_train_dp -j4
+./build/rwkv_mtp_train_dp --devices 0,1,2,3 \
+  --model "$MODEL" --mtp-init "$MTP" --data "$DATA" \
+  --ctx 34304 --chunk 512 --batch-size 8 --micro-bsz 1 \
+  --lr 2e-5 --lr-final 2e-6 --warmup-steps 10 \
+  --save-every 50 --dp-profile --output out/mtp-dp
+```
+
+- `--devices` 填写可见 GPU 编号，默认 `0`。每个进程持有一份完整教师、草稿模型和 AdamW 状态。只需启动一次程序。`--check-data` 仍在单个 CPU 进程中执行。
+- `--batch-size` 是全局样本数，`--micro-bsz` 是每卡每个微批的样本上限。上例每次更新共处理 8 条样本。默认 `--dp-partition packed_cost_v1` 根据各卡负载和耗时分配样本，也可选 `balanced_tokens_v1` 或 `balanced_count_v1`。
+- 每个深度用全局 batch 的有效目标数归一化。各卡累积本地梯度，再对梯度和三个深度的 KL 分别求和。默认使用 FP32 归约，随后各卡独立执行相同的裁剪和 AdamW 更新。尾批不补样本，没有样本的卡贡献零梯度。整批没有有效目标时跳过更新。
+- 只有 rank 0 记录全局 `train.log`、显示进度和导出权重。每次导出后所有进程同步。`--dp-profile` 会在输出目录的 `rank_metrics/rank_<r>.jsonl` 逐步记录样本数、输入位置数、计算时间、归约及等待时间和显存占用。可用 `RWKV_RANK_METRICS_DIR` 单独指定目录。
+
 ## 训练进度与日志
 
 加载权重时，训练器并行扫描训练集以统计有效更新步数。交互终端每次更新后原地刷新两行。第一行显示进度条、步数、轮次、平均处理速度和预计剩余时间。第二行显示 loss、三个深度的 KL、裁剪前的梯度范数和当前学习率。宽度足够时也显示各深度目标数与本轮数据行号。速度按含掩码上下文的输入位置计算。重定向或管道输出保留逐步纯文本格式。
@@ -90,6 +110,8 @@ export RWKV_TEST_MODEL_PATH="$MODEL" RWKV_TEST_MTP_PATH="$MTP" RWKV_GPU_EMBEDDIN
 ctest --test-dir build -R '^rwkv_mtp_(windows|train)_test$' --output-on-failure
 # 可选，使用安装了 PyTorch 和 safetensors 的 Python，临时目录需要约 1 GiB
 python3 tools/check_mtp.py --model "$MODEL" --mtp "$MTP"
+# 可选，已构建单卡与多卡程序时对照两次更新，使用 Python 标准库，临时目录需约 3 GiB
+python3 tools/check_mtp_dp.py --build build --model "$MODEL" --mtp "$MTP" --devices 0,1,2,3
 RWKV_TEST_MTP_PATH="$OUT/mtp.safetensors" ctest --test-dir build \
   -R '^rwkv_mtp(_attention|_batch)?_test$' --output-on-failure
 ```

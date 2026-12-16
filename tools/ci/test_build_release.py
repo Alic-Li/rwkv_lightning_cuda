@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from build_release import (BINARIES, PEFT_BINARY, ROOT, peft_merge_enabled,
+from build_release import (BINARIES, PEFT_BINARY, ROOT, WINDOWS, peft_merge_enabled,
                            release_binaries, stage_release_resources)
 
 
@@ -52,7 +52,9 @@ class ReleaseResourceTests(unittest.TestCase):
     def test_mtp_trainer_is_always_packaged(self):
         for include_peft in (False, True):
             with self.subTest(include_peft=include_peft):
-                self.assertEqual(release_binaries(include_peft).count("rwkv_mtp_train"), 1)
+                binaries = release_binaries(include_peft)
+                self.assertEqual(binaries.count("rwkv_mtp_train"), 1)
+                self.assertEqual(binaries.count("rwkv_mtp_train_dp"), 0 if WINDOWS else 1)
 
 
 class MergeBuildOptionTests(unittest.TestCase):
