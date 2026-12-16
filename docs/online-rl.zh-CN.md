@@ -394,10 +394,16 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 中间片返回 `updated: false` 和累计有效位置数 `accumulated_tokens`。末片统一归并梯度、
 检查全局指标、裁剪梯度和执行一次 Adam。首片会清除未完成的梯度。分片校验失败后需从头
 提交整个更新。传输故障可能使其他 rank 阻塞在集合通信中，重试前核对所有进程和步数。
-检查点只记录已完成的更新。`enforce_rl_metrics` 会在 Adam 前检查 IS 覆盖是否等于有效位置数、
-裁剪比例是否超过 30%；启用 KL 时还检查参考覆盖和平均 k3 是否超过 0.2。
-当前未启用 KL 的零优势位置不进入指标 kernel，若仍被 mask 选中，会导致覆盖校验拒绝。
-拒绝不表示参数已更新。
+检查点只记录已完成的更新。`enforce_rl_metrics` 的 IS 覆盖与裁剪比例分母是被选中且
+**优势非零**的位置数，裁剪比例上限为 30%。启用 KL 时，参考覆盖必须包含**全部选中位置**，
+包括零优势位置，平均 k3 上限为 0.2。期望覆盖不依赖是否提供 logprob，缺失有效位置的
+behavior/reference 数据仍会在 Adam 前被拒绝。最终回执同时返回 `expected_is_tokens`、
+`expected_kl_tokens` 和实际计数。损失分母仍是全部选中且可预测的位置数，DP 使用
+`global_trained_tokens`；诊断计数不会改变梯度缩放。
+
+有选中位置的零优势分片可以正常累积，保留此前分片的梯度；新首片仍会清除放弃的更新。
+整次更新优势全零且没有 KL 项时返回 `updated:false`，不推进 Adam 或 step。
+若仅末片优势全零，仍会将此前非零分片的梯度更新一次。
 
 独立 NoRA Actor 和冻结参考可用 `--cache-nora-b` 预展开 B，每个 B 元素增加 4 字节。
 `--cache-aligned-prefixes` 保存完整分块的循环状态。参考打分传入 `score_from` 时，

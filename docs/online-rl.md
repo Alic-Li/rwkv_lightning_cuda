@@ -321,12 +321,21 @@ clips gradients and runs Adam. Earlier parts report `updated: false` and
 `accumulated_tokens`. A fresh first part clears any abandoned gradient.
 After a rejected part restart the whole update. On transport failure check all
 ranks and the current step before retrying. A missing peer can stall collectives.
-Checkpoints store completed updates only. `enforce_rl_metrics` rejects an update
-before Adam if IS coverage differs from selected tokens, clipping exceeds 30%,
-or (with KL enabled) reference coverage differs or mean k3 exceeds 0.2.
-Currently selected zero-advantage tokens without KL do not enter the metric
-kernel; they can therefore fail the coverage gate. Do not treat such rejection
-as an optimizer update.
+Checkpoints store completed updates only. `enforce_rl_metrics` checks IS coverage
+against selected **nonzero-advantage** targets and the clipping fraction against
+that same count (limit 30%). With KL enabled, reference coverage must match
+**all selected** targets, including zero advantages; mean k3 is limited to 0.2.
+Expected coverage is independent of whether logprobs were supplied, so missing
+active behavior/reference metadata is still rejected before Adam. Final replies
+expose `expected_is_tokens` and `expected_kl_tokens` alongside observed counts.
+The loss denominator remains all selected predictable tokens (`global_trained_tokens`
+for DP); diagnostic counts never rescale the gradient.
+
+Zero-advantage parts are allowed when they contain selected targets. They keep
+previously accumulated gradients; a fresh first part still clears abandoned
+gradients. If the whole update has zero advantages and no KL term, it returns
+`updated: false` without advancing Adam or the step. A zero final part still
+commits gradients from earlier nonzero parts exactly once.
 
 `--cache-nora-b` pre-expands the BF16 B factors on dedicated NoRA actors and
 frozen references. Memory overhead is four bytes per B element.

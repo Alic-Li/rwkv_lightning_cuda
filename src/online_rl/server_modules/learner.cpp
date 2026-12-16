@@ -114,6 +114,7 @@ Json::Value Runtime::train(const Json::Value &r) {
   bwd_opts.kl_exp_cap = o_.kl_exp_cap;
   std::vector<Sample> batch;
   size_t kept = 0, positions = 0;
+  size_t expected_is = 0, expected_kl = 0;
   size_t global_kept = 0;
   bool any_weight = false;
   bool enforce_rl_metrics = false;
@@ -215,6 +216,10 @@ Json::Value Runtime::train(const Json::Value &r) {
           if (selected)
             ++kept;
           float weight = selected ? a.asFloat() : 0.0f;
+          // Do not infer expected coverage from supplied metadata: a missing
+          // behavior/reference logprob must still fail the pre-update gate.
+          expected_is += weight != 0.0f;
+          expected_kl += selected && bwd_opts.kl_beta > 0.0f;
           TokenRlMeta rm;
           if (selected && has_beh) {
             const auto &bv = turn[beh_key][Json::ArrayIndex(i)];
@@ -344,8 +349,6 @@ Json::Value Runtime::train(const Json::Value &r) {
       throw HttpError(400,
                       "global_trained_tokens inconsistent with accumulation");
     any_weight = dp_->sum_loss(any_weight ? 1.0f : 0.0f, stream_.value) > 0;
-    if (parts > 1 && !any_weight)
-      throw HttpError(400, "empty gradient part");
   }
 #endif
   Json::Value out;
@@ -353,6 +356,9 @@ Json::Value Runtime::train(const Json::Value &r) {
   out["policy_lag"] = Json::UInt64(policy_lag);
   acc.local_seen += kept;
   acc.positions += positions;
+  acc.expected_is += expected_is;
+  acc.expected_kl += expected_kl;
+  acc.any_weight |= any_weight;
   out["trained_tokens"] = Json::UInt64(acc.local_seen);
   out["total_tokens"] = Json::UInt64(acc.positions);
   out["accumulation_parts"] = parts;
@@ -365,13 +371,17 @@ Json::Value Runtime::train(const Json::Value &r) {
   auto &rl_stats = acc.stats;
   size_t saved = 0;
   size_t *prefix_saved = r["prefix_tree"].asBool() ? &saved : nullptr;
-  if (any_weight) {
+  if (any_weight || parts > 1) {
 #ifdef RWKV_NCCL_DP
     if (dp_) {
       std::exception_ptr failure;
       try {
-        loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats,
-                                    prefix_saved, part == 0);
+        if (any_weight)
+          loss = accumulate_gradients(batch, global_kept, bwd_opts, &rl_stats,
+                                      prefix_saved, part == 0);
+        else if (part == 0)
+          trainer_->zero_gradient(); // Discard an abandoned update, even for a
+                                     // zero first part.
         sync();
       } catch (...) {
         // Peers must reach the same collective even if a local window OOMs.
@@ -401,11 +411,13 @@ Json::Value Runtime::train(const Json::Value &r) {
         pending_update_ = std::move(acc);
         return out;
       }
-      if (trainer_)
-        dp_->sum(trainer_->gradient_data(), trainer_->gradient_size(),
-                 stream_.value);
-      else
-        dp_->sum(gradient_.p, gradient_.n, stream_.value);
+      if (acc.any_weight) {
+        if (trainer_)
+          dp_->sum(trainer_->gradient_data(), trainer_->gradient_size(),
+                   stream_.value);
+        else
+          dp_->sum(gradient_.p, gradient_.n, stream_.value);
+      }
     } else
 #endif
     {
@@ -420,6 +432,8 @@ Json::Value Runtime::train(const Json::Value &r) {
   if (dp_) {
     // Reduce sums and denominators, including ranks with no selected rows.
     auto sum = [&](double v) { return dp_->sum_loss(float(v), stream_.value); };
+    acc.expected_is = size_t(sum(acc.expected_is));
+    acc.expected_kl = size_t(sum(acc.expected_kl));
     rl_stats.is_ratio_sum = sum(rl_stats.is_ratio_sum);
     rl_stats.kl_k3_sum = sum(rl_stats.kl_k3_sum);
     rl_stats.is_tokens = sum(rl_stats.is_tokens);
@@ -428,23 +442,26 @@ Json::Value Runtime::train(const Json::Value &r) {
     rl_stats.tis_capped_tokens = sum(rl_stats.tis_capped_tokens);
   }
 #endif
+  any_weight = acc.any_weight;
   // All peers must agree before modifying weights, moments or step.
   bool reject =
       enforce_rl_metrics &&
-      (!any_weight || rl_stats.is_tokens != global_kept ||
+      (rl_stats.is_tokens != acc.expected_is ||
        !std::isfinite(rl_stats.is_ratio_sum) ||
-       rl_stats.clipped_tokens > 0.3 * global_kept ||
-       (bwd_opts.kl_beta > 0 && (rl_stats.kl_tokens != global_kept ||
+       rl_stats.clipped_tokens > 0.3 * acc.expected_is ||
+       (bwd_opts.kl_beta > 0 && (rl_stats.kl_tokens != acc.expected_kl ||
                                  !std::isfinite(rl_stats.kl_k3_sum) ||
-                                 rl_stats.kl_k3_sum > 0.2 * global_kept)));
+                                 rl_stats.kl_k3_sum > 0.2 * acc.expected_kl)));
 #ifdef RWKV_NCCL_DP
   if (dp_)
     reject = dp_->sum_loss(reject ? 1.f : 0.f, stream_.value) > 0;
 #endif
   if (reject)
     throw HttpError(409,
-                    "RL gate rejected before optimizer: expected=" +
-                        std::to_string(global_kept) +
+                    "RL gate rejected before optimizer: expected_is=" +
+                        std::to_string(acc.expected_is) +
+                        " expected_kl=" + std::to_string(acc.expected_kl) +
+                        " selected=" + std::to_string(global_kept) +
                         " is=" + std::to_string(rl_stats.is_tokens) +
                         " kl=" + std::to_string(rl_stats.kl_tokens) +
                         " clipped=" + std::to_string(rl_stats.clipped_tokens) +
@@ -482,6 +499,8 @@ Json::Value Runtime::train(const Json::Value &r) {
   out["grad_norm"] = grad_norm;
   out["grad_norm_clipped"] =
       (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
+  out["expected_is_tokens"] = Json::UInt64(acc.expected_is);
+  out["expected_kl_tokens"] = Json::UInt64(acc.expected_kl);
   out["is_tokens"] = Json::UInt64(rl_stats.is_tokens);
   out["kl_tokens"] = Json::UInt64(rl_stats.kl_tokens);
   if (rl_stats.is_tokens > 0) {

@@ -184,6 +184,10 @@ private:
     std::string signature;
     int next = 0;
     size_t global_seen = 0, local_seen = 0, positions = 0, saved = 0;
+    // Loss normalization counts every selected target; diagnostic coverage
+    // counts only the terms actually evaluated by the shared GPU kernels.
+    size_t expected_is = 0, expected_kl = 0;
+    bool any_weight = false;
     float loss = 0;
     double seconds = 0;
     RlBackwardStats stats;
