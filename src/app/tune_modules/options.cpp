@@ -16,6 +16,7 @@ namespace {
 #ifdef RWKV_NORA_TUNE
   std::cerr << "NoRA-init: --rank 16 --alpha RANK --targets "
                "all|comma-separated-weight-names\n"
+            << "  --native-gates wagv --lr-gate-mult N --lr-a-mult N --lr-b-mult N (0 freezes factor)\n"
             << "  Random column-normalized A, zero B; Adam trains A and B. "
                "alpha must equal rank.\n"
             << "  --state initial.pth --resume checkpoint-directory\n"
@@ -203,6 +204,14 @@ Options parse(int argc, char **argv) {
     else if (arg == "--gemm-mode")
       out.gemm_mode = value(i, argc, argv);
 #ifdef RWKV_NORA_TUNE
+    else if (arg == "--native-gates")
+      out.native_gates = value(i, argc, argv);
+    else if (arg == "--lr-a-mult")
+      out.lr_a_mult = real(value(i, argc, argv), "lr-a-mult");
+    else if (arg == "--lr-b-mult")
+      out.lr_b_mult = real(value(i, argc, argv), "lr-b-mult");
+    else if (arg == "--lr-gate-mult")
+      out.lr_gate_mult = real(value(i, argc, argv), "lr-gate-mult");
     else if (arg == "--nora-fast-bf16")
       out.nora_fast_bf16 = true;
 #endif

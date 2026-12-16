@@ -80,6 +80,8 @@ struct FrozenBlockWeights {
   int channels = 0;
   int heads = 0;
   int ffn = 0;
+  // Paired FP32 parameter gradients in runtime [in, out] order.
+  float *gate_w = nullptr, *gate_a = nullptr, *gate_g = nullptr, *gate_v = nullptr;
   int rank_w = 0;
   int rank_a = 0;
   int rank_g = 0;

@@ -14,6 +14,10 @@ void backward(cudaStream_t, int, const rwkv_bf16_miss::Linear &, const bf16 *x,
               float *latent_gradient);
 // Reconstructs inputs from the chunk tape plus its incoming shifts. Only one
 // block's scratch is live; no rows*in activation per adapter/layer is retained.
+void gate_backward(cudaStream_t, const rwkv_bf16_training::BlockTapeView &,
+                   int channels, int rank, const bf16 *mix, const bf16 *first,
+                   const bf16 *hidden, const bf16 *dh, const bf16 *dy,
+                   bf16 *scratch, float *gradient);
 void backward_target(cudaStream_t,
                      const rwkv_bf16_training::FrozenBlockWeights &,
                      const rwkv_bf16_training::BlockTapeView &, int target,

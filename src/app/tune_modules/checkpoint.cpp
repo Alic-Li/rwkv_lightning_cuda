@@ -48,6 +48,16 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
 #ifdef RWKV_NORA_TUNE
   config["method"] = "nora";
   config["initialization"] = "nora_init";
+  if (!options.native_gates.empty()) {
+#ifdef RWKV_NCCL_DP
+    if (dp.async_allreduce())
+      throw std::invalid_argument("native gates require synchronous DP reduction");
+#endif
+    config["native_gates"] = options.native_gates;
+    config["lr_gate_mult"] = options.lr_gate_mult;
+  }
+  if (options.lr_a_mult != 1) config["lr_a_mult"] = options.lr_a_mult;
+  if (options.lr_b_mult != 1) config["lr_b_mult"] = options.lr_b_mult;
   bool fast_nora = options.nora_fast_bf16;
   if (!fast_nora)
     fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
