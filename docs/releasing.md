@@ -83,7 +83,7 @@ CI installs frontend dependencies from `bun.lock`, runs lint/tests, and rebuilds
 executable and copied into the archive. Asset hashes and library names vary with
 the build and CUDA version; they are not hardcoded. Windows executables use `.exe`
 and runtime DLLs sit beside them. Linux CI installs NCCL and requires all three
-`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included. The [English](peft-weight-merge.md) and [Chinese](peft-weight-merge.zh-CN.md) merge guides are always included. The `rwkv_peft_weight_merge` binary is included only when PEFT merge is enabled.
+`*_tune_dp` CLIs; Windows disables NCCL DP. Models are not included. The [English](peft-weight-merge.md) and [Chinese](peft-weight-merge.zh-CN.md) merge guides are always included. The `rwkv_peft_weight_merge` and `rwkv_weight_patch` binaries are included only when PEFT merge is enabled.
 
 Extract the whole directory, change into it, and run `rwkv_launcher` (Windows:
 `rwkv_launcher.exe`). The launcher uses the included vocabulary by default.

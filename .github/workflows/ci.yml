@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       build_peft_merge:
-        description: Build and package the CPU MiSS/NoRA weight merger
+        description: Build and package the CPU MiSS/NoRA weight merger and patcher
         type: boolean
         default: true
 
@@ -220,7 +220,7 @@ jobs:
             vcpkg-${{ matrix.os }}-2025.06.13-${{ hashFiles('tools/ci/vcpkg.json') }}-
             vcpkg-${{ matrix.os }}-2025.06.13-${{ hashFiles('tools/ci/vcpkg.json') }}
       # Relocated CLI checks, including MTP data validation, need no GPU or weights.
-      - name: Build, test and package CLIs, MTP trainer, PEFT merger and online RL servers
+      - name: Build, test and package CLIs, MTP trainer, PEFT merger/patcher and online RL servers
         run: python tools/ci/build_release.py
       - name: Save C++ dependencies
         if: >-

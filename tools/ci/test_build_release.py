@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from build_release import (BINARIES, PEFT_BINARY, ROOT, WINDOWS, peft_merge_enabled,
+from build_release import (BINARIES, PEFT_BINARIES, PEFT_BINARY, ROOT,
+                           WEIGHT_PATCH_BINARY, WINDOWS, peft_merge_enabled,
                            release_binaries, stage_release_resources)
 
 
@@ -61,7 +62,9 @@ class MergeBuildOptionTests(unittest.TestCase):
     def test_default_includes_merger_without_changing_other_binaries(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(peft_merge_enabled())
-        self.assertEqual(release_binaries(True), BINARIES + (PEFT_BINARY,))
+        self.assertEqual(release_binaries(True), BINARIES + PEFT_BINARIES)
+        self.assertIn(PEFT_BINARY, release_binaries(True))
+        self.assertIn(WEIGHT_PATCH_BINARY, release_binaries(True))
 
     def test_explicit_enable_and_disable(self):
         for value in ('true', 'ON', '1', ' on '):
@@ -72,6 +75,7 @@ class MergeBuildOptionTests(unittest.TestCase):
                 self.assertFalse(peft_merge_enabled())
         self.assertEqual(release_binaries(False), BINARIES)
         self.assertNotIn(PEFT_BINARY, release_binaries(False))
+        self.assertNotIn(WEIGHT_PATCH_BINARY, release_binaries(False))
 
     def test_invalid_option_fails_instead_of_silently_omitting_tool(self):
         for value in ('', 'yes', 'flase'):
