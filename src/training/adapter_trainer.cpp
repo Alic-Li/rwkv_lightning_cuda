@@ -6,6 +6,10 @@
 #include "rwkv/runtime/rwkv_adapter.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -79,28 +83,111 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
   if (need_twice)
     check(cudaMemsetAsync(forward_twice_.p, 0, 2 * count * 2, stream_));
   if (nora_) {
-    // Random Kaiming-uniform directions, normalized along rank (each input
-    // column), exactly once. B remains zero; both factors are then trainable.
+    lora_init_ = config_.get("lora_init", "paper").asString();
+    lr_a_mult_ = config_.get("lr_a_mult", 1.0f).asFloat();
+    adam_eps_ = config_.get("adam_eps", 1.0e-8f).asFloat();
     std::mt19937_64 rng(config_.get("seed", Json::UInt64(1234)).asUInt64());
     std::vector<float> initial(count, 0);
+    double sample_ortho_err = -1.0;
+    double sample_a_norm = 0.0;
+    auto uniform01 = [&]() -> double {
+      return double(rng() >> 11) * 0x1.0p-53;
+    };
+    const double kTwoPi = 6.283185307179586476925286766559;
     for (const auto &t : targets_) {
-      const float bound = 1 / std::sqrt(float(t.in));
-      for (int k = 0; k < t.in; ++k) {
-        double norm = 0;
-        for (int j = 0; j < rank; ++j) {
-          float v = float(double(rng() >> 11) * 0x1.0p-53 * 2 - 1) * bound;
-          initial[t.a_offset + size_t(j) * t.in + k] = v;
-          norm += double(v) * v;
+      const bool use_ortho = (lora_init_ == "ortho" && rank <= t.in);
+      if (use_ortho) {
+        // Exact Haar-random row-orthonormal A (A A^T = I_r) via 2-pass Modified
+        // Gram-Schmidt in FP64. Gives ||A||_2 = 1.0, cond(A) = 1.0 across all
+        // input widths (4096 and 14336) and ranks, unfreezing A in BF16.
+        std::vector<double> rows(size_t(rank) * t.in);
+        for (size_t idx = 0; idx < rows.size(); idx += 2) {
+          const double u1 = std::max(uniform01(), 1.0e-15);
+          const double u2 = uniform01();
+          const double rad = std::sqrt(-2.0 * std::log(u1));
+          rows[idx] = rad * std::cos(kTwoPi * u2);
+          if (idx + 1 < rows.size())
+            rows[idx + 1] = rad * std::sin(kTwoPi * u2);
         }
-        const float denom = float(std::max(std::sqrt(norm), 1e-12));
-        for (int j = 0; j < rank; ++j)
-          initial[t.a_offset + size_t(j) * t.in + k] /= denom;
+        for (int j = 0; j < rank; ++j) {
+          double *rj = rows.data() + size_t(j) * t.in;
+          for (int pass = 0; pass < 2; ++pass) {
+            for (int p = 0; p < j; ++p) {
+              const double *rp = rows.data() + size_t(p) * t.in;
+              double dot = 0.0;
+              for (int k = 0; k < t.in; ++k)
+                dot += rj[k] * rp[k];
+              for (int k = 0; k < t.in; ++k)
+                rj[k] -= dot * rp[k];
+            }
+          }
+          double n2 = 0.0;
+          for (int k = 0; k < t.in; ++k)
+            n2 += rj[k] * rj[k];
+          const double inv = 1.0 / std::max(std::sqrt(n2), 1.0e-15);
+          for (int k = 0; k < t.in; ++k) {
+            rj[k] *= inv;
+            initial[t.a_offset + size_t(j) * t.in + k] = float(rj[k]);
+          }
+        }
+      } else {
+        // Column-normalized A: paper uses ||A[:,k]||_2 = 1.0; scaled uses
+        // ||A[:,k]||_2 = sqrt(r / d_in) so E[A A^T] = I_r.
+        const float col_target =
+            (lora_init_ == "paper") ? 1.0f : std::sqrt(float(rank) / float(t.in));
+        const float bound = 1 / std::sqrt(float(t.in));
+        for (int k = 0; k < t.in; ++k) {
+          double norm = 0;
+          for (int j = 0; j < rank; ++j) {
+            float v = float(uniform01() * 2 - 1) * bound;
+            initial[t.a_offset + size_t(j) * t.in + k] = v;
+            norm += double(v) * v;
+          }
+          const float scale_fac =
+              col_target / float(std::max(std::sqrt(norm), 1e-12));
+          for (int j = 0; j < rank; ++j)
+            initial[t.a_offset + size_t(j) * t.in + k] *= scale_fac;
+        }
+      }
+      if (t.layer == std::min(15, model.layers - 1) && t.target == 1) {
+        a_init_sample_layer_ = t.layer;
+        const size_t nA = size_t(rank) * t.in;
+        a_init_sample_.assign(initial.begin() + t.a_offset,
+                              initial.begin() + t.a_offset + nA);
+        double nsq = 0.0;
+        for (float v : a_init_sample_)
+          nsq += double(v) * v;
+        sample_a_norm = std::sqrt(nsq);
+        // Check max |AA^T - I_r| on sample layer
+        double max_err = 0.0;
+        for (int j = 0; j < rank; ++j) {
+          for (int p = j; p < rank; ++p) {
+            double dot = 0.0;
+            for (int k = 0; k < t.in; ++k)
+              dot += double(a_init_sample_[size_t(j) * t.in + k]) *
+                     double(a_init_sample_[size_t(p) * t.in + k]);
+            max_err = std::max(max_err, std::abs(dot - (j == p ? 1.0 : 0.0)));
+          }
+        }
+        sample_ortho_err = max_err;
       }
     }
     check(cudaMemcpyAsync(master_.p, initial.data(), count * 4,
                           cudaMemcpyHostToDevice, stream_));
     sync_forward_weights();
     check(cudaStreamSynchronize(stream_));
+    if (lora_init_ != "paper" || std::abs(lr_a_mult_ - 1.0f) > 1.0e-6f ||
+        std::abs(adam_eps_ - 1.0e-8f) > 1.0e-12f) {
+      std::cerr << "[Ortho-LoRA] init=" << lora_init_ << " rank=" << rank
+                << " lr_a_mult=" << lr_a_mult_ << " adam_eps=" << adam_eps_;
+      if (sample_ortho_err >= 0.0) {
+        std::cerr << " (sample ||A||=" << std::fixed << std::setprecision(3)
+                  << sample_a_norm << " max|AA^T-I|=" << std::scientific
+                  << std::setprecision(2) << sample_ortho_err
+                  << std::defaultfloat << ")";
+      }
+      std::cerr << "\n";
+    }
   }
   for (const auto &t : targets_)
     model.blocks[t.layer].miss[t.target] = {
@@ -152,11 +239,29 @@ double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
   const double grad_norm = std::sqrt(norm_sq);
   rwkv_bf16_training::AdamConfig adam;
   adam.learning_rate = lr;
+  adam.epsilon = adam_eps_;
   if (max_grad_norm > 0.0f && grad_norm > static_cast<double>(max_grad_norm))
     adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
                                          grad_norm);
-  rwkv_bf16_training::adam_update_state_f32(
-      stream_, master_.p, gradient_.p, m_.p, v_.p, master_.n, step, adam, true);
+  if (!nora_ || std::abs(lr_a_mult_ - 1.0f) <= 1.0e-6f) {
+    rwkv_bf16_training::adam_update_state_f32(
+        stream_, master_.p, gradient_.p, m_.p, v_.p, master_.n, step, adam, true);
+  } else {
+    for (const auto &t : targets_) {
+      const size_t nB = size_t(t.out) * t.rank;
+      const size_t nA = size_t(t.rank) * t.in;
+      adam.learning_rate = lr;
+      rwkv_bf16_training::adam_update_state_f32(
+          stream_, master_.p + t.offset, gradient_.p + t.offset,
+          m_.p + t.offset, v_.p + t.offset, nB, step, adam, true);
+      if (lr_a_mult_ > 0.0f) {
+        adam.learning_rate = lr * lr_a_mult_;
+        rwkv_bf16_training::adam_update_state_f32(
+            stream_, master_.p + t.a_offset, gradient_.p + t.a_offset,
+            m_.p + t.a_offset, v_.p + t.a_offset, nA, step, adam, true);
+      }
+    }
+  }
   sync_forward_weights();
   return grad_norm;
 }
@@ -282,5 +387,56 @@ Trainer::snapshot(rwkv_bf16_training::FrozenModelView &model) const {
   }
   check(cudaStreamSynchronize(stream_));
   return result;
+}
+
+void Trainer::print_adapter_health(const std::string &tag) {
+  if (!nora_ || a_init_sample_layer_ < 0 || a_init_sample_.empty())
+    return;
+  if (lora_init_ == "paper" && std::abs(lr_a_mult_ - 1.0f) <= 1.0e-6f &&
+      std::abs(adam_eps_ - 1.0e-8f) <= 1.0e-12f)
+    return;
+  auto f32_to_bf16 = [](float x) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+  };
+  for (const auto &t : targets_) {
+    const size_t nA = size_t(t.rank) * t.in;
+    if (t.layer != a_init_sample_layer_ || t.target != 1 ||
+        nA != a_init_sample_.size())
+      continue;
+    const size_t nB = size_t(t.out) * t.rank;
+    std::vector<float> hA(nA), hB(nB), hvA(nA), hvB(nB);
+    check(cudaMemcpy(hA.data(), master_.p + t.a_offset, nA * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(hB.data(), master_.p + t.offset, nB * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(hvA.data(), v_.p + t.a_offset, nA * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(hvB.data(), v_.p + t.offset, nB * 4, cudaMemcpyDeviceToHost));
+    double diff_sq = 0, init_sq = 0, b_sq = 0, va_sum = 0, vb_sum = 0;
+    size_t active_bf16 = 0;
+    for (size_t i = 0; i < nA; ++i) {
+      double a0 = a_init_sample_[i], a1 = hA[i];
+      diff_sq += (a1 - a0) * (a1 - a0);
+      init_sq += a0 * a0;
+      va_sum += hvA[i];
+      if (f32_to_bf16(float(a0)) != f32_to_bf16(float(a1)))
+        ++active_bf16;
+    }
+    for (size_t i = 0; i < nB; ++i) {
+      b_sq += double(hB[i]) * hB[i];
+      vb_sum += hvB[i];
+    }
+    double rms_va = std::sqrt(va_sum / std::max<size_t>(1, nA));
+    double rms_vb = std::sqrt(vb_sum / std::max<size_t>(1, nB));
+    std::cout << "[Ortho-LoRA " << tag << "] L" << t.layer << ".att.key:"
+              << " ||dA||/||A0||=" << std::fixed << std::setprecision(2)
+              << (100.0 * std::sqrt(diff_sq / std::max(init_sq, 1e-30))) << "%"
+              << " BF16_active_A=" << (100.0 * active_bf16 / std::max<size_t>(1, nA)) << "%"
+              << " ||B||=" << std::setprecision(4) << std::sqrt(b_sq)
+              << " gB/gA=" << std::setprecision(1) << (rms_vb / std::max(rms_va, 1e-15)) << "x"
+              << std::defaultfloat << "\n";
+    break;
+  }
 }
 } // namespace rwkv_bf16_miss

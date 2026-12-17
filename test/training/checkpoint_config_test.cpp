@@ -95,6 +95,31 @@ int main() {
       require(!checkpoint_config_matches(reduced_precision, clipped),
               "precision setting silently disabled");
     }
+    Json::Value legacy_nora = clipped;
+    legacy_nora["method"] = "nora";
+    legacy_nora["initialization"] = "nora_init";
+    Json::Value paper_nora = legacy_nora;
+    paper_nora["lora_init"] = "paper";
+    paper_nora["lr_a_mult"] = 1.0f;
+    paper_nora["adam_eps"] = 1.0e-8f;
+    require(checkpoint_config_matches(legacy_nora, paper_nora),
+            "legacy NoRA checkpoint rejected by default paper config");
+    Json::Value ortho_nora = legacy_nora;
+    ortho_nora["lora_init"] = "ortho";
+    ortho_nora["lr_a_mult"] = 2.0f;
+    ortho_nora["adam_eps"] = 1.0e-10f;
+    require(!checkpoint_config_matches(legacy_nora, ortho_nora),
+            "legacy NoRA checkpoint accepted by ortho config");
+    require(checkpoint_config_matches(ortho_nora, ortho_nora),
+            "matching ortho NoRA config rejected");
+    auto ortho_diff_mult = ortho_nora;
+    ortho_diff_mult["lr_a_mult"] = 2.5f;
+    require(!checkpoint_config_matches(ortho_nora, ortho_diff_mult),
+            "lr_a_mult mismatch ignored");
+    auto ortho_diff_eps = ortho_nora;
+    ortho_diff_eps["adam_eps"] = 1.0e-8f;
+    require(!checkpoint_config_matches(ortho_nora, ortho_diff_eps),
+            "adam_eps mismatch ignored");
     std::cout << "Checkpoint config regression passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

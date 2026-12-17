@@ -22,6 +22,15 @@ inline bool checkpoint_config_matches(Json::Value saved,
       expected.isObject() && !expected.isMember("kind") &&
       expected.isMember("max_grad_norm"))
     saved["max_grad_norm"] = 1.0;
+  // Backward compatibility for legacy NoRA checkpoints saved before Ortho-LoRA fields.
+  if (saved.isObject() && expected.isObject() && expected["method"] == "nora") {
+    if (!saved.isMember("lora_init") && expected.isMember("lora_init"))
+      saved["lora_init"] = "paper";
+    if (!saved.isMember("lr_a_mult") && expected.isMember("lr_a_mult"))
+      saved["lr_a_mult"] = 1.0f;
+    if (!saved.isMember("adam_eps") && expected.isMember("adam_eps"))
+      saved["adam_eps"] = 1.0e-8f;
+  }
   const char *reshape_env = std::getenv("RWKV_ALLOW_BATCH_RESHAPE");
   const bool allow_batch_reshape =
       reshape_env && std::strcmp(reshape_env, "1") == 0;

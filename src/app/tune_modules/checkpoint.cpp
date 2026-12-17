@@ -48,6 +48,12 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
 #ifdef RWKV_NORA_TUNE
   config["method"] = "nora";
   config["initialization"] = "nora_init";
+  if (options.lora_init != "paper")
+    config["lora_init"] = options.lora_init;
+  if (options.lr_a_mult != 1.0f)
+    config["lr_a_mult"] = options.lr_a_mult;
+  if (options.adam_eps != 1.0e-8f)
+    config["adam_eps"] = options.adam_eps;
   bool fast_nora = options.nora_fast_bf16;
   if (!fast_nora)
     fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
@@ -114,6 +120,7 @@ void TrainingSession::export_final() {
     const std::string final_path =
         (std::filesystem::path(options.output) / "adapter-final.pth").string();
     miss.export_adapter(final_path);
+    miss.print_adapter_health("final");
 #else
     const std::string final_path =
         (std::filesystem::path(options.output) / "state-final.pth").string();

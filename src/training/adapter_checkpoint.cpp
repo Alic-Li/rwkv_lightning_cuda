@@ -138,6 +138,16 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
             load(name + "." + p.first, p.second + offset, {rows, cols});
           });
   load("initial_state", initial, {int64_t(states)});
+  if (nora_ && a_init_sample_layer_ >= 0 && !a_init_sample_.empty()) {
+    for (const auto &t : targets_) {
+      if (t.layer == a_init_sample_layer_ && t.target == 1 &&
+          size_t(t.rank) * t.in == a_init_sample_.size()) {
+        check(cudaMemcpy(a_init_sample_.data(), master_.p + t.a_offset,
+                         a_init_sample_.size() * 4, cudaMemcpyDeviceToHost));
+        break;
+      }
+    }
+  }
   sync_forward_weights();
   step = m["step"].asUInt64();
   epoch = m["epoch"].asInt();
