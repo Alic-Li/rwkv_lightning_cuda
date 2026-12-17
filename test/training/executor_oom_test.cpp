@@ -2,6 +2,7 @@
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <iostream>
+#include <cmath>
 
 using namespace rwkv_bf16_training;
 // Fail one selected allocation inside the static training library. Ask CUDA
@@ -44,7 +45,10 @@ int main() {
   const float reference = train();
   for (int allocation : {1, 3, 6}) {
     fail_after(allocation, [&] { e.reserve_sequence(64); }, "window ");
-    if (train() != reference)
+    const float recovered = train();
+    // CE uses atomic FP32 loss reduction. Reallocation can change scheduling
+    // and its last bit without changing the recovered forward computation.
+    if (!std::isfinite(recovered) || std::abs(recovered - reference) > 1e-6f)
       throw std::runtime_error("window recovery loss");
   }
   e.reset(state.p);

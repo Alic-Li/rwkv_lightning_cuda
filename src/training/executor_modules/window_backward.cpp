@@ -87,13 +87,13 @@ Executor::Impl::plan_windows(const std::vector<ChunkSpec> &chunks_vec) {
 
 void Executor::Impl::checkpoint_windows(
     const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
-    const std::vector<Window> &windows) {
+    const std::vector<Window> &windows, bool advance_last) {
   const int num_win = int(windows.size());
   // Save the start of every window. Only advance through earlier windows.
   for (int g = 0; g < num_win; ++g) {
     copy(checkpoints[g].p, carried.p, states * sizeof(float));
     copy(shift_checkpoints[g].p, shifts.p, shift_count * sizeof(bf16));
-    if (g + 1 < num_win) {
+    if (advance_last || g + 1 < num_win) {
       for (int j = windows[g].begin; j < windows[g].end; ++j) {
         const auto &ch = chunks_vec[j];
         const int B_arg = ch.packed ? ch.active_lanes : 1;
@@ -134,16 +134,37 @@ void Executor::Impl::replay_window(
   const auto &windows = plan.windows;
   const int x_stride = plan.stride;
   const size_t eff_row_cap = plan.row_capacity;
-  const int first_cached = plan.first_cached;
   const int c_begin = windows[g].begin;
   const int c_end = windows[g].end;
   const int win_len = c_end - c_begin;
+  // Only the single-lane, stride-1 RL path can reuse these activations.
+  // Packed, partial-layer and paired-layer replay keep the original plan.
+  const bool eligible = tail_chunks && rl_metrics_ptr && x_stride == 1 &&
+                        chunks_vec.size() > 1 &&
+                        std::none_of(chunks_vec.begin() + c_begin,
+                                     chunks_vec.begin() + c_end,
+                                     [](const ChunkSpec &c) {
+                                       return c.packed || c.has_doc_start;
+                                     });
+  if (eligible)
+    ensure_selective_cache(chunk);
+  const bool tail = eligible && selective_layers == L &&
+                    selective_row_cap >= chunk;
+  if (tail && tail_chunks == 2 && win_len >= 2)
+    ensure_previous_cache(m);
+  const int previous = tail && !previous_tapes.empty() && win_len >= 2
+                           ? c_end - 2 : -1;
+  const int cached_begin = previous >= 0 ? previous : c_end - 1;
+  auto first_cached_layer = [&](int j) {
+    return tail && j >= cached_begin ? 0 : plan.first_cached;
+  };
   slot_row_off.assign(win_len, 0);
   copy(carried.p, checkpoints[g].p, states * sizeof(float));
   copy(shifts.p, shift_checkpoints[g].p, shift_count * sizeof(bf16));
 
   size_t cur_off = 0;
   for (int j = c_begin; j < c_end; ++j) {
+    const int first_cached = first_cached_layer(j);
     const int slot = j - c_begin;
     const auto &ch = chunks_vec[j];
     slot_row_off[slot] = cur_off;
@@ -172,13 +193,15 @@ void Executor::Impl::replay_window(
         copy(win_shift_ptr(slot, l) + size_t(B) * C, ffn_s,
              size_t(B_arg) * C * sizeof(bf16));
         tapes[l].x = shared_owned.x.p;
-      } else {
+      } else if (j != previous) {
         assign_tape_activations(tapes[l],
                                 selective_tapes[l - first_cached].view);
       }
+      auto &tape = j == previous ? previous_tapes[l].view : tapes[l];
       block_forward_state_tuning_bf16(
           stream, B_arg, ch.rows, cur_act, att_s, ffn_s, wkv_state, wkv_state,
-          first.p, nxt_act, m.blocks[l], tapes[l], workspace.p, workspace.n,
+          j == previous ? previous_first.p : first.p, nxt_act, m.blocks[l],
+          tape, workspace.p, workspace.n,
           l == 0, dev_offs, cached_layer, dev_doc);
       cur_act = nxt_act;
       nxt_act = (nxt_act == ping.p) ? pong.p : ping.p;
@@ -193,6 +216,7 @@ void Executor::Impl::replay_window(
 
   // Reverse chunk & layer backward over window g (stride=1 or stride=2):
   for (int j = c_end - 1; j >= c_begin; --j) {
+    const int first_cached = first_cached_layer(j);
     const int slot = j - c_begin;
     const auto &ch = chunks_vec[j];
     const size_t r_off = slot_row_off[slot];
@@ -200,18 +224,15 @@ void Executor::Impl::replay_window(
     const int *dev_offs = ch.packed ? win_offsets_ptr(slot) : nullptr;
     const uint8_t *dev_doc = ch.has_doc_start ? win_doc_ptr(r_off) : nullptr;
 
-    // The last forward chunk (j == c_end - 1) is already resident in input.p,
-    // avoiding a redundant CPU gather + PCIe H2D upload on single-chunk
-    // batches.
-    if (j != c_end - 1) {
+    // The last input is resident. A cached penultimate chunk owns its
+    // inputs and v_first, so neither needs another embedding upload.
+    if (j != c_end - 1 && j != previous) {
       upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr, 0,
                                     nullptr);
     }
     if (L > 1) {
       zero(first_grad.p, size_t(ch.rows) * C * sizeof(bf16));
-      // For j == c_end - 1, first.p already holds layer 0's v_first from
-      // the forward pass just completed (also required if layer 0 is cached).
-      if (j != c_end - 1) {
+      if (j != c_end - 1 && j != previous) {
         compute_layer0_v_first(m.blocks[0], B_arg, ch.rows, ch.rows, input.p,
                                win_shift_ptr(slot, 0), dev_offs, dev_doc);
       }
@@ -242,8 +263,9 @@ void Executor::Impl::replay_window(
         bf16 *grad_in = (l == 0) ? nullptr : nxt_grad;
         if (L > 1)
           gradients[l].v_first_grad = first_grad.p;
+        auto &tape = j == previous ? previous_tapes[l].view : tapes[l];
         block_backward_state_only(stream, cur_grad, grad_in, gradients[l],
-                                  tapes[l], m.blocks[l], workspace.p,
+                                  tape, m.blocks[l], workspace.p,
                                   workspace.n, l == 0);
         if (g == 0 && j == 0 && layer_bwd_hook)
           layer_bwd_hook(l);
@@ -294,6 +316,9 @@ void Executor::Impl::replay_window(
         nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
       }
     }
+    // Restore shared replay buffers before an earlier chunk or window.
+    if (tail && j == cached_begin)
+      bind_window_tapes(x_stride);
     copy(state_gradient.p, per_batch_gradient.p, states * sizeof(float));
     if (j > 0)
       carry_shift_gradient();
@@ -355,9 +380,11 @@ float Executor::Impl::finish_backward(int steps, bool any_doc_start,
 float Executor::Impl::execute_windowed_backward(
     const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
     const float *initial, float temperature, const BackwardOptions &options,
-    RlBackwardStats *rl_stats) {
-  zero(state_gradient.p, states * sizeof(float));
-  zero(terminal_shift.p, shift_count * sizeof(bf16));
+    RlBackwardStats *rl_stats, bool continuation) {
+  if (!continuation) {
+    zero(state_gradient.p, states * sizeof(float));
+    zero(terminal_shift.p, shift_count * sizeof(bf16));
+  }
   if (chunks_vec.empty()) {
     if (B > 1)
       zero(reduced_gradient.p, size_t(L) * lane * sizeof(float));
@@ -365,7 +392,8 @@ float Executor::Impl::execute_windowed_backward(
     return 0;
   }
   const auto plan = plan_windows(chunks_vec);
-  reset(initial);
+  if (!continuation)
+    reset(initial);
   const bool any_doc_start =
       std::any_of(chunks_vec.begin(), chunks_vec.end(),
                   [](const ChunkSpec &ch) { return ch.has_doc_start; });

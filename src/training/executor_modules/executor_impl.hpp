@@ -39,6 +39,12 @@ struct Executor::Impl {
   int selective_layers = 0;
   int selective_row_cap = 0;
   bool selective_initialized = false;
+  // Optional RL replay cache. The final chunk uses selective_tapes.
+  int tail_chunks = 0;
+  bool previous_attempted = false;
+  std::vector<OwnedTape> previous_tapes;
+  DeviceBuffer<bf16> previous_first;
+  void ensure_previous_cache(const FrozenModelView &m);
   std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;
@@ -119,7 +125,7 @@ struct Executor::Impl {
   // Forward, single/packed prefill and scoring.
   void forward(const FrozenModelView &m, const int *tokens, int T,
                LogitsMode mode, bool record_tape,
-               const ForwardFeatures *features = nullptr,
+               const ForwardFeatures *features = nullptr, int skip_logits = 0,
                const int *lane_offsets = nullptr);
 
   std::vector<float> last_logits();
@@ -160,7 +166,7 @@ struct Executor::Impl {
   WindowPlan plan_windows(const std::vector<ChunkSpec> &chunks_vec);
   void checkpoint_windows(const FrozenModelView &m,
                           const std::vector<ChunkSpec> &chunks_vec,
-                          const std::vector<Window> &windows);
+                          const std::vector<Window> &windows, bool advance_last = false);
   void replay_window(const FrozenModelView &m,
                      const std::vector<ChunkSpec> &chunks_vec,
                      const WindowPlan &plan, int g,
@@ -172,7 +178,8 @@ struct Executor::Impl {
                                   const std::vector<ChunkSpec> &chunks_vec,
                                   const float *initial, float temperature,
                                   const BackwardOptions &options,
-                                  RlBackwardStats *rl_stats);
+                                  RlBackwardStats *rl_stats,
+                                  bool continuation = false);
 };
 
 } // namespace rwkv_bf16_training

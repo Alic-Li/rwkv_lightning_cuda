@@ -203,7 +203,7 @@ Prefix Cache 在 CPU 上，每条包含完整 State、BF16 shifts 和末尾 logi
 矩阵乘法和 FP32 累加。保留固定 32 行分块以减少数值漂移，但不再使用慢速 pedantic 累加。
 不同 batch/chunk 形状仍允许 BF16 舍入差异，
 `rwkv_online_rl_forward_test ... bf16` 检查 logits、分布 KL 和教师强制 logprob 偏差。
-提前结束的行留在批次里空转，直到整批结束或达到 `max_tokens`；不做跨请求的 continuous batching。
+同一 HTTP 请求在所有行结束后返回。独立 Actor 可用单行请求跨请求补位，见下文。
 `seed` 决定每条 prompt 的随机流：第 `i` 条使用 `(seed, i)`；不提供 `seed` 时随机选择。
 BF16 模式下改变 batch/chunk 形状可能因舍入差异改变采样结果；固定 seed 不代表跨形状逐位一致。
 
@@ -335,13 +335,15 @@ loss = - sum(mask[t] * advantage[t] * log softmax(logits[t-1]/temperature)[token
 ```
 
 正 Advantage 增大动作概率，负 Advantage 减小动作概率。分母不使用有符号权重之和。
-复用原 CE Kernel，加入逐行 signed weight 和 temperature 的链式导数；没有 PPO clipping、KL 项或重要性修正。
-GRPO / Dr.GRPO 的组内 Reward 归一化在 Python 中完成（见客户端 `--algorithm`）。服务每次执行一次 Adam 更新，跨请求保持 FP32 master、梯度和 Adam m/v。
+默认使用 signed CE。传入逐 token 的 `behavior_logprobs`（或 `old_logprobs`）可启用重要性比率，
+`ppo_clip_low`、`ppo_clip_high` 和 `tis_cap` 控制裁剪。传 `ref_logprobs` 且 `kl_beta > 0`
+启用 k3 KL 项，`kl_exp_cap` 限制指数。logprob 必须对应实际采样温度。
+GRPO / Dr.GRPO 的组内 Reward 归一化在 Python 中完成（见客户端 `--algorithm`）。普通训练请求执行一次 Adam 更新。分片请求在末片才更新，跨请求保持 FP32 master、累积梯度和 Adam m/v。
 
 返回 `loss`、`grad_norm`（FP32 梯度的 L2）、本次实际使用的 `learning_rate`、`step`、`trained_tokens`、`total_tokens`、`seconds`、`updated` 和 `publish_required`。
 全零 Advantage 返回 `updated:false`，不推进 Adam。全零 Loss Mask 返回 400。
 
-服务要求 `policy_version` 是当前发布版本且其 `published_step == learner.step`。
+默认 `--max-policy-lag 0` 时，服务要求 `policy_version` 是当前发布版本且其 `published_step == learner.step`。
 更新后 Actor 继续保持原策略，第二个 train 会返回 409，直到发布并重新采样。
 将一轮的所有组、样本放进同一个 train 请求；这保证此实现的单步 REINFORCE 使用匹配策略，避免把旧轨迹当作 on-policy 数据。
 
@@ -371,9 +373,73 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 7.2B r16 的 MiSS 检查点约为 Adapter 参数量 × 16 字节（约 0.3 GB），State 检查点约为 3 个 State 大小（约 100 MB），建议隔几步再存一次。
 
 输入错误返回 400；版本过期/发布 step 不符返回 409；工作队列满返回 503；执行错误返回 500。
-当前采用有界单 GPU worker（最多 32 个排队请求），按请求串行调度。
-采样请求内的 prompt 合批解码；训练请求内的样本仍逐条前向/反向、累积整批梯度后更新一次，与现有 CLI 一致。
-采样和训练共用同一个 worker，一步的耗时是两者之和；暂未把 Actor 和 Learner 拆到并行的 worker 或 GPU 上。
+每个进程由单 GPU worker 持有运行状态，控制队列上限 64，连续生成请求队列上限 256。
+默认 colocated 模式共享采样与训练 worker；独立 Actor/Learner 可部署到不同 GPU。
+训练支持 `--micro-bsz` 打包及下述跨请求分片，完成整个逻辑更新后才执行 Adam。
+
+## 独立 Actor 与多卡适配器训练
+
+独立 Actor 的健康接口报告 `pinned_continuous` 时，可同时传入 `policy_version` 和
+`continuous: true`。建议一条请求只发一行，按轨迹和生成步确定随机种子。
+解码线程接纳请求时核对版本，切换权重前排空在途请求。回执中的 `refilled` 表示加入了
+已有活动行的批次，`peak_width` 记录该请求经历的最大解码批宽。
+
+大批次分片训练要求各 Learner 报告 `gradient_accumulation`。先按完整更新计算优势和全局
+有效预测位置数。所有 rank 顺序发送相同数量的请求，空闲 rank 也须发送 `samples: []`。
+每片指定相同的 `policy_step`、`expected_step`、`global_trained_tokens`、优化器参数和
+`enforce_rl_metrics: true`。每次更新新建一个 32 位小写十六进制 ID。
+例如首片传 `"accumulation": {"id":"2e2727c1f0174ad28933845f9f071aca","index":0,"count":2}`，
+第二片只将 index 改为 1，并替换样本。
+
+中间片返回 `updated: false` 和累计有效位置数 `accumulated_tokens`。末片统一归并梯度、
+检查全局指标、裁剪梯度和执行一次 Adam。首片会清除未完成的梯度。分片校验失败后需从头
+提交整个更新。传输故障可能使其他 rank 阻塞在集合通信中，重试前核对所有进程和步数。
+检查点只记录已完成的更新。`enforce_rl_metrics` 的 IS 覆盖与裁剪比例分母是被选中且
+**优势非零**的位置数，裁剪比例上限为 30%。启用 KL 时，参考覆盖必须包含**全部选中位置**，
+包括零优势位置，平均 k3 上限为 0.2。期望覆盖不依赖是否提供 logprob，缺失有效位置的
+behavior/reference 数据仍会在 Adam 前被拒绝。最终回执同时返回 `expected_is_tokens`、
+`expected_kl_tokens` 和实际计数。损失分母仍是全部选中且可预测的位置数，DP 使用
+`global_trained_tokens`；诊断计数不会改变梯度缩放。
+
+有选中位置的零优势分片可以正常累积，保留此前分片的梯度；新首片仍会清除放弃的更新。
+整次更新优势全零且没有 KL 项时返回 `updated:false`，不推进 Adam 或 step。
+若仅末片优势全零，仍会将此前非零分片的梯度更新一次。
+
+独立 NoRA Actor 和冻结参考可用 `--cache-nora-b` 预展开 B，每个 B 元素增加 4 字节。
+`--cache-aligned-prefixes` 保存完整分块的循环状态。参考打分传入 `score_from` 时，
+`suffix_head: true` 只投影目标起点及之后的行。GEMM 形状变化需在目标设备上复核精度。
+
+训练请求的 `prefix_tree: true` 可在 `--micro-bsz 1` 的适配器训练中共享对齐且不计分的前缀，
+归并分叉梯度后再反传公共部分。缓存不跨更新保留，预计节省不足 20% 时回退普通反传。
+评分请求的 `score_from` 为每条序列的首个目标下标，范围 `[1, len(sequence)-1]`；
+返回值只包含该位置及之后的 logprob。评分前缀共享与训练前缀树独立启用。
+
+### RL 多分块激活缓存
+
+在 Learner 启动前设置环境变量 `RWKV_RL_TAIL_CACHE_CHUNKS`。默认 0 沿用原来的单块缓存。
+设为 1 会在符合条件的回放窗口中复用原有缓存保留末块。设为 2 会额外保存倒数第二块，
+为其单独存储每层激活、NoRA 中间值、输入 shift、WKV 初态和 v_first。
+
+仅在记录 RL 指标、单路未打包、无文档边界、步幅为 1 且全部层可缓存时生效。
+其他窗口沿用原来的重算逻辑。若第二份缓存会挤占显存预留量，就只保留末块。
+日志出现 `RL penultimate cache ready` 表示第二份已分配。7.2B、rank 64、chunk 1024
+下每个 Learner 额外需要约 7.1 GiB，更改模型或块长后需重新检查余量。该选项保持原有梯度归并顺序与优化器精度。
+
+### CUDA / HIP NoRA 解码
+
+独立 NoRA Actor 用 `--model` 指定训练底模 PTH。可加 `--decode-model PATH`，
+传同一 PTH 启用 FP16 解码，或传带来源哈希文件的 W8A16 量化权重。两份底模需同时放入显存。CUDA/HIP 使用相同选项和健康字段；启用时 `backbone_loads=2`。
+开启 `--cache-aligned-prefixes` 并只用显存缓存。BF16 负责预填、首个预测和全部缓存块。
+解码器导入 FP32 WKV，并将每层两个 shift 向量转为 FP16。解码状态不会回写前缀缓存。
+
+先同步 Learner 快照，逐个核对健康接口的 `decode_ready`、`decode_model` 和 `policy_version`。
+所有 Actor 使用同一解码配置。该模式只支持连续组批生成，指定策略版本、`continuous: true`
+及正数生成上限。保留实际采样的 token ID 和行为 logprob。BF16 评分对应另一分布，
+需要在目标温度和并发下检查偏差。
+
+MI250 上 7.2B、rank 64 的测试使用 `RWKV_HIP_ADAPTER_OPT=1`、
+`RWKV_ADAPTER_STAGING_MIB=1024` 和 `RWKV_ADAPTER_GPU_MIB=1600`。
+这些是 HIP 配置，CUDA 不需要 `RWKV_HIP_ADAPTER_OPT`。切换时需为新旧两份适配器留出空间。省略 `--decode-model` 即沿用 BF16 解码。
 
 ## Python 闭环示例
 
@@ -547,3 +613,26 @@ python3 test/training/online_rl_http_test.py --build build \
 ```
 
 测试覆盖 Signed CE/temperature 与 FP64 softmax 对照、全长与跨 Chunk 梯度、早期 Masked 上下文梯度、正负梯度反转、最长前缀/分层 LRU 随机对照、原 Batch Cache、合批解码与 batch=1 逐位一致、教师强制 logprob，以及 HTTP 多轮、并发、合批采样、字符串/Token 序列 stop、冻结 Actor、旧版本隔离、参考策略、连续更新、导出重载和 `--resume` 恢复。
+
+## 服务端源码布局
+
+`src/online_rl/server.cpp` 保留公开 `run()` 入口。`server_modules/` 中各 `.cpp`
+独立编译，普通版和 NCCL 版共用同一组源码。
+
+| 模块 | 职责 |
+| --- | --- |
+| `options.cpp` | CLI 默认值、解析与校验 |
+| `runtime.cpp` | GPU/模型生命周期、初始化、健康接口和分词 |
+| `actor.cpp` | 预填、生成、停止条件与策略评分 |
+| `learner.cpp` | 样本校验、梯度累积、RL 指标门槛和优化器更新 |
+| `policy.cpp` | 快照、发布与训练检查点 |
+| `weight_sync.cpp` | 布局身份、权重传输与 NoRA 因子展开 |
+| `prefix_cache.cpp` | 循环状态检查点查询、恢复与存储 |
+| `continuous_batching.cpp` | 请求接纳、压缩、补位与单步解码 |
+| `worker.cpp` | 有界队列与 GPU 独占执行 |
+| `http.cpp` | Drogon/POSIX 传输及路由 |
+
+`runtime.hpp` 声明统一状态所有者，可变 GPU 操作仍由 worker 执行。
+HTTP 库头文件只进入 `http.cpp`。`actor_decode.hpp` 提供 CUDA/HIP 推理骨干桥接，
+`hip_actor_decode.hpp` 保留原内部类型别名。拆分不改变策略发布或集合通信顺序。
+

@@ -6,11 +6,12 @@ namespace rwkv_bf16_training {
 
 void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
                              LogitsMode mode, bool record_tape,
-                             const ForwardFeatures *features,
+                             const ForwardFeatures *features, int skip_logits,
                              const int *lane_offsets) {
   if (!lane_offsets)
     single_lane();
-  if (T <= 0 || T > capacity)
+  if (T <= 0 || T > (lane_offsets ? capacity : chunk) ||
+      skip_logits < 0 || skip_logits >= T)
     throw std::invalid_argument("forward chunk length");
   upload_embeddings_and_offsets(m, tokens, T, lane_offsets, B + 1, offsets.p);
   if (record_tape) {
@@ -32,16 +33,18 @@ void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
       stream, L, B, T, m.blocks.data(), tapes.data(), input.p, carried.p,
       shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
       pong.p, state_batch.p, state_final.p, workspace.p, workspace.n, norm.p,
-      logits.p, carried.p, mode == LogitsMode::All,
+      logits.p, carried.p, mode == LogitsMode::All && !skip_logits,
       lane_offsets ? offsets.p : nullptr, record_tape, nullptr, features);
-  if (mode == LogitsMode::Last) {
+  if (mode == LogitsMode::Last || skip_logits) {
+    // Keep the recurrent path at its original shape. Compact only the head.
+    const int rows = mode == LogitsMode::Last ? 1 : T - skip_logits;
     rwkv7_v3a_layer_norm_bf16_launch(
-        stream, 1, C, final_block + size_t(T - 1) * C, m.ln_out_weight,
+        stream, rows, C, final_block + size_t(T - rows) * C, m.ln_out_weight,
         m.ln_out_bias, norm.p, 1.0e-5f);
-    rwkv7_v3a_linear_bf16_orig_launch(stream, 1, C, V, norm.p,
+    rwkv7_v3a_linear_bf16_orig_launch(stream, rows, C, V, norm.p,
                                       m.head_weight_orig, logits.p);
   }
-  last_time = mode == LogitsMode::None ? 0 : mode == LogitsMode::Last ? 1 : T;
+  last_time = mode == LogitsMode::None ? 0 : mode == LogitsMode::Last ? 1 : T - skip_logits;
   sync();
 }
 

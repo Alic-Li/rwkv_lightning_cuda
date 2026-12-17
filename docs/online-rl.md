@@ -237,7 +237,7 @@ All POST bodies are JSON. Use the opaque `policy_version` returned by the server
 | `POST /v1/tokenize`, `/v1/detokenize` | Convert text to/from token IDs |
 | `POST /v1/completions` | Batch prompts; return generated token IDs and aligned FP32 logprobs |
 | `POST /v1/logprobs` | Teacher-forced logprobs of token sequences under a policy |
-| `POST /v1/train` | One Adam step with required `learning_rate`, tokens/turns, loss masks and signed advantages |
+| `POST /v1/train` | One update or one DP part with required `learning_rate`, tokens/turns, loss masks and signed advantages |
 | `POST /v1/publish` | Publish the updated actor; optionally export files or a full checkpoint |
 
 Sampling uses plain softmax(logits / temperature); logprobs reflect that temperature.
@@ -288,12 +288,108 @@ The startup policy stays available as `reference_version` in `/health` and is ne
 retired. `/v1/logprobs` scores `sequences` under any live policy with the same
 forward and reductions as training (`len(tokens)-1` values each), which lets a client
 fold a KL penalty against the reference into per-token advantages. The loss is signed-advantage CE normalized
-by the number of selected predictable tokens, without PPO clipping or a KL term.
+by the number of selected predictable tokens, by default. Token-aligned `behavior_logprobs` (or `old_logprobs`) enable importance
+ratios; `ppo_clip_low`, `ppo_clip_high` and `tis_cap` control clipping.
+`ref_logprobs` with positive `kl_beta` enables the k3 KL penalty (`kl_exp_cap`
+bounds its exponential). Use the sampling temperature for these logprobs.
 Group normalization (GRPO or Dr. GRPO) is done by the client; see `--algorithm`.
 Masked observations still carry gradients across chunks and turns. Training never
 uses inference prefix snapshots. Collect rollouts, judge, train once, publish,
-then collect fresh rollouts. A second update before publication is rejected (409).
+then collect fresh rollouts. With the default `--max-policy-lag 0`, a second update before publication is rejected (409).
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
+
+## Split actors and DP adapter learners
+
+A dedicated actor accepts a pinned `policy_version` together with
+`continuous: true` for live refill. Check `pinned_continuous` in health first.
+Send one prompt per request and use a stable per-generation seed. The decoder
+checks the expected version on admission and drains admitted requests before
+swapping weights. The response includes `continuous`, `refilled` and
+`peak_width`. Historical versions still use the serialized path.
+
+For a logical update spanning multiple DP requests, require
+`gradient_accumulation` on all learners. Every rank sends every part in order,
+including `samples: []` for empty peers. In addition to regular training fields,
+set `policy_step`, `expected_step`, `enforce_rl_metrics: true` and the same
+`global_trained_tokens` for the whole update. A two-part example uses
+`"accumulation": {"id":"2e2727c1f0174ad28933845f9f071aca","index":0,"count":2}`
+followed by index 1. Generate a fresh 32-character lowercase hex ID per update.
+Keep all optimizer controls fixed. Normalize advantages before partitioning.
+
+Only the final part reduces gradients, checks the aggregate RL statistics,
+clips gradients and runs Adam. Earlier parts report `updated: false` and
+`accumulated_tokens`. A fresh first part clears any abandoned gradient.
+After a rejected part restart the whole update. On transport failure check all
+ranks and the current step before retrying. A missing peer can stall collectives.
+Checkpoints store completed updates only. `enforce_rl_metrics` checks IS coverage
+against selected **nonzero-advantage** targets and the clipping fraction against
+that same count (limit 30%). With KL enabled, reference coverage must match
+**all selected** targets, including zero advantages; mean k3 is limited to 0.2.
+Expected coverage is independent of whether logprobs were supplied, so missing
+active behavior/reference metadata is still rejected before Adam. Final replies
+expose `expected_is_tokens` and `expected_kl_tokens` alongside observed counts.
+The loss denominator remains all selected predictable tokens (`global_trained_tokens`
+for DP); diagnostic counts never rescale the gradient.
+
+Zero-advantage parts are allowed when they contain selected targets. They keep
+previously accumulated gradients; a fresh first part still clears abandoned
+gradients. If the whole update has zero advantages and no KL term, it returns
+`updated: false` without advancing Adam or the step. A zero final part still
+commits gradients from earlier nonzero parts exactly once.
+
+`--cache-nora-b` pre-expands the BF16 B factors on dedicated NoRA actors and
+frozen references. Memory overhead is four bytes per B element.
+`--cache-aligned-prefixes` stores complete recurrent blocks.
+For reference scoring, `suffix_head: true` with `score_from` omits output
+projection before the first target. Check numeric drift when changing GEMM shapes.
+
+`prefix_tree: true` on `/v1/train` shares aligned, unscored prefixes within
+one request for adapter training with `--micro-bsz 1`. It sums fork adjoints
+before replaying the shared prefix; no training state survives an update.
+It falls back to ordinary backward when the estimated savings are below 20%.
+On `/v1/logprobs`, `score_from` is an array of first target indices (one per
+sequence, in `[1, len(sequence)-1]`); the response contains only those suffix
+logprobs. Scoring can share prefixes without enabling training prefix trees.
+
+### Retain activations across RL chunks
+
+Set `RWKV_RL_TAIL_CACHE_CHUNKS` in the learner environment before startup.
+The default (0) keeps the original single-chunk cache. Value 1 reuses that
+cache for the last chunk of each eligible replay window. Value 2 also saves
+the previous chunk in a separate set of per-layer buffers, including NoRA
+latents, incoming shifts, WKV initial states and a separate v_first.
+
+This path needs RL metrics, one unpacked lane, no document boundaries,
+stride 1 and a full set of cached layers. Other windows use normal replay.
+If the second allocation would breach the VRAM reserve the executor keeps
+only the last chunk. Check for `RL penultimate cache ready` in the log.
+The extra allocation is about 7.1 GiB per learner on the 7.2B rank-64 model
+at chunk 1024. Recheck memory headroom when changing the model or chunk size.
+The adapter gradient reduction order and optimizer precision are unchanged.
+
+### CUDA and HIP NoRA continuation decoding
+
+On a dedicated NoRA actor, keep the training PTH in `--model` and optionally add
+`--decode-model PATH` with the same PTH for FP16 inference or its W8A16 archive
+and source fingerprint sidecar. Use `--cache-aligned-prefixes` with a VRAM-only
+cache. Both backbones must fit. CUDA and HIP expose the same option and health fields;
+`backbone_loads` is 2 when continuation decoding is enabled. BF16 prefill supplies the first prediction
+and every cached block. The decoder imports FP32 WKV and converts the two
+shift vectors per layer to FP16. It never writes continuation state back
+to the prefix cache.
+
+Sync the learner snapshot before sampling. Check `decode_ready`, `decode_model`
+and `policy_version` in health on each actor. Use the same decode configuration
+across actors. Send pinned continuous requests with positive generation limits.
+This path only serves continuous generation. Keep the returned token IDs
+and behavior log probabilities together. The BF16 scoring endpoint measures
+a different distribution. Validate drift at the intended temperature and width.
+
+For the 7.2B rank-64 MI250 test we used `RWKV_HIP_ADAPTER_OPT=1`,
+`RWKV_ADAPTER_STAGING_MIB=1024` and `RWKV_ADAPTER_GPU_MIB=1600`.
+These environment settings are HIP-specific; CUDA does not require
+`RWKV_HIP_ADAPTER_OPT`. Budget for the incoming adapter and the previous lease during publication.
+Omit `--decode-model` to keep the original BF16 path.
 
 ## Save and recover
 
@@ -336,3 +432,29 @@ CI validates compilation, CPU tests, bundled dependencies and relocated `--help`
 Hosted runners have no GPU; GPU training is not exercised there. Local HTTP tests
 in `test/training/online_rl_http_test.py` cover all three modes when run with `--modes miss state nora`. `--check-idle-timeout` adds a
 75-second silent-connection check per mode.
+
+## Server source layout
+
+`src/online_rl/server.cpp` preserves the public `run()` entry point.
+`server_modules/` contains independently compiled implementations shared by the
+ordinary and NCCL server targets:
+
+| Module | Responsibility |
+| --- | --- |
+| `options.cpp` | CLI defaults, parsing and validation |
+| `runtime.cpp` | GPU/model lifetime, initialization, health and tokenization |
+| `actor.cpp` | Prefill, generation, stop rules and policy scoring |
+| `learner.cpp` | Sample validation, gradient accumulation, RL gate and optimizer updates |
+| `policy.cpp` | Snapshots, publication and training checkpoints |
+| `weight_sync.cpp` | Layout identity, snapshot transport and NoRA factor expansion |
+| `prefix_cache.cpp` | Recurrent checkpoint lookup, restoration and storage |
+| `continuous_batching.cpp` | Admission, compaction, refill and one decode step |
+| `worker.cpp` | Bounded queues and exclusive GPU execution |
+| `http.cpp` | Drogon/POSIX transport and route dispatch |
+
+`runtime.hpp` declares the shared state owner; only the worker executes its
+mutable GPU operations. HTTP headers stay in `http.cpp`. `actor_decode.hpp`
+provides the CUDA/HIP inference-backbone bridge; `hip_actor_decode.hpp` retains
+its old internal type alias. This split changes compilation boundaries, not
+policy publication or collective ordering.
+
