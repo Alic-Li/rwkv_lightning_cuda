@@ -509,7 +509,7 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
                      tape.kka, d_wkv_y, state_grad.final_state_grad, tape.wkv,
                      state_grad.initial_state_grad, wkv_dr, d_w, d_wkv_k, d_v,
                      d_neg_kk, d_kka, state_grad.doc_state_grad);
-  if (layer_zero && !grad_in && !state_grad.att_shift_grad) {
+  if (layer_zero && !grad_in && !state_grad.att_shift_grad && !w.gate_w && !w.gate_a && !w.gate_g) {
     // The frozen-embedding executor explicitly opts out of these outputs.
     // Keep all state and adapter gradients, including the v_first edge from
     // later layers, without computing or reading unused input adjoints.
@@ -575,19 +575,25 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
     }
   }
 
-  // Frozen low-rank branches: only their inputs receive gradients.
+  // Accumulate selected gate gradients before reusing the adjoint buffers.
   bf16 *d_w_tanh = lr_buf;
   bf16 *d_w1 = lr_buf + static_cast<std::size_t>(rows) * w.rank_w;
   linear_runtime_backward_input_bf16(stream, rows, w.rank_w, C, d_w, w.w2,
                                      d_w_tanh);
   tanh_backward_input_bf16(stream, tape.w1_tanh, d_w_tanh, d_w1,
                            static_cast<std::size_t>(rows) * w.rank_w);
+  if (w.gate_w)
+    rwkv_bf16_nora::gate_backward(stream, tape, C, w.rank_w, w.mix_w, w.w1,
+        tape.w1_tanh, d_w1, d_w, dx_w, w.gate_w);
   linear_runtime_backward_input_bf16(stream, rows, C, w.rank_w, d_w1, w.w1,
                                      dx_w);
 
   bf16 *d_a1 = lr_buf;
   linear_runtime_backward_input_bf16(stream, rows, w.rank_a, C, d_a12, w.a2,
                                      d_a1);
+  if (w.gate_a)
+    rwkv_bf16_nora::gate_backward(stream, tape, C, w.rank_a, w.mix_a, w.a1,
+        nullptr, d_a1, d_a12, dx_a, w.gate_a);
   linear_runtime_backward_input_bf16(stream, rows, C, w.rank_a, d_a1, w.a1,
                                      dx_a);
 
@@ -597,6 +603,9 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
                                      d_g_sigmoid);
   sigmoid_backward_input_bf16(stream, tape.g1_sigmoid, d_g_sigmoid, d_g1,
                               static_cast<std::size_t>(rows) * w.rank_g);
+  if (w.gate_g)
+    rwkv_bf16_nora::gate_backward(stream, tape, C, w.rank_g, w.mix_g, w.g1,
+        tape.g1_sigmoid, d_g1, d_gate, dx_g, w.gate_g);
   linear_runtime_backward_input_bf16(stream, rows, C, w.rank_g, d_g1, w.g1,
                                      dx_g);
 
@@ -612,10 +621,14 @@ void block_backward_state_only(hipStream_t stream, const bf16 *grad_out,
     bf16 *d_v1 = lr_buf;
     linear_runtime_backward_input_bf16(stream, rows, w.rank_v, C, d_v12, w.v2,
                                        d_v1);
+    if (w.gate_v)
+      rwkv_bf16_nora::gate_backward(stream, tape, C, w.rank_v, w.mix_v, w.v1,
+          nullptr, d_v1, d_v12, d_ln1, w.gate_v);
     linear_runtime_backward_input_accumulate_bf16(stream, rows, C, w.rank_v,
                                                   d_v1, w.v1, dx_v);
   }
 
+  if (layer_zero && !grad_in && !state_grad.att_shift_grad) return;
   const bf16 *tmix_grads[] = {dx_r, dx_w, dx_k, dx_v, dx_a, dx_g};
   const bf16 *tmix_weights[] = {w.mix_r, w.mix_w, w.mix_k,
                                 w.mix_v, w.mix_a, w.mix_g};

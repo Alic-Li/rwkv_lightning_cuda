@@ -36,6 +36,8 @@ struct Options {
   std::string optimizer = "adam";
   std::string gemm_mode = "bf16";
   bool chunk_load = false;
+  std::string native_gates;
+  float lr_a_mult = 1, lr_b_mult = 1, lr_gate_mult = 1;
   bool nora_fast_bf16 = false;
   int ctx = 128;
   int chunk = 64;

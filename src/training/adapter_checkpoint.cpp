@@ -39,6 +39,14 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
             add(name + "." + p.first, p.second + offset, {rows, cols},
                 size_t(rows) * cols);
           });
+  for (const auto &g : native_)
+    for (const auto &p : std::vector<std::pair<std::string, const float *>>{
+             {"master", master_.p}, {"gradient", gradient_.p},
+             {"adam_m", m_.p}, {"adam_v", v_.p}}) {
+      size_t n = size_t(g.channels)*g.rank;
+      add(g.name+"1."+p.first, p.second+g.offset, {g.channels,g.rank}, n);
+      add(g.name+"2."+p.first, p.second+g.offset+n, {g.rank,g.channels}, n);
+    }
   add("initial_state", initial, {int(states)}, states);
   std::vector<uint16_t> forward(forward_.n);
   check(cudaMemcpyAsync(forward.data(), forward_.p, forward.size() * 2,
@@ -53,7 +61,7 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   manifest["scale"] = alpha_ / rank_;
   manifest["base_fingerprint"] = config_["base_fingerprint"];
   manifest = adapter_manifest(manifest, targets_, forward);
-  manifest["tensor_source"] = "master";
+  manifest["tensor_source"] = native_.empty() ? "master" : "patch_training_only";
   llm_infer::write_pth(dir + ".tmp/training.pth", ts,
                        Json::writeString(Json::StreamWriterBuilder{}, manifest),
                        nora_ ? "archive/nora.json" : "archive/miss.json");
@@ -103,7 +111,7 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
   auto records = llm_infer::parse_pth_tensor_records(a.value());
   if (!records.ok())
     throw std::runtime_error(records.status().message());
-  if (records.value().size() != targets_.size() * (nora_ ? 8 : 4) + 1)
+  if (records.value().size() != targets_.size() * (nora_ ? 8 : 4) + native_.size()*8 + 1)
     throw std::runtime_error("checkpoint tensor count");
   auto load = [&](const std::string &n, float *p, std::vector<int64_t> shape) {
     const llm_infer::TensorRecord *r = nullptr;
@@ -137,6 +145,14 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
           [&](const std::string &name, int rows, int cols, size_t offset) {
             load(name + "." + p.first, p.second + offset, {rows, cols});
           });
+  for (const auto &g : native_)
+    for (const auto &p : std::vector<std::pair<std::string, float *>>{
+             {"master", master_.p}, {"gradient", gradient_.p},
+             {"adam_m", m_.p}, {"adam_v", v_.p}}) {
+      size_t n = size_t(g.channels)*g.rank;
+      load(g.name+"1."+p.first, p.second+g.offset, {g.channels,g.rank});
+      load(g.name+"2."+p.first, p.second+g.offset+n, {g.rank,g.channels});
+    }
   load("initial_state", initial, {int64_t(states)});
   sync_forward_weights();
   step = m["step"].asUInt64();
@@ -156,6 +172,25 @@ void Trainer::export_adapter(const std::string &dir) {
   m["alpha"] = alpha_;
   m["scale"] = alpha_ / rank_;
   m["base_fingerprint"] = config_["base_fingerprint"];
+  if (!native_.empty()) {
+    const std::string patch_path = dir + ".patch.pth";
+    if (std::filesystem::exists(dir) || std::filesystem::exists(patch_path))
+      throw std::runtime_error("weight patch export destination already exists");
+    std::vector<llm_infer::WriteTensor> ts;
+    for (const auto &g : native_) {
+      const size_t n = size_t(g.channels)*g.rank;
+      for (int j=0;j<2;++j) {
+        llm_infer::WriteTensor t{g.name+std::to_string(j+1),
+          {j ? g.rank : g.channels, j ? g.channels : g.rank}, false, {}, true};
+        auto *start = reinterpret_cast<const uint8_t *>(data.data()+g.offset+j*n);
+        t.data.assign(start,start+2*n);
+        ts.push_back(std::move(t));
+      }
+    }
+    llm_infer::write_pth(patch_path, ts);
+    data.resize(native_.front().offset);
+    m["patch_sha256"] = fingerprint_file(patch_path);
+  }
   save_adapter_pth(dir, m, targets_, data);
 }
 } // namespace rwkv_bf16_miss

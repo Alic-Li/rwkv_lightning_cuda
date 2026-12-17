@@ -128,7 +128,11 @@ void save_adapter_pth(const std::string &path, Json::Value m,
           std::memcpy(w.data.data(), data.data() + offset, n * 2);
           write.push_back(std::move(w));
         });
-  llm_infer::write_pth(path, write, json(adapter_manifest(m, ts, data)),
+  auto manifest = adapter_manifest(m, ts, data);
+  // Older runtimes also reject unknown sources instead of silently loading BA alone.
+  if (m.isMember("patch_sha256") || m.isMember("native_sha256"))
+    manifest["tensor_source"] = "patch_bundle";
+  llm_infer::write_pth(path, write, json(manifest),
                        nora ? "archive/nora.json" : "archive/miss.json");
 }
 void save_package(const std::string &dir, Json::Value m,
@@ -253,6 +257,8 @@ std::shared_ptr<const Package> load_package(const std::string &dir,
       throw std::runtime_error("invalid adapter manifest: " + errors);
   }
   const auto &m = p->manifest;
+  if (m.isMember("patch_sha256") || m.isMember("native_sha256"))
+    throw std::runtime_error("weight patch requires a patched base and rebound adapter");
   const bool nora = m["method"] == "nora";
   if (m["format_version"] != 1 || (!nora && m["method"] != "miss") ||
       (m["dtype"] != "float16" && m["dtype"] != "bfloat16") ||

@@ -40,6 +40,18 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
   }
   if (selected.empty())
     throw std::invalid_argument("empty adapter targets");
+  const auto gates = config_.get("native_gates", "").asString();
+  mult_a_ = config_.get("lr_a_mult", 1).asFloat();
+  mult_b_ = config_.get("lr_b_mult", 1).asFloat();
+  mult_gate_ = config_.get("lr_gate_mult", 1).asFloat();
+  if (gates.find_first_not_of("wagv") != std::string::npos ||
+      std::set<char>(gates.begin(), gates.end()).size() != gates.size() ||
+      (!gates.empty() && (!nora_ || targets != "all")) ||
+      (!nora_ && (mult_a_ != 1 || mult_b_ != 1)) ||
+      !std::isfinite(mult_a_) || !std::isfinite(mult_b_) || !std::isfinite(mult_gate_) ||
+      !(mult_gate_ > 0) || !(mult_a_ >= 0) || !(mult_b_ >= 0) ||
+      (!mult_b_ && gates.empty()))
+    throw std::invalid_argument("invalid native gates or LR multipliers");
   size_t count = 0;
   reduced_.resize(model.layers);
   layer_offsets_.resize(static_cast<size_t>(model.layers) + 1, 0);
@@ -61,6 +73,21 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
       targets_.push_back(t);
       reduced_[l][i].resize(size_t(time) * rank, "adapter latent tape");
     }
+  }
+  for (int l = 0; l < model.layers; ++l) {
+    auto &w = model.blocks[l];
+    auto append = [&](char tag, int r, const bf16 **u, const bf16 **v, float **grad) {
+      if (gates.find(tag) == std::string::npos) return;
+      if (r <= 0 || r > w.channels || !*u || !*v)
+        throw std::invalid_argument("invalid native gate shape");
+      native_.push_back({"blocks." + std::to_string(l) + ".att." + tag,
+                         w.channels, r, count, u, v, grad});
+      count += 2 * size_t(w.channels) * r;
+    };
+    append('w', w.rank_w, &w.w1, &w.w2, &w.gate_w);
+    append('a', w.rank_a, &w.a1, &w.a2, &w.gate_a);
+    append('g', w.rank_g, &w.g1, &w.g2, &w.gate_g);
+    if (l) append('v', w.rank_v, &w.v1, &w.v2, &w.gate_v);
   }
   layer_offsets_[model.layers] = count;
   master_.resize(count, "adapter FP32 master");
@@ -97,6 +124,18 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
           initial[t.a_offset + size_t(j) * t.in + k] /= denom;
       }
     }
+    for (auto &g : native_) {
+      const size_t n = size_t(g.rank) * g.channels;
+      std::vector<uint16_t> bits(2*n);
+      check(cudaMemcpyAsync(bits.data(), *g.first, n*2, cudaMemcpyDeviceToHost, stream_));
+      check(cudaMemcpyAsync(bits.data()+n, *g.second, n*2, cudaMemcpyDeviceToHost, stream_));
+      check(cudaStreamSynchronize(stream_));
+      for (size_t j=0; j<2*n; ++j)
+        initial[g.offset+j] = llm_infer::bf16_bits_to_float(bits[j]);
+      *g.first = forward_.p + g.offset;
+      *g.second = forward_.p + g.offset + n;
+      *g.grad = gradient_.p + g.offset;
+    }
     check(cudaMemcpyAsync(master_.p, initial.data(), count * 4,
                           cudaMemcpyHostToDevice, stream_));
     sync_forward_weights();
@@ -109,9 +148,9 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
         rank,
         alpha / rank,
         forward_.p + t.offset,
-        gradient_.p + t.offset,
+        mult_b_ ? gradient_.p + t.offset : nullptr,
         nora_ ? forward_.p + t.a_offset : nullptr,
-        nora_ ? gradient_.p + t.a_offset : nullptr,
+        nora_ && mult_a_ ? gradient_.p + t.a_offset : nullptr,
         need_twice ? forward_twice_.p + 2 * t.offset : nullptr,
         need_twice ? forward_twice_.p + 2 * t.a_offset : nullptr};
 }
@@ -155,8 +194,20 @@ double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
   if (max_grad_norm > 0.0f && grad_norm > static_cast<double>(max_grad_norm))
     adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
                                          grad_norm);
-  rwkv_bf16_training::adam_update_state_f32(
-      stream_, master_.p, gradient_.p, m_.p, v_.p, master_.n, step, adam, true);
+  auto apply = [&](size_t off, size_t n, float mult) {
+    if (!mult) return;
+    adam.learning_rate = lr * mult;
+    rwkv_bf16_training::adam_update_state_f32(
+        stream_, master_.p+off, gradient_.p+off, m_.p+off, v_.p+off, n, step, adam, true);
+  };
+  const size_t end = native_.empty() ? master_.n : native_.front().offset;
+  if (mult_a_ == 1 && mult_b_ == 1)
+    apply(0, end, 1);
+  else for (const auto &t : targets_) {
+    apply(t.offset, size_t(t.out)*rank_, mult_b_);
+    apply(t.a_offset, size_t(t.in)*rank_, mult_a_);
+  }
+  if (end < master_.n) apply(end, master_.n-end, mult_gate_);
   sync_forward_weights();
   return grad_norm;
 }
@@ -164,6 +215,8 @@ void Trainer::zero_gradient() {
   check(cudaMemsetAsync(gradient_.p, 0, gradient_.n * 4, stream_));
 }
 void Trainer::load_adapter(const rwkv7_miss::Package &package) {
+  if (!native_.empty())
+    throw std::invalid_argument("native gates require checkpoint resume, not adapter initialization");
   if ((package.manifest["method"] == "nora") != nora_ ||
       package.base != config_["base_fingerprint"].asString() ||
       package.manifest["rank"].asInt() != rank_ ||
@@ -267,6 +320,8 @@ void Trainer::bind_layout_to_view(rwkv_bf16_training::FrozenModelView &model,
 }
 rwkv_bf16_training::DeviceBuffer<bf16>
 Trainer::snapshot(rwkv_bf16_training::FrozenModelView &model) const {
+  if (!native_.empty())
+    throw std::invalid_argument("native gate snapshots are unsupported");
   rwkv_bf16_training::DeviceBuffer<bf16> result;
   result.resize(forward_.n, "actor BF16 adapter snapshot");
   check(cudaMemcpyAsync(result.p, forward_.p, forward_.n * 2,

@@ -22,6 +22,12 @@ struct Target {
   std::vector<float> a;  // [rank, in]: A for NoRA, empty for MiSS.
 };
 
+struct PatchTensor {
+  std::string name;
+  std::vector<std::int64_t> shape;
+  std::vector<std::uint16_t> bf16;  // Final BF16 replacement values from .patch.pth.
+};
+
 struct Adapter {
   std::string method;           // Resolved lowercase method: "miss" or "nora".
   std::string base;             // 64-hex SHA256 of unquantized base PTH.
@@ -29,10 +35,12 @@ struct Adapter {
   float scale = 1.0f;
   int rank = 0;
   std::vector<Target> targets;
+  std::vector<PatchTensor> patches;  // Optional weight patch tensors (.patch.pth / legacy .gates.pth).
 };
 
 struct StoragePatch {
   const Target* target = nullptr;
+  const PatchTensor* patch = nullptr;  // Mutually exclusive with target.
   std::uint64_t begin = 0;
   std::uint64_t end = 0;
 };
@@ -96,6 +104,19 @@ void merge_into_float(std::vector<float>& values,
                       TensorDType base_dtype,
                       const Target& target,
                       float scale);
+
+// Overwrites a raw tensor storage slice with BF16 patch weights, preserving
+// `weight.dtype` (bit-exact for BF16, rounded for FP16/FP32) and rejecting
+// non-finite/overflowing results.
+void apply_patch_to_storage(std::vector<std::uint8_t>& storage,
+                            const TensorRecord& weight,
+                            const PatchTensor& patch);
+
+// Overwrites an FP32 tensor buffer with BF16 patch weights rounded through
+// `base_dtype` so the resulting values match `rwkv_peft_weight_merge` bit-for-bit.
+void apply_patch_to_float(std::vector<float>& values,
+                          TensorDType base_dtype,
+                          const PatchTensor& patch);
 
 }  // namespace peft
 }  // namespace llm_infer
