@@ -30,7 +30,7 @@ The standalone build requires C++17, CMake, JsonCpp, OpenSSL Crypto and zlib. Op
 
 `--method` is required and case-insensitive. `--scale` overrides the effective scale from the adapter metadata. It accepts zero and negative values. A zero scale preserves the original weight bits. NoRA's exported default is 1. `--threads` takes a positive integer and otherwise defaults to the OpenMP thread count.
 
-The tool accepts exported `adapter-final.pth` files, a directory with `adapter.pth` and `adapter.json`, or a training PTH/checkpoint directory with embedded metadata. Training masters are rounded to the declared forward dtype before merging. Export adapters from older training checkpoints that lack embedded metadata. Quantize the resulting PTH after merging if a quantized model is needed.
+The tool accepts exported `adapter-final.pth` files (including NoRA exports paired with a `.patch.pth` / legacy `.gates.pth` weight patch), a directory with `adapter.pth` and `adapter.json`, or a training PTH/checkpoint directory with embedded metadata. Weight patches directly overwrite their matching base tensors and are not scaled by `--scale`. Training masters are rounded to the declared forward dtype before merging. Export adapters from older training checkpoints that lack embedded metadata. Quantize the resulting PTH after merging if a quantized model is needed.
 
 ## Arithmetic and output
 

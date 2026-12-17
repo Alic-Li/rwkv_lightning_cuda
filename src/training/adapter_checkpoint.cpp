@@ -61,7 +61,7 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   manifest["scale"] = alpha_ / rank_;
   manifest["base_fingerprint"] = config_["base_fingerprint"];
   manifest = adapter_manifest(manifest, targets_, forward);
-  manifest["tensor_source"] = native_.empty() ? "master" : "native_training_only";
+  manifest["tensor_source"] = native_.empty() ? "master" : "patch_training_only";
   llm_infer::write_pth(dir + ".tmp/training.pth", ts,
                        Json::writeString(Json::StreamWriterBuilder{}, manifest),
                        nora_ ? "archive/nora.json" : "archive/miss.json");
@@ -173,8 +173,9 @@ void Trainer::export_adapter(const std::string &dir) {
   m["scale"] = alpha_ / rank_;
   m["base_fingerprint"] = config_["base_fingerprint"];
   if (!native_.empty()) {
-    if (std::filesystem::exists(dir) || std::filesystem::exists(dir + ".gates.pth"))
-      throw std::runtime_error("native export destination already exists");
+    const std::string patch_path = dir + ".patch.pth";
+    if (std::filesystem::exists(dir) || std::filesystem::exists(patch_path))
+      throw std::runtime_error("weight patch export destination already exists");
     std::vector<llm_infer::WriteTensor> ts;
     for (const auto &g : native_) {
       const size_t n = size_t(g.channels)*g.rank;
@@ -186,9 +187,9 @@ void Trainer::export_adapter(const std::string &dir) {
         ts.push_back(std::move(t));
       }
     }
-    llm_infer::write_pth(dir+".gates.pth", ts);
+    llm_infer::write_pth(patch_path, ts);
     data.resize(native_.front().offset);
-    m["native_sha256"] = fingerprint_file(dir+".gates.pth");
+    m["patch_sha256"] = fingerprint_file(patch_path);
   }
   save_adapter_pth(dir, m, targets_, data);
 }

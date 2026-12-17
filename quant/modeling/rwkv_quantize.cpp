@@ -205,6 +205,7 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
   std::optional<llm_infer::peft::Adapter> adapter;
   float merge_scale = 1.0f;
   std::map<std::string, llm_infer::peft::Target*> adapter_targets;
+  std::map<std::string, llm_infer::peft::PatchTensor*> adapter_patches;
   if (!options.adapter.empty()) {
     llm_infer::peft::require_little_endian();
     adapter = llm_infer::peft::load_adapter(options.adapter, options.method);
@@ -234,10 +235,16 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     for (auto& target : adapter->targets) {
       adapter_targets.emplace(target.name, &target);
     }
+    for (auto& patch : adapter->patches) {
+      adapter_patches.emplace(patch.name, &patch);
+    }
     std::cout << "Merging " << adapter->method
               << ", rank=" << adapter->rank
               << ", scale=" << merge_scale
-              << ", targets=" << adapter->targets.size() << std::endl;
+              << ", targets=" << adapter->targets.size();
+    if (!adapter->patches.empty())
+      std::cout << ", patches=" << adapter->patches.size();
+    std::cout << std::endl;
   }
 
   const auto policy = read_json(options.policy);
@@ -274,7 +281,11 @@ int run(const std::string& input, const std::string& output, QuantMode mode, con
     }
 
     bool merged = false;
-    if (const auto it = adapter_targets.find(record.name); it != adapter_targets.end()) {
+    if (const auto pit = adapter_patches.find(record.name); pit != adapter_patches.end()) {
+      llm_infer::peft::apply_patch_to_float(values, record.dtype, *pit->second);
+      std::vector<std::uint16_t>().swap(pit->second->bf16);
+      merged = true;
+    } else if (const auto it = adapter_targets.find(record.name); it != adapter_targets.end()) {
       llm_infer::peft::merge_into_float(values, record.dtype, *it->second, merge_scale);
       // Release factor buffers immediately once applied to minimize peak RAM.
       std::vector<float>().swap(it->second->b);

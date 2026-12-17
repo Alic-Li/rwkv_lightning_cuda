@@ -24,24 +24,42 @@ Resume from a full checkpoint with the same group string and multipliers. The
 training archive includes the native FP32 masters, gradient buffers and both Adam
 moments. Actor snapshots and cold adapter initialization are unsupported for this mode.
 
-## Deploy a native export
+## Apply a weight patch and deploy
 
-Keep `adapter-final.pth` together with `adapter-final.pth.gates.pth`. The latter stores
-the final BF16 values of selected native matrices. The former pins its digest. Older
-experimental binaries may ignore that digest, so never attach the original BA file
-directly. Use the source-pinned W8A16 runtime and its adjacent `.source.json` file.
+Keep `adapter-final.pth` together with its weight patch `adapter-final.pth.patch.pth`
+(legacy exports use `.gates.pth`). The patch file stores the final BF16 values of the
+unfrozen native matrices; `adapter-final.pth` pins its SHA-256 (`patch_sha256`) so
+runtimes cannot silently load the BA factors alone.
+
+1. **Patch a W8A16 inference runtime or a BF16 `.pth` base** (pure CPU C++, keeps the NoRA adapter separate and rebinds it to the patched base):
 
 ```sh
-python3 tools/materialize_native_gates.py base.w8a16.rwkvq adapter-final.pth new-directory
+# W8A16 runtime (requires adjacent base.w8a16.rwkvq.source.json)
+./build-peft-cpu/rwkv_weight_patch \
+  --base base.w8a16.rwkvq --adapter adapter-final.pth --output-dir new-directory
+
+# BF16 training base (.pth)
+./build-peft-cpu/rwkv_weight_patch \
+  --base base.pth --adapter adapter-final.pth --output-dir new-directory
 ```
 
-This Python 3.11+ tool accepts the native C++ writer format. It verifies the original
-runtime digest, source fingerprint, adapter version, sidecar digest and BF16 shapes,
-copies the runtime and overwrites only the selected BF16 records. It checks all
-written records and rebinds the adapter to the new runtime SHA-256. Deploy the
-resulting `model.w8a16.rwkvq` without the old source sidecar and register its matching
-`adapter.pth`. Record both hashes from `receipt.json`. The large quantized projection
-weights remain unchanged. No model should be served from a partially staged folder.
+`rwkv_weight_patch` verifies the base/source SHA-256, adapter `content_version`, patch
+SHA-256, BF16 shapes and non-overlapping storage bounds, writes a patched `model.w8a16.rwkvq`
+or streaming ZIP64 `model.pth` with byte-for-byte readback verification, strips `patch_sha256`,
+rebinds `adapter.pth` to the new base SHA-256 (self-checked by the adapter loader), and writes
+`receipt.json` atomically. Deploy the patched `model.w8a16.rwkvq` without the old `.source.json`
+sidecar and register its matching `adapter.pth`.
+
+2. **Patch + merge NoRA into a new `.pth` base in one step** (for further SFT/RL or re-quantization):
+
+```sh
+./build-peft-cpu/rwkv_peft_weight_merge \
+  --method nora --model base.pth --adapter adapter-final.pth --output merged.pth --threads 16
+```
+
+`rwkv_peft_weight_merge` and `rwkv_quantize --adapter` both verify and apply the sibling
+`.patch.pth` (or legacy `.gates.pth`) directly alongside the NoRA `B @ A` merge. Weight
+patches replace their target tensors directly and are unaffected by `--scale`.
 
 ## Checks
 

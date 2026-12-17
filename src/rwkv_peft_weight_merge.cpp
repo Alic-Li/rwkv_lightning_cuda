@@ -177,8 +177,9 @@ void help() {
          "--scale overrides that effective scale (0 preserves original "
          "weights).\n"
          "MiSS: W[o,i] += scale * D[o,i % rank]. NoRA: W += scale * B @ A.\n"
-         "Accepts exported PTH, package directory, or current embedded "
-         "training.pth.\n"
+         "Accepts exported PTH (including sibling .patch.pth / legacy .gates.pth\n"
+         "weight patches), package directory, or current embedded training.pth.\n"
+         "Weight patches replace matching base tensors directly (unaffected by --scale).\n"
          "Checkpoint masters use the declared export dtype. Preserves base "
          "dtypes;\n"
          "requires matching base SHA256. Existing output is never "
@@ -233,8 +234,12 @@ int main(int argc, char **argv) {
     const auto temp = staging.dir / "model.pth";
     ZipWriter zip(temp);
     size_t merged = 0;
+    const size_t total_ops = adapter.targets.size() + adapter.patches.size();
     std::cout << "Merging " << method << ", scale=" << scale
-              << ", targets=" << adapter.targets.size() << std::endl;
+              << ", targets=" << adapter.targets.size();
+    if (!adapter.patches.empty())
+      std::cout << ", patches=" << adapter.patches.size();
+    std::cout << std::endl;
     std::vector<uint8_t> buffer(4 << 20);
     for (const auto &entry : base.entries()) {
       zip.add(entry, [&](auto emit) {
@@ -253,18 +258,22 @@ int main(int argc, char **argv) {
         if (it != replacements.end())
           for (const auto &patch : it->second) {
             copy_until(patch.begin);
-            const auto &t = *patch.target;
             std::vector<uint8_t> data(size_t(patch.end - patch.begin));
             const auto status = base.read_stored_entry_range(
                 entry, patch.begin, data.data(), data.size());
             require(status.ok_status(), status.message());
-            auto local = weights.at(t.name);
+            const std::string &name =
+                patch.patch ? patch.patch->name : patch.target->name;
+            auto local = weights.at(name);
             local.storage_offset = 0;
-            peft::merge_into_storage(data, local, t, scale);
+            if (patch.patch)
+              peft::apply_patch_to_storage(data, local, *patch.patch);
+            else
+              peft::merge_into_storage(data, local, *patch.target, scale);
             emit(data.data(), data.size());
             at = patch.end;
-            std::cout << "[" << ++merged << "/" << adapter.targets.size()
-                      << "] " << t.name << std::endl;
+            std::cout << "[" << ++merged << "/" << total_ops << "] "
+                      << (patch.patch ? "(patch) " : "") << name << std::endl;
           }
         copy_until(entry.uncompressed_size);
       });
