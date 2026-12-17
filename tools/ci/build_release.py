@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +32,8 @@ BINARIES = (
 
 GO_BINARIES = ("rwkv_launcher", "rwkv_router")
 PEFT_BINARY = "rwkv_peft_weight_merge"
+WEIGHT_PATCH_BINARY = "rwkv_weight_patch"
+PEFT_BINARIES = (PEFT_BINARY, WEIGHT_PATCH_BINARY)
 
 
 def peft_merge_enabled():
@@ -43,7 +46,7 @@ def peft_merge_enabled():
 
 
 def release_binaries(include_peft):
-    return BINARIES + ((PEFT_BINARY,) if include_peft else ())
+    return BINARIES + (PEFT_BINARIES if include_peft else ())
 
 
 def stage_release_resources(bundle):
@@ -208,6 +211,12 @@ def main():
         smoke_env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
     for binary in (*binaries, "rwkv_router"):
         run(bundle / (binary + SUFFIX), "--help", cwd=bundle, env=smoke_env)
+    if include_peft:
+        run(sys.executable, ROOT / "test/training/weight_patch_test.py",
+            "--patch-binary", bundle / (WEIGHT_PATCH_BINARY + SUFFIX),
+            "--merge-binary", bundle / (PEFT_BINARY + SUFFIX),
+            "--quantize-binary", bundle / ("rwkv_quantize" + SUFFIX),
+            "--threads", "1", "-v", cwd=bundle, env=smoke_env)
     # Exercise the packaged tokenizer and JSONL reader from outside the bundle.
     with tempfile.TemporaryDirectory() as work:
         sample = Path(work) / "train.jsonl"
