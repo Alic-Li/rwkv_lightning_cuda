@@ -47,6 +47,28 @@ function(rwkv_add_peft_merge)
     RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 endfunction()
 
+function(rwkv_add_weight_patch)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  find_package(ZLIB REQUIRED)
+  rwkv_find_cpu_json_target(patch_json)
+  add_executable(rwkv_weight_patch
+    ${PROJECT_SOURCE_DIR}/src/rwkv_weight_patch.cpp
+    ${PROJECT_SOURCE_DIR}/src/io/peft_merge.cpp
+    ${PROJECT_SOURCE_DIR}/src/io/pth_archive.cpp
+    ${PROJECT_SOURCE_DIR}/src/io/pth_tensor.cpp
+    ${PROJECT_SOURCE_DIR}/src/io/fingerprint.cpp
+  )
+  target_compile_features(rwkv_weight_patch PRIVATE cxx_std_17)
+  target_include_directories(rwkv_weight_patch PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(rwkv_weight_patch PRIVATE ${patch_json} OpenSSL::Crypto ZLIB::ZLIB rwkv::version)
+  if(MSVC)
+    target_compile_options(rwkv_weight_patch PRIVATE /utf-8 /EHsc)
+    target_compile_definitions(rwkv_weight_patch PRIVATE NOMINMAX)
+  endif()
+  set_target_properties(rwkv_weight_patch PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+endfunction()
+
 function(rwkv_add_quantize_cpu)
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
   rwkv_find_cpu_json_target(quantize_json)

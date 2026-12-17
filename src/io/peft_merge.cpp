@@ -55,6 +55,37 @@ struct Hash {
   }
 };
 
+std::string hash_file(const fs::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  require(bool(f), "cannot open file for SHA256: " + path.string());
+  Hash hash;
+  std::vector<char> buf(1 << 20);
+  while (f) {
+    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const auto got = f.gcount();
+    if (got > 0)
+      hash.add(buf.data(), static_cast<std::size_t>(got));
+  }
+  require(f.eof(), "error reading file for SHA256: " + path.string());
+  return hash.finish();
+}
+
+std::uint64_t contiguous_numel(const TensorRecord& w) {
+  require(!w.shape.empty() && w.shape.size() == w.stride.size(),
+          "invalid shape/stride: " + w.name);
+  std::uint64_t expected = 1;
+  for (std::size_t i = w.shape.size(); i-- > 0;) {
+    require(w.shape[i] > 0 && w.stride[i] >= 0,
+            "invalid tensor dimensions: " + w.name);
+    require(static_cast<std::uint64_t>(w.stride[i]) == expected,
+            "tensor must be contiguous: " + w.name);
+    const auto dim = static_cast<std::uint64_t>(w.shape[i]);
+    require(expected <= UINT64_MAX / dim, "tensor size overflow: " + w.name);
+    expected *= dim;
+  }
+  return expected;
+}
+
 float read_value(const std::uint8_t* p, TensorDType dtype) {
   if (dtype == TensorDType::kFloat32) {
     float v = 0.0f;
@@ -271,8 +302,11 @@ Adapter load_adapter(fs::path path, const std::string& requested_method) {
   std::istringstream stream(metadata);
   require(Json::parseFromStream(reader, stream, &m, &errors),
           "invalid Adapter JSON: " + errors);
-  require(!m.isMember("native_sha256"),
-          "merge native gates into the base before applying the adapter");
+  const bool has_patch = m.isMember("patch_sha256");
+  const bool has_legacy_native = m.isMember("native_sha256");
+  require(!(has_patch && has_legacy_native),
+          "ambiguous Adapter manifest: both patch_sha256 and native_sha256 present");
+  const bool has_sidecar = has_patch || has_legacy_native;
 
   if (method.empty()) {
     require(m["method"].isString() &&
@@ -298,10 +332,20 @@ Adapter load_adapter(fs::path path, const std::string& requested_method) {
                     m["alpha"].asFloat() == rank && m["scale"].asFloat() == 1),
           "invalid NoRA initialization/scale");
 
-  const std::string source = m.get("tensor_source", nora ? "BA" : "D").asString();
+  const bool has_tensor_source = m.isMember("tensor_source");
+  const std::string source =
+      has_tensor_source ? m["tensor_source"].asString() : (nora ? "BA" : "D");
   const bool master = source == "master";
-  require(master || source == (nora ? "BA" : "D"),
-          "unsupported Adapter tensor_source");
+  if (has_sidecar) {
+    require(nora && bf16,
+            "weight patch sidecar is only supported for BF16 NoRA adapters");
+    require(!has_tensor_source || source == "patch_bundle" ||
+                source == "native_bundle",
+            "unsupported Adapter tensor_source for weight patch");
+  } else {
+    require(master || source == (nora ? "BA" : "D"),
+            "unsupported Adapter tensor_source");
+  }
 
   const auto version = m["content_version"].asString();
   Adapter result;
@@ -387,6 +431,33 @@ Adapter load_adapter(fs::path path, const std::string& requested_method) {
     result.targets.push_back(std::move(t));
   }
   require(hash.finish() == version, "Adapter content digest mismatch");
+  if (has_sidecar) {
+    const std::string key = has_patch ? "patch_sha256" : "native_sha256";
+    const std::string suffix = has_patch ? ".patch.pth" : ".gates.pth";
+    require(m[key].isString() && m[key].asString().size() == 64,
+            "invalid " + key + " in Adapter manifest");
+    const fs::path sidecar = fs::path(path.string() + suffix);
+    require(fs::is_regular_file(sidecar),
+            "missing weight patch sidecar: " + sidecar.string());
+    require(hash_file(sidecar) == m[key].asString(),
+            "weight patch digest mismatch: " + sidecar.string());
+    auto side_archive = take(PthArchive::open(sidecar.string(), true));
+    pth_prefix(side_archive);
+    const auto side_records = pth_records_map(side_archive);
+    require(!side_records.empty(), "empty weight patch sidecar");
+    for (const auto& [name, rec] : side_records) {
+      require(seen.insert(name).second,
+              "weight patch collides with adapter target: " + name);
+      require(rec.dtype == TensorDType::kBFloat16,
+              "weight patch tensor must be bfloat16: " + name);
+      contiguous_numel(rec);
+      auto data = take(load_tensor_select(side_archive, rec, true, false, true));
+      for (float v : data.values)
+        require(std::isfinite(v), "nonfinite weight patch value: " + name);
+      result.patches.push_back(
+          PatchTensor{name, rec.shape, std::move(data.values_bf16)});
+    }
+  }
   return result;
 }
 
@@ -423,7 +494,33 @@ std::map<std::string, std::vector<StoragePatch>> validate_base_targets(
     const auto* e = base.find_entry(storage);
     require(e && e->uncompressed_size == w.storage_size * width,
             "base storage size mismatch: " + t.name);
-    replacements[storage].push_back({&t, span.first, span.second});
+    replacements[storage].push_back({&t, nullptr, span.first, span.second});
+  }
+  for (const auto& p : adapter.patches) {
+    const auto it = weights.find(p.name);
+    require(it != weights.end(), "base patch tensor missing: " + p.name);
+    const auto& w = it->second;
+    require(w.shape == p.shape, "base patch shape mismatch: " + p.name);
+    const std::uint64_t count = contiguous_numel(w);
+    require(count == p.bf16.size(), "base patch element count mismatch: " + p.name);
+    const std::uint64_t width = dtype_size_bytes(w.dtype);
+    require(w.storage_offset <= w.storage_size &&
+                count <= w.storage_size - w.storage_offset &&
+                w.storage_size <= std::numeric_limits<std::size_t>::max() / width,
+            "invalid base storage bounds: " + p.name);
+    const auto span = tensor_byte_span(w);
+    for (const auto& [name, other] : weights) {
+      if (name == p.name || other.storage_key != w.storage_key)
+        continue;
+      const auto other_span = tensor_byte_span(other);
+      require(span.second <= other_span.first || other_span.second <= span.first,
+              "patch tensor overlaps another tensor: " + p.name + " / " + name);
+    }
+    const auto storage = root + "/data/" + w.storage_key;
+    const auto* e = base.find_entry(storage);
+    require(e && e->uncompressed_size == w.storage_size * width,
+            "base storage size mismatch: " + p.name);
+    replacements[storage].push_back({nullptr, &p, span.first, span.second});
   }
   for (auto& [name, patches] : replacements) {
     std::sort(patches.begin(), patches.end(),
@@ -513,6 +610,39 @@ void merge_into_float(std::vector<float>& values,
   }
   require(!bad,
           "merged weight is nonfinite or overflows its original dtype: " + t.name);
+}
+
+void apply_patch_to_storage(std::vector<std::uint8_t>& storage,
+                            const TensorRecord& weight,
+                            const PatchTensor& patch) {
+  const std::uint64_t count = patch.bf16.size();
+  const auto width = dtype_size_bytes(weight.dtype);
+  const std::uint64_t required = (weight.storage_offset + count) * width;
+  require(required <= storage.size(),
+          "patch storage slice out of bounds: " + patch.name);
+  auto* dst = storage.data() + weight.storage_offset * width;
+  if (weight.dtype == TensorDType::kBFloat16) {
+    std::memcpy(dst, patch.bf16.data(), static_cast<std::size_t>(count * 2));
+    return;
+  }
+  for (std::uint64_t i = 0; i < count; ++i) {
+    const float value = bf16_bits_to_float(patch.bf16[static_cast<std::size_t>(i)]);
+    require(write_value(dst + i * width, weight.dtype, value),
+            "patched weight is nonfinite or overflows its original dtype: " + patch.name);
+  }
+}
+
+void apply_patch_to_float(std::vector<float>& values,
+                          TensorDType base_dtype,
+                          const PatchTensor& patch) {
+  require(values.size() == patch.bf16.size(),
+          "patch float buffer size mismatch: " + patch.name);
+  for (std::size_t i = 0; i < patch.bf16.size(); ++i) {
+    float value = bf16_bits_to_float(patch.bf16[i]);
+    require(round_to_dtype(&value, base_dtype),
+            "patched weight is nonfinite or overflows its original dtype: " + patch.name);
+    values[i] = value;
+  }
 }
 
 }  // namespace peft

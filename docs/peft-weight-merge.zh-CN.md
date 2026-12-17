@@ -61,11 +61,11 @@ CI 的 Linux/Windows × CUDA 12.9/13.2 发布矩阵默认编译并打包该 CPU 
 不是再乘一次。支持零与负数，零保留原始权重位模式。NoRA 导出的默认 scale 为 1。
 `--threads` 必须为正整数；未指定时使用 OpenMP 默认线程数。
 
-输入支持本仓库导出的 `adapter-final.pth`、包含 `adapter.pth` / `adapter.json` 的包目录，
-以及带内嵌 metadata 的 `training.pth` 或其 checkpoint 目录。训练 checkpoint 的 FP32 master
+输入支持本仓库导出的 `adapter-final.pth`（包括附带同目录 `.patch.pth` / 旧版 `.gates.pth` 补丁权重的 NoRA 导出）、包含 `adapter.pth` / `adapter.json` 的包目录，
+以及带内嵌 metadata 的 `training.pth` 或其 checkpoint 目录。补丁权重直接覆写基模对应张量，不受 `--scale` 缩放影响。训练 checkpoint 的 FP32 master
 先舍入到 metadata 声明的 forward dtype，使合并使用的因子与导出 Adapter 一致；不合并
 optimizer、梯度或初始 State。没有内嵌 metadata 的旧 checkpoint 应先通过训练工具导出。
-不支持 `.rwkvq` 等量化基模；需要时先合并，再运行量化工具。
+不支持 `.rwkvq` 等量化基模；需要时先合并，再运行量化工具（或在量化时直接传入 `--adapter`）。
 
 ## 计算与文件行为
 
