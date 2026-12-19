@@ -75,6 +75,13 @@ namespace {
          "faster\n"
          "                        NoRA GEMMs & lower VRAM; or "
          "RWKV_NORA_FAST_BF16=1)\n"
+      << "  --lora-init MODE      paper (default: legacy unit-column ||A[:,k]||_2=1),\n"
+         "                        ortho (exact row-orthonormal AA^T=I_r), or\n"
+         "                        scaled (||A[:,k]||_2=sqrt(r/d_in))\n"
+      << "  --lr-a-mult FLOAT     learning-rate multiplier for A vs B (0 freezes A;\n"
+         "                        default 1.0 for paper, 2.0 for ortho/scaled)\n"
+      << "  --adam-eps FLOAT      Adam epsilon (default 1e-8 for paper,\n"
+         "                        1e-10 for ortho/scaled)\n"
 #endif
       << "  --gemm-mode MODE      bf16 (default): one pinned GEMM kernel per "
          "shape,\n"
@@ -205,6 +212,15 @@ Options parse(int argc, char **argv) {
 #ifdef RWKV_NORA_TUNE
     else if (arg == "--nora-fast-bf16")
       out.nora_fast_bf16 = true;
+    else if (arg == "--lora-init")
+      out.lora_init = value(i, argc, argv);
+    else if (arg == "--lr-a-mult") {
+      out.lr_a_mult = real(value(i, argc, argv), "lr-a-mult");
+      out.lr_a_mult_set = true;
+    } else if (arg == "--adam-eps") {
+      out.adam_eps = real(value(i, argc, argv), "adam-eps");
+      out.adam_eps_set = true;
+    }
 #endif
     else if (arg == "--lr")
       out.lr = real(value(i, argc, argv), "lr");
@@ -249,6 +265,17 @@ Options parse(int argc, char **argv) {
 #ifdef RWKV_NORA_TUNE
   if (out.alpha != out.rank)
     usage(argv[0], "NoRA requires alpha/rank = 1");
+  if (out.lora_init != "ortho" && out.lora_init != "scaled" &&
+      out.lora_init != "paper")
+    usage(argv[0], "lora-init must be paper, scaled or ortho");
+  if (!out.lr_a_mult_set)
+    out.lr_a_mult = (out.lora_init == "paper") ? 1.0f : 2.0f;
+  if (!out.adam_eps_set)
+    out.adam_eps = (out.lora_init == "paper") ? 1.0e-8f : 1.0e-10f;
+  if (out.lr_a_mult < 0.0f)
+    usage(argv[0], "lr-a-mult must be non-negative");
+  if (out.adam_eps <= 0.0f)
+    usage(argv[0], "adam-eps must be positive");
 #endif
 #endif
   return out;

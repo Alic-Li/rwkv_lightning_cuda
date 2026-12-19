@@ -50,6 +50,28 @@ initialization. Rank 1–1024 is supported, including nonmultiples of input widt
 The example above is a launch configuration, not a measured memory/throughput
 result. Training an existing model does not require running a conversion script.
 
+### Initialization and optimizer options
+
+Three `--lora-init` modes are supported on `rwkv_nora_tune` / `rwkv_nora_tune_dp`:
+
+- `--lora-init paper` (default): legacy unit-column initialization (`||A[:,k]||_2 = 1.0`),
+  defaulting to `--lr-a-mult 1.0 --adam-eps 1e-8` for full backward compatibility.
+- `--lora-init ortho`: Haar-random row-orthonormal initialization (`A A^T = I_r`,
+  `||A||_2 = 1.0`, `cond(A) = 1.0`) constructed in FP64 via 2-pass Modified
+  Gram-Schmidt (falls back to `scaled` when `rank > d_in`). Eliminates the
+  `sqrt(d_in / r)` spectral inflation of unit-column `A` that causes BF16
+  quantization stalling of `A` on wide projections (`d_in = 4096..14336`).
+  Defaults to `--lr-a-mult 2.0 --adam-eps 1e-10` unless overridden.
+- `--lora-init scaled`: column-normalized initialization with
+  `||A[:,k]||_2 = sqrt(r / d_in)` so `E[A A^T] = I_r` (also defaults to
+  `--lr-a-mult 2.0 --adam-eps 1e-10`).
+
+`--lr-a-mult <float>` scales the Adam learning rate of `A` relative to `B`
+(`0` freezes `A` while keeping `B` trainable). `--adam-eps <float>` overrides
+Adam's epsilon (e.g. `1e-10` prevents damping smaller `dA` gradients in early steps).
+All three settings are stored in `checkpoint.json` and validated on `--resume`
+(legacy NoRA checkpoints without these keys resume cleanly under default `paper`).
+
 ## Checkpoints and inference packages
 
 `checkpoint-N/{checkpoint.json,training.pth}` stores both factors' FP32 masters,

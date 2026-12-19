@@ -37,6 +37,13 @@ struct Options {
   std::string gemm_mode = "bf16";
   bool chunk_load = false;
   bool nora_fast_bf16 = false;
+#ifdef RWKV_NORA_TUNE
+  std::string lora_init = "paper";
+  float lr_a_mult = 1.0f;
+  bool lr_a_mult_set = false;
+  float adam_eps = 1.0e-8f;
+  bool adam_eps_set = false;
+#endif
   int ctx = 128;
   int chunk = 64;
   int epochs = 1;

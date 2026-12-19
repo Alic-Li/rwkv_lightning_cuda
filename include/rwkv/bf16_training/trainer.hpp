@@ -49,6 +49,7 @@ public:
   void resume(const std::string &, std::uint64_t &step, int &epoch,
               std::uint64_t &row, float *initial, std::size_t states);
   void export_adapter(const std::string &);
+  void print_adapter_health(const std::string &tag);
 
 private:
   void sync_forward_weights();
@@ -58,6 +59,11 @@ private:
   bool nora_;
   int rank_;
   float alpha_;
+  std::string lora_init_ = "paper";
+  float lr_a_mult_ = 1.0f;
+  float adam_eps_ = 1.0e-8f;
+  int a_init_sample_layer_ = -1;
+  std::vector<float> a_init_sample_;
   std::vector<HostTensor> targets_;
   std::vector<std::size_t> layer_offsets_;
   rwkv_bf16_training::DeviceBuffer<float> master_, gradient_, m_, v_;
