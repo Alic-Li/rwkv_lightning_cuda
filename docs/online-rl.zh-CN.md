@@ -377,10 +377,10 @@ MiSS / NoRA 恢复时会校验 rank、alpha、targets 和 Backbone fingerprint �
 
 ## Python 闭环示例
 
-仅依赖 `tqdm`，HTTP 使用 Python 标准库。读取提供的 `segments` 数据，每个 `train:true` 段作为待采样的 Assistant 轮次。
+仅使用 Python 标准库（`tqdm` 可选，未安装时自动回退文本进度）。支持 `segments` 数据或标准可验证 RLVR 的 `prompt` + `answer` 数据：
 
 ```bash
-uv run --with tqdm python tools/online_rl.py \
+python3 tools/online_rl.py \
   --url http://127.0.0.1:8848 \
   --data /mnt/nvme0n1/no22/segments-2-2.jsonl \
   --steps 10 --group-size 4 --max-turns 2 --max-tokens 1024 \
@@ -389,25 +389,34 @@ uv run --with tqdm python tools/online_rl.py \
 ```
 
 运行客户端前可用 `curl http://127.0.0.1:8848/health` 检查状态。
-数据集每行是一个 JSON 对象，例如：
+数据集每行是一个 JSON 对象，支持以下两种格式：
 
 ```json
-{"segments":[{"text":"User: 问题\nAssistant:","train":false},{"text":"参考答案","train":true}]}
+{"prompt":"User: 21 + 21 等于多少？\n\nAssistant: <think","answer":"42"}
+{"segments":[{"text":"User: 问题\nAssistant:","train":false},{"text":"<answer>42</answer>","train":true}]}
 ```
 
 `--steps` 是本次处理的批数，不是 Adam 更新次数；`--group-size` 不能超过服务的 `--max-batch`。
 客户端默认继承 Server 的字符串停止配置和生成上限；`--max-tokens`（兼容旧名称 `--max-new-tokens`）
 只设置每轮硬上限。可用 `--stop '["</tool_call>", "</answer>", "\n\nUser:"]'` 覆盖停止串，或用 `--stop '[]'` 显式关闭。
 不再按“每轮一定生成上限数量”预先跳过多轮数据，而是按各轨迹的实际历史长度判断剩余容量。
-超限轨迹保留已生成 Token 及其 logprob，结束本条轨迹，不再追加后续观察；奖励仍交给 Judge 计算。
-指标记录 `finish_reasons`、`matched_stops`、`truncated_samples`、`truncation_reasons` 和 `completed_turns`。
-进度条的 `trunc` 显示本批截断样本数。首个 Prompt 已占满 `ctx` 的数据行会跳过。
+截断（`finish_reason="length"`）、空输出或未闭合 `<think>` 的轨迹直接记为 `0.0` 分并终止本条轨迹，不再继续回放离线观察；
+多轮离线回放默认启用严格整条轨迹校验（某一轮验证失败则立即停止回放并记整条轨迹 `0.0` 分，避免错误动作凭借后续离线观察拿到部分奖励）。
+指标记录 `verifier`、`pass_rate`、`rewards`、`skipped_reason`、`kl_mean`、`finish_reasons`、`matched_stops`、`truncated_samples`、`truncation_reasons` 和 `completed_turns`。
+进度条显示通过率 `pass_rate` 与截断样本数 `trunc`。首个 Prompt 已占满 `ctx` 的数据行会跳过。
 换成 `:8849`、设置客户端 `--lr 0.01` 并使用独立指标文件可测 State；换成 `:8850` 可测 NoRA。
 示例客户端的 `--lr` 必填，它在每个训练请求中发送 `learning_rate`；自定义循环可逐步改变此值。
-进度条与 JSONL 指标包含 Reward 均值/标准差、Loss、梯度范数、实际学习率、更新步数、吞吐和缓存命中率。
-默认 Judge 是生成 Token 与参考答案的 unigram F1，仅供演示。实际任务可用
-`--judge your_module:reward` 替换；函数接收 `(generated_token_ids, reference_token_ids)`，返回标量奖励。
-组内 Reward 无方差时 Advantage 全零，会跳过更新。
+默认 Judge（`--judge auto`）使用严格的二值（`0.0`/`1.0`）可验证奖励（RLVR），已彻底移除无意义的词袋 `token_f1`：
+先剥离 `<think>...</think>` 思考区（兼容 RWKV `<think` 续写格式），再按参考格式严格校验：
+- `tool_call`：严格解析 `</think>` 之后的 `<tool_call>{JSON}</tool_call>` 并校验工具名、参数结构与类型（区分 `bool` 与 `int`）；
+- `math`：提取 `\boxed{...}` / `<answer>...</answer>` / `#### ...` 并做精确有理数/规范表达式等价校验；
+- `answer`：提取标签答案或精确可见文本校验（拒绝在长文本中子串碰瓷及重复 `<answer>` 填充）；
+- `json` / `exact`：严格 JSON 结构等价或精确可见文本匹配。
+
+实际任务可通过 `--judge math`、`--judge tool_call` 等显式指定内置校验器，或通过 `--judge your_module:reward`
+挂载自定义函数（推荐单参数 `reward(ctx)` 接收 `generated_text`、`visible_text`、`reference_text`、`finish_reason`、`truncated`、`matched_stop`、`row`、`turns` 等完整上下文；同时兼容旧的双参数 `(generated_token_ids, reference_token_ids)`）。
+支持 `--kl-beta`（直接调用服务端精确 Schulman k3 KL + `/v1/logprobs`）以及 `--ppo-clip-low` / `--ppo-clip-high` / `--tis-cap`。
+组内 Reward 无方差（全错或全相等，含浮点误差）时直接跳过 `/v1/train`，不推进 Adam。
 
 `--algorithm` 选择组内 Reward 转 Advantage 的方式，默认 `grpo`：
 
@@ -461,7 +470,9 @@ for turn in range(max_turns):
         e["history"] += obs
 rewards = [judge(e) for e in episodes]
 mean = sum(rewards) / len(rewards)
-std = (sum((r - mean) ** 2 for r in rewards) / len(rewards)) ** 0.5 or 1.0
+std = (sum((r - mean) ** 2 for r in rewards) / len(rewards)) ** 0.5
+if std <= 1e-8:
+    continue  # 组内无方差（全错或全对），跳过本次更新
 samples = [{"turns": e["turns"], "advantages": (r - mean) / std} for e, r in zip(episodes, rewards)]
 # Dr.GRPO：不除 std，并把服务端的 1/N 换成常数 1/budget
 # n = sum(sum(t["loss_mask"]) for e in episodes for t in e["turns"])

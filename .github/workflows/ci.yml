@@ -29,8 +29,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test release recovery
-        run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
+      - name: Test release recovery and online RL client
+        run: |
+          python3 -m unittest discover -s tools/ci -p 'test_*.py'
+          python3 -m unittest discover -s test/training -p 'online_rl_client_test.py'
       - name: Read and validate VERSION
         id: version
         env:
