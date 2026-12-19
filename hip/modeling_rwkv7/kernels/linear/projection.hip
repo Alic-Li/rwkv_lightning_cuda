@@ -59,10 +59,13 @@ struct ThreadBlasHandles {
   hipblasLtHandle_t lt = nullptr;
   using PlanKey = std::tuple<int, int, int, std::size_t, int, bool>;
   std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
+  using F32OutPlanKey = std::tuple<int, int, int, std::size_t>;
+  std::map<F32OutPlanKey, std::unique_ptr<LtDescriptors>> f32out_plans;
   using TunedKey = std::tuple<int, int, int, std::size_t>;
   std::map<TunedKey, std::unique_ptr<TunedFp16Plan>> tuned;
   ~ThreadBlasHandles() {
     tuned.clear();
+    f32out_plans.clear();
     plans.clear();
     if (lt) hipblasLtDestroy(lt);
     if (blas) hipblasDestroy(blas);
@@ -1376,6 +1379,95 @@ void rwkv7_v3a_linear_f16_orig_launch(
       HIPBLAS_COMPUTE_32F,
       HIPBLAS_GEMM_DEFAULT),
       "linear_f16_orig hipblasGemmEx");
+}
+
+void rwkv7_v3a_linear_f16_orig_f32out_launch(
+    hipStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig,
+    void* workspace, std::size_t workspace_bytes, float* y_f32) {
+  if (M == 0 || N == 0 || K == 0) {
+    return;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  auto& handles = thread_blas_handles();
+  const ThreadBlasHandles::F32OutPlanKey key(M, K, N, workspace_bytes);
+  auto it = handles.f32out_plans.find(key);
+  if (it == handles.f32out_plans.end()) {
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    const bool capturing =
+        hipStreamIsCapturing(stream, &capture) == hipSuccess &&
+        capture != hipStreamCaptureStatusNone;
+    if (!capturing) {
+      if (!handles.lt) {
+        (void)hipblasLtCreate(&handles.lt);
+      }
+      if (handles.lt) {
+        auto desc = std::make_unique<LtDescriptors>();
+        const hipblasOperation_t transa = HIPBLAS_OP_T;
+        const hipblasOperation_t transb = HIPBLAS_OP_N;
+        bool ok =
+            hipblasLtMatmulDescCreate(&desc->op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulDescSetAttribute(desc->op, HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulDescSetAttribute(desc->op, HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatrixLayoutCreate(&desc->a, HIP_R_16F, K, N, K) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatrixLayoutCreate(&desc->b, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatrixLayoutCreate(&desc->c, HIP_R_32F, N, M, N) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulPreferenceCreate(&desc->pref) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulPreferenceSetAttribute(
+                desc->pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &workspace_bytes, sizeof(workspace_bytes)) == HIPBLAS_STATUS_SUCCESS;
+        if (ok) {
+          hipblasLtMatmulHeuristicResult_t heuristics[16]{};
+          int returned = 0;
+          if (hipblasLtMatmulAlgoGetHeuristic(
+                  handles.lt, desc->op, desc->a, desc->b, desc->c, desc->c,
+                  desc->pref, 16, heuristics, &returned) == HIPBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < returned; ++i) {
+              if (heuristics[i].state == HIPBLAS_STATUS_SUCCESS &&
+                  heuristics[i].workspaceSize <= workspace_bytes) {
+                desc->algo = heuristics[i].algo;
+                it = handles.f32out_plans.emplace(key, std::move(desc)).first;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (it != handles.f32out_plans.end() && it->second && handles.lt) {
+    const auto& desc = *it->second;
+    if (hipblasLtMatmul(
+            handles.lt, desc.op, &alpha, weight_orig, desc.a, x, desc.b,
+            &beta, y_f32, desc.c, y_f32, desc.c, &desc.algo,
+            workspace, workspace_bytes, stream) == HIPBLAS_STATUS_SUCCESS) {
+      return;
+    }
+  }
+  hipblasHandle_t handle = blas_handle();
+  check_hipblas(hipblasSetStream(handle, stream), "linear_f16_orig_f32out hipblasSetStream");
+  check_hipblas(hipblasGemmEx(
+      handle,
+      HIPBLAS_OP_T,
+      HIPBLAS_OP_N,
+      N,
+      M,
+      K,
+      &alpha,
+      weight_orig,
+      HIP_R_16F,
+      K,
+      x,
+      HIP_R_16F,
+      K,
+      &beta,
+      y_f32,
+      HIP_R_32F,
+      N,
+      HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT),
+      "linear_f16_orig_f32out hipblasGemmEx");
 }
 
 void rwkv7_v3a_linear_wave64_f16_launch(

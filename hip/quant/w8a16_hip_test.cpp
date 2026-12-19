@@ -1,6 +1,7 @@
 #include "rwkv/runtime/quantized_workspace.hpp"
 #include "rwkv/hip/w8a16.hpp"
 #include "test_common.hpp"
+#include <cstring>
 #include <iostream>
 #include <random>
 
@@ -84,6 +85,65 @@ void run(int M, int K, int N, bool kn) {
   for (auto s : streams)
     require_cuda(hipStreamDestroy(s), "destroy stream");
 }
+
+void test_unpack_and_scale_epilogue() {
+  hipStream_t stream = nullptr;
+  require_cuda(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking),
+               "create epilogue stream");
+
+  // 1. Lossless INT8 -> FP16 unpack: cover every value in [-128, 127].
+  constexpr int K = 256;
+  constexpr int N_u = 4;
+  std::vector<std::int8_t> q(std::size_t(N_u) * K);
+  for (std::size_t i = 0; i < q.size(); ++i)
+    q[i] = static_cast<std::int8_t>(static_cast<int>(i % 256) - 128);
+  DeviceBuffer<std::int8_t> dq;
+  DeviceBuffer<half> dout_u;
+  rwkv_test::copy_host_to_device(q, dq, "alloc unpack q", "copy unpack q");
+  dout_u.resize(q.size(), "alloc unpack out");
+  rwkv7_w8a16_unpack_nk_launch(stream, K, N_u, dq.p, dout_u.p);
+  require_cuda(hipStreamSynchronize(stream), "sync unpack");
+  const auto unpacked = rwkv_test::copy_device_buffer(dout_u, "copy unpack out");
+  for (std::size_t i = 0; i < q.size(); ++i) {
+    const float got = __half2float(unpacked[i]);
+    const float exp = static_cast<float>(q[i]);
+    if (got != exp)
+      throw std::runtime_error("unpack_nk mismatch at index " + std::to_string(i));
+  }
+
+  // 2. Per-channel FP32 scale epilogue: test both vec4-aligned (N=64) and scalar (N=67).
+  for (int N : {64, 67}) {
+    constexpr int M = 17;
+    std::mt19937 gen(1337 + N);
+    std::vector<float> in_f32(std::size_t(M) * N);
+    std::vector<half> scales(N);
+    for (auto &v : in_f32)
+      v = float(int(gen() % 20001) - 10000) / 100.0f;
+    for (int n = 0; n < N; ++n)
+      scales[n] = __float2half(n == 0   ? 0.0f
+                               : n == 1 ? 0x1p-24f
+                                        : float(n % 11 + 1) / 1024.0f);
+    DeviceBuffer<float> d_in;
+    DeviceBuffer<half> d_s, d_out;
+    rwkv_test::copy_host_to_device(in_f32, d_in, "alloc scale in", "copy scale in");
+    rwkv_test::copy_host_to_device(scales, d_s, "alloc scale s", "copy scale s");
+    d_out.resize(in_f32.size(), "alloc scale out");
+    rwkv7_w8a16_scale_f32_to_f16_launch(stream, M, N, d_in.p, d_s.p, d_out.p);
+    require_cuda(hipStreamSynchronize(stream), "sync scale epilogue");
+    const auto got = rwkv_test::copy_device_buffer(d_out, "copy scale out");
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < N; ++n) {
+        const std::size_t idx = std::size_t(m) * N + n;
+        const half exp = __float2half_rn(in_f32[idx] * __half2float(scales[n]));
+        std::uint16_t got_bits = 0, exp_bits = 0;
+        std::memcpy(&got_bits, &got[idx], sizeof(got_bits));
+        std::memcpy(&exp_bits, &exp, sizeof(exp_bits));
+        if (got_bits != exp_bits)
+          throw std::runtime_error("scale_f32_to_f16 mismatch N=" + std::to_string(N));
+      }
+  }
+  require_cuda(hipStreamDestroy(stream), "destroy epilogue stream");
+}
 } // namespace
 int main() {
   if (!rwkv_test::cuda_device_available())
@@ -96,6 +156,7 @@ int main() {
       run(17, k, 64, kn);
     }
   }
+  test_unpack_and_scale_epilogue();
   bool rejected = false;
   try {
     rwkv7_w8a16_linear_launch(nullptr, 1, 64, 64, nullptr, nullptr, nullptr,

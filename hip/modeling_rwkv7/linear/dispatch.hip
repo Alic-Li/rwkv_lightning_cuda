@@ -412,16 +412,38 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
     rwkv::hip::rwkv7_asym_linear_launch(stream, M, K, N, x, w->planes.p,
                                         reinterpret_cast<const half2*>(w->scale.p), y, w->quant_bits);
   } else if (w->is_int8()) {
-    workspace.resize(static_cast<std::size_t>(128) << 20, "alloc W8 workspace");
+    auto ensure_w8_workspace = [&](std::size_t bytes) {
+      if (workspace.n >= bytes) return true;
+      hipStreamCaptureStatus status;
+      if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+          status != hipStreamCaptureStatusNone) return false;
+      workspace.resize(bytes, "alloc W8 workspace");
+      return true;
+    };
     const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
-    if (gfx90a && M >= w8a16_dequant_min_m(K, N) && (K & 15) == 0 && fp16_bytes <= workspace.n) {
+    const std::size_t fp16_aligned = (fp16_bytes + 255) & ~std::size_t(255);
+    const std::size_t out_f32_bytes = static_cast<std::size_t>(M) * static_cast<std::size_t>(N) * sizeof(float);
+    const std::size_t out_f32_aligned = (out_f32_bytes + 255) & ~std::size_t(255);
+    constexpr std::size_t kBaseW8WorkspaceBytes = static_cast<std::size_t>(128) << 20;
+    constexpr std::size_t kLtTailBytes = static_cast<std::size_t>(32) << 20;
+    constexpr std::size_t kMaxW8DequantWorkspaceBytes = static_cast<std::size_t>(192) << 20;
+    const std::size_t deq_total_bytes = fp16_aligned + out_f32_aligned + kLtTailBytes;
+    if (gfx90a && M >= w8a16_dequant_min_m(K, N) && (K & 15) == 0 &&
+        deq_total_bytes <= kMaxW8DequantWorkspaceBytes &&
+        ensure_w8_workspace(std::max(kBaseW8WorkspaceBytes, deq_total_bytes))) {
       if (profile_summary_enabled())
         record_dispatch_profile("w8_dequant_fp16", M, K, N);
       auto* deq_w = reinterpret_cast<half*>(workspace.p);
-      rwkv7_w8a16_dequant_nk_launch(stream, K, N, w->i8.p,
-          reinterpret_cast<const half*>(w->scale.p), deq_w);
-      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, deq_w, y);
+      auto* y_f32 = reinterpret_cast<float*>(workspace.p + fp16_aligned);
+      void* lt_ws = workspace.p + fp16_aligned + out_f32_aligned;
+      const std::size_t lt_ws_bytes = workspace.n - (fp16_aligned + out_f32_aligned);
+      rwkv7_w8a16_unpack_nk_launch(stream, K, N, w->i8.p, deq_w);
+      rwkv7_v3a_linear_f16_orig_f32out_launch(stream, M, K, N, x, deq_w,
+          lt_ws, lt_ws_bytes, y_f32);
+      rwkv7_w8a16_scale_f32_to_f16_launch(stream, M, N, y_f32,
+          reinterpret_cast<const half*>(w->scale.p), y);
     } else {
+      ensure_w8_workspace(kBaseW8WorkspaceBytes);
       if (profile_summary_enabled())
         record_dispatch_profile("w8_fused_linear", M, K, N);
       rwkv7_w8a16_linear_launch(stream, M, K, N, x, w->i8.p,

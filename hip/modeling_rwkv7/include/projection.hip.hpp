@@ -18,6 +18,11 @@ void rwkv7_v3a_linear_f16_orig_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig, half* y);
 
+void rwkv7_v3a_linear_f16_orig_f32out_launch(
+    hipStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig,
+    void* workspace, std::size_t workspace_bytes, float* y_f32);
+
 void rwkv7_v3a_linear_wave64_f16_launch(
     hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y,
     const rwkv7_server::modeling::ProjectionAdapter* adapter = nullptr);

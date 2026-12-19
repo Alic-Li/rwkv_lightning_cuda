@@ -1027,3 +1027,102 @@ void rwkv7_w8a16_dequant_nk_launch(hipStream_t stream, int K, int N,
   const int blocks = static_cast<int>((total_vecs + 255) / 256);
   dequant_i8_nk_to_f16_kernel<<<blocks, 256, 0, stream>>>(K, N, q, s, out_f16);
 }
+
+__global__ __launch_bounds__(256) void unpack_i8_nk_to_f16_kernel(
+    int K, int N, const std::int8_t *__restrict__ q, half *__restrict__ out_f16) {
+  const std::size_t vec_k = static_cast<std::size_t>(K) >> 4; // 16 elems per thread
+  const std::size_t total_vecs = static_cast<std::size_t>(N) * vec_k;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vecs)
+    return;
+  const std::size_t off = idx << 4;
+#if defined(__gfx90a__) && !defined(RWKV_QUANT_SCALAR_ONLY)
+  const uint4 qv = load_nt_u4(q + off);
+  const f16x4 w0 = unpack_i8x4_f16x4(qv.x);
+  const f16x4 w1 = unpack_i8x4_f16x4(qv.y);
+  const f16x4 w2 = unpack_i8x4_f16x4(qv.z);
+  const f16x4 w3 = unpack_i8x4_f16x4(qv.w);
+  uint4 o0, o1;
+  __builtin_memcpy(&o0.x, &w0, 8);
+  __builtin_memcpy(&o0.z, &w1, 8);
+  __builtin_memcpy(&o1.x, &w2, 8);
+  __builtin_memcpy(&o1.z, &w3, 8);
+  *reinterpret_cast<uint4 *>(out_f16 + off) = o0;
+  *reinterpret_cast<uint4 *>(out_f16 + off + 8) = o1;
+#else
+  for (int j = 0; j < 16; ++j)
+    out_f16[off + j] = __float2half_rn(static_cast<float>(q[off + j]));
+#endif
+}
+
+void rwkv7_w8a16_unpack_nk_launch(hipStream_t stream, int K, int N,
+                                  const std::int8_t *q, half *out_f16) {
+  if (K <= 0 || N <= 0)
+    return;
+  if ((K & 15) != 0)
+    throw std::invalid_argument("unpack_nk requires K divisible by 16");
+  const std::size_t total_vecs = static_cast<std::size_t>(N) * (K >> 4);
+  const int blocks = static_cast<int>((total_vecs + 255) / 256);
+  unpack_i8_nk_to_f16_kernel<<<blocks, 256, 0, stream>>>(K, N, q, out_f16);
+}
+
+__global__ __launch_bounds__(256) void scale_f32_to_f16_vec4_kernel(
+    int M, int N4, const float4 *__restrict__ in_f32,
+    const half2 *__restrict__ scales2, uint2 *__restrict__ out_f16) {
+  const std::size_t total = static_cast<std::size_t>(M) * N4;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total)
+    return;
+  const int n4 = static_cast<int>(idx % static_cast<std::size_t>(N4));
+  const float4 v = in_f32[idx];
+  const float2 s0 = __half22float2(scales2[n4 * 2]);
+  const float2 s1 = __half22float2(scales2[n4 * 2 + 1]);
+  const half2 o0 = __floats2half2_rn(v.x * s0.x, v.y * s0.y);
+  const half2 o1 = __floats2half2_rn(v.z * s1.x, v.w * s1.y);
+  uint2 packed;
+  __builtin_memcpy(&packed.x, &o0, 4);
+  __builtin_memcpy(&packed.y, &o1, 4);
+  out_f16[idx] = packed;
+}
+
+__global__ __launch_bounds__(256) void scale_f32_to_f16_scalar_kernel(
+    int M, int N, const float *__restrict__ in_f32,
+    const half *__restrict__ scales, half *__restrict__ out_f16) {
+  const std::size_t total = static_cast<std::size_t>(M) * N;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total)
+    return;
+  const int n = static_cast<int>(idx % static_cast<std::size_t>(N));
+  out_f16[idx] = __float2half_rn(in_f32[idx] * __half2float(scales[n]));
+}
+
+void rwkv7_w8a16_scale_f32_to_f16_launch(hipStream_t stream, int M, int N,
+                                         const float *in_f32,
+                                         const half *scales, half *out_f16) {
+  if (M <= 0 || N <= 0)
+    return;
+  if (!in_f32 || !scales || !out_f16)
+    throw std::invalid_argument("invalid scale_f32_to_f16 arguments");
+  const bool vec4_ok =
+      ((N & 3) == 0) &&
+      (reinterpret_cast<std::uintptr_t>(in_f32) % 16 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(scales) % 4 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(out_f16) % 8 == 0);
+  if (vec4_ok) {
+    const int N4 = N >> 2;
+    const std::size_t total = static_cast<std::size_t>(M) * N4;
+    const int blocks = static_cast<int>((total + 255) / 256);
+    scale_f32_to_f16_vec4_kernel<<<blocks, 256, 0, stream>>>(
+        M, N4, reinterpret_cast<const float4 *>(in_f32),
+        reinterpret_cast<const half2 *>(scales),
+        reinterpret_cast<uint2 *>(out_f16));
+  } else {
+    const std::size_t total = static_cast<std::size_t>(M) * N;
+    const int blocks = static_cast<int>((total + 255) / 256);
+    scale_f32_to_f16_scalar_kernel<<<blocks, 256, 0, stream>>>(
+        M, N, in_f32, scales, out_f16);
+  }
+}
