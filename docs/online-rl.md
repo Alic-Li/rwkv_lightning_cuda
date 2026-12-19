@@ -174,11 +174,12 @@ uv run --with tqdm python tools/online_rl.py \
 For State use port `8849`, client `--lr 0.01`, and a separate metrics file; for NoRA use port `8850`.
 The example client's `--lr` is required and is sent in every train request;
 custom loops can schedule that field independently for each optimizer step.
-Python needs only `tqdm`;
-HTTP uses the standard library. Each JSONL record has this structure:
+Python uses only the standard library (`tqdm` is optional for progress bars).
+Each JSONL record accepts either `segments` or verifiable `prompt` + `answer`:
 
 ```json
-{"segments":[{"text":"User: question\nAssistant:","train":false},{"text":"reference answer","train":true}]}
+{"prompt":"User: What is 21 + 21?\n\nAssistant: <think","answer":"42"}
+{"segments":[{"text":"User: question\nAssistant:","train":false},{"text":"<answer>42</answer>","train":true}]}
 ```
 
 Both Server and client default to string stops: `</tool_call>`, `</answer>`, and
@@ -190,26 +191,38 @@ settings from `/health`. Override the cap with `--max-tokens` (legacy alias:
 defaults. Restart an old Server before using the updated client.
 
 The client budgets actual history lengths instead of assuming every turn fills
-its cap. A truncated episode keeps its sampled tokens/logprobs and receives no
-further replayed observations. Rewards still come from the judge. Metrics include
-`finish_reasons`, `matched_stops`, `truncated_samples`, `truncation_reasons`, and
-`completed_turns`; the progress bar shows the number of truncated samples.
+its cap. A truncated, empty, or unclosed-`<think>` completion receives reward
+`0.0` (never partial credit) and ends the episode without replaying further
+observations. Under strict multi-turn offline replay (default), a failed turn
+also halts further offline observation replay and scores the episode `0.0`.
+Metrics include `verifier`, `pass_rate`, `rewards`, `skipped_reason`, `kl_mean`,
+`finish_reasons`, `matched_stops`, `truncated_samples`, `truncation_reasons`,
+and `completed_turns`.
 
-Nontraining segments are observations; training segments provide reference answers
-for generated assistant turns. The default judge is token unigram F1, a plumbing
-example rather than a task-specific reward. Replace it with `--judge module:function`;
-the callable accepts generated and reference token-ID lists and returns a scalar.
-Tool observations are replayed from data; the example does not execute tool calls.
+The default judge (`--judge auto`) uses strict binary (`0.0`/`1.0`) verifiable
+rewards (RLVR) rather than bag-of-tokens overlap: it strips `<think>...</think>`
+reasoning and dispatches strictly across `tool_call` (`<tool_call>` JSON
+structure), `math` (`\boxed{}`, `####`, exact rational equivalence), `answer`
+(`<answer>`, `\boxed{}`, `####`, or plain answer), `json`, and `exact`. You can
+select any built-in verifier explicitly (`--judge math`, `--judge tool_call`,
+etc.) or supply `--judge module:function` accepting either a rich `ctx` dict
+(`generated_text`, `visible_text`, `reference_text`, `finish_reason`,
+`truncated`, `matched_stop`, `row`, `turns`, …) or legacy
+`(generated_tokens, reference_tokens)`. Optional `--kl-beta`, `--ppo-clip-low`,
+`--ppo-clip-high`, and `--tis-cap` wire directly into the server's fused k3 KL
+and PPO/TIS training paths. Tool observations are replayed from data; the
+example does not execute tool calls.
 For real tool environments, tokenize each observation separately with `/v1/tokenize`
 and append its IDs to the history (never re-tokenize the whole text), keep generated
 tokens as returned, and send `turns` with `loss_mask` 0 for the prompt and observations
 and 1 for generated turns. A complete multi-turn GRPO skeleton is in the
 [Chinese guide](online-rl.zh-CN.md#真实工具环境的多轮示例).
 
-`--steps` counts processed batches, not optimizer updates. Equal group rewards
-produce zero advantages and skip Adam. `--smoke` explicitly shortens the prompt
+`--steps` counts processed batches, not optimizer updates. Zero-variance groups
+(all wrong or all equal, including floating-point ties) skip `/v1/train`
+without stepping Adam. `--smoke` explicitly shortens the prompt
 and may inject synthetic advantages; use it only for plumbing tests. Progress and
-append-only JSONL metrics report reward mean/std, loss, gradient norm, learning rate,
+append-only JSONL metrics report reward mean/std, pass rate, loss, gradient norm, learning rate,
 step, throughput, and cache reuse. Full histories over server `ctx` are skipped.
 
 `--algorithm` selects how group rewards become advantages (default `grpo`):
