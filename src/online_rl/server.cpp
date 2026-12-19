@@ -385,6 +385,8 @@ struct Rollout {
   Json::Value matched;
   int next = 0;
   float next_logprob = 0;
+  uint64_t weight_epoch = 0;
+  std::string policy_version;
 };
 std::pair<int, float> sample(const float *logits, int vocab, float temperature,
                              std::mt19937_64 &rng) {
@@ -491,7 +493,7 @@ class Runtime {
   // Startup policy; never retired, so clients can score against it (KL).
   std::shared_ptr<Policy> reference_;
   std::string run_id_ = rwkv7_miss::new_runtime_identity();
-  uint64_t step_ = 0, version_ = 0;
+  uint64_t step_ = 0, version_ = 0, active_weight_epoch_ = 0;
 
   bool is_actor_only() const { return o_.role == "actor"; }
   bool is_learner_only() const { return o_.role == "learner"; }
@@ -517,6 +519,7 @@ class Runtime {
       copy(active_adapter_.p, trainer_->forward_data(),
            adapter_elems_ * sizeof(bf16));
     sync();
+    ++active_weight_epoch_;
   }
   size_t write_weights_shm_file(const std::string &path) {
     const auto &cur = *policies_.back();
@@ -599,6 +602,7 @@ class Runtime {
                 "H2D adapter weights from shm sync");
     }
     sync();
+    ++active_weight_epoch_;
     std::string new_ver(hdr.version_str,
                         strnlen(hdr.version_str, sizeof(hdr.version_str)));
     if (new_ver.empty())
@@ -906,6 +910,44 @@ public:
             learner_, o_.rank, o_.targets, nora_, actor_adapter_targets_);
         active_adapter_.resize(adapter_elems_, "actor active BF16 adapter");
         active_adapter_.zero("zero actor active adapter");
+        if (package) {
+          if ((package->manifest["method"] == "nora") != nora_ ||
+              package->base != model_.base_fingerprint() ||
+              package->manifest["rank"].asInt() != o_.rank ||
+              package->scale != o_.alpha / o_.rank ||
+              package->tensors.size() != actor_adapter_targets_.size())
+            throw std::invalid_argument(
+                "actor adapter base/rank/scale/targets mismatch");
+          const bool is_bf16 = package->manifest["dtype"] == "bfloat16";
+          std::vector<bf16> values(adapter_elems_, to_bf16(0.0f));
+          for (const auto &t : actor_adapter_targets_) {
+            auto it = std::find_if(
+                package->tensors.begin(), package->tensors.end(),
+                [&](const auto &pt) {
+                  return t.layer == pt.layer && t.target == pt.target;
+                });
+            if (it == package->tensors.end() || it->in != t.in ||
+                it->out != t.out || it->rank != t.rank)
+              throw std::invalid_argument("actor adapter tensor mismatch");
+            const size_t nB = size_t(t.out) * t.rank;
+            for (size_t j = 0; j < nB; ++j) {
+              const auto bits = package->data.at(it->offset + j);
+              values[t.offset + j] = to_bf16(
+                  is_bf16 ? llm_infer::bf16_bits_to_float(bits)
+                          : llm_infer::f16_bits_to_float(bits));
+            }
+            if (nora_) {
+              const size_t nA = size_t(t.rank) * t.in;
+              for (size_t j = 0; j < nA; ++j) {
+                const auto bits = package->data.at(it->a_offset + j);
+                values[t.a_offset + j] = to_bf16(
+                    is_bf16 ? llm_infer::bf16_bits_to_float(bits)
+                            : llm_infer::f16_bits_to_float(bits));
+              }
+            }
+          }
+          upload(active_adapter_, values, stream_.value);
+        }
         rwkv_bf16_miss::Trainer::bind_layout_to_view(
             active_view_, actor_adapter_targets_, o_.rank, o_.alpha, nora_,
             active_adapter_.p);
@@ -1465,14 +1507,16 @@ public:
       bool any_cache = false;
       for (size_t a = 0; a < admitted.size(); ++a) {
         auto &req = *admitted[a].req;
+        auto &row = req.rows[admitted[a].row_idx];
+        row.weight_epoch = active_weight_epoch_;
+        row.policy_version = p.version;
         if (req.policy_version.empty()) {
           req.policy_version = p.version;
           req.policy_step_start = p.step;
           req.policy_step_end = p.step;
         }
         any_cache |= (req.use_cache && p.cache_enabled && cache_->capacity() > 0);
-        prefill_items.push_back(
-            {kept + int(a), &req.rows[admitted[a].row_idx]});
+        prefill_items.push_back({kept + int(a), &row});
       }
       std::vector<std::vector<float>> init_logits;
       prefill_dedup_into_decoder(p, view, init_ptr, any_cache, prefill_items,
@@ -1513,7 +1557,9 @@ public:
       if (stop || int(row.generated.size()) == row.limit) {
         row.active = false;
         req.policy_step_end = p.step;
-        if (req.use_cache && p.cache_enabled && cache_->capacity() > 0)
+        if (req.use_cache && p.cache_enabled && cache_->capacity() > 0 &&
+            row.weight_epoch == active_weight_epoch_ &&
+            row.policy_version == p.version)
           finished_cache_slots.push_back(s);
         if (--req.remaining_rows == 0)
           completed_reqs.push_back(active_slots[s].req);
@@ -2099,11 +2145,6 @@ public:
     if (changed) {
       ++version_;
       next = snapshot();
-      // Update fixed-address rollout mirror in-place: CUDA Graphs keyed on
-      // active_view_ survive across publish() without re-capture.
-      sync_active_policy_inplace();
-      if (decoder_ && policies_.size() >= size_t(o_.versions))
-        decoder_->invalidate_graphs();
     } else
       next = policies_.back();
     Json::Value out;
@@ -2168,8 +2209,14 @@ public:
     // Retained versions share one bounded cache. Reference weights survive
     // retirement for KL scoring, but their rollout prefixes must not survive
     // or repopulate an otherwise retired namespace.
-    if (changed)
+    if (changed) {
+      // Update fixed-address rollout mirror in-place only after any save/
+      // checkpoint succeeded so active weights stay atomic with policies_.
+      sync_active_policy_inplace();
+      if (decoder_ && policies_.size() >= size_t(o_.versions))
+        decoder_->invalidate_graphs();
       policies_.push_back(std::move(next));
+    }
     while (policies_.size() > size_t(o_.versions)) {
       auto &retired = policies_.front();
       retired->cache_enabled = false;

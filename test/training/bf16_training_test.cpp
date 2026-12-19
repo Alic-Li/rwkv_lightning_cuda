@@ -954,6 +954,56 @@ int main() {
       near(met[3], 2.0, 1e-4, "RL metrics kl_tokens");
       const double expected_k3 = std::exp(-0.5) - (-0.5) - 1.0;
       near(met[0], expected_k3, 2e-3, "RL metrics kl_k3_sum");
+
+      // Regression: soft_unlikelihood=true must not preempt PPO/TIS/k3-KL on
+      // negative-advantage RL rows, and ppo_clip_low=0 with ppo_clip_high>0
+      // must mirror ppo_clip_high for the lower clip bound.
+      const float qnan = std::numeric_limits<float>::quiet_NaN();
+      std::vector<float> rw2 = {-1.0f, -1.0f, -1.0f, -1.0f, 0.0f};
+      // Row 0: ratio = exp(-0.35) ~= 0.705 < 0.8 (must be clipped -> 0 grad)
+      // Row 1: ratio = exp(-0.10) ~= 0.905 in [0.8, 1.2] (unclipped PPO grad)
+      // Row 2: no behavior_logp, ref_logp active -> RL + k3 KL path
+      // Row 3: no behavior_logp, no ref_logp -> soft_unlikelihood fallback
+      std::vector<float> beh2 = {s_lp[0] + 0.35f, s_lp[1] + 0.10f, qnan, qnan,
+                                 qnan};
+      std::vector<float> ref2 = {qnan, qnan, s_lp[2] - 0.5f, qnan, qnan};
+      upload(d_weights, rw2);
+      upload(d_beh, beh2);
+      upload(d_ref, ref2);
+      d_metrics.zero("zero rl ce metrics 2");
+      CrossEntropyOptions opts2;
+      opts2.soft_unlikelihood = true;
+      opts2.behavior_logprobs = d_beh.p;
+      opts2.ref_logprobs = d_ref.p;
+      opts2.ppo_clip_low = 0.0f;
+      opts2.ppo_clip_high = 0.2f;
+      opts2.kl_beta = 0.5f;
+      opts2.kl_exp_cap = 10.0f;
+      opts2.rl_metrics_out = d_metrics.p;
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, 1.0f, false,
+                                          opts2);
+      const auto g2 = download(d_grad);
+      const auto met2 = download(d_metrics);
+      for (int v = 0; v < vocab; ++v)
+        near(to_float(g2[0 * vocab + v]), 0.0, 1e-6,
+             "ppo_clip_high-only negative-adv clipped row must be zero");
+      const double p1 = std::exp(double(s_lp[1]));
+      near(to_float(g2[1 * vocab + h_targets[1]]),
+           (p1 - 1.0) * (-1.0) * std::exp(-0.10), 2e-2,
+           "ppo_clip_high-only negative-adv unclipped row must keep PPO grad");
+      const double p2b = std::exp(double(s_lp[2]));
+      near(to_float(g2[2 * vocab + h_targets[2]]),
+           (p2b - 1.0) * (-1.0 + 0.5 * (std::exp(-0.5) - 1.0)), 2e-2,
+           "negative-adv row with ref KL must not drop k3 KL under soft_ul");
+      const double p3b = std::exp(double(s_lp[3]));
+      near(to_float(g2[3 * vocab + h_targets[3]]),
+           (p3b - 1.0) * (-1.0 * p3b), 2e-2,
+           "negative-adv non-RL row keeps soft_unlikelihood fallback");
+      near(met2[2], 2.0, 1e-4, "RL precedence is_tokens");
+      near(met2[4], 1.0, 1e-4, "RL precedence clipped_tokens");
+      near(met2[3], 1.0, 1e-4, "RL precedence kl_tokens");
     }
 
     // Regression test for BF16 sparse CMix FFN value down-projection parity

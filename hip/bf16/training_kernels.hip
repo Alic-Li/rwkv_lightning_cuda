@@ -119,7 +119,9 @@ __device__ __forceinline__ void compute_rl_row_terms(
         tis_capped = true;
       }
       if (use_ppo) {
-        const float lo = 1.0f - rl.ppo_clip_low;
+        const float lo =
+            1.0f - (rl.ppo_clip_low > 0.0f ? rl.ppo_clip_low
+                                           : rl.ppo_clip_high);
         const float hi =
             1.0f + (rl.ppo_clip_high > 0.0f ? rl.ppo_clip_high
                                             : rl.ppo_clip_low);
@@ -225,13 +227,15 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
       const float damped_adv = (adv < 0.0f) ? (adv * expf(student_lp)) : adv;
       eff_scale = base_scale * rw * damped_adv;
       row_loss = (-student_lp) * (base_scale * rw);
+    } else if ((rl.behavior_logprobs != nullptr &&
+                !isnan(rl.behavior_logprobs[row])) ||
+               has_kl_active) {
+      compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
+                           row_loss, threadIdx.x == 0);
     } else if (soft_unlikelihood && rw < 0.0f) {
       const float target_prob = expf(student_lp);
       eff_scale = base_scale * rw * target_prob;
       row_loss = (-rw) * target_prob * base_scale;
-    } else if (rl.behavior_logprobs != nullptr || has_kl_active) {
-      compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
-                           row_loss, threadIdx.x == 0);
     } else {
       eff_scale = base_scale * rw;
       row_loss = (-student_lp) * eff_scale;
@@ -429,13 +433,15 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     const float damped_adv = (adv < 0.0f) ? (adv * expf(student_lp)) : adv;
     eff_scale = base_scale * rw * damped_adv;
     row_loss = (-student_lp) * (base_scale * rw);
+  } else if ((rl.behavior_logprobs != nullptr &&
+              !isnan(rl.behavior_logprobs[row])) ||
+             has_kl_active) {
+    compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
+                         row_loss, threadIdx.x == 0);
   } else if (soft_unlikelihood && rw < 0.0f) {
     const float target_prob = expf(student_lp);
     eff_scale = base_scale * rw * target_prob;
     row_loss = (-rw) * target_prob * base_scale;
-  } else if (rl.behavior_logprobs != nullptr || has_kl_active) {
-    compute_rl_row_terms(row, student_lp, rw, base_scale, rl, eff_scale,
-                         row_loss, threadIdx.x == 0);
   } else {
     eff_scale = base_scale * rw;
     row_loss = (-student_lp) * eff_scale;

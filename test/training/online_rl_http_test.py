@@ -34,7 +34,7 @@ class API:
 
 
 @contextlib.contextmanager
-def server(args, mode, label, adapter=None, state=None, resume=None):
+def server(args, mode, label, adapter=None, state=None, resume=None, role=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
     log_path = args.work / (label + ".log")
@@ -45,6 +45,8 @@ def server(args, mode, label, adapter=None, state=None, resume=None):
                "--prefix-cache-capacity", getattr(args, "cache_capacity", "vram:0G,ram:2G")]
     command += ["--gemm-mode", getattr(args, "gemm_mode", "bf16")]
     command += ["--micro-bsz", str(getattr(args, "micro_bsz", 1))]
+    if role:
+        command += ["--role", str(role)]
     if getattr(args, "default_stop", None) is not None:
         command += ["--stop", json.dumps(args.default_stop)]
     if getattr(args, "default_max_tokens", None) is not None:
@@ -412,9 +414,11 @@ def main():
                 assert h["step"] == step and h["published_step"] == step, h
         # Exercise both cold-start files produced by this process, too.
         adapter = exported / "adapter.pth"
+        reload_scores = None
         with server(args, mode, mode + "-reload", adapter if adapter.exists() else None, exported / "state.pth") as api:
             h = api.call("/health")
             assert h["step"] == 0  # a cold start starts new Adam moments
+            reload_scores = api.call("/v1/logprobs", {"sequences": [[98, 99, 100, 101]]})["logprobs"]
             # Select an actual decoded suffix, then configure it as the
             # resumed Server's default. This tests inheritance end to end.
             stop_fixture = None
@@ -430,6 +434,11 @@ def main():
                 if stop_fixture:
                     break
             assert stop_fixture is not None, "no valid UTF-8 default-stop fixture"
+        if mode in ("miss", "nora") and adapter.exists():
+            # Regression: --role actor --adapter must load the adapter rather than zeroing it.
+            with server(args, mode, mode + "-actor-adapter", adapter, exported / "state.pth", role="actor") as api:
+                actor_scores = api.call("/v1/logprobs", {"sequences": [[98, 99, 100, 101]]})["logprobs"]
+            assert actor_scores == reload_scores, (actor_scores, reload_scores)
         # --resume restores the optimizer state and step of the checkpoint.
         resume_args = copy.copy(args)
         resume_args.default_stop = [stop_fixture[2]]

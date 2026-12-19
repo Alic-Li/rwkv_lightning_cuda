@@ -1,8 +1,11 @@
 #include "rwkv/bf16_training/executor.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "tape.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 
@@ -13,18 +16,21 @@ struct BatchDecoder::Impl {
     int B;
     bool with_sample;
     bool consistent;
+    bool nora_fast_bf16;
     const void *carried_p;
     const void *shifts_p;
     const void *head_p;
     const void *b0_r;
-    const void *b0_a0;
-    const void *b0_d0;
-    const void *blast_d5;
+    uint64_t adapter_sig_lo;
+    uint64_t adapter_sig_hi;
     bool operator==(const GraphKey &o) const {
       return B == o.B && with_sample == o.with_sample &&
-             consistent == o.consistent && carried_p == o.carried_p &&
-             shifts_p == o.shifts_p && head_p == o.head_p && b0_r == o.b0_r &&
-             b0_a0 == o.b0_a0 && b0_d0 == o.b0_d0 && blast_d5 == o.blast_d5;
+             consistent == o.consistent &&
+             nora_fast_bf16 == o.nora_fast_bf16 &&
+             carried_p == o.carried_p && shifts_p == o.shifts_p &&
+             head_p == o.head_p && b0_r == o.b0_r &&
+             adapter_sig_lo == o.adapter_sig_lo &&
+             adapter_sig_hi == o.adapter_sig_hi;
     }
   };
   struct GraphKeyHash {
@@ -33,14 +39,14 @@ struct BatchDecoder::Impl {
       auto mix = [&](size_t v) {
         h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
       };
-      mix(size_t(k.with_sample) | (size_t(k.consistent) << 1));
+      mix(size_t(k.with_sample) | (size_t(k.consistent) << 1) |
+          (size_t(k.nora_fast_bf16) << 2));
       mix(reinterpret_cast<size_t>(k.carried_p));
       mix(reinterpret_cast<size_t>(k.shifts_p));
       mix(reinterpret_cast<size_t>(k.head_p));
       mix(reinterpret_cast<size_t>(k.b0_r));
-      mix(reinterpret_cast<size_t>(k.b0_a0));
-      mix(reinterpret_cast<size_t>(k.b0_d0));
-      mix(reinterpret_cast<size_t>(k.blast_d5));
+      mix(size_t(k.adapter_sig_lo));
+      mix(size_t(k.adapter_sig_hi));
       return h;
     }
   };
@@ -66,6 +72,7 @@ struct BatchDecoder::Impl {
       nullptr; // [0]=inv_temp, [1..cap_B]=u01, [1+cap_B..2*cap_B]=out_lp
   int *pinned_sample_i32 = nullptr; // [0..cap_B-1]=out_tok, [cap_B]=bad_flag
   bool use_graphs = true;
+  uint64_t graph_scratch_gen = 0;
   std::unordered_map<GraphKey, GraphEntry, GraphKeyHash> graphs;
   bool ready = false;
   Impl(const FrozenModelView &m, int rows, cudaStream_t s)
@@ -149,17 +156,43 @@ struct BatchDecoder::Impl {
   }
   GraphKey make_key(const FrozenModelView &m, bool with_sample) const {
     const auto &b0 = m.blocks[0];
-    const auto &bl = m.blocks[L - 1];
+    uint64_t sig_lo = 0xcbf29ce484222325ULL;
+    uint64_t sig_hi = 0x9e3779b97f4a7c15ULL;
+    auto mix64 = [&](uint64_t v) {
+      v ^= v >> 30;
+      v *= 0xbf58476d1ce4e5b9ULL;
+      v ^= v >> 27;
+      v *= 0x94d049bb133111ebULL;
+      v ^= v >> 31;
+      sig_lo ^= v + 0x9e3779b97f4a7c15ULL + (sig_lo << 6) + (sig_lo >> 2);
+      sig_hi = (sig_hi * 0x100000001b3ULL) ^ (v + 0x517cc1b727220a95ULL);
+    };
+    for (int l = 0; l < L; ++l) {
+      const auto &blk = m.blocks[l];
+      for (int t = 0; t < rwkv_bf16_miss::TargetCount; ++t) {
+        const auto &lin = blk.miss[t];
+        if (!lin.d && !lin.a)
+          continue;
+        uint32_t scale_bits = 0;
+        std::memcpy(&scale_bits, &lin.scale, sizeof(scale_bits));
+        mix64((uint64_t(l) << 32) | (uint64_t(t) << 16) |
+              uint64_t(lin.rank & 0xffff));
+        mix64(reinterpret_cast<uintptr_t>(lin.d));
+        mix64(reinterpret_cast<uintptr_t>(lin.a));
+        mix64(reinterpret_cast<uintptr_t>(lin.d_twice));
+        mix64(uint64_t(scale_bits));
+      }
+    }
     return GraphKey{B,
                     with_sample,
                     consistent_forward_enabled(),
+                    rwkv_bf16_nora::fast_bf16_enabled(),
                     carried.p,
                     shifts.p,
                     m.head_weight_orig,
                     b0.receptance,
-                    b0.miss[0].a,
-                    b0.miss[0].d,
-                    bl.miss[rwkv_bf16_miss::TargetCount - 1].d};
+                    sig_lo,
+                    sig_hi};
   }
   void run_body(const FrozenModelView &m, bool with_sample) {
     model_forward_state_tuning_bf16(
@@ -175,6 +208,11 @@ struct BatchDecoder::Impl {
   void launch_body(const FrozenModelView &m, bool with_sample) {
 #ifndef RWKV_USE_HIP
     if (use_graphs) {
+      const uint64_t cur_scratch_gen = rwkv_bf16_nora::scratch_generation();
+      if (cur_scratch_gen != graph_scratch_gen) {
+        clear_graphs();
+        graph_scratch_gen = cur_scratch_gen;
+      }
       if (graphs.size() >= 32)
         clear_graphs();
       const GraphKey key = make_key(m, with_sample);
@@ -186,7 +224,16 @@ struct BatchDecoder::Impl {
       }
       if (!entry.warmed) {
         run_body(m, with_sample);
-        entry.warmed = true;
+        const uint64_t after_gen = rwkv_bf16_nora::scratch_generation();
+        if (after_gen != graph_scratch_gen) {
+          // Growing thread-local NoRA scratch freed pointers baked into older
+          // graphs; drop them before marking this shape warmed.
+          clear_graphs();
+          graph_scratch_gen = after_gen;
+          graphs[key].warmed = true;
+        } else {
+          entry.warmed = true;
+        }
         return;
       }
       if (!entry.failed) {

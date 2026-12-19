@@ -86,6 +86,10 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
     lora_init_ = config_.get("lora_init", "paper").asString();
     lr_a_mult_ = config_.get("lr_a_mult", 1.0f).asFloat();
     adam_eps_ = config_.get("adam_eps", 1.0e-8f).asFloat();
+    if (!std::isfinite(lr_a_mult_) || lr_a_mult_ < 0.0f)
+      throw std::invalid_argument("lr_a_mult must be finite and non-negative");
+    if (!std::isfinite(adam_eps_) || adam_eps_ <= 0.0f)
+      throw std::invalid_argument("adam_eps must be finite and positive");
     std::mt19937_64 rng(config_.get("seed", Json::UInt64(1234)).asUInt64());
     std::vector<float> initial(count, 0);
     double sample_ortho_err = -1.0;
@@ -189,6 +193,7 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
       std::cerr << "\n";
     }
   }
+  const bool train_a = nora_ && lr_a_mult_ > 0.0f;
   for (const auto &t : targets_)
     model.blocks[t.layer].miss[t.target] = {
         t.in,
@@ -198,7 +203,7 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
         forward_.p + t.offset,
         gradient_.p + t.offset,
         nora_ ? forward_.p + t.a_offset : nullptr,
-        nora_ ? gradient_.p + t.a_offset : nullptr,
+        train_a ? gradient_.p + t.a_offset : nullptr,
         need_twice ? forward_twice_.p + 2 * t.offset : nullptr,
         need_twice ? forward_twice_.p + 2 * t.a_offset : nullptr};
 }
@@ -409,10 +414,15 @@ void Trainer::print_adapter_health(const std::string &tag) {
       continue;
     const size_t nB = size_t(t.out) * t.rank;
     std::vector<float> hA(nA), hB(nB), hvA(nA), hvB(nB);
-    check(cudaMemcpy(hA.data(), master_.p + t.a_offset, nA * 4, cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(hB.data(), master_.p + t.offset, nB * 4, cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(hvA.data(), v_.p + t.a_offset, nA * 4, cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(hvB.data(), v_.p + t.offset, nB * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpyAsync(hA.data(), master_.p + t.a_offset, nA * 4,
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaMemcpyAsync(hB.data(), master_.p + t.offset, nB * 4,
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaMemcpyAsync(hvA.data(), v_.p + t.a_offset, nA * 4,
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaMemcpyAsync(hvB.data(), v_.p + t.offset, nB * 4,
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
     double diff_sq = 0, init_sq = 0, b_sq = 0, va_sum = 0, vb_sum = 0;
     size_t active_bf16 = 0;
     for (size_t i = 0; i < nA; ++i) {

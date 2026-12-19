@@ -1,4 +1,6 @@
 #include "app/tune_modules/batch.hpp"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -35,6 +37,26 @@ void read_batches(const char *vocab, const char *path) {
               last.batch[0].tokens == next.batch.at(0).tokens &&
               last.batch[0].weights == std::vector<float>{0, -0.5f},
           "partial batch after resume");
+
+  const auto weighted_eos_path =
+      std::filesystem::temp_directory_path() / "rwkv_tune_weighted_eos_test.jsonl";
+  {
+    std::ofstream f(weighted_eos_path, std::ios::trunc);
+    f << R"({"segments":[{"text":"a","train":false},{"text":"b","train":true,"weight":0.25,"end_target":0},{"text":"c","train":false}]})"
+      << '\n';
+  }
+  try {
+    BatchReader weighted(weighted_eos_path.string(), tokenizer, 1, 4, 0);
+    const auto wb = weighted.next();
+    require(wb.batch.size() == 1 &&
+                wb.batch[0].weights == std::vector<float>{0, 0.25f, 0.25f} &&
+                wb.batch[0].labels.at(2) == 0,
+            "EOS label must inherit segment weight instead of hardcoding 1.0");
+  } catch (...) {
+    std::filesystem::remove(weighted_eos_path);
+    throw;
+  }
+  std::filesystem::remove(weighted_eos_path);
 
   bool rejected = false;
   try {
