@@ -15,6 +15,7 @@
 namespace rwkv_bf16_nora {
 namespace {
 thread_local bool fast_bf16_mode = false;
+thread_local std::uint64_t g_scratch_generation = 0;
 void validate(int rows, const rwkv_bf16_miss::Linear &w) {
   if (!w.a || !w.d || rows < 1 || rows > 65535 || w.in < 1 || w.out < 1 ||
       w.rank < 1 || w.rank > 1024 || !std::isfinite(w.scale))
@@ -204,8 +205,10 @@ struct Blas {
   hipStream_t last_stream = reinterpret_cast<hipStream_t>(~uintptr_t(0));
   template <class T>
   T *grow(rwkv_bf16_training::DeviceBuffer<T> &b, size_t n) {
-    if (b.n < n)
+    if (b.n < n) {
       b.resize(n, "NoRA tensor-core scratch");
+      ++g_scratch_generation;
+    }
     return b.p;
   }
 };
@@ -701,6 +704,7 @@ __global__ void replay_mix(int lanes, int time, int C, int rows,
 } // namespace
 void set_fast_bf16(bool enabled) { fast_bf16_mode = enabled; }
 bool fast_bf16_enabled() { return fast_bf16_mode; }
+std::uint64_t scratch_generation() { return g_scratch_generation; }
 void forward(hipStream_t stream, int rows, const rwkv_bf16_miss::Linear &w,
              const bf16 *x, bf16 *y, float *s) {
   validate(rows, w);

@@ -778,11 +778,16 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
       gpu_check(hipMemsetAsync(padded_x.p + size_t(count) * K, 0,
                                 size_t(tile - count) * K * 2, st),
                 "zero GEMM padding");
-    if (accumulate)
+    if (accumulate) {
       gpu_check(hipMemcpyAsync(padded_y.p, y + size_t(row) * N,
                                 size_t(count) * N * 2, hipMemcpyDeviceToDevice,
                                 st),
                 "load GEMM accum");
+      if (count < tile)
+        gpu_check(hipMemsetAsync(padded_y.p + size_t(count) * N, 0,
+                                 size_t(tile - count) * N * 2, st),
+                  "zero GEMM accum padding");
+    }
     gemm_raw(st, tile, K, N, padded_x.p, w, padded_y.p, orig, accumulate);
     gpu_check(hipMemcpyAsync(y + size_t(row) * N, padded_y.p,
                               size_t(count) * N * 2, hipMemcpyDeviceToDevice,

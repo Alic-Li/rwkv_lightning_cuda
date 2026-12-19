@@ -522,8 +522,13 @@ std::shared_ptr<const GpuLease> AdapterCache::acquire(const AdapterHandle &h,
     check(cudaHostAlloc(&pinned, bytes, cudaHostAllocDefault));
     if (h.package->manifest["dtype"] == "bfloat16") {
       auto *target = static_cast<uint16_t *>(pinned);
-      for (size_t i = 0; i < h.package->data.size(); ++i)
-        target[i] = llm_infer::float_to_f16_bits(llm_infer::bf16_bits_to_float(h.package->data[i]));
+      for (size_t i = 0; i < h.package->data.size(); ++i) {
+        const float v = llm_infer::bf16_bits_to_float(h.package->data[i]);
+        if (!std::isfinite(v) || std::abs(v) > 65504.0f)
+          throw std::runtime_error(
+              "BF16 adapter weight overflows FP16 dynamic inference range");
+        target[i] = llm_infer::float_to_f16_bits(v);
+      }
     } else
       std::memcpy(pinned, h.package->data.data(), source_bytes);
     auto *staged = static_cast<uint16_t *>(pinned);

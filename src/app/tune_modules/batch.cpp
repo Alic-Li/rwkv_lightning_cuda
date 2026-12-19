@@ -29,7 +29,7 @@ PrefetchedBatch BatchReader::next() {
     // Segments are tokenized independently so the mask and byte-span
     // Reverse-KL boundaries align exactly.
     Sample sample;
-    std::vector<std::size_t> eos_positions;
+    std::vector<std::pair<std::size_t, float>> eos_positions;
     const rwkv_bf16_training::TokenRklMeta no_rkl{};
     for (const auto &segment : segments) {
       const auto encoded = tokenizer.encode(segment.text);
@@ -46,15 +46,15 @@ PrefetchedBatch BatchReader::next() {
         sample.rkl.insert(sample.rkl.end(), encoded.size(), no_rkl);
       }
       if (segment.end_target == 0)
-        eos_positions.push_back(sample.tokens.size());
+        eos_positions.push_back({sample.tokens.size(), segment.weight});
     }
     sample.labels = sample.tokens;
-    for (const auto position : eos_positions) {
+    for (const auto &[position, weight] : eos_positions) {
       if (position >= sample.tokens.size() || sample.weights[position] != 0.0f)
         throw std::runtime_error(
             "EOS label collides with trained input or missing boundary");
       sample.labels[position] = 0;
-      sample.weights[position] = 1.0f;
+      sample.weights[position] = weight;
       sample.rkl[position] = no_rkl;
     }
     if (sample.tokens.size() > static_cast<std::size_t>(ctx) + 1)

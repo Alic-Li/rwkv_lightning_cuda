@@ -142,8 +142,10 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
     for (const auto &t : targets_) {
       if (t.layer == a_init_sample_layer_ && t.target == 1 &&
           size_t(t.rank) * t.in == a_init_sample_.size()) {
-        check(cudaMemcpy(a_init_sample_.data(), master_.p + t.a_offset,
-                         a_init_sample_.size() * 4, cudaMemcpyDeviceToHost));
+        check(cudaMemcpyAsync(a_init_sample_.data(), master_.p + t.a_offset,
+                              a_init_sample_.size() * 4,
+                              cudaMemcpyDeviceToHost, stream_));
+        check(cudaStreamSynchronize(stream_));
         break;
       }
     }
