@@ -25,98 +25,146 @@ __device__ __forceinline__ float warp_sum(float x) {
   return x;
 }
 
-__global__ __launch_bounds__(kN) void post_backward_kernel(
-    int H, const bf16 *__restrict__ group_norm, const bf16 *__restrict__ r,
-    const bf16 *__restrict__ k, const bf16 *__restrict__ v,
-    const bf16 *__restrict__ r_k, const bf16 *__restrict__ gate,
-    const bf16 *__restrict__ dz, bf16 *__restrict__ d_group_norm,
-    bf16 *__restrict__ dr, bf16 *__restrict__ dk, bf16 *__restrict__ dv,
-    bf16 *__restrict__ d_gate) {
-  const int bth = blockIdx.x;
-  const int head = bth % H;
-  const int lane = threadIdx.x;
-  const long long idx = static_cast<long long>(bth) * kN + lane;
-  const int c = head * kN + lane;
-  const float rv = to_float(r[idx]);
-  const float kv = to_float(k[idx]);
-  const float vv = to_float(v[idx]);
-  const float gv = to_float(gate[idx]);
-  const float upstream = to_float(dz[idx]);
-  float q_piece = rv * kv * to_float(r_k[c]);
-  float dq_piece = upstream * gv * vv;
-  q_piece = warp_sum(q_piece);
-  dq_piece = warp_sum(dq_piece);
-  __shared__ float partial_q[2], partial_dq[2];
-  if ((lane & 31) == 0) {
-    partial_q[lane >> 5] = q_piece;
-    partial_dq[lane >> 5] = dq_piece;
+__device__ __forceinline__ float warp_all_sum(float x) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    x += __shfl_xor_sync(0xffffffffu, x, mask);
   }
-  __syncthreads();
-  const float q = partial_q[0] + partial_q[1];
-  const float dq = partial_dq[0] + partial_dq[1];
-  const float rk = to_float(r_k[c]);
-  d_group_norm[idx] = to_bf16(upstream * gv);
-  dr[idx] = to_bf16(dq * kv * rk);
-  dk[idx] = to_bf16(dq * rv * rk);
-  dv[idx] = to_bf16(upstream * gv * q);
-  d_gate[idx] = to_bf16(upstream * (to_float(group_norm[idx]) + q * vv));
+  return x;
 }
 
-__global__ __launch_bounds__(kN) void kk_backward_kernel(
-    int H, const bf16 *__restrict__ original_k, const bf16 *__restrict__ alpha,
-    const bf16 *__restrict__ neg_kk, const bf16 *__restrict__ k_k,
-    const bf16 *__restrict__ k_a, const bf16 *__restrict__ dk_direct,
-    const bf16 *__restrict__ d_new_k, const bf16 *__restrict__ d_neg_kk,
-    const bf16 *__restrict__ d_kka, bf16 *__restrict__ dk,
-    bf16 *__restrict__ d_a12) {
-  const int bth = blockIdx.x;
-  const int head = bth % H;
-  const int lane = threadIdx.x;
-  const long long idx = static_cast<long long>(bth) * kN + lane;
-  const int c = head * kN + lane;
-  const float kval = to_float(original_k[idx]);
-  const float scale_k = to_float(k_k[c]);
-  const float u = kval * scale_k;
-  const float kk = -to_float(neg_kk[idx]);
-  const float av = to_float(alpha[idx]);
-  const float ka = to_float(k_a[c]);
-  // Both the WKV recurrence and the post-WKV rkv residual consume new_k.
-  // Combine those two edges before differentiating new_k =
-  // original_k * (1 - k_a + alpha * k_a).
-  const float dnew = to_float(dk_direct[idx]) + to_float(d_new_k[idx]);
-  const float dkk = -to_float(d_neg_kk[idx]) + to_float(d_kka[idx]) * av;
-  float norm_piece = u * u;
-  float dot_piece = dkk * kk;
-  norm_piece = warp_sum(norm_piece);
-  dot_piece = warp_sum(dot_piece);
-  __shared__ float norm_part[2], dot_part[2];
-  if ((lane & 31) == 0) {
-    norm_part[lane >> 5] = norm_piece;
-    dot_part[lane >> 5] = dot_piece;
-  }
-  __syncthreads();
-  const float norm = sqrtf(norm_part[0] + norm_part[1]);
+// Single-warp fused post-WKV + GroupNorm(64) backward (2 elements/thread,
+// 8 warps/block, 0 shared memory, 0 block barriers). Eliminates the [rows, C]
+// d_group_norm HBM write+read round-trip while preserving exact BF16 rounding
+// and FP32 warp reduction order.
+__global__ __launch_bounds__(kThreads) void post_group_norm_64_backward_kernel(
+    int H, std::size_t total_groups, const bf16 *__restrict__ wkv_y,
+    const bf16 *__restrict__ gn_weight, const bf16 *__restrict__ group_norm,
+    const bf16 *__restrict__ r, const bf16 *__restrict__ k,
+    const bf16 *__restrict__ v, const bf16 *__restrict__ r_k,
+    const bf16 *__restrict__ gate, const bf16 *__restrict__ dz,
+    bf16 *__restrict__ d_wkv_y, bf16 *__restrict__ dr, bf16 *__restrict__ dk,
+    bf16 *__restrict__ dv, bf16 *__restrict__ d_gate) {
+  const std::size_t bth =
+      (static_cast<std::size_t>(blockIdx.x) * (kThreads >> 5)) +
+      (threadIdx.x >> 5);
+  if (bth >= total_groups)
+    return;
+  const int head = static_cast<int>(bth % static_cast<std::size_t>(H));
+  const int lane = threadIdx.x & 31;
+  const std::size_t idx0 = bth * kN + lane;
+  const std::size_t idx1 = idx0 + 32;
+  const int c0 = head * kN + lane;
+  const int c1 = c0 + 32;
+
+  const float r0 = to_float(r[idx0]), r1 = to_float(r[idx1]);
+  const float k0 = to_float(k[idx0]), k1 = to_float(k[idx1]);
+  const float v0 = to_float(v[idx0]), v1 = to_float(v[idx1]);
+  const float g0 = to_float(gate[idx0]), g1 = to_float(gate[idx1]);
+  const float dz0 = to_float(dz[idx0]), dz1 = to_float(dz[idx1]);
+  const float rk0 = to_float(r_k[c0]), rk1 = to_float(r_k[c1]);
+
+  const float q =
+      __shfl_sync(0xffffffffu, warp_sum(r0 * k0 * rk0) + warp_sum(r1 * k1 * rk1),
+                  0);
+  const float dq =
+      __shfl_sync(0xffffffffu,
+                  warp_sum(dz0 * g0 * v0) + warp_sum(dz1 * g1 * v1), 0);
+
+  dr[idx0] = to_bf16(dq * k0 * rk0);
+  dr[idx1] = to_bf16(dq * k1 * rk1);
+  dk[idx0] = to_bf16(dq * r0 * rk0);
+  dk[idx1] = to_bf16(dq * r1 * rk1);
+  dv[idx0] = to_bf16(dz0 * g0 * q);
+  dv[idx1] = to_bf16(dz1 * g1 * q);
+  d_gate[idx0] = to_bf16(dz0 * (to_float(group_norm[idx0]) + q * v0));
+  d_gate[idx1] = to_bf16(dz1 * (to_float(group_norm[idx1]) + q * v1));
+
+  // Preserve exact BF16 boundary of d_group_norm before GroupNorm backward.
+  const float dgn0 = to_float(to_bf16(dz0 * g0));
+  const float dgn1 = to_float(to_bf16(dz1 * g1));
+  const float x0 = to_float(wkv_y[idx0]), x1 = to_float(wkv_y[idx1]);
+  const float sdy0 = dgn0 * to_float(gn_weight[c0]);
+  const float sdy1 = dgn1 * to_float(gn_weight[c1]);
+  constexpr float kInvN = 1.0f / 64.0f;
+  const float mean = warp_all_sum(x0 + x1) * kInvN;
+  const float d0 = x0 - mean;
+  const float d1 = x1 - mean;
+  const float rstd = rsqrtf(warp_all_sum(d0 * d0 + d1 * d1) * kInvN + kGnEps);
+  const float xhat0 = d0 * rstd;
+  const float xhat1 = d1 * rstd;
+  const float mean_d = warp_all_sum(sdy0 + sdy1) * kInvN;
+  const float mean_dxh = warp_all_sum(sdy0 * xhat0 + sdy1 * xhat1) * kInvN;
+  d_wkv_y[idx0] = to_bf16(rstd * (sdy0 - mean_d - xhat0 * mean_dxh));
+  d_wkv_y[idx1] = to_bf16(rstd * (sdy1 - mean_d - xhat1 * mean_dxh));
+}
+
+// Single-warp kk_backward kernel (2 elements/thread, 8 warps/block, 0 SMEM,
+// 0 block barriers), preserving exact warp0 + warp1 FP32 reduction order.
+__global__ __launch_bounds__(kThreads) void kk_backward_kernel(
+    int H, std::size_t total_groups, const bf16 *__restrict__ original_k,
+    const bf16 *__restrict__ alpha, const bf16 *__restrict__ neg_kk,
+    const bf16 *__restrict__ k_k, const bf16 *__restrict__ k_a,
+    const bf16 *__restrict__ dk_direct, const bf16 *__restrict__ d_new_k,
+    const bf16 *__restrict__ d_neg_kk, const bf16 *__restrict__ d_kka,
+    bf16 *__restrict__ dk, bf16 *__restrict__ d_a12) {
+  const std::size_t bth =
+      (static_cast<std::size_t>(blockIdx.x) * (kThreads >> 5)) +
+      (threadIdx.x >> 5);
+  if (bth >= total_groups)
+    return;
+  const int head = static_cast<int>(bth % static_cast<std::size_t>(H));
+  const int lane = threadIdx.x & 31;
+  const std::size_t idx0 = bth * kN + lane;
+  const std::size_t idx1 = idx0 + 32;
+  const int c0 = head * kN + lane;
+  const int c1 = c0 + 32;
+
+  const float kv0 = to_float(original_k[idx0]), kv1 = to_float(original_k[idx1]);
+  const float sk0 = to_float(k_k[c0]), sk1 = to_float(k_k[c1]);
+  const float u0 = kv0 * sk0, u1 = kv1 * sk1;
+  const float kk0 = -to_float(neg_kk[idx0]), kk1 = -to_float(neg_kk[idx1]);
+  const float av0 = to_float(alpha[idx0]), av1 = to_float(alpha[idx1]);
+  const float ka0 = to_float(k_a[c0]), ka1 = to_float(k_a[c1]);
+
+  const float dnew0 = to_float(dk_direct[idx0]) + to_float(d_new_k[idx0]);
+  const float dnew1 = to_float(dk_direct[idx1]) + to_float(d_new_k[idx1]);
+  const float dkka0 = to_float(d_kka[idx0]), dkka1 = to_float(d_kka[idx1]);
+  const float dkk0 = -to_float(d_neg_kk[idx0]) + dkka0 * av0;
+  const float dkk1 = -to_float(d_neg_kk[idx1]) + dkka1 * av1;
+
+  const float norm = sqrtf(
+      __shfl_sync(0xffffffffu, warp_sum(u0 * u0) + warp_sum(u1 * u1), 0));
   const float inv = 1.0f / fmaxf(norm, 1.0e-12f);
-  const float dot = dot_part[0] + dot_part[1];
-  const float du = norm > 1.0e-12f ? (dkk - kk * dot) * inv : dkk * inv;
-  const float mix_scale = 1.0f - ka + av * ka;
-  const float da = to_float(d_kka[idx]) * kk + dnew * kval * ka;
-  dk[idx] = to_bf16(dnew * mix_scale + du * scale_k);
-  d_a12[idx] = to_bf16(da * av * (1.0f - av));
+  const float dot =
+      __shfl_sync(0xffffffffu, warp_sum(dkk0 * kk0) + warp_sum(dkk1 * kk1), 0);
+
+  const float du0 = norm > 1.0e-12f ? (dkk0 - kk0 * dot) * inv : dkk0 * inv;
+  const float du1 = norm > 1.0e-12f ? (dkk1 - kk1 * dot) * inv : dkk1 * inv;
+  const float ms0 = 1.0f - ka0 + av0 * ka0;
+  const float ms1 = 1.0f - ka1 + av1 * ka1;
+  const float da0 = dkka0 * kk0 + dnew0 * kv0 * ka0;
+  const float da1 = dkka1 * kk1 + dnew1 * kv1 * ka1;
+
+  dk[idx0] = to_bf16(dnew0 * ms0 + du0 * sk0);
+  dk[idx1] = to_bf16(dnew1 * ms1 + du1 * sk1);
+  d_a12[idx0] = to_bf16(da0 * av0 * (1.0f - av0));
+  d_a12[idx1] = to_bf16(da1 * av1 * (1.0f - av1));
 }
 
-__global__ void
-vres_backward_kernel(const bf16 *__restrict__ v_base,
-                     const bf16 *__restrict__ v_first,
-                     const bf16 *__restrict__ gate, const bf16 *__restrict__ dv,
-                     bf16 *__restrict__ dv_base, bf16 *__restrict__ dv12,
-                     bf16 *__restrict__ dv_first, std::size_t elements) {
+__global__ void vres_backward_fused_kernel(
+    const bf16 *__restrict__ v_base, const bf16 *__restrict__ v_first,
+    const bf16 *__restrict__ gate, const bf16 *__restrict__ wkv_dv,
+    const bf16 *__restrict__ post_dv, bf16 *__restrict__ dv_base,
+    bf16 *__restrict__ dv12, bf16 *__restrict__ dv_first,
+    std::size_t elements) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= elements)
     return;
   const float g = to_float(gate[i]);
-  const float upstream = to_float(dv[i]);
+  const float upstream =
+      to_float(to_bf16(to_float(wkv_dv[i]) + to_float(post_dv[i])));
   const float base = to_float(v_base[i]);
   const float first = to_float(v_first[i]);
   dv_base[i] = to_bf16(upstream * (1.0f - g));
@@ -124,6 +172,100 @@ vres_backward_kernel(const bf16 *__restrict__ v_base,
   if (dv_first) {
     dv_first[i] = to_bf16(to_float(dv_first[i]) + upstream * g);
   }
+}
+
+__global__ void vres_backward_fused_vec8_kernel(
+    const bf16 *__restrict__ v_base, const bf16 *__restrict__ v_first,
+    const bf16 *__restrict__ gate, const bf16 *__restrict__ wkv_dv,
+    const bf16 *__restrict__ post_dv, bf16 *__restrict__ dv_base,
+    bf16 *__restrict__ dv12, bf16 *__restrict__ dv_first,
+    std::size_t n_vec8) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vec8)
+    return;
+  const uint4 vb_u = reinterpret_cast<const uint4 *>(v_base)[idx];
+  const uint4 vf_u = reinterpret_cast<const uint4 *>(v_first)[idx];
+  const uint4 g_u = reinterpret_cast<const uint4 *>(gate)[idx];
+  const uint4 wv_u = reinterpret_cast<const uint4 *>(wkv_dv)[idx];
+  const uint4 pv_u = reinterpret_cast<const uint4 *>(post_dv)[idx];
+  const uint4 df_u =
+      dv_first ? reinterpret_cast<const uint4 *>(dv_first)[idx] : uint4{};
+  const bf16 *vb = reinterpret_cast<const bf16 *>(&vb_u);
+  const bf16 *vf = reinterpret_cast<const bf16 *>(&vf_u);
+  const bf16 *gp = reinterpret_cast<const bf16 *>(&g_u);
+  const bf16 *wv = reinterpret_cast<const bf16 *>(&wv_u);
+  const bf16 *pv = reinterpret_cast<const bf16 *>(&pv_u);
+  const bf16 *df = reinterpret_cast<const bf16 *>(&df_u);
+  uint4 ob_u, o12_u, of_u;
+  bf16 *ob = reinterpret_cast<bf16 *>(&ob_u);
+  bf16 *o12 = reinterpret_cast<bf16 *>(&o12_u);
+  bf16 *of = reinterpret_cast<bf16 *>(&of_u);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float g = to_float(gp[k]);
+    const float upstream =
+        to_float(to_bf16(to_float(wv[k]) + to_float(pv[k])));
+    const float base = to_float(vb[k]);
+    const float first = to_float(vf[k]);
+    ob[k] = to_bf16(upstream * (1.0f - g));
+    o12[k] = to_bf16(upstream * (first - base) * g * (1.0f - g));
+    if (dv_first)
+      of[k] = to_bf16(to_float(df[k]) + upstream * g);
+  }
+  reinterpret_cast<uint4 *>(dv_base)[idx] = ob_u;
+  reinterpret_cast<uint4 *>(dv12)[idx] = o12_u;
+  if (dv_first)
+    reinterpret_cast<uint4 *>(dv_first)[idx] = of_u;
+}
+
+__global__ void combine_v_layer0_kernel(const bf16 *__restrict__ wkv_dv,
+                                        const bf16 *__restrict__ post_dv,
+                                        const bf16 *__restrict__ v_first_grad,
+                                        bf16 *__restrict__ dv_base,
+                                        std::size_t elements) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elements)
+    return;
+  const bf16 sum = to_bf16(to_float(wkv_dv[i]) + to_float(post_dv[i]));
+  dv_base[i] =
+      v_first_grad ? to_bf16(to_float(sum) + to_float(v_first_grad[i])) : sum;
+}
+
+__global__ void combine_v_layer0_vec8_kernel(
+    const bf16 *__restrict__ wkv_dv, const bf16 *__restrict__ post_dv,
+    const bf16 *__restrict__ v_first_grad, bf16 *__restrict__ dv_base,
+    std::size_t n_vec8) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vec8)
+    return;
+  const uint4 wv_u = reinterpret_cast<const uint4 *>(wkv_dv)[idx];
+  const uint4 pv_u = reinterpret_cast<const uint4 *>(post_dv)[idx];
+  const uint4 vf_u =
+      v_first_grad ? reinterpret_cast<const uint4 *>(v_first_grad)[idx]
+                   : uint4{};
+  const bf16 *wv = reinterpret_cast<const bf16 *>(&wv_u);
+  const bf16 *pv = reinterpret_cast<const bf16 *>(&pv_u);
+  const bf16 *vf = reinterpret_cast<const bf16 *>(&vf_u);
+  uint4 out_u;
+  bf16 *out = reinterpret_cast<bf16 *>(&out_u);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const bf16 sum = to_bf16(to_float(wv[k]) + to_float(pv[k]));
+    out[k] = v_first_grad ? to_bf16(to_float(sum) + to_float(vf[k])) : sum;
+  }
+  reinterpret_cast<uint4 *>(dv_base)[idx] = out_u;
+}
+
+bool is_aligned16(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+int warp_blocks(std::size_t total_groups) {
+  constexpr std::size_t kWarpsPerBlock = kThreads >> 5;
+  return static_cast<int>((total_groups + kWarpsPerBlock - 1) / kWarpsPerBlock);
 }
 
 struct Arena {
@@ -140,16 +282,6 @@ struct Arena {
     return result;
   }
 };
-
-void copy(cudaStream_t stream, const bf16 *source, bf16 *destination,
-          std::size_t n) {
-  if (source == destination)
-    return;
-  const cudaError_t error = cudaMemcpyAsync(
-      destination, source, n * sizeof(bf16), cudaMemcpyDeviceToDevice, stream);
-  if (error != cudaSuccess)
-    throw std::runtime_error(cudaGetErrorString(error));
-}
 
 void require_pointer(const void *pointer, const char *name) {
   if (!pointer) {
@@ -320,16 +452,17 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                  w.ln2_weight, d_ln2, grad_x_after, kLnEps,
                                  grad_out);
 
-  // Attention output projection and fused post-WKV GroupNorm/rkv/gate.
+  // Attention output projection and fused post-WKV GroupNorm/rkv/gate backward.
   linear_orig_backward_input_bf16(stream, rows, C, C, grad_x_after, w.output,
                                   d_post);
   rwkv_bf16_nora::backward_target(stream, w, tape, 3, grad_x_after, d_post);
-  post_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-      w.heads, tape.att_group_norm, tape.r, tape.wkv_k, tape.v, w.r_k,
-      tape.att_gate, d_post, d_gn, post_dr, post_dk, post_dv, d_gate);
-  group_norm_backward_input_bf16(stream, rows, C, w.heads, tape.wkv_y,
-                                 w.att_group_norm_weight, d_gn, d_wkv_y,
-                                 kGnEps);
+  const std::size_t total_groups = static_cast<std::size_t>(rows) * w.heads;
+  post_group_norm_64_backward_kernel<<<warp_blocks(total_groups), kThreads, 0,
+                                       stream>>>(
+      w.heads, total_groups, tape.wkv_y, w.att_group_norm_weight,
+      tape.att_group_norm, tape.r, tape.wkv_k, tape.v, w.r_k, tape.att_gate,
+      d_post, d_wkv_y, post_dr, post_dk, post_dv, d_gate);
+  (void)d_gn;
 
   // Exact WKV reverse recurrence. The only persistent result is ds_initial.
   wkv_backward_input(stream, IoType::BF16,
@@ -339,6 +472,18 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                      tape.kka, d_wkv_y, state_grad.final_state_grad, tape.wkv,
                      state_grad.initial_state_grad, wkv_dr, d_w, d_wkv_k, d_v,
                      d_neg_kk, d_kka, state_grad.doc_state_grad);
+  auto launch_combine_v0 = [&]() {
+    if ((R & 7u) == 0u && is_aligned16(d_v) && is_aligned16(post_dv) &&
+        is_aligned16(d_v_base) &&
+        (!state_grad.v_first_grad || is_aligned16(state_grad.v_first_grad))) {
+      const std::size_t n8 = R >> 3;
+      combine_v_layer0_vec8_kernel<<<blocks(n8), kThreads, 0, stream>>>(
+          d_v, post_dv, state_grad.v_first_grad, d_v_base, n8);
+    } else {
+      combine_v_layer0_kernel<<<blocks(R), kThreads, 0, stream>>>(
+          d_v, post_dv, state_grad.v_first_grad, d_v_base, R);
+    }
+  };
   if (layer_zero && !grad_in && !state_grad.att_shift_grad) {
     // The frozen-embedding executor explicitly opts out of these outputs.
     // Keep all state and adapter gradients, including the v_first edge from
@@ -351,36 +496,39 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
       rwkv_bf16_nora::backward_target(stream, w, tape, 0, wkv_dr, nullptr);
     }
     if (need_k) {
-      kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-          w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk,
-          d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+      kk_backward_kernel<<<warp_blocks(total_groups), kThreads, 0, stream>>>(
+          w.heads, total_groups, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a,
+          post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
       rwkv_bf16_nora::backward_target(stream, w, tape, 1, d_k, nullptr);
     }
     if (need_v) {
-      add_inplace_bf16(stream, d_v, post_dv, R);
-      copy(stream, d_v, d_v_base, R);
-      if (state_grad.v_first_grad) {
-        add_inplace_bf16(stream, d_v_base, state_grad.v_first_grad, R);
-      }
+      launch_combine_v0();
       rwkv_bf16_nora::backward_target(stream, w, tape, 2, d_v_base, nullptr);
     }
     return;
   }
   add_inplace_bf16(stream, wkv_dr, post_dr, R);
-  add_inplace_bf16(stream, d_v, post_dv, R);
 
-  kk_backward_kernel<<<rows * w.heads, kN, 0, stream>>>(
-      w.heads, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a, post_dk, d_wkv_k,
-      d_neg_kk, d_kka, d_k, d_a12);
+  kk_backward_kernel<<<warp_blocks(total_groups), kThreads, 0, stream>>>(
+      w.heads, total_groups, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a,
+      post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
 
   // v_first is a cross-layer edge. Reverse layers accumulate it until layer 0.
   if (layer_zero) {
-    copy(stream, d_v, d_v_base, R);
-    if (state_grad.v_first_grad)
-      add_inplace_bf16(stream, d_v_base, state_grad.v_first_grad, R);
+    launch_combine_v0();
+  } else if ((R & 7u) == 0u && is_aligned16(tape.v_base) &&
+             is_aligned16(tape.v_first) && is_aligned16(tape.v_gate) &&
+             is_aligned16(d_v) && is_aligned16(post_dv) &&
+             is_aligned16(d_v_base) && is_aligned16(d_v12) &&
+             (!state_grad.v_first_grad ||
+              is_aligned16(state_grad.v_first_grad))) {
+    const std::size_t n8 = R >> 3;
+    vres_backward_fused_vec8_kernel<<<blocks(n8), kThreads, 0, stream>>>(
+        tape.v_base, tape.v_first, tape.v_gate, d_v, post_dv, d_v_base, d_v12,
+        state_grad.v_first_grad, n8);
   } else {
-    vres_backward_kernel<<<blocks(R), kThreads, 0, stream>>>(
-        tape.v_base, tape.v_first, tape.v_gate, d_v, d_v_base, d_v12,
+    vres_backward_fused_kernel<<<blocks(R), kThreads, 0, stream>>>(
+        tape.v_base, tape.v_first, tape.v_gate, d_v, post_dv, d_v_base, d_v12,
         state_grad.v_first_grad, R);
   }
 

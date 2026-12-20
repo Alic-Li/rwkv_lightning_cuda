@@ -4,6 +4,7 @@
 #include "rwkv/bf16_training/runtime.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 
 #include "rwkv/bf16_training/ops.hpp"
@@ -196,30 +197,86 @@ __device__ __forceinline__ const bf16 *select_ptr(SixPointers p, int i) {
   }
 }
 
-__global__ void time_mix_backward_kernel(int B, int T, int C,
-                                         const int *__restrict__ offsets,
-                                         const std::uint8_t *__restrict__ doc_start,
-                                         int branches, SixPointers grads,
-                                         SixPointers mixes,
-                                         bf16 *__restrict__ dx) {
-  const long long idx =
-      static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const long long elements = static_cast<long long>(offsets ? 1 : B) * T * C;
-  if (idx >= elements)
-    return;
-  const int c = static_cast<int>(idx % C);
-  const long long row = idx / C;
-  const bool last = lane_row(offsets, B, T, row).last;
-  const bool next_resets = doc_start && !last && doc_start[row + 1];
-  float value = 0.0f;
-  for (int branch = 0; branch < branches; ++branch) {
-    const bf16 *grad = select_ptr(grads, branch);
-    const float mix = to_float(select_ptr(mixes, branch)[c]);
-    value += to_float(grad[idx]) * (1.0f - mix);
-    if (!last && !next_resets)
-      value += to_float(grad[idx + C]) * mix;
+inline bool is_aligned16(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+inline bool is_aligned8(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
+}
+
+__global__ void time_mix_backward_row_scalar_kernel(
+    int B, int T, int C, const int *__restrict__ offsets,
+    const std::uint8_t *__restrict__ doc_start, int branches, SixPointers grads,
+    SixPointers mixes, bf16 *__restrict__ dx) {
+  const long long row = blockIdx.x;
+  __shared__ int s_has_next;
+  if (threadIdx.x == 0) {
+    const bool last = lane_row(offsets, B, T, row).last;
+    s_has_next = (!last && !(doc_start && doc_start[row + 1])) ? 1 : 0;
   }
-  dx[idx] = to_bf16(value);
+  __syncthreads();
+  const bool has_next = s_has_next != 0;
+  const std::size_t row_off = static_cast<std::size_t>(row) * C;
+  const std::size_t next_off = row_off + static_cast<std::size_t>(C);
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    float value = 0.0f;
+    for (int branch = 0; branch < branches; ++branch) {
+      const bf16 *grad = select_ptr(grads, branch);
+      const float mix = to_float(select_ptr(mixes, branch)[c]);
+      value += to_float(grad[row_off + c]) * (1.0f - mix);
+      if (has_next)
+        value += to_float(grad[next_off + c]) * mix;
+    }
+    dx[row_off + c] = to_bf16(value);
+  }
+}
+
+template <int FixedBranches>
+__global__ void time_mix_backward_row_vec8_kernel(
+    int B, int T, int C8, const int *__restrict__ offsets,
+    const std::uint8_t *__restrict__ doc_start, int branches, SixPointers grads,
+    SixPointers mixes, bf16 *__restrict__ dx) {
+  const long long row = blockIdx.x;
+  __shared__ int s_has_next;
+  if (threadIdx.x == 0) {
+    const bool last = lane_row(offsets, B, T, row).last;
+    s_has_next = (!last && !(doc_start && doc_start[row + 1])) ? 1 : 0;
+  }
+  __syncthreads();
+  const bool has_next = s_has_next != 0;
+  const std::size_t row_off8 = static_cast<std::size_t>(row) * C8;
+  const std::size_t next_off8 = row_off8 + static_cast<std::size_t>(C8);
+  uint4 *dx4 = reinterpret_cast<uint4 *>(dx) + row_off8;
+  const int count = FixedBranches > 0 ? FixedBranches : branches;
+  for (int c = threadIdx.x; c < C8; c += blockDim.x) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int branch = 0; branch < count; ++branch) {
+      const uint4 *grad4 =
+          reinterpret_cast<const uint4 *>(select_ptr(grads, branch));
+      const uint4 *mix4 =
+          reinterpret_cast<const uint4 *>(select_ptr(mixes, branch));
+      const uint4 mu = mix4[c];
+      const uint4 gu = grad4[row_off8 + c];
+      const uint4 gnu = has_next ? grad4[next_off8 + c] : uint4{};
+      const bf16 *mp = reinterpret_cast<const bf16 *>(&mu);
+      const bf16 *gp = reinterpret_cast<const bf16 *>(&gu);
+      const bf16 *gnp = reinterpret_cast<const bf16 *>(&gnu);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float mix = to_float(mp[k]);
+        acc[k] += to_float(gp[k]) * (1.0f - mix);
+        if (has_next)
+          acc[k] += to_float(gnp[k]) * mix;
+      }
+    }
+    uint4 out_u;
+    bf16 *op = reinterpret_cast<bf16 *>(&out_u);
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      op[k] = to_bf16(acc[k]);
+    dx4[c] = out_u;
+  }
 }
 
 // An empty packed lane keeps shift unchanged in forward (shift_out = shift_in),
@@ -273,26 +330,77 @@ __global__ void last_shift_kernel(int T, int C, int count, const int *offsets,
 }
 
 template <ElementOp Op>
-__global__ void element_kernel(const bf16 *__restrict__ x,
-                               const bf16 *__restrict__ y,
-                               bf16 *__restrict__ out, std::size_t elements) {
+__device__ __forceinline__ float apply_element_op(float xv, float yv) {
+  if constexpr (Op == ElementOp::ReluSquare) {
+    return xv > 0.0f ? 2.0f * xv * yv : 0.0f;
+  } else if constexpr (Op == ElementOp::Sigmoid) {
+    return xv * (1.0f - xv) * yv;
+  } else if constexpr (Op == ElementOp::Tanh) {
+    return (1.0f - xv * xv) * yv;
+  } else {
+    return xv + yv;
+  }
+}
+
+template <ElementOp Op>
+__global__ void element_kernel(const bf16 *x, const bf16 *y, bf16 *out,
+                               std::size_t elements) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= elements)
     return;
   const float xv = to_float(x[i]);
   const float yv = y ? to_float(y[i]) : 0.0f;
-  float result;
-  if constexpr (Op == ElementOp::ReluSquare) {
-    result = xv > 0.0f ? 2.0f * xv * yv : 0.0f;
-  } else if constexpr (Op == ElementOp::Sigmoid) {
-    result = xv * (1.0f - xv) * yv;
-  } else if constexpr (Op == ElementOp::Tanh) {
-    result = (1.0f - xv * xv) * yv;
-  } else {
-    result = xv + yv;
+  out[i] = to_bf16(apply_element_op<Op>(xv, yv));
+}
+
+template <ElementOp Op>
+__global__ void element_vec8_kernel(const bf16 *x, const bf16 *y, bf16 *out,
+                                    std::size_t n_vec8, std::size_t elements) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n_vec8) {
+    const uint4 xu = reinterpret_cast<const uint4 *>(x)[idx];
+    const uint4 yu = y ? reinterpret_cast<const uint4 *>(y)[idx] : uint4{};
+    const bf16 *xp = reinterpret_cast<const bf16 *>(&xu);
+    const bf16 *yp = reinterpret_cast<const bf16 *>(&yu);
+    uint4 ou;
+    bf16 *op = reinterpret_cast<bf16 *>(&ou);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float xv = to_float(xp[k]);
+      const float yv = y ? to_float(yp[k]) : 0.0f;
+      op[k] = to_bf16(apply_element_op<Op>(xv, yv));
+    }
+    reinterpret_cast<uint4 *>(out)[idx] = ou;
   }
-  out[i] = to_bf16(result);
+  if (idx == 0) {
+    for (std::size_t i = n_vec8 * 8; i < elements; ++i) {
+      const float xv = to_float(x[i]);
+      const float yv = y ? to_float(y[i]) : 0.0f;
+      out[i] = to_bf16(apply_element_op<Op>(xv, yv));
+    }
+  }
+}
+
+int blocks_for(std::size_t elements) {
+  return static_cast<int>((elements + kThreads - 1) / kThreads);
+}
+
+template <ElementOp Op>
+void launch_element_op(cudaStream_t stream, const bf16 *x, const bf16 *y,
+                       bf16 *out, std::size_t elements) {
+  if (elements == 0)
+    return;
+  if (elements >= 8 && is_aligned16(x) && is_aligned16(out) &&
+      (!y || is_aligned16(y))) {
+    const std::size_t n8 = elements >> 3;
+    element_vec8_kernel<Op><<<blocks_for(n8), kThreads, 0, stream>>>(
+        x, y, out, n8, elements);
+  } else {
+    element_kernel<Op><<<blocks_for(elements), kThreads, 0, stream>>>(
+        x, y, out, elements);
+  }
 }
 
 void require_dims(int rows, int in_features, int out_features) {
@@ -312,10 +420,6 @@ SixPointers pack(const bf16 *const *pointers, int count) {
     *fields[i] = pointers[i];
   }
   return result;
-}
-
-int blocks_for(std::size_t elements) {
-  return static_cast<int>((elements + kThreads - 1) / kThreads);
 }
 
 } // namespace
@@ -413,10 +517,31 @@ void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
   }
   const SixPointers grads = pack(branch_grads, branches);
   const SixPointers mixes = pack(frozen_mixes, branches);
-  const std::size_t elements =
-      static_cast<std::size_t>(offsets ? 1 : batch) * time * channels;
-  time_mix_backward_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
-      batch, time, channels, offsets, doc_start, branches, grads, mixes, dx);
+  const std::size_t total_rows =
+      static_cast<std::size_t>(offsets ? 1 : batch) * time;
+  bool vec_ok = (channels & 7) == 0 && is_aligned16(dx);
+  for (int b = 0; b < branches && vec_ok; ++b) {
+    vec_ok = vec_ok && is_aligned16(branch_grads[b]) &&
+             is_aligned16(frozen_mixes[b]) && branch_grads[b] != dx;
+  }
+  if (vec_ok) {
+    const unsigned int grid = static_cast<unsigned int>(total_rows);
+    const int C8 = channels >> 3;
+    if (branches == 6) {
+      time_mix_backward_row_vec8_kernel<6><<<grid, kThreads, 0, stream>>>(
+          batch, time, C8, offsets, doc_start, branches, grads, mixes, dx);
+    } else if (branches == 1) {
+      time_mix_backward_row_vec8_kernel<1><<<grid, kThreads, 0, stream>>>(
+          batch, time, C8, offsets, doc_start, branches, grads, mixes, dx);
+    } else {
+      time_mix_backward_row_vec8_kernel<0><<<grid, kThreads, 0, stream>>>(
+          batch, time, C8, offsets, doc_start, branches, grads, mixes, dx);
+    }
+  } else {
+    time_mix_backward_row_scalar_kernel<<<static_cast<unsigned int>(total_rows),
+                                          kThreads, 0, stream>>>(
+        batch, time, channels, offsets, doc_start, branches, grads, mixes, dx);
+  }
   if (d_shift) {
     const std::size_t shift_elements =
         static_cast<std::size_t>(batch) * channels;
@@ -429,35 +554,29 @@ void time_mix_backward_input_bf16(cudaStream_t stream, int batch, int time,
 void relu_square_backward_input_bf16(cudaStream_t stream, const bf16 *x,
                                      const bf16 *dy, bf16 *dx,
                                      std::size_t elements) {
-  element_kernel<ElementOp::ReluSquare>
-      <<<blocks_for(elements), kThreads, 0, stream>>>(x, dy, dx, elements);
+  launch_element_op<ElementOp::ReluSquare>(stream, x, dy, dx, elements);
 }
 
 void sigmoid_backward_input_bf16(cudaStream_t stream, const bf16 *sigmoid_y,
                                  const bf16 *dy, bf16 *dx,
                                  std::size_t elements) {
-  element_kernel<ElementOp::Sigmoid>
-      <<<blocks_for(elements), kThreads, 0, stream>>>(sigmoid_y, dy, dx,
-                                                      elements);
+  launch_element_op<ElementOp::Sigmoid>(stream, sigmoid_y, dy, dx, elements);
 }
 
 void tanh_backward_input_bf16(cudaStream_t stream, const bf16 *tanh_y,
                               const bf16 *dy, bf16 *dx, std::size_t elements) {
-  element_kernel<ElementOp::Tanh>
-      <<<blocks_for(elements), kThreads, 0, stream>>>(tanh_y, dy, dx, elements);
+  launch_element_op<ElementOp::Tanh>(stream, tanh_y, dy, dx, elements);
 }
 
 void add_bf16(cudaStream_t stream, const bf16 *a, const bf16 *b, bf16 *out,
               std::size_t elements) {
-  element_kernel<ElementOp::Add>
-      <<<blocks_for(elements), kThreads, 0, stream>>>(a, b, out, elements);
+  launch_element_op<ElementOp::Add>(stream, a, b, out, elements);
 }
 
 void add_inplace_bf16(cudaStream_t stream, bf16 *destination,
                       const bf16 *source, std::size_t elements) {
-  element_kernel<ElementOp::AddInplace>
-      <<<blocks_for(elements), kThreads, 0, stream>>>(destination, source,
-                                                      destination, elements);
+  launch_element_op<ElementOp::AddInplace>(stream, destination, source,
+                                           destination, elements);
 }
 
 namespace {
@@ -470,6 +589,27 @@ __global__ void cast_f32_to_bf16_kernel(const float *__restrict__ src,
     dst[i] = to_bf16(src[i]);
 }
 
+__global__ void cast_f32_to_bf16_vec4_kernel(const float *__restrict__ src,
+                                             bf16 *__restrict__ dst,
+                                             std::size_t n_vec4,
+                                             std::size_t elements) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n_vec4) {
+    const float4 v = reinterpret_cast<const float4 *>(src)[i];
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out;
+    out.x = *reinterpret_cast<const unsigned int *>(&lo);
+    out.y = *reinterpret_cast<const unsigned int *>(&hi);
+    reinterpret_cast<uint2 *>(dst)[i] = out;
+  }
+  if (i == 0) {
+    for (std::size_t t = n_vec4 * 4; t < elements; ++t)
+      dst[t] = to_bf16(src[t]);
+  }
+}
+
 __global__ void cast_bf16_to_f32_kernel(const bf16 *__restrict__ src,
                                         float *__restrict__ dst,
                                         std::size_t elements) {
@@ -478,22 +618,54 @@ __global__ void cast_bf16_to_f32_kernel(const bf16 *__restrict__ src,
   if (i < elements)
     dst[i] = to_float(src[i]);
 }
+
+__global__ void cast_bf16_to_f32_vec4_kernel(const bf16 *__restrict__ src,
+                                             float *__restrict__ dst,
+                                             std::size_t n_vec4,
+                                             std::size_t elements) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n_vec4) {
+    const uint2 raw = reinterpret_cast<const uint2 *>(src)[i];
+    const float2 lo =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+    const float2 hi =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+    reinterpret_cast<float4 *>(dst)[i] = make_float4(lo.x, lo.y, hi.x, hi.y);
+  }
+  if (i == 0) {
+    for (std::size_t t = n_vec4 * 4; t < elements; ++t)
+      dst[t] = to_float(src[t]);
+  }
+}
 } // namespace
 
 void cast_f32_to_bf16(cudaStream_t stream, const float *src, bf16 *dst,
                       std::size_t elements) {
   if (!elements)
     return;
-  cast_f32_to_bf16_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
-      src, dst, elements);
+  if (elements >= 4 && is_aligned16(src) && is_aligned8(dst)) {
+    const std::size_t n4 = elements >> 2;
+    cast_f32_to_bf16_vec4_kernel<<<blocks_for(n4), kThreads, 0, stream>>>(
+        src, dst, n4, elements);
+  } else {
+    cast_f32_to_bf16_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
+        src, dst, elements);
+  }
 }
 
 void cast_bf16_to_f32(cudaStream_t stream, const bf16 *src, float *dst,
                       std::size_t elements) {
   if (!elements)
     return;
-  cast_bf16_to_f32_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
-      src, dst, elements);
+  if (elements >= 4 && is_aligned8(src) && is_aligned16(dst)) {
+    const std::size_t n4 = elements >> 2;
+    cast_bf16_to_f32_vec4_kernel<<<blocks_for(n4), kThreads, 0, stream>>>(
+        src, dst, n4, elements);
+  } else {
+    cast_bf16_to_f32_kernel<<<blocks_for(elements), kThreads, 0, stream>>>(
+        src, dst, elements);
+  }
 }
 
 } // namespace rwkv_bf16_training
