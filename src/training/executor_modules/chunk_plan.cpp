@@ -15,34 +15,21 @@ struct DeviceHwInfo {
   int max_l2_lanes = 6;
 };
 
-DeviceHwInfo query_device_hw(int heads) {
+DeviceHwInfo query_device_hw(int /*heads*/) {
   static thread_local int cached_dev = -1;
   static thread_local DeviceHwInfo cached{};
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess)
     dev = 0;
   if (dev != cached_dev) {
-    int sms = 0, l2 = 0;
+    int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) !=
             cudaSuccess ||
         sms <= 0)
       sms = 108;
-    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) !=
-            cudaSuccess ||
-        l2 <= 0)
-      l2 = 40 * 1024 * 1024;
-#ifdef RWKV_USE_HIP
-    // HIP exact_backward_kernel_w4 keeps all K=4 replay states in VGPRs (0 HBM
-    // history).
-    const int max_lanes = 16;
-#else
-    const size_t per_lane = size_t(heads) *
-                            rwkv7_state_tuning::kWkvCheckpointInterval * 64 *
-                            64 * 4;
-    const size_t budget = (size_t(l2) * 7) / 8;
-    const int max_lanes =
-        std::clamp(int(budget / (per_lane ? per_lane : 1)), 2, 16);
-#endif
+    // Both CUDA and HIP exact_backward_kernel_w4 keep all K=4 replay states
+    // in registers (0 HBM history) and launch all active lanes in one grid.
+    constexpr int max_lanes = 16;
     cached_dev = dev;
     cached = {sms, max_lanes};
   }
@@ -52,32 +39,7 @@ DeviceHwInfo query_device_hw(int heads) {
 int wkv_sm_waves(int lanes, int heads, const DeviceHwInfo &hw) {
   if (lanes <= 0)
     return 0;
-  auto waves_of = [&](int b) {
-    return (b * heads + hw.sm_count - 1) / hw.sm_count;
-  };
-#ifdef RWKV_USE_HIP
-  // HIP WKV backward launches all active lanes in a single dim3(heads, lanes)
-  // grid.
-  return waves_of(lanes);
-#else
-  if (lanes <= hw.max_l2_lanes)
-    return waves_of(lanes);
-  constexpr int kMaxB = 64;
-  if (lanes <= kMaxB) {
-    int dp[kMaxB + 1];
-    dp[0] = 0;
-    for (int r = 1; r <= lanes; ++r) {
-      dp[r] = 1 << 28;
-      const int lim = std::min(r, hw.max_l2_lanes);
-      for (int s = lim; s >= 1; --s)
-        dp[r] = std::min(dp[r], waves_of(s) + dp[r - s]);
-    }
-    return dp[lanes];
-  }
-  const int full = lanes / hw.max_l2_lanes;
-  const int rem = lanes % hw.max_l2_lanes;
-  return full * waves_of(hw.max_l2_lanes) + (rem ? waves_of(rem) : 0);
-#endif
+  return (lanes * heads + hw.sm_count - 1) / hw.sm_count;
 }
 
 struct StreamAssignment {
