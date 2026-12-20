@@ -260,6 +260,7 @@ struct CrossEntropyOptions {
   const float *ref_logprobs = nullptr;
   float ppo_clip_low = 0.0f;
   float ppo_clip_high = 0.0f;
+  float ppo_dual_clip = 3.0f;
   float tis_cap = 0.0f;
   float kl_beta = 0.0f;
   float kl_exp_cap = 10.0f;
@@ -288,6 +289,17 @@ void cross_entropy_forward_backward_bf16(
 void gradient_norm_and_check_f32(cudaStream_t stream, const float *gradient,
                                  std::size_t elements, double *out_norm_sq,
                                  int *out_bad_flag);
+
+struct GradNormSegment {
+  std::uint64_t offset;
+  std::uint64_t count;
+  int group;
+};
+
+void gradient_norm_and_check_grouped_f32(
+    cudaStream_t stream, const float *gradient,
+    const GradNormSegment *segments, int num_segments,
+    double *out_norm_sq_groups, int num_groups, int *out_bad_flag);
 
 // out[row] = log softmax(logits[row] / temperature)[targets[row]] in FP32,
 // reduced exactly like the CE kernel above.

@@ -235,7 +235,7 @@ void gemm_raw(cudaStream_t st, int M, int K, int N, const bf16 *x,
     DeviceBuffer<uint8_t> ws;
     cudaStream_t last_stream = reinterpret_cast<cudaStream_t>(~uintptr_t(0));
     bool has_last_mode = false;
-    bool last_tensor_forward = false;
+    bool last_disallow_rpr = false;
     Handle() {
       if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cublasCreate");
@@ -253,15 +253,17 @@ void gemm_raw(cudaStream_t st, int M, int K, int N, const bf16 *x,
       throw std::runtime_error("BF16 cublasSetStream/Workspace");
     h.last_stream = st;
   }
-  // Keep FP32 reductions while allowing BF16 Tensor Cores in online mode.
-  if (!h.has_last_mode || h.last_tensor_forward != tensor_forward) {
+  // Always disallow reduced-precision intermediate reductions for BF16 Tensor
+  // Core paths (including explicit --gemm-mode auto).
+  const bool disallow_rpr = !(consistent_forward && !tensor_forward);
+  if (!h.has_last_mode || h.last_disallow_rpr != disallow_rpr) {
     if (cublasSetMathMode(
-            h.h, tensor_forward
+            h.h, disallow_rpr
                      ? CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION
                      : CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS)
       throw std::runtime_error("BF16 cublasSetMathMode");
     h.has_last_mode = true;
-    h.last_tensor_forward = tensor_forward;
+    h.last_disallow_rpr = disallow_rpr;
   }
   auto e = cublasGemmEx(
       h.h, orig ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &a, w,

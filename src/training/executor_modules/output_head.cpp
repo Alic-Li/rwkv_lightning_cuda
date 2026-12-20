@@ -156,6 +156,7 @@ void Executor::Impl::compute_output_head_grad(
       ce_opts.ref_logprobs = ref_lp_dev.p + off;
     ce_opts.ppo_clip_low = options.ppo_clip_low;
     ce_opts.ppo_clip_high = options.ppo_clip_high;
+    ce_opts.ppo_dual_clip = options.ppo_dual_clip;
     ce_opts.tis_cap = options.tis_cap;
     ce_opts.kl_beta = options.kl_beta;
     ce_opts.kl_exp_cap = options.kl_exp_cap;

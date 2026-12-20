@@ -34,7 +34,8 @@ class API:
 
 
 @contextlib.contextmanager
-def server(args, mode, label, adapter=None, state=None, resume=None, role=None):
+def server(args, mode, label, adapter=None, state=None, resume=None, role=None,
+           extra_args=None, pass_gemm_mode=True):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
     log_path = args.work / (label + ".log")
@@ -43,10 +44,13 @@ def server(args, mode, label, adapter=None, state=None, resume=None, role=None):
                "--ctx", str(getattr(args, "ctx", 512)),
                "--output", str(args.work / label),
                "--prefix-cache-capacity", getattr(args, "cache_capacity", "vram:0G,ram:2G")]
-    command += ["--gemm-mode", getattr(args, "gemm_mode", "bf16")]
+    if pass_gemm_mode:
+        command += ["--gemm-mode", getattr(args, "gemm_mode", "bf16")]
     command += ["--micro-bsz", str(getattr(args, "micro_bsz", 1))]
     if role:
         command += ["--role", str(role)]
+    if extra_args:
+        command += list(extra_args)
     if getattr(args, "default_stop", None) is not None:
         command += ["--stop", json.dumps(args.default_stop)]
     if getattr(args, "default_max_tokens", None) is not None:
@@ -301,10 +305,18 @@ def acceptance(api):
     assert changed["completions"][0]["logprobs"] != cold["completions"][0]["logprobs"]
     if h["mode"] == "nora":
         # A published, nonzero adapter exercises the NoRA reduction in prefill.
+        assert "grad_norm_b" in train and "grad_norm_a" in train
+        assert math.isclose(math.hypot(train["grad_norm_b"], train["grad_norm_a"]),
+                            train["grad_norm"], rel_tol=1e-5, abs_tol=1e-6)
+        assert train["grad_norm_b"] > 0.0 and train["grad_norm_a"] == 0.0
         row = changed["completions"][0]
         scores = api.call("/v1/logprobs", dict(sequences=[base + row["tokens"]],
                                               policy_version=new_version))["logprobs"][0]
         assert max(abs(x-y) for x, y in zip(scores[len(base)-1:], row["logprobs"])) < 1e-4
+    assert "grad_norm_post_clip" in train and "grad_clip_scale" in train
+    assert math.isclose(train["grad_norm_post_clip"],
+                        train["grad_norm"] * train["grad_clip_scale"],
+                        rel_tol=1e-5, abs_tol=1e-6)
     request["policy_version"] = new_version
     # There is no sticky/default learning rate, even after a successful update.
     missing_lr["policy_version"] = new_version
@@ -314,6 +326,10 @@ def acceptance(api):
     next_step = api.call("/v1/train", request)
     assert next_step["step"] == 2
     assert math.isclose(next_step["learning_rate"], learning_rate / 2, rel_tol=1e-6)
+    if h["mode"] == "nora":
+        assert next_step["grad_norm_a"] > 0.0
+        assert math.isclose(math.hypot(next_step["grad_norm_b"], next_step["grad_norm_a"]),
+                            next_step["grad_norm"], rel_tol=1e-5, abs_tol=1e-6)
     # Ensure reference has cached data immediately before it is retired.
     rollout(base, max_tokens=0)
     assert check_cache_health(api)["reference_cached_prefixes"] > 0
@@ -340,7 +356,8 @@ def acceptance(api):
     if h["mode"] in ("miss", "nora"):
         configs = [json.loads((path / "training" / "checkpoint.json").read_text())["config"]
                    for path in checkpoints]
-        assert len(configs[0]) == (8 if h["mode"] == "nora" else 6) and "seed" not in configs[0] and "planned_steps" not in configs[0]
+        expected_len = 11 if (h["mode"] == "nora" and h.get("lora_init") != "paper") else (8 if h["mode"] == "nora" else 6)
+        assert len(configs[0]) == expected_len and "seed" not in configs[0] and "planned_steps" not in configs[0], configs[0]
         assert all(config == configs[0] for config in configs), configs
     rollout_body = dict(prompts=[base], max_tokens=2, seed=42, stop_token_ids=[])
     api.call("/v1/completions", dict(rollout_body, policy_version=new_version), 409)  # retired
@@ -402,10 +419,48 @@ def main():
             cache_args.cache_capacity = budget
             with server(cache_args, mode, f"{mode}-{label}", args.adapter, args.state) as api:
                 cache_pool_acceptance(api)
-        with server(args, mode, mode, args.adapter, args.state) as api:
+        with server(args, mode, mode, args.adapter, args.state, pass_gemm_mode=False) as api:
+            h_def = api.call("/health")
+            assert h_def["gemm_mode"] == "bf16", h_def
+            if "gemm_pinned_rows" in h_def:
+                assert h_def["gemm_pinned_rows"] == 512, h_def
+            if "gemm_tile_rows" in h_def:
+                assert h_def["gemm_tile_rows"] == 32, h_def
+            if mode == "nora" and not args.adapter:
+                assert h_def["lora_init"] == "ortho", h_def
+                assert math.isclose(h_def["lr_a_mult"], 2.0, rel_tol=1e-6), h_def
+                assert math.isclose(h_def["adam_eps"], 1e-10, rel_tol=1e-6), h_def
             if args.check_idle_timeout:
                 idle_connection_acceptance(api)
             checkpoints = acceptance(api)
+        if mode == "nora" and not args.adapter:
+            # Verify ortho produces strictly smaller initial grad_norm than legacy paper
+            # AND verify legacy paper checkpoints resume cleanly without CLI flags.
+            seq = [98, 99, 100, 101, 102, 103]
+            tr_req = dict(learning_rate=1e-3, max_grad_norm=0.0,
+                          samples=[dict(tokens=seq, loss_mask=[0, 1, 1, 1, 1, 1], advantages=1.0)])
+            with server(args, "nora", "nora-ortho-cmp", state=args.state, pass_gemm_mode=False) as api_o:
+                ho = api_o.call("/health")
+                assert ho["lora_init"] == "ortho"
+                go = api_o.call("/v1/train", dict(tr_req, policy_version=ho["policy_version"]))
+            with server(args, "nora", "nora-paper-legacy", state=args.state,
+                        extra_args=["--lora-init", "paper"], pass_gemm_mode=False) as api_p:
+                hp = api_p.call("/health")
+                assert hp["lora_init"] == "paper"
+                assert math.isclose(hp["lr_a_mult"], 1.0, rel_tol=1e-6)
+                assert math.isclose(hp["adam_eps"], 1e-8, rel_tol=1e-6)
+                gp = api_p.call("/v1/train", dict(tr_req, policy_version=hp["policy_version"]))
+                paper_pub = api_p.call("/v1/publish", {"expected_step": 1, "checkpoint": True})
+            assert go["grad_norm"] < gp["grad_norm"], (go["grad_norm"], gp["grad_norm"])
+            paper_dir = Path(paper_pub["directory"])
+            paper_cfg = json.loads((paper_dir / "training" / "checkpoint.json").read_text())["config"]
+            assert "lora_init" not in paper_cfg and "lr_a_mult" not in paper_cfg and "adam_eps" not in paper_cfg
+            with server(args, "nora", "nora-paper-resume", resume=paper_dir, pass_gemm_mode=False) as api_pr:
+                hpr = api_pr.call("/health")
+                assert hpr["step"] == 1 and hpr["published_step"] == 1, hpr
+                assert hpr["lora_init"] == "paper", hpr
+                assert math.isclose(hpr["lr_a_mult"], 1.0, rel_tol=1e-6), hpr
+                assert math.isclose(hpr["adam_eps"], 1e-8, rel_tol=1e-6), hpr
         exported = checkpoints[-1]
         # Every checkpoint from the same writer must resume in a fresh process.
         for step, path in enumerate(checkpoints[:-1], 2):

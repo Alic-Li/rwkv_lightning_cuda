@@ -105,6 +105,9 @@ std::vector<std::string> text_stops(const Json::Value &value) {
   }
   return result;
 }
+constexpr int kOnlineRlPinnedRows = 512;
+constexpr int kOnlineRlHipTileRows = 32;
+
 struct Options {
   std::string model, adapter, state, resume, host = "127.0.0.1",
                                              output = "online-rl-output";
@@ -114,16 +117,21 @@ struct Options {
   std::string devices;
 #endif
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB, targets = "all";
-  std::string gemm_mode = "auto";
+  std::string gemm_mode = "bf16";
+  std::string lora_init = "ortho";
   std::vector<std::string> stop = {"</tool_call>", "</answer>", "\n\nUser:"};
   int port = 8848, chunk = 64, ctx = 4096, batch = 32, versions = 2,
       rank = 16, max_tokens = 1024, micro_bsz = 1, max_policy_lag = 0;
   rwkv7_server::PrefixCacheCapacity cache_capacity;
   float alpha = 16;
+  float lr_a_mult = 2.0f;
+  float adam_eps = 1.0e-10f;
   float max_grad_norm = 1.0f;
   bool rank_set = false, alpha_set = false, targets_set = false,
+       lora_init_set = false, lr_a_mult_set = false, adam_eps_set = false,
        continuous_batching = false;
-  float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, tis_cap = 0.0f;
+  float ppo_clip_low = 0.0f, ppo_clip_high = 0.0f, ppo_dual_clip = 3.0f,
+        tis_cap = 0.0f;
   float kl_beta = 0.0f, kl_exp_cap = 10.0f;
 };
 Options parse(int argc, char **argv, bool miss, bool nora) {
@@ -155,12 +163,13 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "    learner activation memory scales with micro-bsz * chunk)\n"
              "  --prefix-cache-capacity vram:0G,ram:2G --keep-versions 2 --output online-rl-output\n"
              "  learning_rate is required in every POST /v1/train request\n"
-             "  --gemm-mode auto|bf16|strict (default: auto dynamic Tensor Cores)\n"
+             "  --gemm-mode bf16|auto|strict (default: bf16 pinned Tensor Cores; auto = dynamic)\n"
              "  --role colocated|actor|learner (default: colocated; actor/learner splits GPUs)\n"
              "  --max-policy-lag INT (allow stale rollouts up to N steps behind learner, default 0)\n"
              "  --weights-shm PATH (optional /dev/shm binary file for millisecond delta weight sync)\n"
              "  --continuous-batching (merge concurrent /v1/completions dynamically; auto-on in actor)\n"
-             "  --ppo-clip-low FLOAT --ppo-clip-high FLOAT --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
+             "  --ppo-clip-low FLOAT --ppo-clip-high FLOAT --ppo-dual-clip FLOAT (default 3.0; 0 disables)\n"
+             "  --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
              "  --kl-beta FLOAT --kl-exp-cap FLOAT (exact Schulman k3 KL penalty when ref_logprobs given)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default 1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target length)\n"
@@ -169,8 +178,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "cold adapter)\n"
              "  --version, -v prints the version and exits\n";
       if (nora)
-        std::cout << "  NoRA-init: random column-normalized A, zero B; trains "
-                     "both. alpha must equal rank.\n";
+        std::cout << "  NoRA-init: zero B; trains A and B. alpha must equal rank.\n"
+                  << "  --lora-init ortho|scaled|paper (default: ortho; inferred on --resume)\n"
+                  << "  --lr-a-mult FLOAT (default: 2.0 for ortho/scaled, 1.0 for paper; 0 freezes A)\n"
+                  << "  --adam-eps FLOAT (default: 1e-10 for ortho/scaled, 1e-8 for paper)\n";
       std::exit(0);
     }
     if (rwkv::is_version_flag(key))
@@ -239,6 +250,8 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.ppo_clip_low = floating();
     else if (key == "--ppo-clip-high")
       o.ppo_clip_high = floating();
+    else if (key == "--ppo-dual-clip")
+      o.ppo_dual_clip = floating();
     else if (key == "--tis-cap")
       o.tis_cap = floating();
     else if (key == "--kl-beta")
@@ -279,6 +292,21 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     } else if (key == "--targets") {
       o.targets = v;
       o.targets_set = true;
+    } else if (key == "--lora-init") {
+      if (!nora)
+        throw std::invalid_argument("--lora-init is only valid in NoRA mode");
+      o.lora_init = v;
+      o.lora_init_set = true;
+    } else if (key == "--lr-a-mult") {
+      if (!nora)
+        throw std::invalid_argument("--lr-a-mult is only valid in NoRA mode");
+      o.lr_a_mult = floating();
+      o.lr_a_mult_set = true;
+    } else if (key == "--adam-eps") {
+      if (!nora)
+        throw std::invalid_argument("--adam-eps is only valid in NoRA mode");
+      o.adam_eps = floating();
+      o.adam_eps_set = true;
     } else
       throw std::invalid_argument("unknown option: " + key);
   }
@@ -301,13 +329,29 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       (o.role != "colocated" && o.role != "actor" && o.role != "learner") ||
       o.max_policy_lag < 0 || o.max_policy_lag > 30 ||
       o.ppo_clip_low < 0.0f || o.ppo_clip_low >= 1.0f ||
-      o.ppo_clip_high < 0.0f || o.tis_cap < 0.0f ||
+      o.ppo_clip_high < 0.0f ||
+      (o.ppo_dual_clip != 0.0f && o.ppo_dual_clip <= 1.0f) ||
+      o.tis_cap < 0.0f ||
       o.kl_beta < 0.0f || o.kl_exp_cap < 1.0f ||
       o.max_tokens < 1 || o.max_tokens > 1048576 || o.max_grad_norm < 0.0f)
     throw std::invalid_argument(
         "invalid model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/role/lag/max-tokens/max-grad-norm");
   if (!o.alpha_set)
     o.alpha = float(o.rank);
+  if (nora) {
+    if (o.lora_init != "ortho" && o.lora_init != "scaled" &&
+        o.lora_init != "paper")
+      throw std::invalid_argument(
+          "lora-init must be ortho, scaled, or paper");
+    if (!o.lr_a_mult_set)
+      o.lr_a_mult = (o.lora_init == "paper") ? 1.0f : 2.0f;
+    if (!o.adam_eps_set)
+      o.adam_eps = (o.lora_init == "paper") ? 1.0e-8f : 1.0e-10f;
+    if (o.lr_a_mult < 0.0f)
+      throw std::invalid_argument("lr-a-mult must be non-negative");
+    if (o.adam_eps <= 0.0f)
+      throw std::invalid_argument("adam-eps must be positive");
+  }
   if (nora && o.alpha_set &&
       (o.rank_set || (o.adapter.empty() && o.resume.empty())) &&
       o.alpha != o.rank)
@@ -886,18 +930,49 @@ public:
         }
       }
     }
-    if (miss_ && !o_.resume.empty() && !o_.targets_set) {
+    if (miss_ && !o_.resume.empty()) {
       // A fresh run may save "all" (or a user-ordered list), whereas an
       // exported package enumerates targets in canonical order. Restore the
       // original spelling before the trainer's exact config comparison.
-      // load_adapter below still checks every selected tensor and dimension.
+      // For NoRA, also infer lora_init/lr_a_mult/adam_eps from checkpoint.json
+      // when not explicitly set on the CLI (legacy checkpoints default to
+      // paper / 1.0 / 1e-8).
       std::ifstream file(std::filesystem::path(o_.resume) / "training" /
-                          "checkpoint.json");
+                         "checkpoint.json");
       Json::Value checkpoint;
       if (!file || !(file >> checkpoint) ||
-          !checkpoint["config"]["targets"].isString())
-        throw std::invalid_argument("invalid adapter resume target metadata");
-      o_.targets = checkpoint["config"]["targets"].asString();
+          !checkpoint["config"].isObject())
+        throw std::invalid_argument("invalid adapter resume checkpoint metadata");
+      const auto &cfg = checkpoint["config"];
+      if (!o_.targets_set) {
+        if (!cfg["targets"].isString())
+          throw std::invalid_argument("invalid adapter resume target metadata");
+        o_.targets = cfg["targets"].asString();
+      }
+      if (nora_) {
+        if (!o_.lora_init_set) {
+          o_.lora_init = (cfg.isMember("lora_init") && cfg["lora_init"].isString())
+                             ? cfg["lora_init"].asString()
+                             : "paper";
+        }
+        if (!o_.lr_a_mult_set) {
+          o_.lr_a_mult = (cfg.isMember("lr_a_mult") && cfg["lr_a_mult"].isNumeric())
+                             ? cfg["lr_a_mult"].asFloat()
+                             : 1.0f;
+        }
+        if (!o_.adam_eps_set) {
+          o_.adam_eps = (cfg.isMember("adam_eps") && cfg["adam_eps"].isNumeric())
+                            ? cfg["adam_eps"].asFloat()
+                            : 1.0e-8f;
+        }
+        if (o_.lora_init != "ortho" && o_.lora_init != "scaled" &&
+            o_.lora_init != "paper")
+          throw std::invalid_argument("invalid NoRA lora_init in checkpoint");
+        if (!std::isfinite(o_.lr_a_mult) || o_.lr_a_mult < 0.0f)
+          throw std::invalid_argument("invalid NoRA lr_a_mult in checkpoint");
+        if (!std::isfinite(o_.adam_eps) || o_.adam_eps <= 0.0f)
+          throw std::invalid_argument("invalid NoRA adam_eps in checkpoint");
+      }
     }
     if (is_actor_only()) {
       // Dedicated Actor role skips Trainer/Optimizer/Learner allocations,
@@ -1002,6 +1077,12 @@ public:
       if (nora_) {
         config["method"] = "nora";
         config["initialization"] = "nora_init";
+        if (o_.lora_init != "paper")
+          config["lora_init"] = o_.lora_init;
+        if (std::abs(o_.lr_a_mult - 1.0f) > 1.0e-6f)
+          config["lr_a_mult"] = o_.lr_a_mult;
+        if (std::abs(o_.adam_eps - 1.0e-8f) > 1.0e-12f)
+          config["adam_eps"] = o_.adam_eps;
       }
       config["rank"] = o_.rank;
       config["alpha"] = o_.alpha;
@@ -1111,11 +1192,16 @@ public:
     r["wkv_state_dtype"] = "float32";
     r["gemm_mode"] = o_.gemm_mode;
     r["max_grad_norm"] = o_.max_grad_norm;
+    r["ppo_dual_clip"] = o_.ppo_dual_clip;
+    if (nora_) {
+      r["lora_init"] = o_.lora_init;
+      r["lr_a_mult"] = o_.lr_a_mult;
+      r["adam_eps"] = o_.adam_eps;
+    }
 #ifdef RWKV_USE_HIP
-    r["gemm_tile_rows"] = 32;
+    r["gemm_tile_rows"] = (o_.gemm_mode != "auto") ? kOnlineRlHipTileRows : 0;
 #else
-    // One pinned cuBLASLt kernel per shape, chosen for 64-row GEMMs.
-    r["gemm_pinned_rows"] = 64;
+    r["gemm_pinned_rows"] = (o_.gemm_mode != "auto") ? kOnlineRlPinnedRows : 0;
 #endif
     r["backbone_loads"] = 1;
     r["step"] = Json::UInt64(step_);
@@ -1884,6 +1970,7 @@ public:
     BackwardOptions bwd_opts;
     bwd_opts.ppo_clip_low = o_.ppo_clip_low;
     bwd_opts.ppo_clip_high = o_.ppo_clip_high;
+    bwd_opts.ppo_dual_clip = o_.ppo_dual_clip;
     bwd_opts.tis_cap = o_.tis_cap;
     bwd_opts.kl_beta = o_.kl_beta;
     bwd_opts.kl_exp_cap = o_.kl_exp_cap;
@@ -1918,6 +2005,10 @@ public:
           real(r, "ppo_clip_low", o_.ppo_clip_low, 0.0f, 0.9999f);
       bwd_opts.ppo_clip_high =
           real(r, "ppo_clip_high", o_.ppo_clip_high, 0.0f, 100.0f);
+      bwd_opts.ppo_dual_clip =
+          real(r, "ppo_dual_clip", o_.ppo_dual_clip, 0.0f, 1e6f);
+      require(bwd_opts.ppo_dual_clip == 0.0f || bwd_opts.ppo_dual_clip > 1.0f,
+              "ppo_dual_clip must be 0 (disabled) or > 1.0");
       bwd_opts.tis_cap = real(r, "tis_cap", o_.tis_cap, 0.0f, 1e6f);
       bwd_opts.kl_beta = real(r, "kl_beta", o_.kl_beta, 0.0f, 100.0f);
       bwd_opts.kl_exp_cap = real(r, "kl_exp_cap", o_.kl_exp_cap, 1.0f, 1e6f);
@@ -2114,9 +2205,20 @@ public:
     out["publish_required"] = any_weight;
     out["step"] = Json::UInt64(step_);
     out["loss"] = loss;
-    out["grad_norm"] = grad_norm;
-    out["grad_norm_clipped"] =
+    const bool clipped =
         (any_weight && max_grad_norm > 0.0f && grad_norm > double(max_grad_norm));
+    const double grad_clip_scale =
+        clipped ? (double(max_grad_norm) / grad_norm) : 1.0;
+    const double grad_norm_post_clip =
+        any_weight ? (grad_norm * grad_clip_scale) : 0.0;
+    out["grad_norm"] = grad_norm;
+    out["grad_norm_clipped"] = clipped;
+    out["grad_clip_scale"] = grad_clip_scale;
+    out["grad_norm_post_clip"] = grad_norm_post_clip;
+    if (trainer_ && trainer_->is_nora()) {
+      out["grad_norm_b"] = any_weight ? trainer_->last_grad_norm_b() : 0.0;
+      out["grad_norm_a"] = any_weight ? trainer_->last_grad_norm_a() : 0.0;
+    }
     if (rl_stats.is_tokens > 0) {
       out["mean_is_ratio"] = rl_stats.is_ratio_sum / double(rl_stats.is_tokens);
       out["clip_fraction"] =
@@ -2263,7 +2365,7 @@ public:
     const bool tensor_cores = (gemm_mode == "bf16");
     thread_ = std::thread([this, consistent, tensor_cores, dev] {
       gpu_check(cudaSetDevice(dev), "Worker bind device");
-      set_consistent_forward(consistent, tensor_cores, 512);
+      set_consistent_forward(consistent, tensor_cores, kOnlineRlPinnedRows);
       if (!continuous_) {
         for (;;) {
           std::function<void()> job;

@@ -1056,8 +1056,12 @@ def main():
                    help="optional PPO lower clip epsilon sent to /v1/train (default: 0.0)")
     p.add_argument("--ppo-clip-high", type=float, default=0.0,
                    help="optional PPO upper clip epsilon sent to /v1/train (default: 0.0)")
+    p.add_argument("--ppo-dual-clip", type=float, default=None,
+                   help="optional Dual-Clip PPO upper ratio cap c > 1.0 for negative advantages (0 disables; default: server 3.0)")
     p.add_argument("--tis-cap", type=float, default=0.0,
                    help="optional TIS importance-ratio cap sent to /v1/train (default: 0.0)")
+    p.add_argument("--adv-clip", type=float, default=0.0,
+                   help="optional symmetric clip bound on advantages before /v1/train (0 disables; default: 0.0)")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--judge", default="auto",
                    help="built-in verifiable judge (auto, exact, answer, math, tool_call, json) "
@@ -1085,8 +1089,14 @@ def main():
         p.error("ppo-clip-low must be finite and in [0, 1)")
     if not math.isfinite(args.ppo_clip_high) or args.ppo_clip_high < 0.0:
         p.error("ppo-clip-high must be finite and >= 0")
+    if args.ppo_dual_clip is not None and (
+        not math.isfinite(args.ppo_dual_clip) or (args.ppo_dual_clip != 0.0 and args.ppo_dual_clip <= 1.0)
+    ):
+        p.error("ppo-dual-clip must be 0 or finite > 1.0")
     if not math.isfinite(args.tis_cap) or args.tis_cap < 0.0:
         p.error("tis-cap must be finite and >= 0")
+    if not math.isfinite(args.adv_clip) or args.adv_clip < 0.0:
+        p.error("adv-clip must be finite and >= 0")
 
     try:
         judge, _, judge_label = resolve_judge(args.judge)
@@ -1178,6 +1188,8 @@ def main():
                 trained_tokens=masked,
                 token_budget=budget,
             )
+            if args.adv_clip > 0.0:
+                advantages = [max(-args.adv_clip, min(args.adv_clip, a)) for a in advantages]
             synthetic = args.smoke and len(trainable_indices) >= 2 and all(a == 0.0 for a in advantages)
             if synthetic:
                 scale = masked / budget if args.algorithm == "dr_grpo" else 1.0
@@ -1195,6 +1207,9 @@ def main():
                 train = {
                     "loss": 0.0,
                     "grad_norm": 0.0,
+                    "grad_norm_clipped": False,
+                    "grad_norm_post_clip": 0.0,
+                    "grad_clip_scale": 1.0,
                     "learning_rate": args.lr,
                     "step": step_num,
                     "trained_tokens": masked,
@@ -1237,6 +1252,8 @@ def main():
                     train_body["ppo_clip_low"] = args.ppo_clip_low
                 if args.ppo_clip_high > 0.0:
                     train_body["ppo_clip_high"] = args.ppo_clip_high
+                if args.ppo_dual_clip is not None:
+                    train_body["ppo_dual_clip"] = args.ppo_dual_clip
                 if args.tis_cap > 0.0:
                     train_body["tis_cap"] = args.tis_cap
 
@@ -1268,6 +1285,9 @@ def main():
                 loss_abs_error=abs(train["loss"] - rollout_loss),
                 kl_mean=kl_mean,
                 grad_norm=train["grad_norm"],
+                grad_norm_clipped=bool(train.get("grad_norm_clipped", False)),
+                grad_norm_post_clip=train.get("grad_norm_post_clip", train["grad_norm"]),
+                grad_clip_scale=train.get("grad_clip_scale", 1.0),
                 learning_rate=train["learning_rate"],
                 step=train["step"],
                 updated=train["updated"],
@@ -1293,6 +1313,9 @@ def main():
                 cache_hit_rate=cached / max(1, cached + prefilled),
                 policy_version=version,
             )
+            if "grad_norm_b" in train and "grad_norm_a" in train:
+                report["grad_norm_b"] = train["grad_norm_b"]
+                report["grad_norm_a"] = train["grad_norm_a"]
             metrics.write(json.dumps(report, allow_nan=False) + "\n")
             metrics.flush()
             bar.set_postfix(

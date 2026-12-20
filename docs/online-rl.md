@@ -12,10 +12,14 @@ Online RL supports three modes, one server each, all with the same HTTP API:
 
 All three accept a cold-start adapter and state, retain Adam in memory, and share one
 BF16 backbone between actor snapshots and the learner within each process.
-`/health` reports `mode` as `miss`, `state` or `nora`. NoRA uses NoRA-init (random
-column-normalized A, zero B) and requires `alpha/rank = 1`; see
-[NoRA-init](../src/nora/README.md). Each process loads its own backbone. Choose one
-for each training run.
+`/health` reports `mode` as `miss`, `state` or `nora`. NoRA cold starts default to
+Ortho-LoRA initialization (`--lora-init ortho`, row-orthonormal `A`, zero `B`, default
+`--lr-a-mult 2.0 --adam-eps 1e-10`), eliminating the `sqrt(d_in/r)` (`~11x–30x` on
+1B–7.2B) spectral inflation of legacy `paper` unit-column init, and require
+`alpha/rank = 1`; see [NoRA-init](../src/nora/README.md). Resuming a legacy `paper`
+checkpoint without explicitly passing those flags automatically infers
+`paper / 1.0 / 1e-8` from `checkpoint.json`. Each process loads its own backbone.
+Choose one for each training run.
 The original inference server and training CLIs remain separate.
 
 ## Build or use a release
@@ -95,13 +99,19 @@ truncated. `--chunk` controls checkpoint/recompute blocks without detaching grad
 The batch limit applies to both rollout and train requests. Prompts of one rollout
 request are decoded together as one batch (see below); training samples still run
 one after another, and rollout and training share one GPU worker. Prefix snapshots
-reside on CPU and are isolated by policy version. The default `--gemm-mode bf16`
-uses BF16 Tensor Core GEMMs for both rollout and training, with FP32 accumulation
-and reduced-precision reductions disabled. Fixed 32-row tiles are retained to
-limit numerical drift, without pedantic accumulation. Different batch/chunk
-shapes can introduce BF16 rounding differences, including different samples for
-the same seed. `--gemm-mode strict` restores the legacy fixed 32-row, pedantic
-path for bitwise comparisons. `--resume DIR` restores a checkpoint (see below);
+reside on CPU and are isolated by policy version. The default `--gemm-mode bf16` uses BF16 Tensor Core GEMMs with FP32 accumulation
+and reduced-precision reductions disabled, pinning one cuBLASLt kernel per shape on
+CUDA (chosen at 512 rows, no split-K) and fixed 32-row padded tiles on HIP, while
+disabling sparse `atomicAdd` CMix FFN and dynamic NoRA Tensor Core dispatch.
+Prefill, decode, `/v1/logprobs`, and training therefore compute identical rows
+regardless of row count `M` (CPU FP64 pos-0 sampling matches GPU FP32 logprobs within
+`~1e-6`, and GPU-sampled positions match `0.0`). Explicit `--gemm-mode auto` runs
+faster dynamic kernels (with reduced-precision reductions still disabled in CUDA
+`gemm_raw`), but permits `M`-dependent drift (`~0.04–0.23` nats). `--gemm-mode strict`
+uses the same pinned/tiled path with pedantic FP32 accumulation for bitwise checks.
+`/health` reports `gemm_mode`, `gemm_pinned_rows` (`512` on CUDA, `0` in `auto`;
+`gemm_tile_rows` on HIP: `32` or `0`), `ppo_dual_clip`, and for NoRA `lora_init`,
+`lr_a_mult`, and `adam_eps`. `--resume DIR` restores a checkpoint (see below);
 use the same GEMM mode recorded in its `policy.json` for numerical continuity.
 
 After model loading each backend process reserves both prefix snapshot arenas.
@@ -208,9 +218,10 @@ select any built-in verifier explicitly (`--judge math`, `--judge tool_call`,
 etc.) or supply `--judge module:function` accepting either a rich `ctx` dict
 (`generated_text`, `visible_text`, `reference_text`, `finish_reason`,
 `truncated`, `matched_stop`, `row`, `turns`, …) or legacy
-`(generated_tokens, reference_tokens)`. Optional `--kl-beta`, `--ppo-clip-low`,
-`--ppo-clip-high`, and `--tis-cap` wire directly into the server's fused k3 KL
-and PPO/TIS training paths. Tool observations are replayed from data; the
+`(generated_tokens, reference_tokens)`. Optional `--kl-beta`, `--ppo-clip-low`, `--ppo-clip-high`, `--ppo-dual-clip`
+(default `3.0` on server; `0` disables), `--tis-cap`, and `--adv-clip`
+(default `0.0` disabled) wire directly into the server's fused k3 KL and
+PPO/TIS training paths. Tool observations are replayed from data; the
 example does not execute tool calls.
 For real tool environments, tokenize each observation separately with `/v1/tokenize`
 and append its IDs to the history (never re-tokenize the whole text), keep generated
@@ -253,9 +264,11 @@ All POST bodies are JSON. Use the opaque `policy_version` returned by the server
 | `POST /v1/train` | One Adam step with required `learning_rate`, tokens/turns, loss masks and signed advantages |
 | `POST /v1/publish` | Publish the updated actor; optionally export files or a full checkpoint |
 
-Sampling uses plain softmax(logits / temperature); logprobs reflect that temperature.
-Use the same temperature for training. Top-k/top-p are not offered: training CE uses
-the full tempered softmax, so truncated sampling would no longer match it.
+Sampling uses plain full-vocabulary `log_softmax(logits / temperature)` (FP32); no
+top-k/top-p/min-p or repetition/presence penalties are applied. Use the same
+temperature for training. For a prompt of length `P = len(prompt_tokens)`,
+`/v1/logprobs` returns `len(tokens) - 1` entries where entry `i` scores
+`tokens[i + 1]`, so generated token `0` aligns with index **`len(prompt_tokens) - 1`**.
 
 `learning_rate` is required in **every** training request, including the first
 request after `--resume`. It must be a finite number in `1e-12..10`; missing or
@@ -299,9 +312,27 @@ effective per-row capacity.
 
 The startup policy stays available as `reference_version` in `/health` and is never
 retired. `/v1/logprobs` scores `sequences` under any live policy with the same
-forward and reductions as training (`len(tokens)-1` values each), which lets a client
-fold a KL penalty against the reference into per-token advantages. The loss is signed-advantage CE normalized
-by the number of selected predictable tokens, without PPO clipping or a KL term.
+forward and reductions as training (`len(tokens)-1` values each, aligned at
+`len(prompt_tokens) - 1`), which lets a client fold a KL penalty against the
+reference into per-token advantages. The loss is **mean-reduced** over `global_kept`
+(the total count of selected `loss_mask=1` predictable tokens across the batch,
+never summed). When `behavior_logprobs` and PPO clipping are active, Dual-Clip PPO
+(`ppo_dual_clip`, default `3.0`; `0` disables) caps negative-advantage updates with
+`ratio > ppo_dual_clip`. `/v1/train` returns `grad_norm` (the **pre-clip** global
+FP64 L2 norm `sqrt(sum g^2)` after `1 / global_kept` normalization), plus
+`grad_norm_clipped`, `grad_clip_scale`, `grad_norm_post_clip`, and for NoRA
+`grad_norm_b` and `grad_norm_a` (`hypot(grad_norm_b, grad_norm_a) == grad_norm`).
+The client logs all of these to JSONL metrics.
+
+On short-completion RLVR (`prompt >> completion`, `targets=all`), the `1 / N`
+gradient from a few generated tokens propagates recurrently across the entire
+prompt, so unclipped `grad_norm` values around `~5–25` are normal on 1B–7.2B
+models even under default `--lora-init ortho` (clipping at `--max-grad-norm 1.0`
+does not indicate a bug). Compared to legacy `--lora-init paper`
+(`||A||_2 = sqrt(d_in/r) ≈ 11x–30x`, where `grad_norm` can reach hundreds to tens of
+thousands and `A` stalls under BF16 quantization), `ortho` removes spectral
+inflation, so effective `B` step sizes at a given `--lr` are smaller (`--lr` can
+typically be raised `2x–5x` over `paper` while `A` actually learns).
 Group normalization (GRPO or Dr. GRPO) is done by the client; see `--algorithm`.
 Masked observations still carry gradients across chunks and turns. Training never
 uses inference prefix snapshots. Collect rollouts, judge, train once, publish,

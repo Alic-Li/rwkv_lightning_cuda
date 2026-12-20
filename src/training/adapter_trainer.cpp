@@ -71,8 +71,23 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
   gradient_.resize(count, "adapter FP32 gradient");
   m_.resize(count, "adapter Adam m");
   v_.resize(count, "adapter Adam v");
-  norm_sq_.resize(1, "adapter gradient norm_sq");
+  norm_sq_.resize(nora_ ? 2 : 1, "adapter gradient norm_sq");
   bad_flag_.resize(1, "adapter gradient bad_flag");
+  if (nora_) {
+    std::vector<rwkv_bf16_training::GradNormSegment> segs;
+    segs.reserve(targets_.size() * 2);
+    for (const auto &t : targets_) {
+      segs.push_back({static_cast<std::uint64_t>(t.offset),
+                      static_cast<std::uint64_t>(t.out) * rank, 0});
+      segs.push_back({static_cast<std::uint64_t>(t.a_offset),
+                      static_cast<std::uint64_t>(rank) * t.in, 1});
+    }
+    grad_segments_.resize(segs.size(), "NoRA gradient norm segments");
+    check(cudaMemcpyAsync(
+        grad_segments_.p, segs.data(),
+        segs.size() * sizeof(rwkv_bf16_training::GradNormSegment),
+        cudaMemcpyHostToDevice, stream_));
+  }
   forward_.resize(count, "adapter BF16 factors");
   const bool need_twice = nora_ && !rwkv_bf16_nora::fast_bf16_enabled();
   if (need_twice)
@@ -229,19 +244,40 @@ double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
   if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
     throw std::invalid_argument("max_grad_norm must be finite and >= 0");
   // Check the whole accumulated gradient on-device before touching optimizer state.
-  rwkv_bf16_training::gradient_norm_and_check_f32(
-      stream_, gradient_.p, gradient_.n, norm_sq_.p, bad_flag_.p);
-  double norm_sq = 0.0;
+  double grad_norm = 0.0;
   int bad = 0;
-  check(cudaMemcpyAsync(&norm_sq, norm_sq_.p, sizeof(double),
-                        cudaMemcpyDeviceToHost, stream_));
-  check(cudaMemcpyAsync(&bad, bad_flag_.p, sizeof(int),
-                        cudaMemcpyDeviceToHost, stream_));
-  check(cudaStreamSynchronize(stream_));
-  if (bad || !std::isfinite(norm_sq))
-    throw std::runtime_error(
-        "nonfinite/overflow adapter gradient; optimizer not executed");
-  const double grad_norm = std::sqrt(norm_sq);
+  if (nora_) {
+    rwkv_bf16_training::gradient_norm_and_check_grouped_f32(
+        stream_, gradient_.p, grad_segments_.p,
+        static_cast<int>(grad_segments_.n), norm_sq_.p, 2, bad_flag_.p);
+    double norm_sq[2] = {0.0, 0.0};
+    check(cudaMemcpyAsync(norm_sq, norm_sq_.p, sizeof(norm_sq),
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaMemcpyAsync(&bad, bad_flag_.p, sizeof(int),
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
+    if (bad || !std::isfinite(norm_sq[0]) || !std::isfinite(norm_sq[1]))
+      throw std::runtime_error(
+          "nonfinite/overflow adapter gradient; optimizer not executed");
+    last_grad_norm_b_ = std::sqrt(norm_sq[0]);
+    last_grad_norm_a_ = std::sqrt(norm_sq[1]);
+    grad_norm = std::sqrt(norm_sq[0] + norm_sq[1]);
+  } else {
+    rwkv_bf16_training::gradient_norm_and_check_f32(
+        stream_, gradient_.p, gradient_.n, norm_sq_.p, bad_flag_.p);
+    double norm_sq = 0.0;
+    check(cudaMemcpyAsync(&norm_sq, norm_sq_.p, sizeof(double),
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaMemcpyAsync(&bad, bad_flag_.p, sizeof(int),
+                          cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
+    if (bad || !std::isfinite(norm_sq))
+      throw std::runtime_error(
+          "nonfinite/overflow adapter gradient; optimizer not executed");
+    grad_norm = std::sqrt(norm_sq);
+    last_grad_norm_b_ = grad_norm;
+    last_grad_norm_a_ = 0.0;
+  }
   rwkv_bf16_training::AdamConfig adam;
   adam.learning_rate = lr;
   adam.epsilon = adam_eps_;

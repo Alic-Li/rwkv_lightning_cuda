@@ -419,6 +419,11 @@ class EndToEndLoopTest(unittest.TestCase):
                     self._send(200, {
                         "loss": 0.1,
                         "grad_norm": 0.5,
+                        "grad_norm_clipped": True,
+                        "grad_norm_post_clip": 0.25,
+                        "grad_clip_scale": 0.5,
+                        "grad_norm_b": 0.4,
+                        "grad_norm_a": 0.3,
                         "learning_rate": body["learning_rate"],
                         "step": state["step"],
                         "trained_tokens": 4,
@@ -452,6 +457,8 @@ class EndToEndLoopTest(unittest.TestCase):
                     "--group-size", "2",
                     "--lr", "1e-5",
                     "--kl-beta", "0.05",
+                    "--adv-clip", "0.5",
+                    "--ppo-dual-clip", "3.0",
                     "--metrics", str(metrics_path),
                 ]
                 try:
@@ -463,11 +470,19 @@ class EndToEndLoopTest(unittest.TestCase):
                 self.assertEqual(len(records), 2)
                 # Batch 0: both wrong -> skipped /v1/train completely.
                 self.assertFalse(records[0]["updated"])
+                self.assertFalse(records[0]["grad_norm_clipped"])
+                self.assertEqual(records[0]["grad_norm_post_clip"], 0.0)
+                self.assertEqual(records[0]["grad_clip_scale"], 1.0)
                 self.assertEqual(records[0]["skipped_reason"], "all_zero_reward")
                 self.assertEqual(records[0]["rewards"], [0.0, 0.0])
                 self.assertEqual(records[0]["pass_rate"], 0.0)
                 # Batch 1: 1 right, 1 wrong -> trained once with k3 KL ref_logprobs and published.
                 self.assertTrue(records[1]["updated"])
+                self.assertTrue(records[1]["grad_norm_clipped"])
+                self.assertAlmostEqual(records[1]["grad_norm_post_clip"], 0.25)
+                self.assertAlmostEqual(records[1]["grad_clip_scale"], 0.5)
+                self.assertAlmostEqual(records[1]["grad_norm_b"], 0.4)
+                self.assertAlmostEqual(records[1]["grad_norm_a"], 0.3)
                 self.assertIsNone(records[1]["skipped_reason"])
                 self.assertEqual(records[1]["rewards"], [1.0, 0.0])
                 self.assertEqual(records[1]["pass_rate"], 0.5)
@@ -475,7 +490,9 @@ class EndToEndLoopTest(unittest.TestCase):
                 train_calls = [body for _, path, body in calls if path == "/v1/train"]
                 self.assertEqual(len(train_calls), 1)
                 self.assertEqual(train_calls[0]["kl_beta"], 0.05)
+                self.assertEqual(train_calls[0]["ppo_dual_clip"], 3.0)
                 for sample in train_calls[0]["samples"]:
+                    self.assertLessEqual(abs(sample["advantages"]), 0.5)
                     self.assertEqual(sample["turns"][1]["ref_logprobs"], [-1.0, -1.0])
         finally:
             httpd.shutdown()

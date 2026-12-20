@@ -87,6 +87,7 @@ struct RlKernelConfig {
   const float *ref_logprobs = nullptr;
   float ppo_clip_low = 0.0f;
   float ppo_clip_high = 0.0f;
+  float ppo_dual_clip = 3.0f;
   float tis_cap = 0.0f;
   float kl_beta = 0.0f;
   float kl_exp_cap = 10.0f;
@@ -125,9 +126,15 @@ __device__ __forceinline__ void compute_rl_row_terms(
         const float hi =
             1.0f + (rl.ppo_clip_high > 0.0f ? rl.ppo_clip_high
                                             : rl.ppo_clip_low);
-        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && ratio < lo);
+        const bool dual_clipped =
+            (rl.ppo_dual_clip > 1.0f && rw < 0.0f && ratio > rl.ppo_dual_clip);
+        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && ratio < lo) ||
+                  dual_clipped;
         const float clamped_r = fminf(fmaxf(ratio, lo), hi);
-        pg_loss = -base_scale * fminf(ratio * rw, clamped_r * rw);
+        float surr = fminf(ratio * rw, clamped_r * rw);
+        if (rl.ppo_dual_clip > 1.0f && rw < 0.0f)
+          surr = fmaxf(surr, rl.ppo_dual_clip * rw);
+        pg_loss = -base_scale * surr;
         pg_scale = clipped ? 0.0f : (base_scale * rw * eff_ratio);
       } else if (rl.tis_cap > 0.0f) {
         pg_scale = base_scale * rw * eff_ratio;
@@ -766,6 +773,41 @@ __global__ __launch_bounds__(kThreads) void gradient_norm_check_kernel(
   }
 }
 
+__global__ __launch_bounds__(kThreads) void gradient_norm_check_grouped_kernel(
+    const float *__restrict__ grad,
+    const GradNormSegment *__restrict__ segments,
+    double *__restrict__ norm_sq_groups, int *__restrict__ bad_flag) {
+  __shared__ double s_sq[kThreads];
+  __shared__ int s_bad;
+  if (threadIdx.x == 0)
+    s_bad = 0;
+  __syncthreads();
+  const GradNormSegment seg = segments[blockIdx.x];
+  double local_sq = 0.0;
+  int local_bad = 0;
+  for (std::uint64_t i = threadIdx.x; i < seg.count; i += blockDim.x) {
+    const float x = grad[seg.offset + i];
+    if (!isfinite(x) || fabsf(x) > 1.0e18f)
+      local_bad = 1;
+    else
+      local_sq += static_cast<double>(x) * static_cast<double>(x);
+  }
+  if (local_bad)
+    atomicExch(&s_bad, 1);
+  s_sq[threadIdx.x] = local_sq;
+  __syncthreads();
+  for (int half = kThreads / 2; half > 0; half >>= 1) {
+    if (threadIdx.x < half)
+      s_sq[threadIdx.x] += s_sq[threadIdx.x + half];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    atomicAdd(norm_sq_groups + seg.group, s_sq[0]);
+    if (s_bad)
+      atomicExch(bad_flag, 1);
+  }
+}
+
 // Per-row log softmax(logits / temperature)[target], with the same reductions
 // as xent_kernel so a score is exactly the negated unweighted CE row loss.
 __global__ void target_logprob_kernel(int vocab, const bf16 *__restrict__ logits,
@@ -974,6 +1016,8 @@ void cross_entropy_forward_backward_bf16(
       !std::isfinite(options.ppo_clip_low) || options.ppo_clip_low < 0.0f ||
       options.ppo_clip_low >= 1.0f ||
       !std::isfinite(options.ppo_clip_high) || options.ppo_clip_high < 0.0f ||
+      !std::isfinite(options.ppo_dual_clip) ||
+      (options.ppo_dual_clip != 0.0f && options.ppo_dual_clip <= 1.0f) ||
       !std::isfinite(options.tis_cap) || options.tis_cap < 0.0f ||
       !std::isfinite(options.kl_beta) || options.kl_beta < 0.0f ||
       !std::isfinite(options.kl_exp_cap) || options.kl_exp_cap < 1.0f ||
@@ -985,6 +1029,7 @@ void cross_entropy_forward_backward_bf16(
   rl_cfg.ref_logprobs = options.ref_logprobs;
   rl_cfg.ppo_clip_low = options.ppo_clip_low;
   rl_cfg.ppo_clip_high = options.ppo_clip_high;
+  rl_cfg.ppo_dual_clip = options.ppo_dual_clip;
   rl_cfg.tis_cap = options.tis_cap;
   rl_cfg.kl_beta = options.kl_beta;
   rl_cfg.kl_exp_cap = options.kl_exp_cap;
@@ -1039,6 +1084,24 @@ void gradient_norm_and_check_f32(hipStream_t stream, const float *gradient,
   const int grid = std::min(1024, blocks(elements));
   gradient_norm_check_kernel<<<grid, kThreads, 0, stream>>>(
       gradient, elements, out_norm_sq, out_bad_flag);
+}
+
+void gradient_norm_and_check_grouped_f32(
+    hipStream_t stream, const float *gradient,
+    const GradNormSegment *segments, int num_segments,
+    double *out_norm_sq_groups, int num_groups, int *out_bad_flag) {
+  if (!gradient || !segments || num_segments <= 0 || !out_norm_sq_groups ||
+      num_groups <= 0 || !out_bad_flag) {
+    throw std::invalid_argument("invalid grouped gradient norm arguments");
+  }
+  gpu_check(hipMemsetAsync(out_norm_sq_groups, 0,
+                           static_cast<std::size_t>(num_groups) * sizeof(double),
+                           stream),
+            "zero grouped gradient norm_sq");
+  gpu_check(hipMemsetAsync(out_bad_flag, 0, sizeof(int), stream),
+            "zero grouped gradient bad_flag");
+  gradient_norm_check_grouped_kernel<<<num_segments, kThreads, 0, stream>>>(
+      gradient, segments, out_norm_sq_groups, out_bad_flag);
 }
 
 void target_logprobs_bf16(hipStream_t stream, int rows, int vocab,

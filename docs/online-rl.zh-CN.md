@@ -11,7 +11,9 @@
 | NoRA | `rwkv_nora_tune_server` | NoRA 的 A/B 两组参数 | 初始 State | 8850 |
 
 三个 Server 均支持 `--adapter`、`--state` 同时冷启动。`/health` 的 `mode` 分别为 `miss`、`state`、`nora`。
-NoRA 使用 NoRA-init（随机按列归一化 A、零 B），要求 `alpha/rank = 1`，详见 [NoRA-init](../src/nora/README.md)。
+NoRA 冷启动默认使用 Ortho-LoRA 初始化（`--lora-init ortho`，行正交 `A`、零 `B`，默认 `--lr-a-mult 2.0 --adam-eps 1e-10`），
+消除了旧 `paper` 列单位归一化初始化带来的 `sqrt(d_in/r)`（1B~7.2B 下约 `11x~30x`）谱范数膨胀；要求 `alpha/rank = 1`，详见 [NoRA-init](../src/nora/README.md)。
+`--resume` 加载旧 `paper` 检查点且未显式传这三项时，自动从 `checkpoint.json` 推断并回退至 `paper / 1.0 / 1e-8`。
 原来的 `rwkv_miss_tune`、`rwkv_state_tune` 和 `rwkv_lighting_cuda` 入口保留。
 
 ## 构建与启动
@@ -98,6 +100,9 @@ Windows PowerShell 在解压目录执行下面对应模式的一条命令：
 | `--prefix-cache-capacity` | 默认 `vram:0G,ram:2G`，各策略版本共享预分配的两层快照池 |
 | `--keep-versions` | `2`；当前及旧 Actor 快照总数 |
 | `--rank / --alpha / --targets` | 无冷 Adapter 时 `16 / rank / all`；冷启动时推断，显式冲突报错 |
+| `--lora-init / --lr-a-mult / --adam-eps` | 仅 `rwkv_nora_tune_server`：默认 `ortho / 2.0 / 1e-10`（`paper` 默认 `1.0 / 1e-8`）；`--resume` 未显式指定时从 `checkpoint.json` 自动推断（缺失字段回退 `paper / 1.0 / 1e-8`） |
+| `--gemm-mode` | 默认 `bf16`（CUDA 固定 512 行 cuBLASLt 算法、HIP 固定 32 行 tile，推训逐行一致）；`strict`（pedantic FP32 累加）；`auto`（高速动态选择，随行数 `M` 变化存在数值漂移，不推荐用于严格 on-policy RLVR） |
+| `--ppo-dual-clip` | 默认 `3.0`（`0` 关闭）；负优势且 `ratio > ppo_dual_clip` 时启用 Dual-Clip PPO 上界保护，防止无 `tis_cap` 时出现极大负优势梯度尖峰 |
 | `--vocab` | 项目的 `assets/rwkv_vocab_v20230424.txt` |
 | `--output` | `online-rl-output`；显式发布保存的目录 |
 | `--resume` | 无；指向 `checkpoint:true` 发布的目录，恢复优化器状态和 step（见下文） |
@@ -190,7 +195,10 @@ Prefix Cache 在 CPU 上，每条包含完整 State、BF16 shifts 和末尾 logi
 }
 ```
 
-`tokens` 仅包含生成的 Token；`logprobs` 与其一一对应，是 **temperature 后采样策略**的 FP32 log probability。
+`tokens` 仅包含生成的 Token；`logprobs` 与其一一对应，是在原始 logits 上按全词表计算的
+**tempered `log_softmax(logits / temperature)`**（FP32，无 top-k / top-p / min-p / repetition_penalty / presence_penalty 截断或重归一化）。
+与 `/v1/logprobs` 对齐时，提示词长度为 `P = len(prompt_tokens)`，第 `0` 个生成 Token 对应重打分结果的下标 **`P - 1`**
+（即 `ref_gen = ref[len(prompt_tokens) - 1 : len(prompt_tokens) - 1 + len(completion_tokens)]`）。
 `max_tokens: 0` 只做 Prefill/缓存。`temperature` 必须为 `[0.01,100]`。
 `max_tokens` 是防止复读的硬上限，默认继承 Server 的 `--max-tokens 1024`，不是目标生成长度。
 每条轨迹在命中字符串后立即结束；没有命中时，最多生成 `min(max_tokens, ctx - prompt长度)` 个 Token。
@@ -228,13 +236,14 @@ CPU 以数值稳定的普通 `softmax(logits / temperature)` 和标准离散分�
 不提供 greedy、Top-K、Top-P 或 Penalty：截断采样会改变行为策略，而 `/v1/train` 的 CE 按完整的 tempered softmax 计算，
 两者不一致时梯度不再对应采样分布。若以后加入截断采样，需要训练端同时按相同截断计算 CE 和 logprob。
 
-默认 `--gemm-mode bf16` 使用 cuBLAS BF16 Tensor Core，并禁止低精度中间归约。CUDA 上每种 GEMM 形状固定一个
-cuBLASLt 算法（按 64 行选出，不用 workspace、不做 split-K），每一行的结果与这次 GEMM 有多少行无关，所以
-rollout 解码、prefill 和训练逐位一致，且一次 GEMM 只读一遍权重，不再按 32 行分块重复读取；HIP 仍按 32 行分块。
+默认 `--gemm-mode bf16` 使用 BF16 Tensor Core，并禁止低精度中间归约。CUDA 上每种 GEMM 形状固定一个
+cuBLASLt 算法（按 **512 行** 选出、不用 split-K），每一行的结果与本次 GEMM 有多少行无关，并关闭 `atomicAdd` 稀疏 CMix FFN 与 NoRA 动态 Tensor Core 路径，
+所以 rollout 解码、prefill、`/v1/logprobs` 和训练之间逐行数值一致（仅首个 CPU FP64 采样位置与 GPU FP32 logprob 有 `~1e-6` 舍入差，后续 GPU 采样位置严格为 `0.0`）；HIP 仍按 32 行 tile 固定分块。
+显式 `--gemm-mode auto` 会动态切换 cuBLAS/hipBLASLt 内核（并开启稀疏 FFN），吞吐更高，但不同 `M`（如 prefill `M=47`、`head M=1`、`logprobs M=49`）间会出现约 `0.04~0.23` nats 的 BF16 漂移。CUDA `gemm_raw` 在 `auto` 模式下也已禁用低精度中间归约。
 输入、权重、激活和 WKV 的序列梯度都是 BF16，WKV State/状态梯度和 Adam 参数仍为 FP32。
 前向、重算和反向直接复用 `cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu`，没有另建 RL WKV Kernel。
 `--gemm-mode strict` 使用同样的固定算法与 pedantic FP32 累加，速度较慢。
-`/health` 返回 `gemm_mode`、`gemm_pinned_rows`（HIP 为 `gemm_tile_rows`）、`wkv_kernel`、`wkv_io_dtype` 和 `wkv_state_dtype`；导出的 `policy.json` 记录 GEMM 模式。
+`/health` 返回 `gemm_mode`、`gemm_pinned_rows`（`auto` 模式下为 `0`，HIP 返回 `gemm_tile_rows`：`bf16/strict` 为 `32`，`auto` 为 `0`）、`ppo_dual_clip`、`wkv_kernel`、`wkv_io_dtype` 和 `wkv_state_dtype`；NoRA 模式另返回 `lora_init`、`lr_a_mult`、`adam_eps`；导出的 `policy.json` 记录 GEMM 模式。
 离线 CLI（`rwkv_*_tune`）现在同样默认 `--gemm-mode bf16`（按 256 行选算法），`--gemm-mode auto` 恢复旧的逐次自选行为。CUDA 路径已验证，HIP 不保证相同的精度及性能。
 
 Prefill 只在最后一个 Token 计算输出层；训练保存边界的前向扫描不计算输出层。
@@ -327,18 +336,25 @@ turn = {"tokens": out["tokens"], "loss_mask": [1] * len(out["tokens"]),
 样本级 `temperature` 可覆盖请求值，应与 Rollout 一致。第一颗 Token 没有前驱，始终不计算 Loss；后续轮次的首 Token 正常由上一轮末尾预测。
 完整 Tokens 先拼接，再按 Chunk 前向与反向；Masked Prompt/工具观察仍参与梯度传播。
 
-目标为：
+目标为（**全 batch 有效生成 Token 均值归约，非 sum**）：
 
 ```text
-N = 全 batch 中 loss_mask=1 的可预测 Token 数
+N = 全 batch 中 loss_mask=1 且非首个 Token 的可预测 Token 总数 (global_kept)
 loss = - sum(mask[t] * advantage[t] * log softmax(logits[t-1]/temperature)[token[t]]) / N
 ```
 
-正 Advantage 增大动作概率，负 Advantage 减小动作概率。分母不使用有符号权重之和。
-复用原 CE Kernel，加入逐行 signed weight 和 temperature 的链式导数；没有 PPO clipping、KL 项或重要性修正。
+正 Advantage 增大动作概率，负 Advantage 减小动作概率。分母不使用有符号权重之和，也不随 batch size 线性放大。
+复用原 CE Kernel，加入逐行 signed weight 和 temperature 的链式导数；当提供 `behavior_logprobs` 并开启 PPO clipping 时，默认启用 Dual-Clip PPO（`ppo_dual_clip = 3.0`，`0` 关闭）限制负优势且 `ratio > ppo_dual_clip` 时的梯度爆炸。
+当提供 `ref_logprobs` 且 `kl_beta > 0` 时，启用服务端 Schulman k3 KL 惩罚。
 GRPO / Dr.GRPO 的组内 Reward 归一化在 Python 中完成（见客户端 `--algorithm`）。服务每次执行一次 Adam 更新，跨请求保持 FP32 master、梯度和 Adam m/v。
 
-返回 `loss`、`grad_norm`（FP32 梯度的 L2）、本次实际使用的 `learning_rate`、`step`、`trained_tokens`、`total_tokens`、`seconds`、`updated` 和 `publish_required`。
+返回 `loss`、`grad_norm`（**裁剪前**、`1/N` 归一化后的全局 FP64 L2 范数 `sqrt(sum g^2)`）、`grad_norm_clipped`、`grad_clip_scale`、`grad_norm_post_clip`（裁剪后实际生效的 L2 范数），
+NoRA 模式额外返回 `grad_norm_b` 与 `grad_norm_a`（满足 `hypot(grad_norm_b, grad_norm_a) == grad_norm`），
+以及本次实际使用的 `learning_rate`、`step`、`trained_tokens`、`total_tokens`、`seconds`、`updated` 和 `publish_required`。
+在短回答 RLVR（如 `prompt >> completion`、`targets=all`）中，仅少数生成 Token 的 `1/N` 梯度会经循环状态反传到整段 prompt，
+因此即使切到默认 `--lora-init ortho`，1B~7.2B 模型未裁剪 `grad_norm` 处于约 `5~25` 量级仍属正常（触发 `--max-grad-norm 1.0` 裁剪并不代表梯度异常）。
+相比旧 `--lora-init paper`（`||A||_2 ≈ sqrt(d_in/r) ≈ 11x~30x`，`grad_norm` 可达数百至上万且 `A` 近似冻结），
+`ortho` 消除了谱膨胀，同等 `--lr` 下 `B` 的有效更新步长更小（通常可将 `--lr` 较 `paper` 上调 `2x~5x` 并在不爆炸的前提下真正训练 `A`）。
 全零 Advantage 返回 `updated:false`，不推进 Adam。全零 Loss Mask 返回 400。
 
 服务要求 `policy_version` 是当前发布版本且其 `published_step == learner.step`。
@@ -415,7 +431,8 @@ python3 tools/online_rl.py \
 
 实际任务可通过 `--judge math`、`--judge tool_call` 等显式指定内置校验器，或通过 `--judge your_module:reward`
 挂载自定义函数（推荐单参数 `reward(ctx)` 接收 `generated_text`、`visible_text`、`reference_text`、`finish_reason`、`truncated`、`matched_stop`、`row`、`turns` 等完整上下文；同时兼容旧的双参数 `(generated_token_ids, reference_token_ids)`）。
-支持 `--kl-beta`（直接调用服务端精确 Schulman k3 KL + `/v1/logprobs`）以及 `--ppo-clip-low` / `--ppo-clip-high` / `--tis-cap`。
+支持 `--kl-beta`（直接调用服务端精确 Schulman k3 KL + `/v1/logprobs`）、`--ppo-clip-low` / `--ppo-clip-high` / `--ppo-dual-clip` / `--tis-cap` 以及可选 `--adv-clip`（默认 `0.0` 关闭）。
+指标 JSONL 同时记录 `grad_norm`、`grad_norm_clipped`、`grad_norm_post_clip`、`grad_clip_scale` 以及 NoRA 模式下服务端返回的 `grad_norm_b`、`grad_norm_a`。
 组内 Reward 无方差（全错或全相等，含浮点误差）时直接跳过 `/v1/train`，不推进 Adam。
 
 `--algorithm` 选择组内 Reward 转 Advantage 的方式，默认 `grpo`：

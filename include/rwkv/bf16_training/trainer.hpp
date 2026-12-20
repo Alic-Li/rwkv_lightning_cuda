@@ -19,6 +19,8 @@ public:
   std::size_t forward_size() const { return forward_.n; }
   const std::vector<HostTensor> &targets() const { return targets_; }
   bool is_nora() const { return nora_; }
+  double last_grad_norm_b() const { return last_grad_norm_b_; }
+  double last_grad_norm_a() const { return last_grad_norm_a_; }
   float scale() const { return alpha_ / float(rank_); }
   void bind_buffer_to_view(rwkv_bf16_training::FrozenModelView &model,
                            bf16 *buf) const;
@@ -62,6 +64,8 @@ private:
   std::string lora_init_ = "paper";
   float lr_a_mult_ = 1.0f;
   float adam_eps_ = 1.0e-8f;
+  double last_grad_norm_b_ = 0.0;
+  double last_grad_norm_a_ = 0.0;
   int a_init_sample_layer_ = -1;
   std::vector<float> a_init_sample_;
   std::vector<HostTensor> targets_;
@@ -69,6 +73,8 @@ private:
   rwkv_bf16_training::DeviceBuffer<float> master_, gradient_, m_, v_;
   rwkv_bf16_training::DeviceBuffer<double> norm_sq_;
   rwkv_bf16_training::DeviceBuffer<int> bad_flag_;
+  rwkv_bf16_training::DeviceBuffer<rwkv_bf16_training::GradNormSegment>
+      grad_segments_;
   rwkv_bf16_training::DeviceBuffer<bf16> forward_, forward_twice_;
   std::vector<std::array<rwkv_bf16_training::DeviceBuffer<float>, TargetCount>>
       reduced_;

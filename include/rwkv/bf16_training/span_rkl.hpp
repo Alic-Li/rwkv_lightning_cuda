@@ -49,6 +49,9 @@ struct BackwardOptions {
   // 0 disables PPO clipping.
   float ppo_clip_low = 0.0f;
   float ppo_clip_high = 0.0f;
+  // Dual-Clip PPO upper ratio cap c > 1.0 for negative advantages (0 disables).
+  // Prevents extreme negative-advantage updates when pi / pi_old >> 1.
+  float ppo_dual_clip = 3.0f;
   // Truncated Importance Sampling upper cap on ratio (0 disables).
   float tis_cap = 0.0f;
   // Schulman non-negative k3 KL penalty weight beta >= 0 (0 disables).

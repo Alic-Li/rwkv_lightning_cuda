@@ -1004,6 +1004,84 @@ int main() {
       near(met2[2], 2.0, 1e-4, "RL precedence is_tokens");
       near(met2[4], 1.0, 1e-4, "RL precedence clipped_tokens");
       near(met2[3], 1.0, 1e-4, "RL precedence kl_tokens");
+
+      // Regression: Dual-Clip PPO upper ratio bound for negative advantages
+      // (rw < 0, ratio > ppo_dual_clip) prevents exp(20)-scale updates when
+      // tis_cap == 0. Setting ppo_dual_clip = 0 disables the safeguard.
+      std::vector<float> rw_dual = {-1.0f, -1.0f, 0.0f, 0.0f, 0.0f};
+      const float high_ratio_log = 1.5f; // exp(1.5) ~= 4.48 > 3.0
+      std::vector<float> beh_dual = {
+          s_lp[0] - high_ratio_log, s_lp[1] - 0.1f, qnan, qnan, qnan};
+      std::vector<float> ref_dual = {qnan, qnan, qnan, qnan, qnan};
+      upload(d_weights, rw_dual);
+      upload(d_beh, beh_dual);
+      upload(d_ref, ref_dual);
+      d_metrics.zero("zero rl ce metrics dual");
+      CrossEntropyOptions opts_dual;
+      opts_dual.behavior_logprobs = d_beh.p;
+      opts_dual.ppo_clip_low = 0.2f;
+      opts_dual.ppo_clip_high = 0.2f;
+      opts_dual.ppo_dual_clip = 3.0f;
+      opts_dual.tis_cap = 0.0f;
+      opts_dual.rl_metrics_out = d_metrics.p;
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, 1.0f, false,
+                                          opts_dual);
+      const auto g_dual = download(d_grad);
+      const auto met_dual = download(d_metrics);
+      for (int v = 0; v < vocab; ++v)
+        near(to_float(g_dual[0 * vocab + v]), 0.0, 1e-6,
+             "dual-clip PPO negative-adv high-ratio row must be zero");
+      const double p1d = std::exp(double(s_lp[1]));
+      near(to_float(g_dual[1 * vocab + h_targets[1]]),
+           (p1d - 1.0) * (-1.0) * std::exp(0.1), 2e-2,
+           "dual-clip PPO in-range negative-adv row keeps gradient");
+      near(met_dual[2], 2.0, 1e-4, "dual-clip PPO is_tokens");
+      near(met_dual[4], 1.0, 1e-4, "dual-clip PPO clipped_tokens");
+
+      opts_dual.ppo_dual_clip = 0.0f;
+      d_metrics.zero("zero rl ce metrics dual off");
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, 1.0f, false,
+                                          opts_dual);
+      const auto g_dual_off = download(d_grad);
+      const double p0d = std::exp(double(s_lp[0]));
+      near(to_float(g_dual_off[0 * vocab + h_targets[0]]),
+           (p0d - 1.0) * (-1.0) * std::exp(high_ratio_log), 0.1,
+           "dual-clip disabled preserves unclipped negative-adv gradient");
+
+      // Regression: grouped FP64 gradient norm check (used for NoRA A/B split).
+      std::vector<float> h_seg_grad = {3.0f, 4.0f, 5.0f, 12.0f, 8.0f, 15.0f};
+      DeviceBuffer<float> d_seg_grad;
+      upload(d_seg_grad, h_seg_grad);
+      std::vector<GradNormSegment> h_segs = {
+          {0, 2, 0}, {4, 2, 0}, {2, 2, 1}};
+      DeviceBuffer<GradNormSegment> d_segs;
+      upload(d_segs, h_segs);
+      DeviceBuffer<double> d_norm_sq_groups;
+      d_norm_sq_groups.resize(2, "grouped norm sq");
+      DeviceBuffer<int> d_bad;
+      d_bad.resize(1, "grouped norm bad");
+      gradient_norm_and_check_grouped_f32(nullptr, d_seg_grad.p, d_segs.p,
+                                          int(h_segs.size()),
+                                          d_norm_sq_groups.p, 2, d_bad.p);
+      const auto h_nsq = download(d_norm_sq_groups);
+      const auto h_bad = download(d_bad);
+      near(h_nsq[0], 3.0 * 3.0 + 4.0 * 4.0 + 8.0 * 8.0 + 15.0 * 15.0, 1e-6,
+           "grouped grad norm group 0");
+      near(h_nsq[1], 5.0 * 5.0 + 12.0 * 12.0, 1e-6,
+           "grouped grad norm group 1");
+      if (h_bad[0] != 0)
+        throw std::runtime_error("grouped grad norm unexpectedly flagged bad");
+      h_seg_grad[3] = std::numeric_limits<float>::quiet_NaN();
+      upload(d_seg_grad, h_seg_grad);
+      gradient_norm_and_check_grouped_f32(nullptr, d_seg_grad.p, d_segs.p,
+                                          int(h_segs.size()),
+                                          d_norm_sq_groups.p, 2, d_bad.p);
+      if (download(d_bad)[0] == 0)
+        throw std::runtime_error("grouped grad norm missed NaN");
     }
 
     // Regression test for BF16 sparse CMix FFN value down-projection parity
