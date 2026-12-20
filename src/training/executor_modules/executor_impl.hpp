@@ -37,6 +37,7 @@ struct Executor::Impl {
   std::vector<OwnedTape> full_owned;
   std::vector<OwnedTape> selective_tapes;
   int selective_layers = 0;
+  int selective_wkv_layers = 0;
   int selective_row_cap = 0;
   bool selective_initialized = false;
   std::function<void(int)> layer_bwd_hook;

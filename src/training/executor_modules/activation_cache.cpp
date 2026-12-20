@@ -171,52 +171,103 @@ void Executor::Impl::ensure_selective_cache(int rows) {
     if (req == 0)
       return;
   }
-  const int row_cap = std::min(capacity, std::max(chunk, rows));
+  bool allow_wkv_cache = true;
+  if (const char *env = std::getenv("RWKV_SELECTIVE_WKV_CACHE");
+      env && *env) {
+    const std::string val(env);
+    if (val == "0" || val == "off" || val == "false")
+      allow_wkv_cache = false;
+  }
+  int row_cap = std::min(capacity, std::max(chunk, rows));
   if (row_cap <= 0)
     return;
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
     return;
-  // Keep generous VRAM headroom (>= 6 GiB or 10% total VRAM) for hipBLASLt
-  // workspaces, RCCL buffers, and dynamic peak allocations.
+  // Keep generous VRAM headroom (>= 6 GiB or 10% total VRAM) for cuBLASLt /
+  // hipBLASLt workspaces, NCCL/RCCL buffers, and dynamic peak allocations.
   size_t min_free = std::max<size_t>(6ULL << 30, total_b / 10);
   if (const char *res_env = std::getenv("RWKV_VRAM_RESERVE_MIB");
       res_env && *res_env) {
     min_free = std::max<size_t>(
         min_free, static_cast<size_t>(std::stoull(res_env)) << 20);
   }
-  const size_t bf16_elems =
-      size_t(row_cap) *
-          (size_t(24) * C + size_t(proto_weights.ffn) +
-           size_t(proto_weights.rank_w) + size_t(proto_weights.rank_g)) +
-      size_t(2) * B * C;
-  const size_t per_layer_b =
-      bf16_elems * sizeof(bf16) + size_t(B) * lane * sizeof(float);
+  auto per_layer_act_bytes = [&](int rcap) -> size_t {
+    const size_t bf16_elems =
+        size_t(rcap) *
+            (size_t(24) * C + size_t(proto_weights.ffn) +
+             size_t(proto_weights.rank_w) + size_t(proto_weights.rank_g)) +
+        size_t(2) * B * C;
+    return bf16_elems * sizeof(bf16) + size_t(B) * lane * sizeof(float);
+  };
+  if (const char *row_env = std::getenv("RWKV_SELECTIVE_CACHE_ROWS");
+      row_env && *row_env) {
+    const int custom_rows = std::atoi(row_env);
+    if (custom_rows > 0)
+      row_cap = std::min(capacity, custom_rows);
+  } else if (B > 1 && capacity > row_cap && free_b > min_free) {
+    // Size row_cap to full packed capacity when VRAM comfortably fits at least
+    // 8 layers, avoiding cache misses when later packed batches exceed step 1.
+    const size_t full_per_layer = per_layer_act_bytes(capacity);
+    if (full_per_layer > 0 &&
+        (free_b - min_free) >= size_t(std::min(L, 8)) * full_per_layer) {
+      row_cap = capacity;
+    }
+  }
+  const size_t per_layer_b = per_layer_act_bytes(row_cap);
   if (per_layer_b == 0 || free_b <= min_free + per_layer_b)
     return;
-  const int afford = int((free_b - min_free) / per_layer_b);
+  const size_t budget_b = free_b - min_free;
+  const int afford = int(budget_b / per_layer_b);
   const int target =
       (req > 0) ? std::min({req, afford, L}) : std::min(afford, L);
   if (target <= 0)
     return;
+
+  // Compute per-layer dedicated WKV checkpoint tape size (upper bound over any
+  // packed/dense chunk with <= row_cap rows and <= B lanes) so cached layers
+  // can skip WKV forward replay in backward completely when VRAM permits.
+  size_t wkv_elems = 0;
+  int wkv_target = 0;
+  size_t total_est_b = size_t(target) * per_layer_b;
+  if (allow_wkv_cache) {
+    const int dummy_offs = 0;
+    wkv_elems = wkv_tape_elements({B, row_cap, H, 64, &dummy_offs});
+    const size_t wkv_bytes = wkv_elems * sizeof(float);
+    const size_t replay_init_bytes = size_t(B) * lane * sizeof(float);
+    const size_t extra_per_wkv =
+        wkv_bytes > replay_init_bytes ? (wkv_bytes - replay_init_bytes) : 0;
+    const size_t rem_b =
+        budget_b > total_est_b ? (budget_b - total_est_b) : 0;
+    if (extra_per_wkv == 0) {
+      wkv_target = target;
+    } else if (rem_b >= extra_per_wkv) {
+      wkv_target = std::min(target, int(rem_b / extra_per_wkv));
+    }
+    total_est_b += size_t(wkv_target) * extra_per_wkv;
+  }
   try {
     std::vector<OwnedTape> pending(target);
+    const int wkv_start = target - wkv_target;
     for (int k = 0; k < target; ++k) {
+      const size_t own_wkv = (k >= wkv_start) ? wkv_elems : 0;
       pending[k].allocate(row_cap, proto_weights, first.p, shared_tape.p,
-                          shared_tape.n, true, shared_final.p, B);
+                          shared_tape.n, true, shared_final.p, B, own_wkv);
     }
     selective_tapes.swap(pending);
     selective_layers = target;
+    selective_wkv_layers = wkv_target;
     selective_row_cap = row_cap;
     std::fprintf(
         stderr,
-        "BF16 executor selective_cache_layers=%d/%d row_cap=%d (~%.2f GiB)\n",
-        selective_layers, L, selective_row_cap,
-        double(size_t(selective_layers) * per_layer_b) /
-            double(1024ULL * 1024ULL * 1024ULL));
+        "BF16 executor selective_cache_layers=%d/%d (wkv_cached=%d) "
+        "row_cap=%d (~%.2f GiB)\n",
+        selective_layers, L, selective_wkv_layers, selective_row_cap,
+        double(total_est_b) / double(1024ULL * 1024ULL * 1024ULL));
   } catch (...) {
     selective_tapes.clear();
     selective_layers = 0;
+    selective_wkv_layers = 0;
     selective_row_cap = 0;
   }
 }

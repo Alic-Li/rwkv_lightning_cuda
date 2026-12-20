@@ -4,7 +4,8 @@ namespace rwkv_bf16_training::executor_detail {
 
 void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
                          float *shared_tape, std::size_t shared_tape_elems,
-                         bool replay, float *shared_final, int lanes) {
+                         bool replay, float *shared_final, int lanes,
+                         std::size_t own_wkv_tape_elems) {
   const std::size_t row = static_cast<std::size_t>(time) * w.channels;
   auto alloc = [row](DeviceBuffer<bf16> &buffer, const char *name) {
     buffer.resize(row, name);
@@ -38,7 +39,18 @@ void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
     alloc(xv, "tune tape xv");
     alloc(att_post, "tune tape att_post");
     alloc(ffn_mixed, "tune tape ffn_mixed");
-    if (shared_final) {
+    if (own_wkv_tape_elems > 0) {
+      owned_wkv_tape.resize(own_wkv_tape_elems, "tune selective WKV tape");
+      view.wkv = {owned_wkv_tape.p, owned_wkv_tape.n};
+      view.wkv_replay_initial = nullptr;
+      view.wkv_replay_final = nullptr;
+      nora_att_shift.resize(size_t(lanes) * w.channels,
+                            "NoRA incoming attention shift");
+      nora_ffn_shift.resize(size_t(lanes) * w.channels,
+                            "NoRA incoming FFN shift");
+      view.nora_att_shift = nora_att_shift.p;
+      view.nora_ffn_shift = nora_ffn_shift.p;
+    } else if (shared_final) {
       wkv_initial.resize(static_cast<std::size_t>(lanes) * w.heads * 64 * 64,
                          "tune WKV replay initial");
       view.wkv_replay_initial = wkv_initial.p;
@@ -49,11 +61,12 @@ void OwnedTape::allocate(int time, const FrozenBlockWeights &w, bf16 *v_first,
                             "NoRA incoming FFN shift");
       view.nora_att_shift = nora_att_shift.p;
       view.nora_ffn_shift = nora_ffn_shift.p;
+      view.wkv = {shared_tape, shared_tape_elems};
     } else {
       view.wkv_replay_initial = nullptr;
       view.wkv_replay_final = nullptr;
+      view.wkv = {shared_tape, shared_tape_elems};
     }
-    view.wkv = {shared_tape, shared_tape_elems};
   }
   view.batch = 1;
   view.time = time;

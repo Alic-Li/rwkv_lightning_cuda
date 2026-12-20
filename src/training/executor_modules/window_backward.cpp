@@ -76,12 +76,14 @@ Executor::Impl::plan_windows(const std::vector<ChunkSpec> &chunks_vec) {
   const int num_win = int(windows.size());
   reserve_coarse_checkpoints(num_win);
   bind_window_tapes(x_stride);
-  if (x_stride == 1 && num_win == 1 && steps == 1)
-    ensure_selective_cache(chunks_vec[0].rows);
-  const bool use_selective =
-      (x_stride == 1 && num_win == 1 && steps == 1 && selective_layers > 0 &&
-       chunks_vec[0].rows <= selective_row_cap);
-  const int first_cached = use_selective ? (L - selective_layers) : L;
+  if (x_stride == 1 && !windows.empty()) {
+    int max_last_rows = 0;
+    for (const auto &w : windows)
+      max_last_rows = std::max(max_last_rows, chunks_vec[w.end - 1].rows);
+    ensure_selective_cache(max_last_rows);
+  }
+  const int first_cached =
+      (x_stride == 1 && selective_layers > 0) ? (L - selective_layers) : L;
   return {std::move(windows), x_stride, eff_row_cap, first_cached};
 }
 
@@ -139,6 +141,8 @@ void Executor::Impl::replay_window(
   const int c_end = windows[g].end;
   const int win_len = c_end - c_begin;
   slot_row_off.assign(win_len, 0);
+  if (first_cached < L)
+    bind_window_tapes(x_stride);
   copy(carried.p, checkpoints[g].p, states * sizeof(float));
   copy(shifts.p, shift_checkpoints[g].p, shift_count * sizeof(bf16));
 
@@ -148,6 +152,8 @@ void Executor::Impl::replay_window(
     const auto &ch = chunks_vec[j];
     slot_row_off[slot] = cur_off;
     const int B_arg = ch.packed ? ch.active_lanes : 1;
+    const bool chunk_cached = (x_stride == 1 && j == c_end - 1 &&
+                               first_cached < L && ch.rows <= selective_row_cap);
     int *dev_offs = ch.packed ? win_offsets_ptr(slot) : nullptr;
     uint8_t *dev_doc = ch.has_doc_start ? win_doc_ptr(cur_off) : nullptr;
     upload_embeddings_and_offsets(
@@ -160,7 +166,7 @@ void Executor::Impl::replay_window(
       float *wkv_state = carried.p + size_t(l) * B * lane;
       bf16 *att_s = shifts.p + size_t(l) * 2 * B * C;
       bf16 *ffn_s = att_s + size_t(B) * C;
-      const bool cached_layer = (l >= first_cached);
+      const bool cached_layer = chunk_cached && (l >= first_cached);
       if (!cached_layer && l > 0 && (x_stride == 1 || (l & 1) == 0)) {
         copy(win_x_ptr(x_stride, eff_row_cap, l, cur_off), cur_act,
              size_t(ch.rows) * C * sizeof(bf16));
@@ -233,9 +239,14 @@ void Executor::Impl::replay_window(
     };
     const bf16 *cur_grad = win_dout_ptr(r_off);
     bf16 *nxt_grad = gpong.p;
+    const bool chunk_cached = (x_stride == 1 && j == c_end - 1 &&
+                               first_cached < L && ch.rows <= selective_row_cap);
+    if (!chunk_cached && j < c_end - 1 && x_stride == 1 && first_cached < L)
+      bind_window_tapes(x_stride);
     if (x_stride == 1) {
+      const int eff_first_cached = chunk_cached ? first_cached : L;
       for (int l = L - 1; l >= 0; --l) {
-        if (l < first_cached) {
+        if (l < eff_first_cached) {
           bf16 *x_l = (l == 0) ? input.p : win_x_ptr(1, eff_row_cap, l, r_off);
           recompute_layer(l, x_l, nullptr);
         }
