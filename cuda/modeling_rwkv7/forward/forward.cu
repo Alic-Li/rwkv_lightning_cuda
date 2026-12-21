@@ -289,9 +289,14 @@ void run_backend_forward(
   const int C = dims.channels;
   PathConfig path = select_path(run, C);
   const int rows = B * T;
-  if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
+  if (verify && (B > mtp::MaxBatch || S != B || T > verify->max_width ||
+                 verify->max_width > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
   const int output_rows = verify ? rows : B;
+  // Reserve the full sweep on the first T=1 call. Kernels and graph keys
+  // still use the actual shape, and ordinary forward keeps its exact sizes.
+  const std::size_t row_capacity = verify ? B * verify->max_width : rows;
+  const std::size_t output_capacity = verify ? row_capacity : B;
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -301,9 +306,7 @@ void run_backend_forward(
     out.backend_workspace = std::make_shared<ForwardResources>();
   }
   auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
-  resources->arena.allocate(static_cast<std::size_t>(rows) * C * 21 + static_cast<std::size_t>(output_rows) * C +
-                            static_cast<std::size_t>(rows) * F +
-                            static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
+  resources->arena.allocate(row_capacity * (C * 21 + F + kLowrankMax * 4) + output_capacity * (C + V));
   resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
   cudaStream_t stream = (embed_in != nullptr && embed_in->stream != nullptr) ? embed_in->stream : nullptr;
   if (stream == nullptr) {
@@ -324,10 +327,10 @@ void run_backend_forward(
   std::uint16_t* host_x_ptr = nullptr;
   std::size_t host_x_bytes = 0;
   if (use_gpu_emb) {
-    const std::size_t tok_cap = std::max<std::size_t>(static_cast<std::size_t>(rows), 256);
+    const std::size_t tok_cap = std::max<std::size_t>(row_capacity, 256);
     resources->d_tokens.resize(tok_cap, "alloc backend d_tokens");
     auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-    hmeta.resize(static_cast<std::size_t>(rows) * sizeof(int32_t));
+    hmeta.resize(row_capacity * sizeof(int32_t));
     auto* h_tok = reinterpret_cast<int32_t*>(hmeta.p);
     for (int b = 0; b < B; ++b) {
       for (int t = 0; t < T; ++t) {
@@ -410,7 +413,7 @@ void run_backend_forward(
 
   out.rows = output_rows;
   out.vocab_size = V;
-  out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
+  out.values.resize(output_capacity * V, "alloc backend logits f32");
 
   if (embed_in != nullptr) {
     if (embed_in->apply_ln0) {

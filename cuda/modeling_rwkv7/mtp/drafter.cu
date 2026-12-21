@@ -1,6 +1,7 @@
 #include "drafter.cuh"
 #include "mtp_attention.cuh"
 #include "rwkv7_fast_v4_kernels.cuh"
+#include <algorithm>
 #include <cub/block/block_reduce.cuh>
 
 namespace rwkv7_server::modeling::mtp {
@@ -51,18 +52,35 @@ __global__ void select_last(int width, const int* accepted, const half* ln, cons
 Drafter::Drafter(const CudaWeights& main, const MtpWeights& weights, int batch_)
     : m(weights), embedding(reinterpret_cast<const half*>(main.gpu_emb_ln0_f16.p)),
       batch(batch_), positions(batch) {
-  keys.resize(batch * CacheSize, "MTP keys");
-  values.resize(batch * CacheSize, "MTP values");
-  shift.resize(batch * 2 * C, "MTP shift");
-  hidden.resize(batch * C, "MTP hidden");
-  tokens.resize(batch * (2 * m.depth + 4), "MTP tokens");
-  host.resize(tokens.n * sizeof(int32_t));
-  // Per-row buffers for fusion, projections, attention and ChannelMix.
+  taps.max_width = m.depth + 1;
+  const std::size_t rows = std::size_t(batch) * taps.max_width;
+  const std::size_t token_bytes = batch * (2 * m.depth + 4) * sizeof(int32_t);
+  host.resize(token_bytes);
+
+  // One fixed allocation per decoder. All sizes below count half elements.
+  // Only the token array needs padding to keep the next region 256-byte aligned.
+  constexpr std::size_t align = 256;
+  static_assert(CacheSize * sizeof(half) % align == 0 && C * sizeof(half) % align == 0);
+  const auto token_elems = (token_bytes + align - 1) / align * (align / sizeof(half));
+  const auto persistent = batch * (2 * CacheSize + 3 * C) + 3 * rows * C + token_elems;
   constexpr int per_row = 20 * C + (3 * H + 2 * KV) * D + ScratchPerRow;
-  scratch.allocate(batch * ((m.depth + 1) * per_row + 7 * C + DraftVocab));
-  keys.zero("zero MTP keys");
-  values.zero("zero MTP values");
-  shift.zero("zero MTP shift");
+  const auto draft = rows * per_row + batch * (7 * C + DraftVocab);
+  const auto shifts = 2 * Layers * rows * C;
+  const auto deltas = Layers * rows * (C / HeadSize) * sizeof(Rwkv7WkvDelta) / sizeof(half);
+  scratch.allocate(persistent + std::max(draft, shifts + deltas));
+  keys = scratch.take(batch * CacheSize, "MTP keys");
+  values = scratch.take(batch * CacheSize, "MTP values");
+  shift = scratch.take(batch * 2 * C, "MTP shift");
+  check_cuda(cudaMemset(keys, 0, scratch.off * sizeof(half)), "zero MTP KV and shift");
+  hidden = scratch.take(batch * C, "MTP hidden");
+  taps.features = scratch.take(3 * rows * C, "MTP features");
+  tokens = reinterpret_cast<int32_t*>(scratch.take(token_elems, "MTP tokens"));
+
+  // Prefix replay, drafting and the next verification run in order on the
+  // same stream. Keep the graph addresses fixed while reusing the tail.
+  scratch_begin = scratch.off;
+  taps.shifts = scratch.take(shifts, "MTP shifts");
+  taps.deltas = reinterpret_cast<Rwkv7WkvDelta*>(scratch.take(deltas, "MTP WKV deltas"));
 }
 
 void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, const half* features,
@@ -74,7 +92,7 @@ void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, c
   auto linear = [&](const MtpWeights::Buffer& weight, int rows, int in, int out, const half* x, half* y) {
     rwkv7_v3a_linear_f16_orig_launch(stream, rows, in, out, x, weight.p, y);
   };
-  scratch.off = 0;
+  scratch.off = scratch_begin;
   auto take = [&](int count) { return scratch.take(count, "MTP block"); };
   auto rows = [&](int channels) { return take(n * channels); };
   half* emb = rows(C);
@@ -90,7 +108,7 @@ void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, c
     interleave<<<dim3(n, 3), 256, 0, stream>>>(planes, fuse, n, 3);
     linear(m.fusion, n, 3 * C, C, fuse, u);
   } else {
-    norm(m.recurrent, hidden.p, u, n);
+    norm(m.recurrent, hidden, u, n);
   }
   half* normalized = rows(2 * C);
   check_cuda(cudaMemcpyAsync(normalized, u, n * C * sizeof(half), cudaMemcpyDeviceToDevice, stream),
@@ -109,17 +127,17 @@ void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, c
   linear(m.v, n, C, KV * D, xl, v);
   linear(m.gate, n, C, H * D, xl, gate);
   half* y = rows(H * D);
-  mtp::attention(stream, width, depth ? depth - 1 : 0, q, k, v, m.q_norm.p, m.k_norm.p, gate, keys.p, values.p, y, scratch,
-                 batch, tokens.p + (depth ? batch : 0));
+  mtp::attention(stream, width, depth ? depth - 1 : 0, q, k, v, m.q_norm.p, m.k_norm.p, gate, keys, values, y, scratch,
+                 batch, tokens + (depth ? batch : 0));
 
   half *att = rows(C), *res = rows(C), *ln2 = rows(C), *mixed = rows(C);
   linear(m.out, n, H * D, C, y, att);
   rwkv7_v3a_add_layer_norm_f16_launch(stream, n, C, x, att, m.ln2.weight.p, m.ln2.bias.p, res, ln2, Eps);
-  rwkv7_cmix_mix_launch(stream, batch, width, C, ln2, shift.p + (depth ? batch * C : 0), m.mix.p, mixed);
+  rwkv7_cmix_mix_launch(stream, batch, width, C, ln2, shift + (depth ? batch * C : 0), m.mix.p, mixed);
   if (width > 1) {
     half *last_mix = take(batch * C), *last_res = take(batch * C);
-    select_last<<<batch, 256, 0, stream>>>(width, tokens.p + 2 * batch, ln2, mixed, res,
-                                          shift.p, last_mix, last_res);
+    select_last<<<batch, 256, 0, stream>>>(width, tokens + 2 * batch, ln2, mixed, res,
+                                          shift, last_mix, last_res);
     mixed = last_mix;
     res = last_res;
   }
@@ -128,13 +146,13 @@ void Drafter::block(int width, int depth, const int32_t* input, int32_t* next, c
   rwkv7_relu_square_launch(stream, ff, ff, batch * 4 * C);
   linear(m.value, batch, 4 * C, C, ff, down);
   rwkv7_v3a_add_last_layer_norm_f16_launch(stream, batch, 1, C, res, down, m.output.weight.p,
-                                           m.output.bias.p, hidden.p, Eps);
-  linear(m.head, batch, C, DraftVocab, hidden.p, logits);
+                                           m.output.bias.p, hidden, Eps);
+  linear(m.head, batch, C, DraftVocab, hidden, logits);
   pick<<<batch, 512, 0, stream>>>(logits, m.ids.p, next);
   check_cuda(cudaGetLastError(), "MTP draft block");
 }
 
-void Drafter::propose(cudaStream_t verification_stream, const half* features, int width,
+void Drafter::propose(cudaStream_t verification_stream, int width,
                       const std::vector<int>& accepted, const std::vector<int64_t>& input,
                       std::vector<std::vector<int64_t>>& drafts) {
   stream = verification_stream;
@@ -152,12 +170,12 @@ void Drafter::propose(cudaStream_t verification_stream, const half* features, in
     row[accepted[b]] = input[b];
     std::fill(row + accepted[b] + 1, row + n, 0);
   }
-  auto* out = tokens.p + batch * (m.depth + 4);
-  check_cuda(cudaMemcpyAsync(tokens.p, ids, batch * (3 + n) * sizeof(int32_t),
+  auto* out = tokens + batch * (m.depth + 4);
+  check_cuda(cudaMemcpyAsync(tokens, ids, batch * (3 + n) * sizeof(int32_t),
                              cudaMemcpyHostToDevice, stream), "MTP tokens");
-  block(n, 0, tokens.p + 3 * batch, out, features, batch * width);
+  block(n, 0, tokens + 3 * batch, out, taps.features, batch * width);
   if (m.depth > 1)
-    check_cuda(cudaMemcpyAsync(shift.p + batch * C, shift.p, batch * C * sizeof(half),
+    check_cuda(cudaMemcpyAsync(shift + batch * C, shift, batch * C * sizeof(half),
                                cudaMemcpyDeviceToDevice, stream), "MTP shift");
   for (int d = 1; d < m.depth; ++d)
     block(1, d, out + (d - 1) * batch, out + d * batch, nullptr, 0);

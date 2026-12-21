@@ -17,6 +17,7 @@ struct VerifyOutputs {
   half* features;  // [3, B, T, C]: ln_out, block 9 and block 19
   half* shifts;    // [2 * layers, B, T, C]
   Rwkv7WkvDelta* deltas;  // [layers, B, T, heads], relative to the sweep's input state
+  int max_width;  // K+1, including during the T=1 warmup
 };
 
 struct ForwardEmbedInput {

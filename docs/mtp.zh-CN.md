@@ -71,6 +71,8 @@ d > 0     u = lhd(previous_draft_hidden)
 
 [FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)在多位置验证时记录已舍入的 `w、k、v、b、Sa`。验证和重放共用同一组 FP16 融合乘加，保持每步的舍入顺序。[CUDA Graph 缓存键](../cuda/modeling_rwkv7/forward/forward.cu)包含特征、shift 和增量的目标地址。每个位置的 WKV 增量占 32×4096×5×2 字节，即 1.25 MiB。K=3 时每条序列占 5 MiB，B=128 时共 640 MiB。起始矩阵复用私有工作状态。活动槽、工作状态、shift、logits、草稿权重和临时空间另计。
 
+批量和深度确定后，[CUDA 草稿块](../cuda/modeling_rwkv7/mtp/drafter.cu)为 KV 缓存、草稿 shift、隐藏状态、token ID、三路特征和验证前缀一次分配一块显存。命中几个候选只影响游标。前缀重放结束后，下一轮草稿在同一条流上把前缀区用作临时空间。三路特征仍要供草稿读取，因此单独留在固定区域。首次验证只计算 B 行，同时按 B×(K+1) 行预留前向临时空间和 logits。批次成员变动时，这些缓冲随解码器一起释放。
+
 <a id="hip"></a>
 
 ## ROCm 实现与 CUDA 的区别

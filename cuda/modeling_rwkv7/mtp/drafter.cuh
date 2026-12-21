@@ -23,9 +23,12 @@ namespace mtp {
 class Drafter {
  public:
   Drafter(const CudaWeights& main, const MtpWeights& weights, int batch);
+  // The prefix buffers are valid from verification through the last accept,
+  // until propose() reuses them. The features survive both phases.
+  const VerifyOutputs& verification_outputs() const { return taps; }
   // Replace the previous guesses after consuming the accepted prefix and
   // the new main-model token. Features use the previous verification stride.
-  void propose(cudaStream_t stream, const half* features, int width, const std::vector<int>& accepted,
+  void propose(cudaStream_t stream, int width, const std::vector<int>& accepted,
                const std::vector<int64_t>& input, std::vector<std::vector<int64_t>>& drafts);
 
  private:
@@ -36,10 +39,12 @@ class Drafter {
   const int batch;
   std::vector<int> positions;
   cudaStream_t stream = nullptr;
-  DeviceBuffer<half> keys, values, shift, hidden;
-  DeviceBuffer<int32_t> tokens;
   PinnedHostBuffer host;
   HalfArena scratch;
+  std::size_t scratch_begin;
+  half *keys, *values, *shift, *hidden;
+  int32_t* tokens;
+  VerifyOutputs taps{};
 };
 }  // namespace mtp
 }  // namespace rwkv7_server::modeling

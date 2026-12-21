@@ -69,8 +69,6 @@ class Decoder final : public SpeculativeDecoder {
   std::string sparse;
   Drafter drafter;
   GenerationState work;
-  DeviceBuffer<half> features, shifts;
-  DeviceBuffer<Rwkv7WkvDelta> deltas;
   DeviceLogits verified;
   const int batch, depth;
   const bool stats;
@@ -99,9 +97,10 @@ class Decoder final : public SpeculativeDecoder {
     if (width == 1) {
       copy_row(work, b, pool, slot);
     } else {
+      const auto& taps = drafter.verification_outputs();
       publish_prefix<<<dim3(WkvHeads, Layers), ReplayThreads, 0, stream>>>(
           batch, width, b, cursor[b], state_row_stride(pool), slot, work.wkv_state.p,
-          deltas.p, shifts.p, work.elapsed.p, pool.wkv_state.p, pool.shift.p, pool.elapsed.p);
+          taps.deltas, taps.shifts, work.elapsed.p, pool.wkv_state.p, pool.shift.p, pool.elapsed.p);
       check_cuda(cudaGetLastError(), "publish MTP prefix");
     }
     check_cuda(cudaMemcpyAsync(logits.values.p + slot * V, verified.values.p + row * V, V * sizeof(float),
@@ -113,12 +112,7 @@ class Decoder final : public SpeculativeDecoder {
           const std::string& sparse_, int count)
       : main(main_), sparse(sparse_), drafter(main_, weights, count),
         work(backend.create_state(count)),
-        batch(count), depth(weights.depth), stats(weights.stats), drafts(count), cursor(count) {
-    const std::size_t rows = batch * (depth + 1);
-    features.resize(3 * rows * C, "MTP features");
-    shifts.resize(2 * Layers * rows * C, "MTP shifts");
-    deltas.resize(Layers * rows * WkvHeads, "MTP WKV deltas");
-  }
+        batch(count), depth(weights.depth), stats(weights.stats), drafts(count), cursor(count) {}
 
   ~Decoder() override {
     if (!stats) return;
@@ -134,7 +128,7 @@ class Decoder final : public SpeculativeDecoder {
     if (tokens.size() != drafts.size() || slots.size() != drafts.size())
       throw std::invalid_argument("invalid MTP batch size");
     for (int b = 0; b < batch; ++b) validate(b, tokens[b], slots[b], pool, logits);
-    if (sweeps) drafter.propose(stream, features.p, verified.rows / batch, cursor, tokens, drafts);
+    if (sweeps) drafter.propose(stream, verified.rows / batch, cursor, tokens, drafts);
     std::vector<std::vector<int64_t>> input(batch);
     for (int b = 0; b < batch; ++b) {
       cursor[b] = 0;
@@ -145,8 +139,8 @@ class Decoder final : public SpeculativeDecoder {
     if (!sweeps) {
       check_cuda(cudaStreamSynchronize(stream), "prepare first MTP verification");
     }
-    VerifyOutputs taps{features.p, shifts.p, deltas.p};
-    run_backend_forward(main, input, false, sparse, work, verified, false, nullptr, &taps);
+    run_backend_forward(main, input, false, sparse, work, verified, false, nullptr,
+                        &drafter.verification_outputs());
     stream = backend_workspace_stream(verified);
     ++sweeps;
     for (int b = 0; b < batch; ++b) publish(b, slots[b], pool, logits);

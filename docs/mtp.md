@@ -71,6 +71,8 @@ Rejected suffixes never reach the active slot, so rollback needs no inverse stat
 
 During multi-position verification the [FP16 WKV sequence kernel](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu) records the rounded `w`, `k`, `v`, `b` and `Sa` vectors. Verification and replay share the same FP16 fused multiply-add sequence to preserve rounding at each step. The [CUDA Graph key](../cuda/modeling_rwkv7/forward/forward.cu) includes the feature, shift and delta buffer addresses. WKV deltas take 32×4096×5×2 bytes per position, or 1.25 MiB. At K=3 this costs 5 MiB per sequence and 640 MiB for B=128. The initial matrix uses the existing private working state. Active slots, working state, shifts, logits, draft weights and scratch space are additional.
 
+For a fixed batch and depth, the [CUDA drafter](../cuda/modeling_rwkv7/mtp/drafter.cu) allocates one device buffer for its KV cache, shifts, hidden state, token IDs, tapped features and verification prefixes. The number of accepted tokens only moves a cursor. Once prefix replay finishes, the next draft uses the prefix region as scratch on the same stream. The tapped features stay separate because the draft still reads them. The first verification reserves forward scratch and logits for B×(K+1) rows even though it computes only B rows. These buffers are released with the decoder when the group changes.
+
 <a id="hip"></a>
 
 ## ROCm implementation
