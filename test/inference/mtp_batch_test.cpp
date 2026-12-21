@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
   const char* model = std::getenv("RWKV_TEST_MODEL_PATH");
   const char* path = std::getenv("RWKV_TEST_MTP_PATH");
   if (!model || !*model || !path || !*path) return 77;
-  // The maximum shape needs over 8 GiB just for WKV prefixes at K=3.
+  // At K=3, 128 rows use 640 MiB of CUDA deltas or 8 GiB of HIP WKV snapshots.
   // Keep the default test small enough for machines with limited free VRAM.
   int B = 3;
   if (argc == 2 && std::string_view(argv[1]) == "--large")

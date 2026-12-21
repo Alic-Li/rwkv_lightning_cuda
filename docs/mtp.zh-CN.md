@@ -57,7 +57,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 [调度器](../src/inference/engine_modules/hybrid.cpp)在 `step_hybrid` 的纯解码分支为无 adapter 的 CUDA 或 HIP 组（活动行数 ≤ `--mtp-max-batch-size`，默认 32，可设 1–128）创建批量解码器。命中的行提交状态并继续采样，未命中的行保留已采样的 token，下一轮一起验证。组成员变化或混合 prefill 会丢弃草稿上下文，prompt 和恢复的会话状态不会预填草稿 KV。
 
-[解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，并行验证 B 条长度 T=K+1 的序列。验证保留 B×T 行 logits、每层两路 shift、WKV 矩阵及 `elapsed[t]=原值+t+1`。对每次实际采样，解码器只向活动槽复制对应的一行状态和下一步 logits，并同步验证流。
+[解码器](../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次只处理采样 token，取得三路特征。之后每轮把活动槽复制到私有工作状态，并行验证 B 条长度 T=K+1 的序列。CUDA 保留本轮起始 WKV 矩阵和各位置的更新向量、两路 shift 与 logits。提交位置 t 时，从起始矩阵依次重放第 0 到 t 步的更新，将结果、对应的 shift、`elapsed[t]=原值+t+1` 和下一步 logits 写入活动槽。
 
 以 K=3 为例，当前采样 token 为 A，草稿为 B、C、D。
 
@@ -69,7 +69,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 拒绝时无需反向撤销基模状态，未命中的后缀从未写入活动槽。若全部命中，则用最后一行 logits 采样后开启下一轮。采样惩罚和停止条件仍逐 token 生效。批量验证与单步解码的舍入差异可能改变接近并列的结果。
 
-[主模型前向](../cuda/modeling_rwkv7/forward/forward.cu)在验证时保留所有位置的最终归一化输出。[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)用 `SavePrefixes` 模板分支逐步保存矩阵。CUDA Graph 缓存键包含验证特征、shift、WKV 的目标地址，避免重放时写入另一组缓冲区。每个前缀的 FP16 WKV 占 32×4096×64×2 字节，即 16 MiB。B=128、K=3 的 512 个前缀仅 WKV 就占 8 GiB，另有工作状态、shift、logits、草稿权重和临时空间。
+[FP16 WKV 序列内核](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu)在多位置验证时记录已舍入的 `w、k、v、b、Sa`。验证和重放共用同一组 FP16 融合乘加，保持每步的舍入顺序。[CUDA Graph 缓存键](../cuda/modeling_rwkv7/forward/forward.cu)包含特征、shift 和增量的目标地址。每个位置的 WKV 增量占 32×4096×5×2 字节，即 1.25 MiB。K=3 时每条序列占 5 MiB，B=128 时共 640 MiB。起始矩阵复用私有工作状态。活动槽、工作状态、shift、logits、草稿权重和临时空间另计。
 
 <a id="hip"></a>
 

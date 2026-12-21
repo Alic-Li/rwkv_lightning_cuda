@@ -86,7 +86,7 @@ struct DecodeGraphKey {
            out_p == o.out_p && tokens_p == o.tokens_p &&
            slots_p == o.slots_p && gpu_emb_p == o.gpu_emb_p &&
            verify.features == o.verify.features && verify.shifts == o.verify.shifts &&
-           verify.wkv == o.verify.wkv && cmix_sparse == o.cmix_sparse;
+           verify.deltas == o.verify.deltas && cmix_sparse == o.cmix_sparse;
   }
 };
 
@@ -112,7 +112,7 @@ struct DecodeGraphKeyHash {
     if (k.verify.features) {
       mix(reinterpret_cast<std::size_t>(k.verify.features));
       mix(reinterpret_cast<std::size_t>(k.verify.shifts));
-      mix(reinterpret_cast<std::size_t>(k.verify.wkv));
+      mix(reinterpret_cast<std::size_t>(k.verify.deltas));
     }
     return h;
   }
@@ -656,7 +656,7 @@ void run_backend_forward(
             r, w12, hp(w.att_w0),
             k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
             v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-            y2, state.elapsed.p, verify ? verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
+            y2, state.elapsed.p, verify ? verify->deltas + static_cast<std::size_t>(layer) * rows * H : nullptr);
         profiler.end(stream, profile_wkv_fused);
       } else {
         const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");

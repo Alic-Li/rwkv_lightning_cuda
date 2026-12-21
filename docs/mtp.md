@@ -57,7 +57,7 @@ d > 0     u = lhd(previous_draft_hidden)
 
 In the pure decode branch of `step_hybrid`, the [scheduler](../src/inference/engine_modules/hybrid.cpp) creates a CUDA or HIP decoder for active groups within `--mtp-max-batch-size` (inclusive, default 32, range 1–128) without adapters. Matching rows commit and sample again. Each miss retains its sampled token until the next joint verification. Membership changes and mixed prefill discard draft context. Prompts and restored session states do not prefill draft KV.
 
-On the first step the [decoder](../cuda/modeling_rwkv7/mtp/speculative_decode.cu) processes only the sampled token to collect features. Subsequent sweeps copy the active slot into private working state and verify B sequences of length T=K+1 together. Verification saves B×T rows of logits, both shifts per layer, WKV matrices and `elapsed[t]=initial+t+1`. For each sample the decoder copies one corresponding state and next-token logits into the active slot and synchronizes the verification stream.
+On the first step the [decoder](../cuda/modeling_rwkv7/mtp/speculative_decode.cu) processes only the sampled token to collect features. Subsequent sweeps copy the active slot into private working state and verify B sequences of length T=K+1 together. CUDA keeps the initial WKV matrix and records update vectors, both shifts and logits at each position. To commit position t, it replays updates 0 through t from the initial matrix and writes the resulting WKV state, corresponding shifts, `elapsed[t]=initial+t+1` and next-token logits to the active slot.
 
 Consider K=3 with sample A and candidates B, C and D.
 
@@ -69,7 +69,7 @@ Consider K=3 with sample A and candidates B, C and D.
 
 Rejected suffixes never reach the active slot, so rollback needs no inverse state update. After all candidates match, the sampler uses the last row of logits to start the next sweep. Penalties and stop conditions still apply per token. Rounding differences between verification and single-step decode can change near ties.
 
-The [main forward](../cuda/modeling_rwkv7/forward/forward.cu) preserves every final normalized row during verification. The [FP16 WKV sequence kernel](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu) saves matrices at each step via its `SavePrefixes` specialization. CUDA Graph keys include destination addresses for features, shifts and WKV so replay writes to the correct buffers. Each FP16 WKV prefix costs 32×4096×64×2 bytes, or 16 MiB. At B=128 and K=3 the 512 prefixes use 8 GiB for WKV alone, plus working state, shifts, logits, draft weights and scratch space.
+During multi-position verification the [FP16 WKV sequence kernel](../cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu) records the rounded `w`, `k`, `v`, `b` and `Sa` vectors. Verification and replay share the same FP16 fused multiply-add sequence to preserve rounding at each step. The [CUDA Graph key](../cuda/modeling_rwkv7/forward/forward.cu) includes the feature, shift and delta buffer addresses. WKV deltas take 32×4096×5×2 bytes per position, or 1.25 MiB. At K=3 this costs 5 MiB per sequence and 640 MiB for B=128. The initial matrix uses the existing private working state. Active slots, working state, shifts, logits, draft weights and scratch space are additional.
 
 <a id="hip"></a>
 
