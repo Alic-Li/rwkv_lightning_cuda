@@ -77,7 +77,7 @@ std::uint64_t contiguous_numel(const TensorRecord& w) {
   for (std::size_t i = w.shape.size(); i-- > 0;) {
     require(w.shape[i] > 0 && w.stride[i] >= 0,
             "invalid tensor dimensions: " + w.name);
-    require(static_cast<std::uint64_t>(w.stride[i]) == expected,
+    require(w.shape[i] == 1 || static_cast<std::uint64_t>(w.stride[i]) == expected,
             "tensor must be contiguous: " + w.name);
     const auto dim = static_cast<std::uint64_t>(w.shape[i]);
     require(expected <= UINT64_MAX / dim, "tensor size overflow: " + w.name);
