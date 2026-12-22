@@ -1,6 +1,7 @@
 #pragma once
 
 #include "forward.hpp"
+#include "pinned_host_buffer.hpp"
 #include <future>
 #include <mutex>
 
@@ -39,6 +40,7 @@ struct ModelBackend::Impl {
   cudaStream_t copy_stream = nullptr;
   cudaEvent_t copy_ready = nullptr;
   rwkv7_fast_v4::DeviceBuffer<unsigned char> copy_descriptors;
+  modeling::PinnedHostBuffer copy_descriptors_host;
   // Last member: destroyed first, joining the hash before its inputs go.
   std::future<void> fingerprint_job;
 };

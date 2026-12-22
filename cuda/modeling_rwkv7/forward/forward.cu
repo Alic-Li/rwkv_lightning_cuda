@@ -5,8 +5,8 @@
 #include "mtp_config.hpp"
 #include "linear.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
-#include <thread>
 #include <array>
+#include <thread>
 
 namespace rwkv7_server::modeling {
 
@@ -97,8 +97,10 @@ struct DecodeGraphKeyHash {
       h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     };
     mix(reinterpret_cast<std::size_t>(k.head_data_ptr));
-    mix(static_cast<std::size_t>(k.B) | (static_cast<std::size_t>(k.S) << 16) |
-        (static_cast<std::size_t>(k.use_wkv32) << 32));
+    mix(static_cast<std::size_t>(k.B));
+    mix(static_cast<std::size_t>(k.T));
+    mix(static_cast<std::size_t>(k.S));
+    mix(static_cast<std::size_t>(k.use_wkv32));
     mix(std::hash<std::string>{}(k.cmix_sparse));
     mix(reinterpret_cast<std::size_t>(k.x0_p));
     mix(reinterpret_cast<std::size_t>(k.shift_p));
@@ -127,23 +129,159 @@ int select_decode_bucket(int active_B) {
   return ((active_B + 63) / 64) * 64;
 }
 
-bool cuda_graphs_enabled() {
-  const char* v = std::getenv("RWKV_CUDA_GRAPH");
+bool env_flag_enabled(const char* name) {
+  const char* v = std::getenv(name);
   if (v == nullptr) return true;
   return !(v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+bool cuda_graphs_enabled() {
+  return env_flag_enabled("RWKV_CUDA_GRAPH");
 }
 
 bool prefill_graphs_enabled() {
-  const char* v = std::getenv("RWKV_PREFILL_GRAPH");
-  if (v == nullptr) return true;
-  return !(v[0] == '0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+  return env_flag_enabled("RWKV_PREFILL_GRAPH");
+}
+
+bool allow_3way_rkv() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_W8A16_3WAY_M1");
+    if (env && env[0] == '0' && env[1] == '\0') return false;
+    const char* env2 = std::getenv("RWKV_W8A16_3WAY");
+    if (env2 && env2[0] == '0' && env2[1] == '\0') return false;
+    return true;
+  }();
+  return enabled;
+}
+
+bool allow_wkv_fused_one() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_WKV_FUSED_ONE");
+    return !(env && env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+bool allow_wkv_fused_seq() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_WKV_FUSED_SEQ");
+    return !(env && env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+bool allow_sparse_2560() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
+    return !(env && env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+bool allow_fuse_relu2() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_W8A16_FUSE_RELU2");
+    return !(env && env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+const void* head_weight_data_ptr(const GpuTensor* head_w) {
+  if (head_w->is_int8()) return static_cast<const void*>(head_w->i8.p);
+  if (head_w->is_asym()) return static_cast<const void*>(head_w->planes.p);
+  return static_cast<const void*>(head_w->f16.p);
+}
+
+W8BLayout tensor_w8_layout(const GpuTensor* tensor) {
+  if (tensor->i8_packed) return W8BLayout::PackedNK;
+  return tensor->i8_transposed ? W8BLayout::KN : W8BLayout::NK;
+}
+
+struct GraphCache {
+  std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> graphs;
+  DecodeGraphKey last_eager_key{};
+  std::thread::id last_eager_thread{};
+  bool has_last_eager = false;
+  bool capture_failed = false;
+
+  ~GraphCache() {
+    clear();
+  }
+
+  void clear() {
+    for (auto& kv : graphs) {
+      if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    }
+    graphs.clear();
+  }
+};
+
+template <class EnqueueFn>
+bool try_run_cached_graph(
+    GraphCache& cache,
+    const DecodeGraphKey& key,
+    std::size_t max_entries,
+    cudaStream_t stream,
+    bool sync_stream,
+    EnqueueFn&& enqueue_body) {
+  auto git = cache.graphs.find(key);
+  if (git != cache.graphs.end() && git->second != nullptr) {
+    check_cuda(cudaGraphLaunch(git->second, stream), "launch cached forward graph");
+    if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
+    return true;
+  }
+
+  const std::thread::id cur_tid = std::this_thread::get_id();
+  if (cache.has_last_eager &&
+      cache.last_eager_thread == cur_tid &&
+      cache.last_eager_key == key) {
+    check_cuda(cudaStreamSynchronize(stream), "pre-capture forward sync");
+    const cudaError_t cap_err =
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    if (cap_err == cudaSuccess) {
+      cudaGraph_t graph = nullptr;
+      try {
+        enqueue_body(true);
+      } catch (...) {
+        cudaStreamEndCapture(stream, &graph);
+        if (graph) cudaGraphDestroy(graph);
+        throw;
+      }
+      const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
+      if (end_err == cudaSuccess && graph != nullptr) {
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        graph = nullptr;
+        if (inst_err == cudaSuccess && exec != nullptr) {
+          if (cache.graphs.size() >= max_entries) {
+            cache.clear();
+          }
+          cache.graphs.emplace(key, exec);
+          check_cuda(cudaGraphLaunch(exec, stream), "launch captured forward graph");
+          if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
+          return true;
+        }
+      }
+      if (graph != nullptr) cudaGraphDestroy(graph);
+    }
+    // Capture failed (e.g. external profiler mode): clear error and fall back cleanly.
+    (void)cudaGetLastError();
+    cache.capture_failed = true;
+  } else {
+    cache.last_eager_key = key;
+    cache.last_eager_thread = cur_tid;
+    cache.has_last_eager = true;
+  }
+  return false;
 }
 
 struct ForwardResources {
-  HalfArena arena;
-  // Separate scratch arena + metadata buffers for varlen hybrid passes so
-  // varlen high-water allocations NEVER relocate decode_arena / d_tokens /
-  // d_slot_indices pointers and invalidate captured Bucketed Decode CUDA Graphs!
+  // Dedicated arenas + metadata buffers isolate T=1 decode (dense & indexed),
+  // T>1 prefill/verify, and hybrid varlen so prefill/varlen high-water growth
+  // never relocates decode pointers or invalidates captured decode CUDA Graphs.
+  HalfArena decode_arena;
+  HalfArena prefill_arena;
   HalfArena varlen_arena;
   PinnedHostBuffer host_x;
   DeviceBuffer<float> adapter_latent;
@@ -155,40 +293,19 @@ struct ForwardResources {
   float uniform_scale = 0.0f;
   std::string uniform_version;
   DeviceBuffer<unsigned char> lt_workspace;
-  DeviceBuffer<int32_t> d_tokens;
-  DeviceBuffer<int32_t> d_slot_indices;
-  DeviceBuffer<int32_t> v_tokens;
-  DeviceBuffer<int32_t> v_slot_indices;
-  DeviceBuffer<int32_t> d_cu_seqlens;
-  DeviceBuffer<int32_t> d_token_prev_slot;
-  DeviceBuffer<int32_t> d_seq_last_tok;
-  DeviceBuffer<int32_t> d_output_tok_indices;
-  DeviceBuffer<int32_t> d_output_slots;
+  DeviceBuffer<int32_t> d_decode_meta;    // [tokens(B), slots(B)] contiguous
+  DeviceBuffer<int32_t> d_prefill_tokens; // [tokens(rows)] for T>1 prefill
+  DeviceBuffer<int32_t> d_varlen_meta;    // single contiguous varlen int32 staging buffer
   PinnedHostBuffer host_meta[2];
   int meta_slot = 0;
   cudaStream_t stream = nullptr;
-  std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> decode_graphs;
-  DecodeGraphKey last_eager_key;
-  std::thread::id last_eager_thread{};
-  bool has_last_eager = false;
-  std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> indexed_decode_graphs;
-  DecodeGraphKey last_indexed_eager_key;
-  std::thread::id last_indexed_eager_thread{};
-  bool has_last_indexed_eager = false;
-  bool graph_capture_failed = false;
+  GraphCache decode_graphs;
+  GraphCache prefill_graphs;
+  GraphCache indexed_decode_graphs;
 
   ~ForwardResources() {
-    for (auto& g : decode_graphs) {
-      if (g.second != nullptr) {
-        cudaGraphExecDestroy(g.second);
-      }
-    }
     decode_graphs.clear();
-    for (auto& g : indexed_decode_graphs) {
-      if (g.second != nullptr) {
-        cudaGraphExecDestroy(g.second);
-      }
-    }
+    prefill_graphs.clear();
     indexed_decode_graphs.clear();
     if (stream != nullptr) {
       cudaStreamDestroy(stream);
@@ -201,6 +318,106 @@ struct ForwardResources {
     }
   }
 };
+
+struct ArenaBuffers {
+  half* x0;
+  half* x1;
+  half* xx0;
+  half* xx1;
+  half* xr;
+  half* xw;
+  half* xk;
+  half* xv;
+  half* xa;
+  half* xg;
+  half* r;
+  half* k;
+  half* v_base;
+  half* v_first;
+  half* v_out;
+  half* w1;
+  half* a1;
+  half* g1;
+  half* v1;
+  half* w12;
+  half* a12;
+  half* g;
+  half* w_raw;
+  half* k2;
+  half* neg_kk;
+  half* kka;
+  half* y;
+  half* y2;
+  half* att_out;
+  half* x_after_att;
+  half* ln2_out;
+  half* mixed;
+  half* hid;
+  half* cmix_out;
+  half* final_x;
+  half* logits_f16;
+};
+
+ArenaBuffers allocate_arena_buffers(
+    HalfArena& arena, int rows, int output_rows, const ModelDims& dims) {
+  const int C = dims.channels;
+  const int V = dims.vocab;
+  const int F = dims.ffn;
+  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
+  arena.allocate(row_elems * 21 +
+                 static_cast<std::size_t>(output_rows) * C +
+                 static_cast<std::size_t>(rows) * F +
+                 static_cast<std::size_t>(rows) * kLowrankMax * 4 +
+                 static_cast<std::size_t>(output_rows) * V);
+  ArenaBuffers b{};
+  b.x0 = arena.take(row_elems, "x0");
+  b.x1 = arena.take(row_elems, "x1");
+  b.xx0 = arena.take(row_elems, "xx0");
+  b.xx1 = arena.take(row_elems, "xx1");
+  b.xr = arena.take(row_elems, "xr");
+  b.xw = arena.take(row_elems, "xw");
+  b.xk = arena.take(row_elems, "xk");
+  b.xv = arena.take(row_elems, "xv");
+  b.xa = arena.take(row_elems, "xa");
+  b.xg = arena.take(row_elems, "xg");
+  b.r = arena.take(row_elems, "r");
+  b.k = arena.take(row_elems, "k");
+  b.v_base = arena.take(row_elems, "v_base");
+  b.v_first = arena.take(row_elems, "v_first");
+  b.v_out = arena.take(row_elems, "v_out");
+  b.w1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "w1");
+  b.a1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "a1");
+  b.g1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "g1");
+  b.v1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "v1");
+  b.w12 = arena.take(row_elems, "w12");
+  b.a12 = arena.take(row_elems, "a12");
+  b.g = arena.take(row_elems, "g");
+  b.w_raw = arena.take(row_elems, "w_raw");
+  b.k2 = b.xr;
+  b.neg_kk = b.xw;
+  b.kka = b.xk;
+  b.y = b.xv;
+  b.y2 = b.xa;
+  b.att_out = b.xg;
+  b.x_after_att = b.w12;
+  b.ln2_out = b.r;
+  b.mixed = b.k;
+  b.hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
+  b.cmix_out = b.v_base;
+  b.final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
+  b.logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
+  return b;
+}
+
+void ensure_adapter_lease(GenerationState& state, const ModelDims& dims) {
+  if (state.adapter && !state.adapter_gpu) {
+    validate_adapter_dims(*state.adapter, dims);
+    state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(
+        *state.adapter, &state.adapter_cold);
+    if (state.adapter_cold)
+      state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
+  }
+}
 
 // Single-adapter forwards (prefill) use the same kernels with every row on
 // slot 0. The device table is cached in the workspace and keyed by the lease
@@ -222,6 +439,620 @@ void refresh_uniform_table(ForwardResources& res, const rwkv7_miss::GpuLease& le
   res.uniform_version = lease.version;
 }
 
+std::shared_ptr<ForwardResources> ensure_workspace(DeviceLogits& out) {
+  if (!out.backend_workspace) {
+    out.backend_workspace = std::make_shared<ForwardResources>();
+  }
+  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
+  resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
+  return resources;
+}
+
+enum class ForwardMode {
+  Dense,
+  IndexedDecode,
+  Varlen,
+};
+
+struct ForwardBodyContext {
+  ForwardMode mode = ForwardMode::Dense;
+  const CudaWeights* weights = nullptr;
+  const PathConfig* path = nullptr;
+  ForwardResources* resources = nullptr;
+  GenerationState* state = nullptr;
+  DeviceLogits* out = nullptr;
+  BackendProfile* profiler = nullptr;
+  const ArenaBuffers* buf = nullptr;
+  cudaStream_t stream = nullptr;
+  int B = 0;
+  int T = 0;
+  int rows = 0;
+  int output_rows = 0;
+  int S = 0;
+  bool use_wkv32 = false;
+  const std::string* cmix_sparse = nullptr;
+  bool use_gpu_emb = false;
+  const int32_t* d_tokens = nullptr;
+  const int32_t* d_slots = nullptr;
+  const RowAdapters* row_adapters = nullptr;
+  bool packed_adapters = false;
+  const rwkv7_miss::GpuLease* uniform_adapter = nullptr;
+  const ForwardEmbedInput* embed_in = nullptr;
+  const VerifyOutputs* verify = nullptr;
+  // Varlen metadata (only read when mode == ForwardMode::Varlen)
+  int total_tokens = 0;
+  int num_seqs = 0;
+  int num_decode_seqs = 0;
+  int max_prefill_len = 0;
+  int num_outputs = 0;
+  const int32_t* d_cu_seqlens = nullptr;
+  const int32_t* d_token_prev_slot = nullptr;
+  const int32_t* d_seq_last_tok = nullptr;
+  const int32_t* d_output_tok_indices = nullptr;
+  const int32_t* d_output_slots = nullptr;
+};
+
+void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) {
+  const CudaWeights& weights = *ctx.weights;
+  const auto& dims = weights.dims;
+  const PathConfig& path = *ctx.path;
+  ForwardResources& resources = *ctx.resources;
+  GenerationState& state = *ctx.state;
+  DeviceLogits& out = *ctx.out;
+  BackendProfile& profiler = *ctx.profiler;
+  const ArenaBuffers& buf = *ctx.buf;
+  cudaStream_t stream = ctx.stream;
+  DeviceBuffer<unsigned char>& lt_workspace = resources.lt_workspace;
+
+  const int B = ctx.B;
+  const int T = ctx.T;
+  const int rows = ctx.rows;
+  const int output_rows = ctx.output_rows;
+  const int S = ctx.S;
+  const int C = dims.channels;
+  const int H = dims.heads;
+  const int N = dims.head_size;
+  const int V = dims.vocab;
+  const int F = dims.ffn;
+  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
+
+  auto check_launch = [&](const char* what) {
+    if (!capturing) check_cuda(cudaGetLastError(), what);
+  };
+
+  if (ctx.use_gpu_emb) {
+    const int profile_emb = profiler.begin(stream, "emb_gather");
+    rwkv7_v4_gather_emb_f16_launch(
+        stream, rows, C, ctx.d_tokens,
+        reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), buf.x0);
+    profiler.end(stream, profile_emb);
+    check_launch("launch backend emb gather");
+  }
+
+  const int profile_ln1 = profiler.begin(stream, "layer_norm_ln1");
+  rwkv7_v3a_layer_norm_f16_launch(
+      stream, rows, C, buf.x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), buf.xx0, kLnEps);
+  profiler.end(stream, profile_ln1);
+
+  half* x_cur = buf.x0;
+  half* xx_cur = buf.xx0;
+  half* x_next = buf.x1;
+  half* xx_next = buf.xx1;
+  bool pre_mix_ready = false;
+
+  const bool use_3way_allowed = allow_3way_rkv();
+  const bool use_wkv_fused_one = allow_wkv_fused_one();
+  const bool use_wkv_fused_seq = allow_wkv_fused_seq();
+  const int sparse_min_c = allow_sparse_2560() ? 2560 : 4096;
+  const bool use_fuse_relu2 = allow_fuse_relu2();
+  const int lr_limit = lowrank_rows_limit(C);
+
+  for (int layer = 0; layer < dims.layers; ++layer) {
+    const LayerWeights& w = weights.layers[layer];
+    // relu2_input: `input` is the FFN pre-activation (sparse value kernels
+    // square it internally), so the adapter must apply relu(x)^2 itself.
+    const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
+      const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
+      const int* row_slot = nullptr;
+      const rwkv7_miss::Linear* table = nullptr;
+      int max_rank = 0;
+      if (ctx.packed_adapters) {
+        if (!ctx.row_adapters->present[index]) return;
+        row_slot = ctx.row_adapters->row_slot.p;
+        table = ctx.row_adapters->table.p + index * ctx.row_adapters->slots;
+        max_rank = ctx.row_adapters->max_rank;
+      } else if (ctx.uniform_adapter) {
+        if (!resources.uniform_present[index]) return;
+        table = resources.uniform_table.p + index;  // one slot, all rows
+        max_rank = resources.uniform_max_rank;
+      } else {
+        return;
+      }
+      const int in_features = target == rwkv7_miss::FfnValue ? F : C;
+      const int out_features = target == rwkv7_miss::FfnKey ? F : C;
+      resources.adapter_latent.resize(rwkv7_miss::forward_rows_scratch(rows, in_features, max_rank),
+                                      "adapter latent");
+      rwkv7_miss::forward_rows(stream, rows, in_features, out_features, max_rank, row_slot, table,
+                               input, output, resources.adapter_latent.p, relu2_input);
+    };
+
+    const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
+    const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
+    const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
+    const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
+    if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
+      throw std::runtime_error("lowrank exceeds arena max");
+    }
+
+    half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
+    half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
+    half* layer_state16 = ctx.use_wkv32
+        ? nullptr
+        : (state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N);
+    float* layer_state32 = ctx.use_wkv32
+        ? (state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N)
+        : nullptr;
+
+    if (ctx.verify && T > 1) {
+      check_cuda(cudaMemcpyAsync(
+                     ctx.verify->shifts + static_cast<std::size_t>(layer) * 2 * rows * C,
+                     xx_cur, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+                 "save MTP shift0");
+    }
+
+    if (!pre_mix_ready) {
+      const int profile_tmix = profiler.begin(stream, "tmix_mix6");
+      if (ctx.mode == ForwardMode::Dense) {
+        rwkv7_tmix_mix6_launch(
+            stream, B, T, C, xx_cur, shift0,
+            hp(w.att_x_r), hp(w.att_x_w), hp(w.att_x_k),
+            hp(w.att_x_v), hp(w.att_x_a), hp(w.att_x_g),
+            buf.xr, buf.xw, buf.xk, buf.xv, buf.xa, buf.xg);
+      } else if (ctx.mode == ForwardMode::IndexedDecode) {
+        rwkv7_tmix_mix6_indexed_launch(
+            stream, B, C, xx_cur, shift0, ctx.d_slots,
+            hp(w.att_x_r), hp(w.att_x_w), hp(w.att_x_k),
+            hp(w.att_x_v), hp(w.att_x_a), hp(w.att_x_g),
+            buf.xr, buf.xw, buf.xk, buf.xv, buf.xa, buf.xg);
+      } else {
+        rwkv7_tmix_mix6_varlen_launch(
+            stream, rows, ctx.num_seqs, C, xx_cur, shift0,
+            ctx.d_token_prev_slot, ctx.d_seq_last_tok, ctx.d_slots,
+            hp(w.att_x_r), hp(w.att_x_w), hp(w.att_x_k),
+            hp(w.att_x_v), hp(w.att_x_a), hp(w.att_x_g),
+            buf.xr, buf.xw, buf.xk, buf.xv, buf.xa, buf.xg);
+      }
+      profiler.end(stream, profile_tmix);
+    } else {
+      pre_mix_ready = false;
+    }
+
+    const bool use_3way_rkv =
+        use_3way_allowed && !ctx.packed_adapters && !ctx.uniform_adapter &&
+        w.att_receptance_w->is_int8() && w.att_receptance_w->i8_packed &&
+        w.att_key_w->is_int8() && w.att_key_w->i8_packed &&
+        w.att_value_w->is_int8() && w.att_value_w->i8_packed;
+    if (use_3way_rkv) {
+      const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
+      rwkv7_w8a16_linear_3way_launch(
+          stream, rows, C, C,
+          buf.xr, buf.xk, buf.xv,
+          w.att_receptance_w->i8.p, w.att_key_w->i8.p, w.att_value_w->i8.p,
+          reinterpret_cast<const half*>(w.att_receptance_w->scale.p),
+          reinterpret_cast<const half*>(w.att_key_w->scale.p),
+          reinterpret_cast<const half*>(w.att_value_w->scale.p),
+          buf.r, buf.k, buf.v_base, lt_workspace.p, lt_workspace.n);
+      profiler.end(stream, profile_att_rkv);
+    } else {
+      const int profile_att_receptance = profiler.begin(stream, "att_receptance");
+      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, buf.xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, buf.r);
+      miss_add(0, buf.xr, buf.r);
+      profiler.end(stream, profile_att_receptance);
+      const int profile_att_key = profiler.begin(stream, "att_key");
+      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, buf.xk, w.att_key_w, lt_workspace.p, lt_workspace.n, buf.k);
+      miss_add(1, buf.xk, buf.k);
+      profiler.end(stream, profile_att_key);
+      const int profile_att_value = profiler.begin(stream, "att_value");
+      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, buf.xv, w.att_value_w, lt_workspace.p, lt_workspace.n, buf.v_base);
+      miss_add(2, buf.xv, buf.v_base);
+      profiler.end(stream, profile_att_value);
+    }
+    half* v_use = buf.v_base;
+    bool v_done = false;
+
+    const bool use_lr_mma =
+        rows >= 5 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
+        (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
+        (layer == 0 || (Rv % 32 == 0)) &&
+        rwkv7_v3a_lowrank_mma_supported();
+    const bool use_lr_fused = use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit);
+    const bool use_lr_lt =
+        rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
+        (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
+
+    const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
+    if (use_lr_lt) {
+      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rw, buf.xw, hp(w.att_w1_t), lt_workspace.p, lt_workspace.n, buf.w1);
+      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Ra, buf.xa, hp(w.att_a1_t), lt_workspace.p, lt_workspace.n, buf.a1);
+      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rg, buf.xg, hp(w.att_g1_t), lt_workspace.p, lt_workspace.n, buf.g1);
+      if (layer != 0) {
+        rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rv, buf.xv, hp(w.att_v1_t), lt_workspace.p, lt_workspace.n, buf.v1);
+      }
+    } else if (use_lr_fused && layer != 0) {
+      rwkv7_v3a_linear_wagv_rank_in_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, Rv, buf.xw, buf.xa, buf.xg, buf.xv,
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
+          buf.w1, buf.a1, buf.g1, buf.v1);
+    } else if (use_lr_fused) {
+      rwkv7_v3a_linear_wag_rank_in_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, buf.xw, buf.xa, buf.xg,
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
+          buf.w1, buf.a1, buf.g1);
+    } else {
+      linear_rank_in_launch(stream, rows, C, Rw, buf.xw, hp(w.att_w1), hp(w.att_w1_t), buf.w1);
+      linear_rank_in_launch(stream, rows, C, Ra, buf.xa, hp(w.att_a1), hp(w.att_a1_t), buf.a1);
+      linear_rank_in_launch(stream, rows, C, Rg, buf.xg, hp(w.att_g1), hp(w.att_g1_t), buf.g1);
+    }
+    profiler.end(stream, profile_att_lowrank);
+
+    const int profile_att_lowrank_out = profiler.begin(stream, "att_lowrank_out");
+    if (use_lr_fused && layer != 0) {
+      rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, Rv, buf.w1, buf.a1, buf.g1, buf.v1,
+          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
+          buf.v_base, buf.v_first, hp(w.att_v0), buf.w12, buf.a12, buf.g, buf.v_out);
+      v_use = buf.v_out;
+      v_done = true;
+    } else if (use_lr_fused) {
+      rwkv7_v3a_linear_wag_rank_out_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, buf.w1, buf.a1, buf.g1,
+          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), buf.w12, buf.a12, buf.g);
+    } else {
+      linear_rank_out_act_launch(stream, rows, Rw, C, buf.w1, hp(w.att_w2), hp(w.att_w2_t), 1, buf.w_raw, buf.w12);
+      linear_rank_out_launch(stream, rows, Ra, C, buf.a1, hp(w.att_a2), hp(w.att_a2_t), buf.a12);
+      linear_rank_out_act_launch(stream, rows, Rg, C, buf.g1, hp(w.att_g2), hp(w.att_g2_t), 2, buf.w_raw, buf.g);
+    }
+
+    if (layer == 0) {
+      check_cuda(cudaMemcpyAsync(buf.v_first, buf.v_base, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+                 "copy v_first");
+    } else if (!v_done) {
+      if (!use_lr_lt) {
+        linear_rank_in_launch(stream, rows, C, Rv, buf.xv, hp(w.att_v1), hp(w.att_v1_t), buf.v1);
+      }
+      linear_rank_out_launch(stream, rows, Rv, C, buf.v1, hp(w.att_v2), hp(w.att_v2_t), buf.w_raw);
+      rwkv7_tmix_vres_gate_launch(stream, B, T, C, buf.v_base, buf.v_first, hp(w.att_v0), buf.w_raw, buf.v_out);
+      v_use = buf.v_out;
+    }
+    profiler.end(stream, profile_att_lowrank_out);
+
+    const bool varlen_pure_decode_fused =
+        ctx.mode == ForwardMode::Varlen &&
+        use_wkv_fused_one && !ctx.use_wkv32 &&
+        ctx.num_decode_seqs == ctx.num_seqs && rows == ctx.total_tokens;
+    if (ctx.mode == ForwardMode::Dense && use_wkv_fused_one && T == 1 && !ctx.use_wkv32) {
+      const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
+      rwkv7_wkv_fp16_one_fused_launch(
+          stream, B, C, H, layer_state16,
+          buf.r, buf.w12, hp(w.att_w0),
+          buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
+          buf.y2, state.elapsed.p, nullptr);
+      profiler.end(stream, profile_wkv_fused);
+    } else if (ctx.mode == ForwardMode::IndexedDecode && use_wkv_fused_one && !ctx.use_wkv32) {
+      const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
+      rwkv7_wkv_fp16_one_fused_launch(
+          stream, B, C, H, layer_state16,
+          buf.r, buf.w12, hp(w.att_w0),
+          buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
+          buf.y2, state.elapsed.p, ctx.d_slots);
+      profiler.end(stream, profile_wkv_fused);
+    } else if (varlen_pure_decode_fused) {
+      const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
+      rwkv7_wkv_fp16_one_fused_launch(
+          stream, ctx.num_decode_seqs, C, H, layer_state16,
+          buf.r, buf.w12, hp(w.att_w0),
+          buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
+          buf.y2, state.elapsed.p, ctx.d_slots);
+      profiler.end(stream, profile_wkv_fused);
+    } else if (ctx.mode == ForwardMode::Dense && T > 1 &&
+               (ctx.verify || (use_wkv_fused_seq && !ctx.use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
+      const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
+      rwkv7_wkv_fp16_seq_fused_launch(
+          stream, B, T, C, H, layer_state16,
+          buf.r, buf.w12, hp(w.att_w0),
+          buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
+          buf.y2, state.elapsed.p,
+          ctx.verify ? ctx.verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
+      profiler.end(stream, profile_wkv_fused);
+    } else {
+      const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
+      rwkv7_tmix_kk_a_gate_launch(
+          stream, B, T, C, H, buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          buf.k2, buf.neg_kk, buf.kka);
+      profiler.end(stream, profile_kk_gate);
+
+      const int profile_wkv = profiler.begin(stream, "wkv");
+      if (ctx.mode == ForwardMode::Dense) {
+        if (ctx.use_wkv32) {
+          rwkv7_add_vec_launch(stream, C, buf.w12, hp(w.att_w0), buf.w_raw, row_elems);
+          rwkv7_wkv_fp32io16_launch(
+              stream, B, T, C, H, 0, layer_state32, buf.r, buf.w_raw, buf.k2, v_use, buf.neg_kk, buf.kka, buf.y);
+        } else if (T <= 16 || use_wkv_fused_seq) {
+          rwkv7_wkv_fp16_seq_w0_launch(
+              stream, B, T, C, H, layer_state16, buf.r, buf.w12, hp(w.att_w0), buf.k2, v_use, buf.neg_kk, buf.kka, buf.y, state.elapsed.p);
+        } else {
+          rwkv7_add_vec_launch(stream, C, buf.w12, hp(w.att_w0), buf.w_raw, row_elems);
+          rwkv7_wkv_fp16_seq_launch(
+              stream, B, T, C, H, layer_state16, buf.r, buf.w_raw, buf.k2, v_use, buf.neg_kk, buf.kka, buf.y, state.elapsed.p);
+        }
+      } else if (ctx.mode == ForwardMode::IndexedDecode) {
+        if (ctx.use_wkv32) {
+          rwkv7_add_vec_launch(stream, C, buf.w12, hp(w.att_w0), buf.w_raw, row_elems);
+          rwkv7_wkv_fp32io16_indexed_launch(
+              stream, B, C, H, layer_state32, ctx.d_slots,
+              buf.r, buf.w_raw, buf.k2, v_use, buf.neg_kk, buf.kka, buf.y);
+        } else {
+          rwkv7_wkv_fp16_one_w0_indexed_launch(
+              stream, B, C, H, layer_state16, ctx.d_slots,
+              buf.r, buf.w12, hp(w.att_w0), buf.k2, v_use, buf.neg_kk, buf.kka, buf.y, state.elapsed.p);
+        }
+      } else {
+        if (ctx.use_wkv32) {
+          rwkv7_add_vec_launch(stream, C, buf.w12, hp(w.att_w0), buf.w_raw, row_elems);
+          rwkv7_wkv_fp32io16_varlen_launch(
+              stream, ctx.num_seqs, ctx.num_decode_seqs, C, H, layer_state32,
+              ctx.d_cu_seqlens, ctx.d_slots,
+              buf.r, buf.w_raw, buf.k2, v_use, buf.neg_kk, buf.kka, buf.y);
+        } else {
+          rwkv7_wkv_fp16_varlen_w0_launch(
+              stream, ctx.num_seqs, ctx.num_decode_seqs, ctx.max_prefill_len, C, H, layer_state16,
+              ctx.d_cu_seqlens, ctx.d_slots,
+              buf.r, buf.w12, hp(w.att_w0), buf.k2, v_use, buf.neg_kk, buf.kka, buf.y, state.elapsed.p);
+        }
+      }
+      profiler.end(stream, profile_wkv);
+
+      const int profile_att_post = profiler.begin(stream, "tmix_lnx_rkvres_xg");
+      rwkv7_tmix_lnx_rkvres_xg_launch(
+          stream, B, T, C, H, buf.y, buf.r, buf.k2, v_use,
+          hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g, buf.y2);
+      profiler.end(stream, profile_att_post);
+    }
+
+    const int profile_att_output = profiler.begin(stream, "att_output");
+    linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, buf.y2, w.att_output_w, lt_workspace.p, lt_workspace.n, buf.att_out);
+    miss_add(3, buf.y2, buf.att_out);
+    profiler.end(stream, profile_att_output);
+
+    const int profile_ffn_mix = profiler.begin(stream, "ffn_mix");
+    if (ctx.mode == ForwardMode::Dense && T == 1) {
+      rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
+          stream, rows, C, x_cur, buf.att_out, shift1, hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k),
+          buf.x_after_att, buf.mixed, kLnEps);
+    } else if (ctx.mode == ForwardMode::IndexedDecode) {
+      rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
+          stream, rows, C, x_cur, buf.att_out, shift1, ctx.d_slots,
+          hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k), buf.x_after_att, buf.mixed, kLnEps);
+    } else if (ctx.mode == ForwardMode::Dense) {
+      rwkv7_v3a_add_layer_norm_f16_launch(
+          stream, rows, C, x_cur, buf.att_out, hp(w.ln2_w), hp(w.ln2_b), buf.x_after_att, buf.ln2_out, kLnEps);
+      if (ctx.verify) {
+        check_cuda(cudaMemcpyAsync(
+                       ctx.verify->shifts + (static_cast<std::size_t>(layer) * 2 + 1) * rows * C,
+                       buf.ln2_out, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+                   "save MTP shift1");
+      }
+      rwkv7_cmix_mix_launch(stream, B, T, C, buf.ln2_out, shift1, hp(w.ffn_x_k), buf.mixed);
+    } else {
+      rwkv7_v3a_add_layer_norm_f16_launch(
+          stream, rows, C, x_cur, buf.att_out, hp(w.ln2_w), hp(w.ln2_b), buf.x_after_att, buf.ln2_out, kLnEps);
+      rwkv7_cmix_mix_varlen_launch(
+          stream, rows, ctx.num_seqs, C, buf.ln2_out, shift1,
+          ctx.d_token_prev_slot, ctx.d_seq_last_tok, ctx.d_slots, hp(w.ffn_x_k), buf.mixed);
+    }
+    profiler.end(stream, profile_ffn_mix);
+
+    const int layer_sparse_max_rows =
+        layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
+            ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
+            : weights.cmix_sparse_max_rows;
+    CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
+    if (*ctx.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
+        w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
+      cmix_mode = CmixMode::NoFcRows2;
+    }
+
+    const bool fuse_ffn_key_relu2 =
+        use_fuse_relu2 && cmix_mode == CmixMode::Dense &&
+        !weights.cmix_stats.enabled && !ctx.packed_adapters && !ctx.uniform_adapter &&
+        w.ffn_key_w->is_int8();
+    const int profile_ffn_key = profiler.begin(stream, "ffn_key");
+    if (fuse_ffn_key_relu2) {
+      rwkv7_w8a16_linear_relu2_launch(
+          stream, rows, C, F, buf.mixed, w.ffn_key_w->i8.p,
+          reinterpret_cast<const half*>(w.ffn_key_w->scale.p),
+          tensor_w8_layout(w.ffn_key_w),
+          buf.hid, lt_workspace.p, lt_workspace.n);
+    } else {
+      linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, buf.mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, buf.hid);
+      miss_add(4, buf.mixed, buf.hid);
+    }
+    profiler.end(stream, profile_ffn_key);
+
+    if (ctx.mode == ForwardMode::Dense && weights.cmix_stats.enabled && T == 1) {
+      rwkv7_cmix_stats_relu2_launch(
+          stream, rows, F, buf.hid, weights.cmix_stats.nonzero.p + layer,
+          weights.cmix_stats.total.p + layer, weights.cmix_stats.max_bits.p + layer);
+    }
+
+    const int profile_ffn_value = profiler.begin(stream, "ffn_value");
+    if (cmix_mode == CmixMode::NoFcOne) {
+      if (w.ffn_value_w->is_int8()) {
+        rwkv7_cmix_sparse_down_relu_one_i8_launch(
+            stream, C, F, buf.hid, w.ffn_value_w->i8.p,
+            reinterpret_cast<const half*>(w.ffn_value_w->scale.p), buf.cmix_out);
+      } else {
+        rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, buf.hid, hp(w.ffn_value_w), buf.cmix_out);
+      }
+    } else if (cmix_mode == CmixMode::NoFcRows2) {
+      if (rows >= 8) {
+        if (w.ffn_value_w->is_int8()) {
+          rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
+              stream, B, T, C, F, buf.hid, w.ffn_value_w->i8.p,
+              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), buf.cmix_out);
+        } else {
+          rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, B, T, C, F, buf.hid, hp(w.ffn_value_w), buf.cmix_out);
+        }
+      } else {
+        if (w.ffn_value_w->is_int8()) {
+          rwkv7_cmix_sparse_down_relu_rows_i8_launch(
+              stream, B, T, C, F, buf.hid, w.ffn_value_w->i8.p,
+              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), buf.cmix_out);
+        } else {
+          rwkv7_cmix_sparse_down_relu_rows_launch(stream, B, T, C, F, buf.hid, hp(w.ffn_value_w), buf.cmix_out);
+        }
+      }
+    } else {
+      if (!fuse_ffn_key_relu2) {
+        rwkv7_relu_square_launch(stream, buf.hid, buf.hid, static_cast<long long>(rows) * F);
+      }
+      if (w.ffn_value_w->is_int8()) {
+        rwkv7_w8a16_linear_launch(
+            stream, rows, F, C, buf.hid, w.ffn_value_w->i8.p,
+            reinterpret_cast<const half*>(w.ffn_value_w->scale.p),
+            tensor_w8_layout(w.ffn_value_w),
+            buf.cmix_out, lt_workspace.p, lt_workspace.n);
+      } else if (w.ffn_value_w->is_asym()) {
+        rwkv7_asym_linear_launch(
+            stream, rows, F, C, buf.hid, w.ffn_value_w->planes.p,
+            reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), buf.cmix_out,
+            w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
+      } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
+        rwkv7_v3a_linear_f16_lt_best_launch(
+            stream, rows, F, C, buf.hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, buf.cmix_out);
+      } else {
+        rwkv7_v3a_linear_f16_launch(stream, rows, F, C, buf.hid, hp(w.ffn_value_w), buf.cmix_out);
+      }
+    }
+    // Dense mode squared `hid` in place above; sparse modes left it raw.
+    miss_add(5, buf.hid, buf.cmix_out, cmix_mode != CmixMode::Dense);
+    profiler.end(stream, profile_ffn_value);
+
+    if (layer + 1 < dims.layers) {
+      const LayerWeights& next = weights.layers[layer + 1];
+      if (ctx.mode == ForwardMode::Dense && T == 1 && (C != 4096 || B < 512)) {
+        half* next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
+        const int profile_next_mix = profiler.begin(stream, "layer_norm_tmix_mix6");
+        rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
+            stream, rows, C, buf.x_after_att, buf.cmix_out, next_shift0, hp(next.ln1_w), hp(next.ln1_b),
+            hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k), hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
+            x_next, buf.xr, buf.xw, buf.xk, buf.xv, buf.xa, buf.xg, kLnEps);
+        profiler.end(stream, profile_next_mix);
+        xx_next = x_next;
+        pre_mix_ready = true;
+      } else if (ctx.mode == ForwardMode::IndexedDecode && (C != 4096 || B < 512)) {
+        half* next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
+        const int profile_next_mix = profiler.begin(stream, "layer_norm_tmix_mix6");
+        rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
+            stream, rows, C, buf.x_after_att, buf.cmix_out, next_shift0, ctx.d_slots,
+            hp(next.ln1_w), hp(next.ln1_b),
+            hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k),
+            hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
+            x_next, buf.xr, buf.xw, buf.xk, buf.xv, buf.xa, buf.xg, kLnEps);
+        profiler.end(stream, profile_next_mix);
+        xx_next = x_next;
+        pre_mix_ready = true;
+      } else {
+        const int profile_next_ln = profiler.begin(stream, "layer_norm_next");
+        rwkv7_v3a_add_layer_norm_f16_launch(
+            stream, rows, C, buf.x_after_att, buf.cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
+        profiler.end(stream, profile_next_ln);
+      }
+      if (ctx.verify && (layer == mtp::FirstTap || layer == mtp::SecondTap)) {
+        check_cuda(cudaMemcpyAsync(
+                       ctx.verify->features + static_cast<std::size_t>(layer == mtp::FirstTap ? 1 : 2) * rows * C,
+                       x_next, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+                   "save MTP tap");
+      }
+      std::swap(x_cur, x_next);
+      std::swap(xx_cur, xx_next);
+    } else {
+      const int profile_last_ln = profiler.begin(stream, "layer_norm_last");
+      if (ctx.mode == ForwardMode::Varlen) {
+        if (ctx.num_outputs > 0) {
+          rwkv7_v3a_add_last_layer_norm_varlen_f16_launch(
+              stream, ctx.num_outputs, C, buf.x_after_att, buf.cmix_out, ctx.d_output_tok_indices,
+              hp(weights.ln_out_w), hp(weights.ln_out_b), buf.final_x, kLnEps);
+        }
+      } else if (ctx.verify) {
+        rwkv7_v3a_add_layer_norm_f16_launch(
+            stream, rows, C, buf.x_after_att, buf.cmix_out,
+            hp(weights.ln_out_w), hp(weights.ln_out_b), x_next, buf.final_x, kLnEps);
+        check_cuda(cudaMemcpyAsync(ctx.verify->features, buf.final_x, row_elems * sizeof(half),
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "save MTP hidden");
+      } else {
+        rwkv7_v3a_add_last_layer_norm_f16_launch(
+            stream, B, T, C, buf.x_after_att, buf.cmix_out,
+            hp(weights.ln_out_w), hp(weights.ln_out_b), buf.final_x, kLnEps);
+      }
+      profiler.end(stream, profile_last_ln);
+    }
+    check_launch("launch backend layer");
+  }
+
+  const int profile_advance = profiler.begin(stream, "advance_elapsed");
+  if (ctx.mode == ForwardMode::Dense) {
+    rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
+  } else if (ctx.mode == ForwardMode::IndexedDecode) {
+    rwkv7_v3a_advance_i32_indexed_launch(stream, state.elapsed.p, ctx.d_slots, 1, B);
+  } else {
+    rwkv7_v3a_advance_i32_varlen_launch(stream, state.elapsed.p, ctx.d_slots, ctx.d_cu_seqlens, ctx.num_seqs);
+  }
+  profiler.end(stream, profile_advance);
+
+  if (ctx.embed_in != nullptr && ctx.embed_in->d_hidden_out != nullptr) {
+    check_cuda(
+        cudaMemcpyAsync(
+            ctx.embed_in->d_hidden_out,
+            buf.final_x,
+            static_cast<std::size_t>(output_rows) * C * sizeof(half),
+            cudaMemcpyDeviceToDevice,
+            stream),
+        "copy backend hidden out");
+  }
+
+  const int head_rows = (ctx.mode == ForwardMode::Varlen) ? ctx.num_outputs : output_rows;
+  if (head_rows > 0) {
+    PathConfig head_path;
+    head_path.rows = head_rows;
+    head_path.use_batched_rkv = false;
+    head_path.cmix = CmixMode::Dense;
+    const int profile_head = profiler.begin(stream, "head");
+    linear_orig_layout_launch(
+        stream, head_path, LinearGroup::Head, head_rows, C, V, buf.final_x,
+        weights.head_w, lt_workspace.p, lt_workspace.n, buf.logits_f16);
+    profiler.end(stream, profile_head);
+    check_launch("launch backend head");
+
+    const int profile_logits = profiler.begin(stream, "f16_to_f32_logits");
+    if (ctx.mode == ForwardMode::Dense) {
+      rwkv7_v4_f16_to_f32_launch(
+          stream, buf.logits_f16, out.values.p, static_cast<std::size_t>(head_rows) * V);
+    } else {
+      const int32_t* out_slots =
+          (ctx.mode == ForwardMode::IndexedDecode) ? ctx.d_slots : ctx.d_output_slots;
+      rwkv7_v4_f16_to_f32_indexed_launch(stream, head_rows, V, buf.logits_f16, out.values.p, out_slots);
+    }
+    profiler.end(stream, profile_logits);
+    check_launch("launch backend logits f16->f32");
+  }
+}
+
 }  // namespace
 
 void run_backend_forward(
@@ -232,17 +1063,11 @@ void run_backend_forward(
     GenerationState& state,
     DeviceLogits& out,
     bool sync_stream,
-    const ForwardEmbedInput* embed_in, const VerifyOutputs* verify) {
+    const ForwardEmbedInput* embed_in,
+    const VerifyOutputs* verify) {
   const auto& dims = weights.dims;
-  // Normal callers prepared the lease on their request thread; this fallback
-  // keeps direct backend users working.
-  if (state.adapter && !state.adapter_gpu) {
-    validate_adapter_dims(*state.adapter, dims);
-    state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(
-        *state.adapter, &state.adapter_cold);
-    if (state.adapter_cold)
-      state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
-  }
+  ensure_adapter_lease(state, dims);
+
   int B = 0;
   int T = 0;
   if (embed_in != nullptr) {
@@ -287,31 +1112,22 @@ void run_backend_forward(
   run.wkv32 = use_wkv32;
   run.cmix_sparse = cmix_sparse;
   const int C = dims.channels;
+  const int V = dims.vocab;
   PathConfig path = select_path(run, C);
   const int rows = B * T;
   if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
   const int output_rows = verify ? rows : B;
-  const int H = dims.heads;
-  const int N = dims.head_size;
-  const int V = dims.vocab;
-  const int F = dims.ffn;
 
-  if (!out.backend_workspace) {
-    out.backend_workspace = std::make_shared<ForwardResources>();
-  }
-  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
-  resources->arena.allocate(static_cast<std::size_t>(rows) * C * 21 + static_cast<std::size_t>(output_rows) * C +
-                            static_cast<std::size_t>(rows) * F +
-                            static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
-  resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
+  auto resources = ensure_workspace(out);
+  HalfArena& active_arena = (T == 1) ? resources->decode_arena : resources->prefill_arena;
+  const ArenaBuffers buf = allocate_arena_buffers(active_arena, rows, output_rows, dims);
+
   cudaStream_t stream = (embed_in != nullptr && embed_in->stream != nullptr) ? embed_in->stream : nullptr;
   if (stream == nullptr) {
     resources->ensure_stream();
     stream = resources->stream;
   }
-  HalfArena& arena = resources->arena;
-  DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
 
   const bool use_gpu_emb =
@@ -321,11 +1137,16 @@ void run_backend_forward(
     throw std::runtime_error("cpu emb+ln0 table is not ready");
   }
 
+  int32_t* d_tokens_ptr = nullptr;
   std::uint16_t* host_x_ptr = nullptr;
   std::size_t host_x_bytes = 0;
   if (use_gpu_emb) {
-    const std::size_t tok_cap = std::max<std::size_t>(static_cast<std::size_t>(rows), 256);
-    resources->d_tokens.resize(tok_cap, "alloc backend d_tokens");
+    DeviceBuffer<int32_t>& tok_buf = (T == 1) ? resources->d_decode_meta : resources->d_prefill_tokens;
+    const std::size_t tok_cap = (T == 1)
+        ? std::max<std::size_t>(static_cast<std::size_t>(rows) * 2, 512)
+        : std::max<std::size_t>(static_cast<std::size_t>(rows), 256);
+    tok_buf.resize(tok_cap, "alloc backend d_tokens");
+    d_tokens_ptr = tok_buf.p;
     auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
     hmeta.resize(static_cast<std::size_t>(rows) * sizeof(int32_t));
     auto* h_tok = reinterpret_cast<int32_t*>(hmeta.p);
@@ -339,7 +1160,7 @@ void run_backend_forward(
       }
     }
     check_cuda(
-        cudaMemcpyAsync(resources->d_tokens.p, h_tok, static_cast<std::size_t>(rows) * sizeof(int32_t),
+        cudaMemcpyAsync(d_tokens_ptr, h_tok, static_cast<std::size_t>(rows) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream),
         "copy backend token ids");
   } else if (embed_in == nullptr) {
@@ -370,48 +1191,12 @@ void run_backend_forward(
   if (uniform_adapter && state.adapter->scale == 0.0f) uniform_adapter = nullptr;
   if (uniform_adapter)
     refresh_uniform_table(*resources, *uniform_adapter, state.adapter->scale, dims, stream);
-  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
-  half* x0 = arena.take(row_elems, "x0");
-  half* x1 = arena.take(row_elems, "x1");
-  half* xx0 = arena.take(row_elems, "xx0");
-  half* xx1 = arena.take(row_elems, "xx1");
-  half* xr = arena.take(row_elems, "xr");
-  half* xw = arena.take(row_elems, "xw");
-  half* xk = arena.take(row_elems, "xk");
-  half* xv = arena.take(row_elems, "xv");
-  half* xa = arena.take(row_elems, "xa");
-  half* xg = arena.take(row_elems, "xg");
-  half* r = arena.take(row_elems, "r");
-  half* k = arena.take(row_elems, "k");
-  half* v_base = arena.take(row_elems, "v_base");
-  half* v_first = arena.take(row_elems, "v_first");
-  half* v_out = arena.take(row_elems, "v_out");
-  half* w1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "w1");
-  half* a1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "a1");
-  half* g1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "g1");
-  half* v1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "v1");
-  half* w12 = arena.take(row_elems, "w12");
-  half* a12 = arena.take(row_elems, "a12");
-  half* g = arena.take(row_elems, "g");
-  half* w_raw = arena.take(row_elems, "w_raw");
-  half* k2 = xr;
-  half* neg_kk = xw;
-  half* kka = xk;
-  half* y = xv;
-  half* y2 = xa;
-  half* att_out = xg;
-  half* x_after_att = w12;
-  half* ln2_out = r;
-  half* mixed = k;
-  half* hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
-  half* cmix_out = v_base;
-  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
-  half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
 
   out.rows = output_rows;
   out.vocab_size = V;
   out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
 
+  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
   if (embed_in != nullptr) {
     if (embed_in->apply_ln0) {
       if (!weights.layers[0].ln0_w || !weights.layers[0].ln0_b) {
@@ -419,543 +1204,76 @@ void run_backend_forward(
       }
       rwkv7_v3a_layer_norm_f16_launch(
           stream, rows, C, embed_in->d_embeds,
-          hp(weights.layers[0].ln0_w), hp(weights.layers[0].ln0_b), x0, kLnEps);
+          hp(weights.layers[0].ln0_w), hp(weights.layers[0].ln0_b), buf.x0, kLnEps);
     } else {
       check_cuda(
-          cudaMemcpyAsync(x0, embed_in->d_embeds, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
+          cudaMemcpyAsync(buf.x0, embed_in->d_embeds, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream),
           "copy backend input embeds");
     }
   } else if (!use_gpu_emb) {
-    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
+    check_cuda(cudaMemcpyAsync(buf.x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
                "copy backend emb rows");
   }
 
-  auto enqueue_forward_body = [&](bool capturing) {
-    auto check_launch = [&](const char* what) {
-      if (!capturing) check_cuda(cudaGetLastError(), what);
-    };
-    if (use_gpu_emb) {
-      const int profile_emb = profiler.begin(stream, "emb_gather");
-      rwkv7_v4_gather_emb_f16_launch(
-          stream, rows, C, resources->d_tokens.p,
-          reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), x0);
-      profiler.end(stream, profile_emb);
-      check_launch("launch backend emb gather");
-    }
-    const int profile_ln1 = profiler.begin(stream, "layer_norm_ln1");
-    rwkv7_v3a_layer_norm_f16_launch(
-        stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
-    profiler.end(stream, profile_ln1);
-    half* x_cur = x0;
-    half* xx_cur = xx0;
-    half* x_next = x1;
-    half* xx_next = xx1;
-    bool pre_mix_ready = false;
+  ForwardBodyContext ctx{};
+  ctx.mode = ForwardMode::Dense;
+  ctx.weights = &weights;
+  ctx.path = &path;
+  ctx.resources = resources.get();
+  ctx.state = &state;
+  ctx.out = &out;
+  ctx.profiler = &profiler;
+  ctx.buf = &buf;
+  ctx.stream = stream;
+  ctx.B = B;
+  ctx.T = T;
+  ctx.rows = rows;
+  ctx.output_rows = output_rows;
+  ctx.S = S;
+  ctx.use_wkv32 = use_wkv32;
+  ctx.cmix_sparse = &cmix_sparse;
+  ctx.use_gpu_emb = use_gpu_emb;
+  ctx.d_tokens = d_tokens_ptr;
+  ctx.row_adapters = row_adapters;
+  ctx.packed_adapters = packed_adapters;
+  ctx.uniform_adapter = uniform_adapter;
+  ctx.embed_in = embed_in;
+  ctx.verify = verify;
 
-    for (int layer = 0; layer < dims.layers; ++layer) {
-      const LayerWeights& w = weights.layers[layer];
-      // relu2_input: `input` is the FFN pre-activation (sparse value kernels
-      // square it internally), so the adapter must apply relu(x)^2 itself.
-      const auto miss_add = [&](int target, const half *input, half *output, bool relu2_input = false) {
-        const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
-        const int* row_slot = nullptr;
-        const rwkv7_miss::Linear* table = nullptr;
-        int max_rank = 0;
-        if (packed_adapters) {
-          if (!row_adapters->present[index]) return;
-          row_slot = row_adapters->row_slot.p;
-          table = row_adapters->table.p + index * row_adapters->slots;
-          max_rank = row_adapters->max_rank;
-        } else if (uniform_adapter) {
-          if (!resources->uniform_present[index]) return;
-          table = resources->uniform_table.p + index;  // one slot, all rows
-          max_rank = resources->uniform_max_rank;
-        } else {
-          return;
-        }
-        const int in = target == rwkv7_miss::FfnValue ? F : C;
-        const int out_features = target == rwkv7_miss::FfnKey ? F : C;
-        resources->adapter_latent.resize(rwkv7_miss::forward_rows_scratch(rows, in, max_rank),
-                                         "adapter latent");
-        rwkv7_miss::forward_rows(stream, rows, in, out_features, max_rank, row_slot, table,
-                                 input, output, resources->adapter_latent.p, relu2_input);
-      };
-
-      const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
-      const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
-      const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
-      const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
-      if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
-        throw std::runtime_error("lowrank exceeds arena max");
-      }
-
-      half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
-      half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
-      half* layer_state16 = nullptr;
-      float* layer_state32 = nullptr;
-      if (use_wkv32) {
-        layer_state32 = state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N;
-      } else {
-        layer_state16 = state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N;
-      }
-
-      if (verify && T > 1)
-        check_cuda(cudaMemcpyAsync(verify->shifts + layer * 2 * rows * C, xx_cur,
-                                   rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift0");
-      if (!pre_mix_ready) {
-        const int profile_tmix = profiler.begin(stream, "tmix_mix6");
-        rwkv7_tmix_mix6_launch(
-            stream,
-            B,
-            T,
-            C,
-            xx_cur,
-            shift0,
-            hp(w.att_x_r),
-            hp(w.att_x_w),
-            hp(w.att_x_k),
-            hp(w.att_x_v),
-            hp(w.att_x_a),
-            hp(w.att_x_g),
-            xr,
-            xw,
-            xk,
-            xv,
-            xa,
-            xg);
-        profiler.end(stream, profile_tmix);
-      } else {
-        pre_mix_ready = false;
-      }
-
-      static const bool allow_3way_rkv = []() {
-        const char* env = std::getenv("RWKV_W8A16_3WAY_M1");
-        if (env && env[0] == '0' && env[1] == '\0') return false;
-        const char* env2 = std::getenv("RWKV_W8A16_3WAY");
-        if (env2 && env2[0] == '0' && env2[1] == '\0') return false;
-        return true;
-      }();
-      const bool use_3way_rkv =
-          allow_3way_rkv && !packed_adapters && !uniform_adapter &&
-          w.att_receptance_w->is_int8() && w.att_receptance_w->i8_packed &&
-          w.att_key_w->is_int8() && w.att_key_w->i8_packed &&
-          w.att_value_w->is_int8() && w.att_value_w->i8_packed;
-      if (use_3way_rkv) {
-        const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
-        rwkv7_w8a16_linear_3way_launch(
-            stream, rows, C, C,
-            xr, xk, xv,
-            w.att_receptance_w->i8.p, w.att_key_w->i8.p, w.att_value_w->i8.p,
-            reinterpret_cast<const half*>(w.att_receptance_w->scale.p),
-            reinterpret_cast<const half*>(w.att_key_w->scale.p),
-            reinterpret_cast<const half*>(w.att_value_w->scale.p),
-            r, k, v_base, lt_workspace.p, lt_workspace.n);
-        profiler.end(stream, profile_att_rkv);
-      } else {
-        const int profile_att_receptance = profiler.begin(stream, "att_receptance");
-        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
-        miss_add(0, xr, r);
-        profiler.end(stream, profile_att_receptance);
-        const int profile_att_key = profiler.begin(stream, "att_key");
-        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
-        miss_add(1, xk, k);
-        profiler.end(stream, profile_att_key);
-        const int profile_att_value = profiler.begin(stream, "att_value");
-        linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
-        miss_add(2, xv, v_base);
-        profiler.end(stream, profile_att_value);
-      }
-      half* v_use = v_base;
-      bool v_done = false;
-
-      const int lr_limit = lowrank_rows_limit(C);
-      const bool use_lr_mma =
-          rows >= 5 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
-          (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
-          (layer == 0 || (Rv % 32 == 0)) &&
-          rwkv7_v3a_lowrank_mma_supported();
-      const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
-      const bool use_lr_lt =
-          rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
-          (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
-      if (use_lr_lt) {
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(
-            stream, rows, C, Rw, xw, hp(w.att_w1_t), lt_workspace.p, lt_workspace.n, w1);
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(
-            stream, rows, C, Ra, xa, hp(w.att_a1_t), lt_workspace.p, lt_workspace.n, a1);
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(
-            stream, rows, C, Rg, xg, hp(w.att_g1_t), lt_workspace.p, lt_workspace.n, g1);
-        if (layer != 0) {
-          rwkv7_v3a_linear_f16_orig_lt_best_launch(
-              stream, rows, C, Rv, xv, hp(w.att_v1_t), lt_workspace.p, lt_workspace.n, v1);
-        }
-      } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-        rwkv7_v3a_linear_wagv_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-        rwkv7_v3a_linear_wag_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
-      } else {
-        linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
-        linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
-        linear_rank_in_launch(stream, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
-      }
-      profiler.end(stream, profile_att_lowrank);
-
-      const int profile_att_lowrank_out = profiler.begin(stream, "att_lowrank_out");
-      if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-        rwkv7_v3a_linear_wagv_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
-            hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
-        v_use = v_out;
-        v_done = true;
-      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-        rwkv7_v3a_linear_wag_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
-      } else {
-        linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
-        linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
-        linear_rank_out_act_launch(stream, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
-      }
-
-      if (layer == 0) {
-        check_cuda(cudaMemcpyAsync(v_first, v_base, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream), "copy v_first");
-      } else if (!v_done) {
-        if (!use_lr_lt) {
-          linear_rank_in_launch(stream, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-        }
-        linear_rank_out_launch(stream, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-        v_use = v_out;
-      }
-      profiler.end(stream, profile_att_lowrank_out);
-
-      static const bool allow_wkv_fused_one = []() {
-        const char* env = std::getenv("RWKV_WKV_FUSED_ONE");
-        return !(env && env[0] == '0' && env[1] == '\0');
-      }();
-      static const bool allow_wkv_fused_seq = []() {
-        const char* env = std::getenv("RWKV_WKV_FUSED_SEQ");
-        return !(env && env[0] == '0' && env[1] == '\0');
-      }();
-      if (allow_wkv_fused_one && T == 1 && !use_wkv32) {
-        const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
-        rwkv7_wkv_fp16_one_fused_launch(
-            stream, B, C, H, layer_state16,
-            r, w12, hp(w.att_w0),
-            k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
-            v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-            y2, state.elapsed.p);
-        profiler.end(stream, profile_wkv_fused);
-      } else if (T > 1 && (verify || (allow_wkv_fused_seq && !use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
-        const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
-        rwkv7_wkv_fp16_seq_fused_launch(
-            stream, B, T, C, H, layer_state16,
-            r, w12, hp(w.att_w0),
-            k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
-            v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-            y2, state.elapsed.p, verify ? verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
-        profiler.end(stream, profile_wkv_fused);
-      } else {
-        const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
-        rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
-        profiler.end(stream, profile_kk_gate);
-        const int profile_wkv = profiler.begin(stream, "wkv");
-        if (use_wkv32) {
-          rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-          rwkv7_wkv_fp32io16_launch(stream, B, T, C, H, 0, layer_state32, r, w_raw, k2, v_use, neg_kk, kka, y);
-        } else if (T <= 16 || allow_wkv_fused_seq) {
-          rwkv7_wkv_fp16_seq_w0_launch(stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
-        } else {
-          rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-          rwkv7_wkv_fp16_seq_launch(stream, B, T, C, H, layer_state16, r, w_raw, k2, v_use, neg_kk, kka, y, state.elapsed.p);
-        }
-        profiler.end(stream, profile_wkv);
-
-        const int profile_att_post = profiler.begin(stream, "tmix_lnx_rkvres_xg");
-        rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, T, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-        profiler.end(stream, profile_att_post);
-      }
-      const int profile_att_output = profiler.begin(stream, "att_output");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace.p, lt_workspace.n, att_out);
-      miss_add(3, y2, att_out);
-      profiler.end(stream, profile_att_output);
-      const int profile_ffn_mix = profiler.begin(stream, "ffn_mix");
-      if (T == 1) {
-        rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
-            stream, rows, C, x_cur, att_out, shift1, hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k), x_after_att, mixed, kLnEps);
-      } else {
-        rwkv7_v3a_add_layer_norm_f16_launch(
-            stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, ln2_out, kLnEps);
-        if (verify)
-          check_cuda(cudaMemcpyAsync(verify->shifts + (layer * 2 + 1) * rows * C, ln2_out,
-                                     rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP shift1");
-        rwkv7_cmix_mix_launch(stream, B, T, C, ln2_out, shift1, hp(w.ffn_x_k), mixed);
-      }
-      profiler.end(stream, profile_ffn_mix);
-
-      const int layer_sparse_max_rows =
-          layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
-              ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
-              : weights.cmix_sparse_max_rows;
-      CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
-      static const bool allow_sparse_2560 = []() {
-        const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
-        return !(env && env[0] == '0' && env[1] == '\0');
-      }();
-      const int sparse_min_c = allow_sparse_2560 ? 2560 : 4096;
-      if (run.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-          w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
-        cmix_mode = CmixMode::NoFcRows2;
-      }
-
-      static const bool allow_fuse_relu2 = []() {
-        const char* env = std::getenv("RWKV_W8A16_FUSE_RELU2");
-        return !(env && env[0] == '0' && env[1] == '\0');
-      }();
-      const bool fuse_ffn_key_relu2 =
-          allow_fuse_relu2 && cmix_mode == CmixMode::Dense &&
-          !weights.cmix_stats.enabled && !packed_adapters && !uniform_adapter &&
-          w.ffn_key_w->is_int8();
-      const int profile_ffn_key = profiler.begin(stream, "ffn_key");
-      if (fuse_ffn_key_relu2) {
-        rwkv7_w8a16_linear_relu2_launch(
-            stream, rows, C, F, mixed, w.ffn_key_w->i8.p,
-            reinterpret_cast<const half*>(w.ffn_key_w->scale.p),
-            w.ffn_key_w->i8_packed ? W8BLayout::PackedNK
-                                   : (w.ffn_key_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK),
-            hid, lt_workspace.p, lt_workspace.n);
-      } else {
-        linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
-        miss_add(4, mixed, hid);
-      }
-      profiler.end(stream, profile_ffn_key);
-      if (weights.cmix_stats.enabled && T == 1) {
-        rwkv7_cmix_stats_relu2_launch(
-            stream, rows, F, hid, weights.cmix_stats.nonzero.p + layer,
-            weights.cmix_stats.total.p + layer, weights.cmix_stats.max_bits.p + layer);
-      }
-      const int profile_ffn_value = profiler.begin(stream, "ffn_value");
-      if (cmix_mode == CmixMode::NoFcOne) {
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_cmix_sparse_down_relu_one_i8_launch(
-              stream, C, F, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-        } else {
-          rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      } else if (cmix_mode == CmixMode::NoFcRows2) {
-        if (rows >= 8) {
-          if (w.ffn_value_w->is_int8()) {
-            rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
-                stream, B, T, C, F, hid, w.ffn_value_w->i8.p,
-                reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-          } else {
-            rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, B, T, C, F, hid, hp(w.ffn_value_w), cmix_out);
-          }
-        } else {
-          if (w.ffn_value_w->is_int8()) {
-            rwkv7_cmix_sparse_down_relu_rows_i8_launch(
-                stream, B, T, C, F, hid, w.ffn_value_w->i8.p,
-                reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-          } else {
-            rwkv7_cmix_sparse_down_relu_rows_launch(stream, B, T, C, F, hid, hp(w.ffn_value_w), cmix_out);
-          }
-        }
-      } else {
-        if (!fuse_ffn_key_relu2) {
-          rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-        }
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_w8a16_linear_launch(
-              stream, rows, F, C, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p),
-              w.ffn_value_w->i8_packed ? W8BLayout::PackedNK
-                                       : (w.ffn_value_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK),
-              cmix_out, lt_workspace.p, lt_workspace.n);
-        } else if (w.ffn_value_w->is_asym()) {
-          rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
-              reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
-              w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
-        } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
-          rwkv7_v3a_linear_f16_lt_best_launch(
-              stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
-        } else {
-          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      }
-      // Dense mode squared `hid` in place above; sparse modes left it raw.
-      miss_add(5, hid, cmix_out, cmix_mode != CmixMode::Dense);
-      profiler.end(stream, profile_ffn_value);
-
-      if (layer + 1 < dims.layers) {
-        const LayerWeights& next = weights.layers[layer + 1];
-        if (T == 1 && (C != 4096 || B < 512)) {
-          half* next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
-          const int profile_next_mix = profiler.begin(stream, "layer_norm_tmix_mix6");
-          rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
-              stream, rows, C, x_after_att, cmix_out, next_shift0, hp(next.ln1_w), hp(next.ln1_b),
-              hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k), hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
-              x_next, xr, xw, xk, xv, xa, xg, kLnEps);
-          profiler.end(stream, profile_next_mix);
-          xx_next = x_next;
-          pre_mix_ready = true;
-        } else {
-          const int profile_next_ln = profiler.begin(stream, "layer_norm_next");
-          rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
-          profiler.end(stream, profile_next_ln);
-        }
-        if (verify && (layer == mtp::FirstTap || layer == mtp::SecondTap))
-          check_cuda(cudaMemcpyAsync(verify->features + (layer == mtp::FirstTap ? 1 : 2) * rows * C, x_next,
-                                     rows * C * sizeof(half), cudaMemcpyDeviceToDevice, stream), "save MTP tap");
-        std::swap(x_cur, x_next);
-        std::swap(xx_cur, xx_next);
-      } else {
-        const int profile_last_ln = profiler.begin(stream, "layer_norm_last");
-        if (verify) {
-          rwkv7_v3a_add_layer_norm_f16_launch(stream, rows, C, x_after_att, cmix_out,
-              hp(weights.ln_out_w), hp(weights.ln_out_b), x_next, final_x, kLnEps);
-          check_cuda(cudaMemcpyAsync(verify->features, final_x, rows * C * sizeof(half),
-                                     cudaMemcpyDeviceToDevice, stream), "save MTP hidden");
-        } else {
-          rwkv7_v3a_add_last_layer_norm_f16_launch(
-              stream, B, T, C, x_after_att, cmix_out, hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
-        }
-        profiler.end(stream, profile_last_ln);
-      }
-      check_launch("launch backend layer");
-    }
-
-    const int profile_advance = profiler.begin(stream, "advance_elapsed");
-    rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
-    profiler.end(stream, profile_advance);
-    if (embed_in != nullptr && embed_in->d_hidden_out != nullptr) {
-      check_cuda(
-          cudaMemcpyAsync(
-              embed_in->d_hidden_out,
-              final_x,
-              static_cast<std::size_t>(output_rows) * C * sizeof(half),
-              cudaMemcpyDeviceToDevice,
-              stream),
-          "copy backend hidden out");
-    }
-    PathConfig head_path;
-    head_path.rows = output_rows;
-    head_path.use_batched_rkv = false;
-    head_path.cmix = CmixMode::Dense;
-    const int profile_head = profiler.begin(stream, "head");
-    linear_orig_layout_launch(
-        stream,
-        head_path,
-        LinearGroup::Head,
-        output_rows,
-        C,
-        V,
-        final_x,
-        weights.head_w,
-        lt_workspace.p,
-        lt_workspace.n,
-        logits_f16);
-    profiler.end(stream, profile_head);
-    check_launch("launch backend head");
-    const int profile_logits = profiler.begin(stream, "f16_to_f32_logits");
-    rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out.values.p,
-                               static_cast<std::size_t>(output_rows) * V);
-    profiler.end(stream, profile_logits);
-    check_launch("launch backend logits f16->f32");
-  };
-
+  GraphCache& graph_cache = (T == 1) ? resources->decode_graphs : resources->prefill_graphs;
   const bool graph_eligible =
       embed_in == nullptr &&
       (verify || T == 1 || (prefill_graphs_enabled() && T <= 512)) &&
       !profiler.enabled && !weights.cmix_stats.enabled &&
       !packed_adapters && !uniform_adapter &&
-      !resources->graph_capture_failed && cuda_graphs_enabled();
+      !graph_cache.capture_failed && cuda_graphs_enabled();
   if (graph_eligible) {
-    const void* head_data = weights.head_w->is_int8()
-        ? static_cast<const void*>(weights.head_w->i8.p)
-        : (weights.head_w->is_asym()
-               ? static_cast<const void*>(weights.head_w->planes.p)
-               : static_cast<const void*>(weights.head_w->f16.p));
     const DecodeGraphKey key{
         weights.generation,
-        head_data,
+        head_weight_data_ptr(weights.head_w),
         B,
         T,
         S,
         use_wkv32,
         cmix_sparse,
-        x0,
+        buf.x0,
         state.shift.p,
         use_wkv32 ? static_cast<const void*>(state.wkv_state32.p)
                   : static_cast<const void*>(state.wkv_state.p),
         state.elapsed.p,
-        lt_workspace.p,
+        resources->lt_workspace.p,
         out.values.p,
-        use_gpu_emb ? static_cast<const void*>(resources->d_tokens.p) : nullptr,
+        use_gpu_emb ? static_cast<const void*>(d_tokens_ptr) : nullptr,
         nullptr,
         use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr,
         verify ? *verify : VerifyOutputs{}};
-
-    auto git = resources->decode_graphs.find(key);
-    if (git != resources->decode_graphs.end() && git->second != nullptr) {
-      check_cuda(cudaGraphLaunch(git->second, stream), "launch decode graph");
-      if (sync_stream)
-        check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
+    if (try_run_cached_graph(graph_cache, key, (T == 1) ? 256 : 128, stream, sync_stream,
+                             [&](bool capturing) { enqueue_forward_body_shared(ctx, capturing); })) {
       return;
-    }
-
-    const std::thread::id cur_tid = std::this_thread::get_id();
-    if (resources->has_last_eager &&
-        resources->last_eager_thread == cur_tid &&
-        resources->last_eager_key == key) {
-      check_cuda(cudaStreamSynchronize(stream), "pre-capture decode sync");
-      const cudaError_t cap_err =
-          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-      if (cap_err == cudaSuccess) {
-        cudaGraph_t graph = nullptr;
-        try {
-          enqueue_forward_body(true);
-        } catch (...) {
-          cudaStreamEndCapture(stream, &graph);
-          if (graph) cudaGraphDestroy(graph);
-          throw;
-        }
-        const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
-        if (end_err == cudaSuccess && graph != nullptr) {
-          cudaGraphExec_t exec = nullptr;
-          const cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
-          cudaGraphDestroy(graph);
-          graph = nullptr;
-          if (inst_err == cudaSuccess && exec != nullptr) {
-            if (resources->decode_graphs.size() >= 256) {
-              for (auto& kv : resources->decode_graphs) {
-                if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
-              }
-              resources->decode_graphs.clear();
-            }
-            resources->decode_graphs.emplace(key, exec);
-            check_cuda(cudaGraphLaunch(exec, stream), "launch captured decode graph");
-            if (sync_stream)
-              check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
-            return;
-          }
-        }
-        if (graph != nullptr) cudaGraphDestroy(graph);
-      }
-      // Capture failed (e.g. external profiler mode): clear error and fall back cleanly.
-      (void)cudaGetLastError();
-      resources->graph_capture_failed = true;
-    } else {
-      resources->last_eager_key = key;
-      resources->last_eager_thread = cur_tid;
-      resources->has_last_eager = true;
     }
   }
 
-  enqueue_forward_body(false);
+  enqueue_forward_body_shared(ctx, false);
   if (sync_stream || profiler.enabled)
     check_cuda(cudaStreamSynchronize(stream), "sync backend stream");
   profiler.report();
@@ -971,13 +1289,8 @@ void run_backend_forward_indexed_decode(
     DeviceLogits& out,
     bool sync_stream) {
   const auto& dims = weights.dims;
-  if (state.adapter && !state.adapter_gpu) {
-    validate_adapter_dims(*state.adapter, dims);
-    state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(
-        *state.adapter, &state.adapter_cold);
-    if (state.adapter_cold)
-      state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
-  }
+  ensure_adapter_lease(state, dims);
+
   const int active_B = static_cast<int>(token_batch.size());
   if (active_B <= 0 || static_cast<int>(slot_indices.size()) != active_B) {
     throw std::runtime_error("indexed decode batch/slot size mismatch");
@@ -987,10 +1300,7 @@ void run_backend_forward_indexed_decode(
     throw std::runtime_error("indexed decode state invalid or precision mismatch");
   }
   const int C = dims.channels;
-  const int H = dims.heads;
-  const int N = dims.head_size;
   const int V = dims.vocab;
-  const int F = dims.ffn;
 
   for (int i = 0; i < active_B; ++i) {
     if (token_batch[static_cast<std::size_t>(i)] < 0 ||
@@ -1003,10 +1313,7 @@ void run_backend_forward_indexed_decode(
     }
   }
 
-  if (!out.backend_workspace) {
-    out.backend_workspace = std::make_shared<ForwardResources>();
-  }
-  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
+  auto resources = ensure_workspace(out);
   resources->ensure_stream();
   cudaStream_t stream = resources->stream;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
@@ -1023,7 +1330,7 @@ void run_backend_forward_indexed_decode(
   const bool graph_eligible =
       !profiler.enabled && !weights.cmix_stats.enabled &&
       !packed_adapters && !uniform_adapter &&
-      !resources->graph_capture_failed && cuda_graphs_enabled();
+      !resources->indexed_decode_graphs.capture_failed && cuda_graphs_enabled();
   const int B = graph_eligible ? select_decode_bucket(active_B) : active_B;
 
   Case run;
@@ -1035,26 +1342,21 @@ void run_backend_forward_indexed_decode(
   const int rows = B;
   const int output_rows = B;
 
-  resources->arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
-                            static_cast<std::size_t>(output_rows) * C +
-                            static_cast<std::size_t>(rows) * F +
-                            static_cast<std::size_t>(rows) * kLowrankMax * 4 +
-                            static_cast<std::size_t>(output_rows) * V);
-  resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
-  HalfArena& arena = resources->arena;
-  DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
+  const ArenaBuffers buf = allocate_arena_buffers(resources->decode_arena, rows, output_rows, dims);
 
-  const std::size_t meta_cap = std::max<std::size_t>(static_cast<std::size_t>(B), 256);
-  resources->d_tokens.resize(meta_cap, "alloc indexed decode d_tokens");
-  resources->d_slot_indices.resize(meta_cap, "alloc indexed decode d_slot_indices");
+  const std::size_t meta_ints = static_cast<std::size_t>(B) * 2;
+  resources->d_decode_meta.resize(std::max<std::size_t>(meta_ints, 512), "alloc indexed decode meta");
+  int32_t* d_tokens_ptr = resources->d_decode_meta.p;
+  int32_t* d_slots_ptr = resources->d_decode_meta.p + B;
 
   const bool use_gpu_emb = (weights.gpu_emb_ln0_f16.p != nullptr);
   if (!use_gpu_emb && weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
     throw std::runtime_error("cpu emb+ln0 table is not ready");
   }
 
+  // Coalesce tokens + slot_indices into a single pinned H2D upload (2 -> 1 DMA).
   auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-  hmeta.resize(static_cast<std::size_t>(B) * 2 * sizeof(int32_t));
+  hmeta.resize(meta_ints * sizeof(int32_t));
   auto* h_tokens = reinterpret_cast<int32_t*>(hmeta.p);
   auto* h_slots = h_tokens + B;
   for (int i = 0; i < active_B; ++i) {
@@ -1066,52 +1368,9 @@ void run_backend_forward_indexed_decode(
     h_slots[i] = -1;
   }
   check_cuda(
-      cudaMemcpyAsync(resources->d_tokens.p, h_tokens,
-                      static_cast<std::size_t>(B) * sizeof(int32_t),
-                      cudaMemcpyHostToDevice, stream),
-      "upload indexed decode tokens");
-  check_cuda(
-      cudaMemcpyAsync(resources->d_slot_indices.p, h_slots,
-                      static_cast<std::size_t>(B) * sizeof(int32_t),
-                      cudaMemcpyHostToDevice, stream),
-      "upload indexed decode slots");
-
-  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
-  half* x0 = arena.take(row_elems, "x0");
-  half* x1 = arena.take(row_elems, "x1");
-  half* xx0 = arena.take(row_elems, "xx0");
-  half* xx1 = arena.take(row_elems, "xx1");
-  half* xr = arena.take(row_elems, "xr");
-  half* xw = arena.take(row_elems, "xw");
-  half* xk = arena.take(row_elems, "xk");
-  half* xv = arena.take(row_elems, "xv");
-  half* xa = arena.take(row_elems, "xa");
-  half* xg = arena.take(row_elems, "xg");
-  half* r = arena.take(row_elems, "r");
-  half* k = arena.take(row_elems, "k");
-  half* v_base = arena.take(row_elems, "v_base");
-  half* v_first = arena.take(row_elems, "v_first");
-  half* v_out = arena.take(row_elems, "v_out");
-  half* w1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "w1");
-  half* a1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "a1");
-  half* g1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "g1");
-  half* v1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "v1");
-  half* w12 = arena.take(row_elems, "w12");
-  half* a12 = arena.take(row_elems, "a12");
-  half* g = arena.take(row_elems, "g");
-  half* w_raw = arena.take(row_elems, "w_raw");
-  half* k2 = xr;
-  half* neg_kk = xw;
-  half* kka = xk;
-  half* y = xv;
-  half* y2 = xa;
-  half* att_out = xg;
-  half* x_after_att = w12;
-  half* mixed = k;
-  half* hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
-  half* cmix_out = v_base;
-  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
-  half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
+      cudaMemcpyAsync(resources->d_decode_meta.p, hmeta.p,
+                      meta_ints * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+      "upload indexed decode metadata");
 
   out.rows = S;
   out.vocab_size = V;
@@ -1126,389 +1385,61 @@ void run_backend_forward_indexed_decode(
           weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(h_tokens[i]) * C;
       std::copy(src, src + C, host_x_ptr + static_cast<std::size_t>(i) * C);
     }
-    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
+    check_cuda(cudaMemcpyAsync(buf.x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
                "copy indexed decode emb rows");
   }
 
-  auto enqueue_body = [&](bool capturing) {
-    auto check_launch = [&](const char* what) {
-      if (!capturing) check_cuda(cudaGetLastError(), what);
-    };
-    if (use_gpu_emb) {
-      const int profile_emb = profiler.begin(stream, "emb_gather");
-      rwkv7_v4_gather_emb_f16_launch(
-          stream, B, C, resources->d_tokens.p,
-          reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), x0);
-      profiler.end(stream, profile_emb);
-      check_launch("launch indexed emb gather");
-    }
-    const int profile_ln1 = profiler.begin(stream, "layer_norm_ln1");
-    rwkv7_v3a_layer_norm_f16_launch(
-        stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
-    profiler.end(stream, profile_ln1);
-    half* x_cur = x0;
-    half* xx_cur = xx0;
-    half* x_next = x1;
-    half* xx_next = xx1;
-    bool pre_mix_ready = false;
-
-    for (int layer = 0; layer < dims.layers; ++layer) {
-      const LayerWeights& w = weights.layers[layer];
-      const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
-        const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
-        const int* row_slot = nullptr;
-        const rwkv7_miss::Linear* table = nullptr;
-        int max_rank = 0;
-        if (packed_adapters) {
-          if (!row_adapters->present[index]) return;
-          row_slot = row_adapters->row_slot.p;
-          table = row_adapters->table.p + index * row_adapters->slots;
-          max_rank = row_adapters->max_rank;
-        } else if (uniform_adapter) {
-          if (!resources->uniform_present[index]) return;
-          table = resources->uniform_table.p + index;
-          max_rank = resources->uniform_max_rank;
-        } else {
-          return;
-        }
-        const int in = target == rwkv7_miss::FfnValue ? F : C;
-        const int out_features = target == rwkv7_miss::FfnKey ? F : C;
-        resources->adapter_latent.resize(rwkv7_miss::forward_rows_scratch(rows, in, max_rank),
-                                         "adapter latent");
-        rwkv7_miss::forward_rows(stream, rows, in, out_features, max_rank, row_slot, table,
-                                 input, output, resources->adapter_latent.p, relu2_input);
-      };
-
-      const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
-      const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
-      const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
-      const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
-      if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
-        throw std::runtime_error("lowrank exceeds arena max");
-      }
-
-      half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
-      half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
-      half* layer_state16 = use_wkv32 ? nullptr : (state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N);
-      float* layer_state32 = use_wkv32 ? (state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N) : nullptr;
-
-      if (!pre_mix_ready) {
-        const int profile_tmix = profiler.begin(stream, "tmix_mix6");
-        rwkv7_tmix_mix6_indexed_launch(
-            stream, B, C, xx_cur, shift0, resources->d_slot_indices.p,
-            hp(w.att_x_r), hp(w.att_x_w), hp(w.att_x_k),
-            hp(w.att_x_v), hp(w.att_x_a), hp(w.att_x_g),
-            xr, xw, xk, xv, xa, xg);
-        profiler.end(stream, profile_tmix);
-      } else {
-        pre_mix_ready = false;
-      }
-
-      const int profile_att_receptance = profiler.begin(stream, "att_receptance");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
-      miss_add(0, xr, r);
-      profiler.end(stream, profile_att_receptance);
-      const int profile_att_key = profiler.begin(stream, "att_key");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
-      miss_add(1, xk, k);
-      profiler.end(stream, profile_att_key);
-      const int profile_att_value = profiler.begin(stream, "att_value");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
-      miss_add(2, xv, v_base);
-      profiler.end(stream, profile_att_value);
-      half* v_use = v_base;
-      bool v_done = false;
-
-      const int lr_limit = lowrank_rows_limit(C);
-      const bool use_lr_mma =
-          rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
-          (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
-          (layer == 0 || (Rv % 32 == 0)) &&
-          rwkv7_v3a_lowrank_mma_supported();
-      const bool use_lr_lt =
-          rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
-          (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
-      const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
-      if (use_lr_lt) {
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rw, xw, hp(w.att_w1_t), lt_workspace.p, lt_workspace.n, w1);
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Ra, xa, hp(w.att_a1_t), lt_workspace.p, lt_workspace.n, a1);
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rg, xg, hp(w.att_g1_t), lt_workspace.p, lt_workspace.n, g1);
-        if (layer != 0) {
-          rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rv, xv, hp(w.att_v1_t), lt_workspace.p, lt_workspace.n, v1);
-        }
-      } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-        rwkv7_v3a_linear_wagv_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-        rwkv7_v3a_linear_wag_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
-      } else {
-        linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
-        linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
-        linear_rank_in_launch(stream, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
-      }
-      profiler.end(stream, profile_att_lowrank);
-
-      const int profile_att_lowrank_out = profiler.begin(stream, "att_lowrank_out");
-      if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-        rwkv7_v3a_linear_wagv_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
-            hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
-        v_use = v_out;
-        v_done = true;
-      } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-        rwkv7_v3a_linear_wag_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
-      } else {
-        linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
-        linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
-        linear_rank_out_act_launch(stream, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
-      }
-      if (layer == 0) {
-        check_cuda(cudaMemcpyAsync(v_first, v_base, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream), "copy v_first");
-      } else if (!v_done) {
-        if (!use_lr_lt) {
-          linear_rank_in_launch(stream, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-        }
-        linear_rank_out_launch(stream, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, B, 1, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-        v_use = v_out;
-      }
-      profiler.end(stream, profile_att_lowrank_out);
-
-      const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
-      rwkv7_tmix_kk_a_gate_launch(stream, B, 1, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
-      profiler.end(stream, profile_kk_gate);
-
-      const int profile_wkv = profiler.begin(stream, "wkv");
-      if (use_wkv32) {
-        rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-        rwkv7_wkv_fp32io16_indexed_launch(
-            stream, B, C, H, layer_state32, resources->d_slot_indices.p,
-            r, w_raw, k2, v_use, neg_kk, kka, y);
-      } else {
-        rwkv7_wkv_fp16_one_w0_indexed_launch(
-            stream, B, C, H, layer_state16, resources->d_slot_indices.p,
-            r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
-      }
-      profiler.end(stream, profile_wkv);
-
-      const int profile_att_post = profiler.begin(stream, "tmix_lnx_rkvres_xg");
-      rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, 1, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-      profiler.end(stream, profile_att_post);
-
-      const int profile_att_output = profiler.begin(stream, "att_output");
-      linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace.p, lt_workspace.n, att_out);
-      miss_add(3, y2, att_out);
-      profiler.end(stream, profile_att_output);
-
-      const int profile_ffn_mix = profiler.begin(stream, "ffn_mix");
-      rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
-          stream, rows, C, x_cur, att_out, shift1, resources->d_slot_indices.p,
-          hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k), x_after_att, mixed, kLnEps);
-      profiler.end(stream, profile_ffn_mix);
-
-      const int profile_ffn_key = profiler.begin(stream, "ffn_key");
-      linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
-      miss_add(4, mixed, hid);
-      profiler.end(stream, profile_ffn_key);
-
-      const int layer_sparse_max_rows =
-          layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
-              ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
-              : weights.cmix_sparse_max_rows;
-      CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
-      static const bool allow_sparse_2560 = []() {
-        const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
-        return !(env && env[0] == '0' && env[1] == '\0');
-      }();
-      const int sparse_min_c = allow_sparse_2560 ? 2560 : 4096;
-      if (run.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-          w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
-        cmix_mode = CmixMode::NoFcRows2;
-      }
-      const int profile_ffn_value = profiler.begin(stream, "ffn_value");
-      if (cmix_mode == CmixMode::NoFcOne) {
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_cmix_sparse_down_relu_one_i8_launch(
-              stream, C, F, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-        } else {
-          rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      } else if (cmix_mode == CmixMode::NoFcRows2) {
-        if (rows >= 8) {
-          if (w.ffn_value_w->is_int8()) {
-            rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
-                stream, B, 1, C, F, hid, w.ffn_value_w->i8.p,
-                reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-          } else {
-            rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, B, 1, C, F, hid, hp(w.ffn_value_w), cmix_out);
-          }
-        } else {
-          if (w.ffn_value_w->is_int8()) {
-            rwkv7_cmix_sparse_down_relu_rows_i8_launch(
-                stream, B, 1, C, F, hid, w.ffn_value_w->i8.p,
-                reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-          } else {
-            rwkv7_cmix_sparse_down_relu_rows_launch(stream, B, 1, C, F, hid, hp(w.ffn_value_w), cmix_out);
-          }
-        }
-      } else {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_w8a16_linear_launch(
-              stream, rows, F, C, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p),
-              w.ffn_value_w->i8_packed ? W8BLayout::PackedNK
-                                       : (w.ffn_value_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK),
-              cmix_out, lt_workspace.p, lt_workspace.n);
-        } else if (w.ffn_value_w->is_asym()) {
-          rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
-              reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
-              w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
-        } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
-          rwkv7_v3a_linear_f16_lt_best_launch(
-              stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
-        } else {
-          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      }
-      miss_add(5, hid, cmix_out, cmix_mode != CmixMode::Dense);
-      profiler.end(stream, profile_ffn_value);
-
-      if (layer + 1 < dims.layers) {
-        const LayerWeights& next = weights.layers[layer + 1];
-        if (C != 4096 || B < 512) {
-          half* next_shift0 = state.shift.p + static_cast<std::size_t>(layer + 1) * 2 * S * C;
-          const int profile_next_mix = profiler.begin(stream, "layer_norm_tmix_mix6");
-          rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
-              stream, rows, C, x_after_att, cmix_out, next_shift0, resources->d_slot_indices.p,
-              hp(next.ln1_w), hp(next.ln1_b),
-              hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k),
-              hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
-              x_next, xr, xw, xk, xv, xa, xg, kLnEps);
-          profiler.end(stream, profile_next_mix);
-          xx_next = x_next;
-          pre_mix_ready = true;
-        } else {
-          rwkv7_v3a_add_layer_norm_f16_launch(
-              stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
-        }
-        std::swap(x_cur, x_next);
-        std::swap(xx_cur, xx_next);
-      } else {
-        const int profile_last_ln = profiler.begin(stream, "layer_norm_last");
-        rwkv7_v3a_add_last_layer_norm_f16_launch(
-            stream, B, 1, C, x_after_att, cmix_out, hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
-        profiler.end(stream, profile_last_ln);
-      }
-      check_launch("launch indexed decode layer");
-    }
-
-    const int profile_advance = profiler.begin(stream, "advance_elapsed");
-    rwkv7_v3a_advance_i32_indexed_launch(stream, state.elapsed.p, resources->d_slot_indices.p, 1, B);
-    profiler.end(stream, profile_advance);
-
-    PathConfig head_path;
-    head_path.rows = output_rows;
-    head_path.use_batched_rkv = false;
-    head_path.cmix = CmixMode::Dense;
-    const int profile_head = profiler.begin(stream, "head");
-    linear_orig_layout_launch(
-        stream, head_path, LinearGroup::Head, output_rows, C, V, final_x,
-        weights.head_w, lt_workspace.p, lt_workspace.n, logits_f16);
-    profiler.end(stream, profile_head);
-    check_launch("launch indexed decode head");
-
-    const int profile_logits = profiler.begin(stream, "f16_to_f32_logits");
-    rwkv7_v4_f16_to_f32_indexed_launch(
-        stream, output_rows, V, logits_f16, out.values.p, resources->d_slot_indices.p);
-    profiler.end(stream, profile_logits);
-    check_launch("launch indexed decode logits f16->f32");
-  };
+  ForwardBodyContext ctx{};
+  ctx.mode = ForwardMode::IndexedDecode;
+  ctx.weights = &weights;
+  ctx.path = &path;
+  ctx.resources = resources.get();
+  ctx.state = &state;
+  ctx.out = &out;
+  ctx.profiler = &profiler;
+  ctx.buf = &buf;
+  ctx.stream = stream;
+  ctx.B = B;
+  ctx.T = 1;
+  ctx.rows = rows;
+  ctx.output_rows = output_rows;
+  ctx.S = S;
+  ctx.use_wkv32 = use_wkv32;
+  ctx.cmix_sparse = &cmix_sparse;
+  ctx.use_gpu_emb = use_gpu_emb;
+  ctx.d_tokens = d_tokens_ptr;
+  ctx.d_slots = d_slots_ptr;
+  ctx.row_adapters = row_adapters;
+  ctx.packed_adapters = packed_adapters;
+  ctx.uniform_adapter = uniform_adapter;
 
   if (graph_eligible) {
-    const void* head_data = weights.head_w->is_int8()
-        ? static_cast<const void*>(weights.head_w->i8.p)
-        : (weights.head_w->is_asym()
-               ? static_cast<const void*>(weights.head_w->planes.p)
-               : static_cast<const void*>(weights.head_w->f16.p));
     const DecodeGraphKey key{
         weights.generation,
-        head_data,
+        head_weight_data_ptr(weights.head_w),
         B,
         1,
         S,
         use_wkv32,
         cmix_sparse,
-        x0,
+        buf.x0,
         state.shift.p,
         use_wkv32 ? static_cast<const void*>(state.wkv_state32.p)
                   : static_cast<const void*>(state.wkv_state.p),
         state.elapsed.p,
-        lt_workspace.p,
+        resources->lt_workspace.p,
         out.values.p,
-        resources->d_tokens.p,
-        resources->d_slot_indices.p,
-        use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr};
-
-    auto git = resources->indexed_decode_graphs.find(key);
-    if (git != resources->indexed_decode_graphs.end() && git->second != nullptr) {
-      check_cuda(cudaGraphLaunch(git->second, stream), "launch indexed decode graph");
-      if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync indexed decode stream");
+        d_tokens_ptr,
+        d_slots_ptr,
+        use_gpu_emb ? static_cast<const void*>(weights.gpu_emb_ln0_f16.p) : nullptr,
+        VerifyOutputs{}};
+    if (try_run_cached_graph(resources->indexed_decode_graphs, key, 64, stream, sync_stream,
+                             [&](bool capturing) { enqueue_forward_body_shared(ctx, capturing); })) {
       return;
-    }
-
-    const std::thread::id cur_tid = std::this_thread::get_id();
-    if (resources->has_last_indexed_eager &&
-        resources->last_indexed_eager_thread == cur_tid &&
-        resources->last_indexed_eager_key == key) {
-      check_cuda(cudaStreamSynchronize(stream), "pre-capture indexed decode sync");
-      const cudaError_t cap_err =
-          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-      if (cap_err == cudaSuccess) {
-        cudaGraph_t graph = nullptr;
-        try {
-          enqueue_body(true);
-        } catch (...) {
-          cudaStreamEndCapture(stream, &graph);
-          if (graph) cudaGraphDestroy(graph);
-          throw;
-        }
-        const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
-        if (end_err == cudaSuccess && graph != nullptr) {
-          cudaGraphExec_t exec = nullptr;
-          const cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
-          cudaGraphDestroy(graph);
-          graph = nullptr;
-          if (inst_err == cudaSuccess && exec != nullptr) {
-            if (resources->indexed_decode_graphs.size() >= 64) {
-              for (auto& kv : resources->indexed_decode_graphs) {
-                if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
-              }
-              resources->indexed_decode_graphs.clear();
-            }
-            resources->indexed_decode_graphs.emplace(key, exec);
-            check_cuda(cudaGraphLaunch(exec, stream), "launch captured indexed decode graph");
-            if (sync_stream) check_cuda(cudaStreamSynchronize(stream), "sync indexed decode stream");
-            return;
-          }
-        }
-        if (graph != nullptr) cudaGraphDestroy(graph);
-      }
-      (void)cudaGetLastError();
-      resources->graph_capture_failed = true;
-    } else {
-      resources->last_indexed_eager_key = key;
-      resources->last_indexed_eager_thread = cur_tid;
-      resources->has_last_indexed_eager = true;
     }
   }
 
-  enqueue_body(false);
+  enqueue_forward_body_shared(ctx, false);
   if (sync_stream || profiler.enabled)
     check_cuda(cudaStreamSynchronize(stream), "sync indexed decode stream");
   profiler.report();
@@ -1523,13 +1454,8 @@ void run_backend_forward_varlen(
     DeviceLogits& out,
     bool sync_stream) {
   const auto& dims = weights.dims;
-  if (state.adapter && !state.adapter_gpu) {
-    validate_adapter_dims(*state.adapter, dims);
-    state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(
-        *state.adapter, &state.adapter_cold);
-    if (state.adapter_cold)
-      state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
-  }
+  ensure_adapter_lease(state, dims);
+
   const int total_tokens = static_cast<int>(batch.tokens.size());
   const int num_seqs = static_cast<int>(batch.slot_indices.size());
   if (total_tokens <= 0 || num_seqs <= 0 ||
@@ -1551,10 +1477,7 @@ void run_backend_forward_varlen(
   }
 
   const int C = dims.channels;
-  const int H = dims.heads;
-  const int N = dims.head_size;
   const int V = dims.vocab;
-  const int F = dims.ffn;
 
   for (int i = 0; i < total_tokens; ++i) {
     if (batch.tokens[static_cast<std::size_t>(i)] < 0 ||
@@ -1577,10 +1500,7 @@ void run_backend_forward_varlen(
     }
   }
 
-  if (!out.backend_workspace) {
-    out.backend_workspace = std::make_shared<ForwardResources>();
-  }
-  auto resources = std::static_pointer_cast<ForwardResources>(out.backend_workspace);
+  auto resources = ensure_workspace(out);
   resources->ensure_stream();
   cudaStream_t stream = resources->stream;
   BackendProfile profiler(std::getenv("RWKV_PROFILE") != nullptr);
@@ -1602,40 +1522,35 @@ void run_backend_forward_varlen(
   run.cmix_sparse = cmix_sparse;
   PathConfig path = select_path(run, C);
 
-  resources->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
-                                   static_cast<std::size_t>(output_rows) * C +
-                                   static_cast<std::size_t>(rows) * F +
-                                   static_cast<std::size_t>(rows) * kLowrankMax * 4 +
-                                   static_cast<std::size_t>(output_rows) * V);
-  resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc backend cublasLt workspace");
-  HalfArena& arena = resources->varlen_arena;
-  DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
+  const ArenaBuffers buf = allocate_arena_buffers(resources->varlen_arena, rows, output_rows, dims);
 
-  // Stage all integer metadata into one pinned host buffer and upload asynchronously.
+  // Stage all integer metadata into one pinned host buffer and upload in a single H2D DMA (7 -> 1).
   // Pad [total_tokens, rows) with dummy token 0 and prev_slot = -1 so all GEMMs run on
   // 16/64-aligned M without touching any real sequence's shift or WKV state.
   const std::size_t n_tok = static_cast<std::size_t>(rows);
   const std::size_t n_cu = static_cast<std::size_t>(num_seqs + 1);
   const std::size_t n_seq = static_cast<std::size_t>(num_seqs);
-  const std::size_t n_out = static_cast<std::size_t>(std::max(1, num_outputs));
-  resources->v_tokens.resize(std::max<std::size_t>(n_tok, 256), "alloc varlen v_tokens");
-  resources->d_cu_seqlens.resize(std::max<std::size_t>(n_cu, 256), "alloc varlen d_cu_seqlens");
-  resources->v_slot_indices.resize(std::max<std::size_t>(n_seq, 256), "alloc varlen v_slot_indices");
-  resources->d_token_prev_slot.resize(std::max<std::size_t>(n_tok, 256), "alloc varlen d_token_prev_slot");
-  resources->d_seq_last_tok.resize(std::max<std::size_t>(n_seq, 256), "alloc varlen d_seq_last_tok");
-  resources->d_output_tok_indices.resize(std::max<std::size_t>(n_out, 256), "alloc varlen d_output_tok_indices");
-  resources->d_output_slots.resize(std::max<std::size_t>(n_out, 256), "alloc varlen d_output_slots");
+  const std::size_t n_out = static_cast<std::size_t>(output_rows);
+  const std::size_t off_tok = 0;
+  const std::size_t off_cu = off_tok + n_tok;
+  const std::size_t off_slots = off_cu + n_cu;
+  const std::size_t off_prev_slot = off_slots + n_seq;
+  const std::size_t off_last_tok = off_prev_slot + n_tok;
+  const std::size_t off_out_tok = off_last_tok + n_seq;
+  const std::size_t off_out_slots = off_out_tok + n_out;
+  const std::size_t total_meta_ints = off_out_slots + n_out;
 
+  resources->d_varlen_meta.resize(std::max<std::size_t>(total_meta_ints, 2048), "alloc varlen metadata");
   auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-  const std::size_t total_meta_ints = n_tok + n_cu + n_seq + n_tok + n_seq + n_out + n_out;
   hmeta.resize(total_meta_ints * sizeof(int32_t));
-  auto* h_tokens = reinterpret_cast<int32_t*>(hmeta.p);
-  auto* h_cu = h_tokens + n_tok;
-  auto* h_slots = h_cu + n_cu;
-  auto* h_prev_slot = h_slots + n_seq;
-  auto* h_last_tok = h_prev_slot + n_tok;
-  auto* h_out_tok = h_last_tok + n_seq;
-  auto* h_out_slots = h_out_tok + n_out;
+  auto* h_base = reinterpret_cast<int32_t*>(hmeta.p);
+  int32_t* h_tokens = h_base + off_tok;
+  int32_t* h_cu = h_base + off_cu;
+  int32_t* h_slots = h_base + off_slots;
+  int32_t* h_prev_slot = h_base + off_prev_slot;
+  int32_t* h_last_tok = h_base + off_last_tok;
+  int32_t* h_out_tok = h_base + off_out_tok;
+  int32_t* h_out_slots = h_base + off_out_slots;
 
   for (int i = 0; i < total_tokens; ++i) {
     h_tokens[i] = static_cast<int32_t>(batch.tokens[static_cast<std::size_t>(i)]);
@@ -1658,60 +1573,22 @@ void run_backend_forward_varlen(
       h_prev_slot[t] = -1;
     }
   }
-  for (int i = 0; i < num_outputs; ++i) {
-    const int seq = batch.output_seqs[static_cast<std::size_t>(i)];
-    if (seq < 0 || seq >= num_seqs) throw std::runtime_error("varlen output_seq out of range");
-    h_out_tok[i] = batch.cu_seqlens[static_cast<std::size_t>(seq + 1)] - 1;
-    h_out_slots[i] = scattered_outputs ? batch.output_slots[static_cast<std::size_t>(i)] : i;
-  }
-
-  check_cuda(cudaMemcpyAsync(resources->v_tokens.p, h_tokens, n_tok * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen tokens");
-  check_cuda(cudaMemcpyAsync(resources->d_cu_seqlens.p, h_cu, n_cu * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen cu_seqlens");
-  check_cuda(cudaMemcpyAsync(resources->v_slot_indices.p, h_slots, n_seq * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen slots");
-  check_cuda(cudaMemcpyAsync(resources->d_token_prev_slot.p, h_prev_slot, n_tok * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen prev_slot");
-  check_cuda(cudaMemcpyAsync(resources->d_seq_last_tok.p, h_last_tok, n_seq * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen last_tok");
   if (num_outputs > 0) {
-    check_cuda(cudaMemcpyAsync(resources->d_output_tok_indices.p, h_out_tok, static_cast<std::size_t>(num_outputs) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen out_tok");
-    check_cuda(cudaMemcpyAsync(resources->d_output_slots.p, h_out_slots, static_cast<std::size_t>(num_outputs) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "upload varlen out_slots");
+    for (int i = 0; i < num_outputs; ++i) {
+      const int seq = batch.output_seqs[static_cast<std::size_t>(i)];
+      if (seq < 0 || seq >= num_seqs) throw std::runtime_error("varlen output_seq out of range");
+      h_out_tok[i] = batch.cu_seqlens[static_cast<std::size_t>(seq + 1)] - 1;
+      h_out_slots[i] = scattered_outputs ? batch.output_slots[static_cast<std::size_t>(i)] : i;
+    }
+  } else {
+    h_out_tok[0] = 0;
+    h_out_slots[0] = -1;
   }
 
-  const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
-  half* x0 = arena.take(row_elems, "x0");
-  half* x1 = arena.take(row_elems, "x1");
-  half* xx0 = arena.take(row_elems, "xx0");
-  half* xx1 = arena.take(row_elems, "xx1");
-  half* xr = arena.take(row_elems, "xr");
-  half* xw = arena.take(row_elems, "xw");
-  half* xk = arena.take(row_elems, "xk");
-  half* xv = arena.take(row_elems, "xv");
-  half* xa = arena.take(row_elems, "xa");
-  half* xg = arena.take(row_elems, "xg");
-  half* r = arena.take(row_elems, "r");
-  half* k = arena.take(row_elems, "k");
-  half* v_base = arena.take(row_elems, "v_base");
-  half* v_first = arena.take(row_elems, "v_first");
-  half* v_out = arena.take(row_elems, "v_out");
-  half* w1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "w1");
-  half* a1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "a1");
-  half* g1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "g1");
-  half* v1 = arena.take(static_cast<std::size_t>(rows) * kLowrankMax, "v1");
-  half* w12 = arena.take(row_elems, "w12");
-  half* a12 = arena.take(row_elems, "a12");
-  half* g = arena.take(row_elems, "g");
-  half* w_raw = arena.take(row_elems, "w_raw");
-  half* k2 = xr;
-  half* neg_kk = xw;
-  half* kka = xk;
-  half* y = xv;
-  half* y2 = xa;
-  half* att_out = xg;
-  half* x_after_att = w12;
-  half* ln2_out = r;
-  half* mixed = k;
-  half* hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
-  half* cmix_out = v_base;
-  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
-  half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
+  check_cuda(
+      cudaMemcpyAsync(resources->d_varlen_meta.p, hmeta.p,
+                      total_meta_ints * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+      "upload varlen metadata");
 
   out.vocab_size = V;
   if (scattered_outputs) {
@@ -1720,14 +1597,12 @@ void run_backend_forward_varlen(
   } else if (num_outputs > 0) {
     out.rows = num_outputs;
     out.values.resize(static_cast<std::size_t>(num_outputs) * V, "alloc varlen dense logits");
+  } else {
+    out.rows = 0;
   }
 
   const bool use_gpu_emb = (weights.gpu_emb_ln0_f16.p != nullptr);
-  if (use_gpu_emb) {
-    rwkv7_v4_gather_emb_f16_launch(
-        stream, rows, C, resources->v_tokens.p,
-        reinterpret_cast<const half*>(weights.gpu_emb_ln0_f16.p), x0);
-  } else {
+  if (!use_gpu_emb) {
     if (weights.cpu_emb_ln0_f16.size() != static_cast<std::size_t>(V) * C) {
       throw std::runtime_error("cpu emb+ln0 table is not ready");
     }
@@ -1739,251 +1614,44 @@ void run_backend_forward_varlen(
           weights.cpu_emb_ln0_f16.data() + static_cast<std::size_t>(h_tokens[i]) * C;
       std::copy(src, src + C, host_x_ptr + static_cast<std::size_t>(i) * C);
     }
-    check_cuda(cudaMemcpyAsync(x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
+    check_cuda(cudaMemcpyAsync(buf.x0, host_x_ptr, host_x_bytes, cudaMemcpyHostToDevice, stream),
                "copy varlen emb rows");
   }
 
-  rwkv7_v3a_layer_norm_f16_launch(
-      stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps);
-  half* x_cur = x0;
-  half* xx_cur = xx0;
-  half* x_next = x1;
-  half* xx_next = xx1;
+  const int32_t* d_base = resources->d_varlen_meta.p;
+  ForwardBodyContext ctx{};
+  ctx.mode = ForwardMode::Varlen;
+  ctx.weights = &weights;
+  ctx.path = &path;
+  ctx.resources = resources.get();
+  ctx.state = &state;
+  ctx.out = &out;
+  ctx.profiler = &profiler;
+  ctx.buf = &buf;
+  ctx.stream = stream;
+  ctx.B = 1;
+  ctx.T = rows;
+  ctx.rows = rows;
+  ctx.output_rows = output_rows;
+  ctx.S = S;
+  ctx.use_wkv32 = use_wkv32;
+  ctx.cmix_sparse = &cmix_sparse;
+  ctx.use_gpu_emb = use_gpu_emb;
+  ctx.d_tokens = d_base + off_tok;
+  ctx.d_slots = d_base + off_slots;
+  ctx.uniform_adapter = uniform_adapter;
+  ctx.total_tokens = total_tokens;
+  ctx.num_seqs = num_seqs;
+  ctx.num_decode_seqs = batch.num_decode_seqs;
+  ctx.max_prefill_len = max_prefill_len;
+  ctx.num_outputs = num_outputs;
+  ctx.d_cu_seqlens = d_base + off_cu;
+  ctx.d_token_prev_slot = d_base + off_prev_slot;
+  ctx.d_seq_last_tok = d_base + off_last_tok;
+  ctx.d_output_tok_indices = d_base + off_out_tok;
+  ctx.d_output_slots = d_base + off_out_slots;
 
-  for (int layer = 0; layer < dims.layers; ++layer) {
-    const LayerWeights& w = weights.layers[layer];
-    const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
-      if (!uniform_adapter) return;
-      const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
-      if (!resources->uniform_present[index]) return;
-      const rwkv7_miss::Linear* table = resources->uniform_table.p + index;
-      const int max_rank = resources->uniform_max_rank;
-      const int in = target == rwkv7_miss::FfnValue ? F : C;
-      const int out_features = target == rwkv7_miss::FfnKey ? F : C;
-      resources->adapter_latent.resize(rwkv7_miss::forward_rows_scratch(rows, in, max_rank),
-                                       "adapter latent");
-      rwkv7_miss::forward_rows(stream, rows, in, out_features, max_rank, nullptr, table,
-                               input, output, resources->adapter_latent.p, relu2_input);
-    };
-
-    const int Rw = static_cast<int>(w.att_w1_t->shape[0]);
-    const int Ra = static_cast<int>(w.att_a1_t->shape[0]);
-    const int Rg = static_cast<int>(w.att_g1_t->shape[0]);
-    const int Rv = (layer == 0) ? 0 : static_cast<int>(w.att_v1_t->shape[0]);
-    if (Rw > kLowrankMax || Ra > kLowrankMax || Rg > kLowrankMax || Rv > kLowrankMax) {
-      throw std::runtime_error("lowrank exceeds arena max");
-    }
-
-    half* shift0 = state.shift.p + static_cast<std::size_t>(layer) * 2 * S * C;
-    half* shift1 = shift0 + static_cast<std::size_t>(S) * C;
-    half* layer_state16 = use_wkv32 ? nullptr : (state.wkv_state.p + static_cast<std::size_t>(layer) * S * H * N * N);
-    float* layer_state32 = use_wkv32 ? (state.wkv_state32.p + static_cast<std::size_t>(layer) * S * H * N * N) : nullptr;
-
-    const int profile_tmix = profiler.begin(stream, "varlen_tmix_mix6");
-    rwkv7_tmix_mix6_varlen_launch(
-        stream, rows, num_seqs, C, xx_cur, shift0,
-        resources->d_token_prev_slot.p, resources->d_seq_last_tok.p, resources->v_slot_indices.p,
-        hp(w.att_x_r), hp(w.att_x_w), hp(w.att_x_k),
-        hp(w.att_x_v), hp(w.att_x_a), hp(w.att_x_g),
-        xr, xw, xk, xv, xa, xg);
-    profiler.end(stream, profile_tmix);
-
-    const int profile_rkv = profiler.begin(stream, "varlen_att_rkv");
-    linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace.p, lt_workspace.n, r);
-    miss_add(0, xr, r);
-    linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xk, w.att_key_w, lt_workspace.p, lt_workspace.n, k);
-    miss_add(1, xk, k);
-    linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, xv, w.att_value_w, lt_workspace.p, lt_workspace.n, v_base);
-    miss_add(2, xv, v_base);
-    profiler.end(stream, profile_rkv);
-    half* v_use = v_base;
-    bool v_done = false;
-
-    const int lr_limit = lowrank_rows_limit(C);
-    const bool use_lr_mma =
-        rows > 8 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
-        (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
-        (layer == 0 || (Rv % 32 == 0)) &&
-        rwkv7_v3a_lowrank_mma_supported();
-    const bool use_lr_lt =
-        rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
-        (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
-    if (use_lr_lt) {
-      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rw, xw, hp(w.att_w1_t), lt_workspace.p, lt_workspace.n, w1);
-      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Ra, xa, hp(w.att_a1_t), lt_workspace.p, lt_workspace.n, a1);
-      rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rg, xg, hp(w.att_g1_t), lt_workspace.p, lt_workspace.n, g1);
-      if (layer != 0) {
-        rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rv, xv, hp(w.att_v1_t), lt_workspace.p, lt_workspace.n, v1);
-      }
-    } else if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-      rwkv7_v3a_linear_wagv_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-    } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-      rwkv7_v3a_linear_wag_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
-    } else {
-      linear_rank_in_launch(stream, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
-      linear_rank_in_launch(stream, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
-      linear_rank_in_launch(stream, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
-    }
-
-    if ((use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) && layer != 0) {
-      rwkv7_v3a_linear_wagv_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
-          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
-      v_use = v_out;
-      v_done = true;
-    } else if (use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit)) {
-      rwkv7_v3a_linear_wag_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
-    } else {
-      linear_rank_out_act_launch(stream, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
-      linear_rank_out_launch(stream, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
-      linear_rank_out_act_launch(stream, rows, Rg, C, g1, hp(w.att_g2), hp(w.att_g2_t), 2, w_raw, g);
-    }
-
-    if (layer == 0) {
-      check_cuda(cudaMemcpyAsync(v_first, v_base, row_elems * sizeof(half), cudaMemcpyDeviceToDevice, stream), "copy v_first");
-    } else if (!v_done) {
-      if (!use_lr_lt) {
-        linear_rank_in_launch(stream, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-      }
-      linear_rank_out_launch(stream, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-      rwkv7_tmix_vres_gate_launch(stream, 1, rows, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-      v_use = v_out;
-    }
-
-    rwkv7_tmix_kk_a_gate_launch(stream, 1, rows, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a), k2, neg_kk, kka);
-
-    const int profile_wkv = profiler.begin(stream, "varlen_wkv");
-    if (use_wkv32) {
-      rwkv7_add_vec_launch(stream, C, w12, hp(w.att_w0), w_raw, row_elems);
-      rwkv7_wkv_fp32io16_varlen_launch(
-          stream, num_seqs, batch.num_decode_seqs, C, H, layer_state32,
-          resources->d_cu_seqlens.p, resources->v_slot_indices.p,
-          r, w_raw, k2, v_use, neg_kk, kka, y);
-    } else {
-      rwkv7_wkv_fp16_varlen_w0_launch(
-          stream, num_seqs, batch.num_decode_seqs, max_prefill_len, C, H, layer_state16,
-          resources->d_cu_seqlens.p, resources->v_slot_indices.p,
-          r, w12, hp(w.att_w0), k2, v_use, neg_kk, kka, y, state.elapsed.p);
-    }
-    profiler.end(stream, profile_wkv);
-
-    const int profile_att_out = profiler.begin(stream, "varlen_att_post_out");
-    rwkv7_tmix_lnx_rkvres_xg_launch(stream, 1, rows, C, H, y, r, k2, v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
-    linear_orig_layout_launch(stream, path, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace.p, lt_workspace.n, att_out);
-    miss_add(3, y2, att_out);
-    profiler.end(stream, profile_att_out);
-
-    const int profile_cmix_pre = profiler.begin(stream, "varlen_cmix_ln_mix");
-    rwkv7_v3a_add_layer_norm_f16_launch(
-        stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, ln2_out, kLnEps);
-    rwkv7_cmix_mix_varlen_launch(
-        stream, rows, num_seqs, C, ln2_out, shift1,
-        resources->d_token_prev_slot.p, resources->d_seq_last_tok.p, resources->v_slot_indices.p,
-        hp(w.ffn_x_k), mixed);
-    profiler.end(stream, profile_cmix_pre);
-
-    const int profile_ffn_key = profiler.begin(stream, "varlen_ffn_key");
-    linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, hid);
-    miss_add(4, mixed, hid);
-    profiler.end(stream, profile_ffn_key);
-
-    const int layer_sparse_max_rows =
-        layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
-            ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
-            : weights.cmix_sparse_max_rows;
-    CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
-    static const bool allow_sparse_2560 = []() {
-      const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
-      return !(env && env[0] == '0' && env[1] == '\0');
-    }();
-    const int sparse_min_c = allow_sparse_2560 ? 2560 : 4096;
-    if (run.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-        w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
-      cmix_mode = CmixMode::NoFcRows2;
-    }
-    if (cmix_mode == CmixMode::NoFcOne) {
-      if (w.ffn_value_w->is_int8()) {
-        rwkv7_cmix_sparse_down_relu_one_i8_launch(
-            stream, C, F, hid, w.ffn_value_w->i8.p,
-            reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-      } else {
-        rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out);
-      }
-    } else if (cmix_mode == CmixMode::NoFcRows2) {
-      if (rows >= 8) {
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
-              stream, 1, rows, C, F, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-        } else {
-          rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, 1, rows, C, F, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      } else {
-        if (w.ffn_value_w->is_int8()) {
-          rwkv7_cmix_sparse_down_relu_rows_i8_launch(
-              stream, 1, rows, C, F, hid, w.ffn_value_w->i8.p,
-              reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out);
-        } else {
-          rwkv7_cmix_sparse_down_relu_rows_launch(stream, 1, rows, C, F, hid, hp(w.ffn_value_w), cmix_out);
-        }
-      }
-    } else {
-      rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      if (w.ffn_value_w->is_int8()) {
-        rwkv7_w8a16_linear_launch(
-            stream, rows, F, C, hid, w.ffn_value_w->i8.p,
-            reinterpret_cast<const half*>(w.ffn_value_w->scale.p),
-            w.ffn_value_w->i8_packed ? W8BLayout::PackedNK
-                                     : (w.ffn_value_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK),
-            cmix_out, lt_workspace.p, lt_workspace.n);
-      } else if (w.ffn_value_w->is_asym()) {
-        rwkv7_asym_linear_launch(stream, rows, F, C, hid, w.ffn_value_w->planes.p,
-            reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), cmix_out,
-            w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
-      } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
-        rwkv7_v3a_linear_f16_lt_best_launch(
-            stream, rows, F, C, hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, cmix_out);
-      } else {
-        rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-      }
-    }
-    miss_add(5, hid, cmix_out, cmix_mode != CmixMode::Dense);
-
-    if (layer + 1 < dims.layers) {
-      const LayerWeights& next = weights.layers[layer + 1];
-      rwkv7_v3a_add_layer_norm_f16_launch(
-          stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b), x_next, xx_next, kLnEps);
-      std::swap(x_cur, x_next);
-      std::swap(xx_cur, xx_next);
-    } else if (num_outputs > 0) {
-      rwkv7_v3a_add_last_layer_norm_varlen_f16_launch(
-          stream, num_outputs, C, x_after_att, cmix_out, resources->d_output_tok_indices.p,
-          hp(weights.ln_out_w), hp(weights.ln_out_b), final_x, kLnEps);
-    }
-    check_cuda(cudaGetLastError(), "launch varlen layer");
-  }
-
-  rwkv7_v3a_advance_i32_varlen_launch(
-      stream, state.elapsed.p, resources->v_slot_indices.p, resources->d_cu_seqlens.p, num_seqs);
-
-  if (num_outputs > 0) {
-    PathConfig head_path;
-    head_path.rows = num_outputs;
-    head_path.use_batched_rkv = false;
-    head_path.cmix = CmixMode::Dense;
-    linear_orig_layout_launch(
-        stream, head_path, LinearGroup::Head, num_outputs, C, V, final_x,
-        weights.head_w, lt_workspace.p, lt_workspace.n, logits_f16);
-    check_cuda(cudaGetLastError(), "launch varlen head");
-    rwkv7_v4_f16_to_f32_indexed_launch(
-        stream, num_outputs, V, logits_f16, out.values.p, resources->d_output_slots.p);
-    check_cuda(cudaGetLastError(), "launch varlen logits f16->f32");
-  }
+  enqueue_forward_body_shared(ctx, false);
 
   if (sync_stream || profiler.enabled)
     check_cuda(cudaStreamSynchronize(stream), "sync varlen stream");
@@ -2007,7 +1675,11 @@ cudaStream_t backend_workspace_stream(const DeviceLogits& out) {
 WorkspaceFootprint backend_workspace_footprint(const std::shared_ptr<void>& workspace) {
   if (!workspace) return {};
   auto resources = std::static_pointer_cast<ForwardResources>(workspace);
-  return {resources->arena.storage.n * sizeof(half), resources->lt_workspace.n};
+  const std::size_t arena_elems =
+      resources->decode_arena.storage.n +
+      resources->prefill_arena.storage.n +
+      resources->varlen_arena.storage.n;
+  return {arena_elems * sizeof(half), resources->lt_workspace.n};
 }
 
 }  // namespace rwkv7_server::modeling

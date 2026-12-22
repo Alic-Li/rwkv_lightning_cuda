@@ -42,7 +42,7 @@ void rwkv7_wkv_fp16_one_fused_launch(
     const half* r, const half* w12, const half* w0,
     const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
     const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
-    half* y2, const int* elapsed_t);
+    half* y2, const int* elapsed_t, const int32_t* slot_indices = nullptr);
 
 void rwkv7_wkv_fp16_seq_fused_launch(
     cudaStream_t stream, int B, int T, int C, int H,
