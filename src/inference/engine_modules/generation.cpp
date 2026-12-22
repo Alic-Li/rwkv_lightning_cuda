@@ -115,8 +115,10 @@ std::string InferenceEngine::generate_one(const std::string& prompt, GenerationS
                                            should_stop, {});
   record_decode_telemetry(static_cast<uint64_t>(std::max(0, decode.generated_tokens)), decode.decode_seconds);
   const int prompt_tokens = stats.prompt_tokens;
+  const double prefill_seconds = stats.prefill_seconds;
   stats = decode;
   stats.prompt_tokens = prompt_tokens;
+  stats.prefill_seconds = prefill_seconds;
   if (out_stats) *out_stats = std::move(stats);
   return result;
 }
