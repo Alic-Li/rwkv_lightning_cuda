@@ -163,6 +163,27 @@ void Metrics::record(const Options &options, bool primary,
     rec["grad_norm"] = finite_json_number(step.step_grad_norm, had_nonfinite);
     rec["batch_tokens"] = static_cast<Json::UInt64>(step.batch_tokens);
     rec["batch_positions"] = static_cast<Json::UInt64>(step.batch_positions);
+    if (options.target_tokens > 0)
+      rec["total_trained_tokens"] =
+          static_cast<Json::UInt64>(step.total_trained_tokens);
+    if (step.gnorm_median > 0.0)
+      rec["gnorm_median"] =
+          finite_json_number(step.gnorm_median, had_nonfinite);
+    if (step.spike_skipped) {
+      rec["spike_skipped"] = true;
+      rec["spikes_total"] = static_cast<Json::UInt64>(step.spikes_total);
+    }
+    if (step.spike_damped) {
+      rec["spike_damped"] = true;
+      rec["spikes_total"] = static_cast<Json::UInt64>(step.spikes_total);
+    }
+    if (step.has_eval) {
+      rec["eval_nll"] = finite_json_number(step.eval_nll, had_nonfinite);
+      Json::Value eb(Json::objectValue);
+      for (const auto &[bname, bval] : step.eval_buckets)
+        eb[bname] = finite_json_number(bval, had_nonfinite);
+      rec["eval_buckets"] = std::move(eb);
+    }
     if (had_nonfinite)
       rec["nonfinite"] = true;
     train_metrics_writer.write(rec);
@@ -178,7 +199,7 @@ void Metrics::record(const Options &options, bool primary,
   const int filled = static_cast<int>(fraction * 24);
   const std::uint64_t steps_since_start =
       std::max<std::uint64_t>(1, global_step - start_step);
-  if (primary)
+  if (primary) {
     std::cout << '\r' << '[' << std::string(filled, '=')
               << std::string(24 - filled, ' ') << "] " << global_step << '/'
               << display_steps << " epoch=" << epoch << '/' << options.epochs
@@ -186,13 +207,49 @@ void Metrics::record(const Options &options, bool primary,
               << step.batch_loss << " batch=" << step.global_batch_size
               << " tokens=" << step.batch_positions
               << " trained=" << step.batch_tokens
-              << " lr=" << std::setprecision(6) << step.lr
-              << " tok/s=" << std::setprecision(1) << processed_tokens / elapsed
+              << " lr=" << std::setprecision(6) << step.lr;
+    if (step.spike_skipped)
+      std::cout << " [SKIP]";
+    else if (step.spike_damped)
+      std::cout << " [DAMP]";
+    if (step.has_eval)
+      std::cout << " eval=" << std::setprecision(4) << step.eval_nll;
+    std::cout << " tok/s=" << std::setprecision(1) << processed_tokens / elapsed
               << " ETA=" << std::setprecision(0)
               << elapsed / steps_since_start *
                      (display_steps > global_step ? display_steps - global_step
                                                   : 0)
               << "s   " << std::flush;
+  }
+}
+
+void Metrics::record_eval_only(
+    bool primary, std::uint64_t global_step, double eval_nll,
+    const std::vector<std::pair<std::string, double>> &eval_buckets) {
+  if (!primary)
+    return;
+  if (train_metrics_writer.is_open()) {
+    bool had_nonfinite = false;
+    Json::Value rec(Json::objectValue);
+    rec["session_id"] = session_id;
+    rec["resumed_from_step"] =
+        is_resumed ? Json::Value(static_cast<Json::UInt64>(start_step))
+                   : Json::nullValue;
+    rec["step"] = static_cast<Json::UInt64>(global_step);
+    rec["eval_nll"] = finite_json_number(eval_nll, had_nonfinite);
+    Json::Value eb(Json::objectValue);
+    for (const auto &[bname, bval] : eval_buckets)
+      eb[bname] = finite_json_number(bval, had_nonfinite);
+    rec["eval_buckets"] = std::move(eb);
+    if (had_nonfinite)
+      rec["nonfinite"] = true;
+    train_metrics_writer.write(rec);
+  }
+  std::cout << "\n[EVAL step=" << global_step << "] eval_nll=" << std::fixed
+            << std::setprecision(4) << eval_nll;
+  for (const auto &[bname, bval] : eval_buckets)
+    std::cout << ' ' << bname << '=' << std::setprecision(4) << bval;
+  std::cout << '\n' << std::flush;
 }
 
 } // namespace rwkv_tune

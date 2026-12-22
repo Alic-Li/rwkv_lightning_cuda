@@ -49,6 +49,25 @@ private:
   std::uint64_t reader_row = 0;
 };
 
+struct EvalBucket {
+  std::string name;
+  std::vector<Sample> samples;
+};
+
+// Encodes one JSONL segment list into a masked Sample using identical EOS
+// target and suffix-trimming semantics as BatchReader. Returns false if the
+// row has fewer than 2 tokens after trimming.
+bool encode_segments_sample(
+    const std::vector<rwkv7_state_tuning::TextSegment> &segments,
+    const rwkv7_server::TrieTokenizer &tokenizer, int ctx, Sample &out_sample,
+    std::size_t &out_trained_tokens);
+
+// Loads held-out validation buckets from either a single JSONL file (bucket
+// name "eval") or a directory of sorted *.jsonl files (each stem = one bucket).
+std::vector<EvalBucket>
+load_eval_buckets(const std::string &path,
+                  const rwkv7_server::TrieTokenizer &tokenizer, int ctx);
+
 using MicroGroups = std::vector<std::vector<std::size_t>>;
 MicroGroups state_groups(const std::vector<Sample> &batch, int micro_bsz);
 MicroGroups adapter_groups(const std::vector<Sample> &batch, int micro_bsz,

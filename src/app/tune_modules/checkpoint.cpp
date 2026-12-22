@@ -31,6 +31,12 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
   config["lr"] = options.lr;
   config["lr_final"] = options.lr_final;
   config["warmup_steps"] = Json::UInt64(options.warmup_steps);
+  if (options.lr_schedule != "exp")
+    config["lr_schedule"] = options.lr_schedule;
+  if (options.stable_steps > 0)
+    config["stable_steps"] = Json::UInt64(options.stable_steps);
+  if (options.target_tokens > 0)
+    config["target_tokens"] = Json::UInt64(options.target_tokens);
   config["planned_steps"] = Json::UInt64(planned);
   config["seed"] = Json::UInt64(options.seed);
   config["training_dtype"] = "bfloat16";

@@ -125,7 +125,8 @@ struct Executor::Impl {
   std::vector<float> last_logits();
   std::vector<float> score(const FrozenModelView &m,
                            const std::vector<int> &tokens, const float *initial,
-                           float temperature);
+                           float temperature,
+                           const std::vector<int> *label_ids = nullptr);
 
   // Tiled output projection, loss and gradient.
   void ensure_rkl_buffers();
