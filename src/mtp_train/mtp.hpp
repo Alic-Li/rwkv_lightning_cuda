@@ -68,8 +68,12 @@ struct Branch {
 struct PackedRow {
   int begin, position;
 };
+inline size_t attend_backward_scratch_elements(int rows) {
+  return static_cast<size_t>(rows) * H * (Window + D);
+}
 void attend(bool backward, int rows, int depth, Branch branch, Tensor query,
-            Tensor gate, Tensor output, float *probs, const PackedRow *layout);
+            Tensor gate, Tensor output, float *probs, const PackedRow *layout,
+            float *backward_scratch = nullptr);
 
 // One independent window per active lane. The first skip rows are history.
 struct DraftTile {
