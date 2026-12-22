@@ -28,8 +28,7 @@ std::vector<std::vector<float>> build_logits_steps(
 }
 
 std::vector<std::vector<float>> build_force_reasoning_logits_steps() {
-  // The GPU sampler operates on float4 vocabulary tiles.
-  const int vocab_size = 756;
+  const int vocab_size = 755;
   std::vector<std::vector<float>> steps;
   for (size_t i = 0; i < 3; ++i) {
     std::vector<float> logits(static_cast<std::size_t>(vocab_size), -100.0f);
@@ -166,6 +165,8 @@ int main() {
     rwkv7_server::InferenceEngine force_engine(force_backend, tokenizer, force_backend->model_name(), 128, {0, 0});
     rwkv7_server::GenerateOptions force_options = options;
     force_options.max_tokens = 4;
+    force_options.temperature = 0;
+    force_options.top_p = 1;
     force_options.force_reasoning = true;
     const auto force_outputs = force_engine.batch_generate({prompt}, force_options);
     TEST_EQ(force_outputs.size(), static_cast<std::size_t>(1));

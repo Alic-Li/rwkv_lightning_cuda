@@ -29,6 +29,7 @@
 | [request](inference/engine_modules/request.cpp) · [scheduler](inference/engine_modules/scheduler.cpp) | Request submission and callbacks on caller threads, admission and group scheduling on the GPU worker |
 | [prefill](inference/engine_modules/prefill.cpp) · [slots](inference/engine_modules/slots.cpp) | Prefill batching, workspace reclamation, slot growth and state migration |
 | [hybrid](inference/engine_modules/hybrid.cpp) · [decode](inference/engine_modules/decode.cpp) | Mixed prefill/decode, MTP verification, sampling, stop conditions and legacy decode |
+| [Sampler](inference/rwkv_sampler.cpp) · [CUDA](utils/sampling.cu) · [HIP](../hip/sampling.hip) | Per-row sampling, FP16 presence and count histories, and RNG state. See the [long-decode check](../docs/sampling.md). |
 
 ## Training CLI
 

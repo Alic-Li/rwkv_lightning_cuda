@@ -1,4 +1,5 @@
 #include "scheduler.hpp"
+#include "sampling.h"
 #include "rwkv/inference/utf8.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -55,8 +56,7 @@ InferenceEngine::GenerationStats InferenceEngine::Scheduler::generate(
   if (state.batch_size != logits.rows || logits.rows <= 0)
     throw std::invalid_argument("continuous decode state/logits shape mismatch");
   // Validate before admitting the request so one bad request cannot fail its peers.
-  if (!(options.temperature >= 0.001 && options.temperature <= 1000))
-    throw std::invalid_argument("temperature must be in [0.001, 1000]");
+  rwkv_sampling::validate_temperature(options.temperature);
   auto req = std::make_shared<Request>();
   req->state = &state;
   req->logits = &logits;

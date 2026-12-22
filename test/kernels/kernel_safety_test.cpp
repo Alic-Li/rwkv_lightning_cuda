@@ -51,7 +51,8 @@ void sampling() {
   constexpr int B = 3, T = 5, V = 4100;
   std::vector<float> logits(B*T*V, -100.0f);
   for (int b = 0; b < B; ++b) logits[(b*T+T-1)*V+V-1-b] = 100.0f;
-  Buffer<float> x(logits), probs(B*V), penalties(std::vector<float>(B*V, 0));
+  Buffer<float> x(logits), probs(B*V);
+  Buffer<rwkv_sampling::TokenHistory> penalties(std::vector<rwkv_sampling::TokenHistory>(B*V));
   Buffer<int> out(B);
   Buffer<unsigned char> rng(rwkv_sampling::rand_state_bytes(B));
   check(rwkv_sampling::setup_rand_raw(rng.p, 991, B, nullptr));

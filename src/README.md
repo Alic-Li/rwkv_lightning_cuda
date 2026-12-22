@@ -32,6 +32,7 @@
 | [request](inference/engine_modules/request.cpp) · [scheduler](inference/engine_modules/scheduler.cpp) | 请求线程投递和回调，GPU 工作线程接纳请求并调度各组 |
 | [prefill](inference/engine_modules/prefill.cpp) · [slots](inference/engine_modules/slots.cpp) | 分块与合批、工作区回收、槽位扩容和状态迁移 |
 | [hybrid](inference/engine_modules/hybrid.cpp) · [decode](inference/engine_modules/decode.cpp) | 变长混批、MTP 验证、采样、停止条件与传统解码路径 |
+| [采样入口](inference/rwkv_sampler.cpp) · [CUDA](utils/sampling.cu) · [HIP](../hip/sampling.hip) | 逐行采样、FP16 出现记录与频次计数、随机数状态管理。[长解码对照](../docs/sampling.zh-CN.md) |
 
 ## 训练 CLI
 

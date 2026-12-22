@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "rwkv/inference/sampling_history.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 
 namespace rwkv7_server {
@@ -14,7 +15,7 @@ struct SamplerPenaltyState {
   std::size_t pinned_outputs_cap = 0;
   int batch_size = 0;
   int vocab_size = 0;
-  rwkv7_fast_v4::DeviceBuffer<float> penalties;
+  rwkv7_fast_v4::DeviceBuffer<rwkv_sampling::TokenHistory> penalties;
   rwkv7_fast_v4::DeviceBuffer<float> probs;
   rwkv7_fast_v4::DeviceBuffer<float> scores;
   rwkv7_fast_v4::DeviceBuffer<int> outputs;

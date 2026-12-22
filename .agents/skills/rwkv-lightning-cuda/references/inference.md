@@ -39,6 +39,13 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 | 上传 state、会话和缓存 | 上传的初始 state 用 `state_id`，有状态续写用 `session_id`，prefix cache 用于复用已见前缀。查 [兼容性与 state 形状](../../../../docs/state-upload-compatibility.zh-CN.md)、[上传路由](../../../../src/server/router/uploaded_state_routes.cpp)、[会话路由](../../../../src/server/router/session_routes.cpp) 和 [StateCacheManager](../../../../src/server/rwkv_state_cache.cpp)。 |
 | 运行时 adapter | 查 [HTTP 注册与调用样例](../../../../docs/http-api.zh-CN.md)、[MiSS](../../../../src/miss/README.zh-CN.md)、[NoRA](../../../../src/nora/README.md) 和 [adapter 路由](../../../../src/server/router/adapter_routes.cpp)。检查基模身份、adapter 版本、scale，以及同一请求的 adapter 绑定。 |
 
+<a id="sampling"></a>
+## 生成采样参数
+
+- 对照 [GenerateOptions](../../../../include/rwkv/runtime/rwkv_server_backend.hpp)、[请求解析](../../../../src/server/router/generation_helpers.cpp) 和[通用生成参数](../../../../rwkv_lightning_api_doc.md)。复现客户端行为时区分省略字段与显式值。默认 Top-K 为 500，`top_k=0` 表示全词表，`temperature<=0`、`top_p<=0` 或 `top_k=1` 走贪心。正温度下限为 0.2。
+- 提示词不累计惩罚。首次生成后即计入存在和频率两项，只有频次计数衰减。验证频率单开时显式设 `alpha_presence=0`。生成参数只适用于推理服务，另查[打分路由](../../../../src/server/router/batch_routes.cpp)的中性采样限制和[在线 RL 服务](training.md)自己的采样规则。
+- 排查长解码分叉按[采样回归](validation.md#albatross)固定各步输入与抽样值。
+
 ## 调度、显存和数值定位
 
 - 生成入口在 [generation.cpp](../../../../src/inference/engine_modules/generation.cpp)，模板和分词在 [prompt.cpp](../../../../src/inference/engine_modules/prompt.cpp)。前缀命中与状态拷贝查 [prompt_cache.cpp](../../../../src/inference/engine_modules/prompt_cache.cpp)。

@@ -11,6 +11,7 @@ description: Develop, review, build and test RWKV Lightning CUDA on CUDA and ROC
 | --- | --- |
 | 安装、源码编译、CUDA/HIP、Windows、缺失 target、CPU 工具、打包和 CI | [构建与发布](references/build-and-release.md) |
 | 启动服务、API 接入、原始续写、SSE、停止和恢复、动态模型、state/adapter、调度和显存 | [推理服务与后端](references/inference.md) |
+| Albatross 采样、重复惩罚、Top-K/Top-P、长解码逐步对齐 | [采样回归](references/validation.md#albatross) · [推理参数](references/inference.md#sampling) |
 | G1l/G1m/G1n 7.2B 的 OpenMOSE MTP、草稿模型架构、原生滑窗注意力、前缀验证、批量阈值、K 调参与加速比 | [MTP 推测解码](references/mtp.md) |
 | JSONL、State/MiSS/NoRA、BF16 前后向、续训、分布式训练、在线 RL | [训练与在线 RL](references/training.md) |
 | CUDA/HIP W8A16、SB6 W4/W6、量化输出头、校准、合模、量化格式或算子 | [量化与合模](references/quantization.md) |

@@ -59,8 +59,11 @@ These defaults apply to chat, batch and stateful generation unless noted.
 |---|---|---|
 | `model` | Loaded model name | Compatibility field. Use the load endpoint to switch models. |
 | `max_tokens` | `8192` | Maximum number of generated tokens. |
-| `temperature`, `top_k`, `top_p` | `1.0`, `20`, `0.3` | Sampling settings. |
-| `alpha_presence`, `alpha_frequency`, `alpha_decay` | `2.0`, `0.2`, `0.996` | Repetition penalty settings. |
+| `temperature` | `1.0` | Nonpositive values select greedy decoding. Positive values have a floor of `0.2`. |
+| `top_k`, `top_p` | `500`, `0.5` | Apply softmax over the top K tokens and keep the shortest prefix reaching P. Nonpositive K uses the full vocabulary. Nonpositive P selects greedy decoding. |
+| `alpha_presence` | `1.0` | Fixed penalty for any token generated during this decode. It never decays. |
+| `alpha_frequency` | `0.1` | Multiplier for the decayed count, effective from the first occurrence even with zero presence penalty. |
+| `alpha_decay` | `0.99` | After each draw, multiply all counts by this factor, then increment the sampled token's count. |
 | `stop_tokens` | `[0,261,24281]` | Stop token IDs. Matched token IDs are excluded from output. |
 | `stop` | Unset | Array of nonempty text suffixes. The matched suffix is retained and reported in `matched_stop`. |
 | `stream` | `false` | Return SSE when enabled. |
@@ -70,6 +73,10 @@ These defaults apply to chat, batch and stateful generation unless noted.
 | `adapter_id`, `adapter_version` | Unset, latest version if selected | Select a registered adapter and optionally pin its content version. |
 | `adapter_scale` | Package scale | Override the absolute effective scale. |
 | `password` | Unset | Optional JSON credential. |
+
+CUDA and HIP follow the [Albatross sampling order](docs/sampling.md). HTTP field names and types are unchanged. Requests that omit sampling fields now use the defaults above. Send all six sampling fields to pin your settings.
+
+Prompt tokens do not contribute to repetition penalties. With presence `0.5`, frequency `0.8` and decay `0.9`, a token incurs a penalty of about `1.3` after the first draw and `2.02` after two consecutive draws. Set `alpha_presence` to zero and `alpha_frequency` to a positive value for frequency-only sampling.
 
 Send at most one stop field. Sending both gives HTTP 400 even when either is empty or null. A string stop must be an array, and `stop: []` disables the configured stop conditions. Suffix matching is case-sensitive, examines newly generated text per token, and can span token boundaries. If several strings match the same token, the first configured match is reported. Resume inherits the saved stop setting unless the request supplies an override.
 

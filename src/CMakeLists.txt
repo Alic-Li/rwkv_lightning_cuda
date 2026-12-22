@@ -60,13 +60,12 @@ target_include_directories(rwkv7_fast_backend_core
   PUBLIC ${PROJECT_SOURCE_DIR}/include
   PRIVATE
     ${PROJECT_SOURCE_DIR}/src
-    ${PROJECT_SOURCE_DIR}/src/utils
+    ${RWKV_SAMPLING_DIR}
     ${PROJECT_SOURCE_DIR}/quant/modeling
     ${RWKV_QUANT_KERNEL_DIR}
 )
 target_compile_definitions(rwkv7_fast_backend_core PRIVATE
   _IO_FP16_
-  RWKV_SAMPLING_NO_TORCH
 )
 
 if(RWKV_GPU_BACKEND STREQUAL "HIP")

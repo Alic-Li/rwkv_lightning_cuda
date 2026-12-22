@@ -26,6 +26,13 @@ ctest --test-dir "$BUILD_DIR" -C Release -R '^rwkv_prefill_admission_test$' --ou
 
 后端 PR 涉及混批槽位、Graph、GEMM 或训练归约时，按[后端开发与回归排查](backend-review.md)选择对照组，核实实际执行路径。
 
+<a id="albatross"></a>
+## Albatross 长解码采样回归
+
+1. 先编译并运行 `rwkv_sampler_test`、`rwkv_inference_engine_test`，CUDA 再跑 `rwkv_kernel_safety_test`。从构建依赖确认 CUDA 使用 [src/utils/sampling.h](../../../../src/utils/sampling.h)，HIP 使用 [hip/sampling.h](../../../../hip/sampling.h)。两份接口应兼容。改其中一个采样内核时同时核对另一个后端。
+2. 按[长解码对照](../../../../docs/sampling.zh-CN.md)分别跑 `default` 和 `strong`。每次从待测构建重新生成 [trace](../../../../test/inference/sampler_trace.cu)，用同一后端的 PyTorch [回放](../../../../test/inference/check_albatross.py)。服务和记录程序保持原生实现，PyTorch 只用于离线对照。记录上游提交、权重、词表、提示词、设备和精度。
+3. 用同一组 logits 和逐步随机数判断采样是否对齐。分叉时先报告首个失败步，检查 FP16 舍入、Top-K 同分排序及 Top-P 边界。检查完整历史、选词、候选集、截断位置和概率误差。区分采样误差、不同模型前向和独立 RNG 流的差异。
+
 ## 7.2B 端到端验收
 
 详见 [验收 README](../../../../test/e2e_final_exam/README.md) 和 [续写基线](../../../../test/e2e_final_exam/continuations.json)。该验收绑定模型 `rwkv7-g1m-7.2b-20261130-ctx65536.pth` 和词表 SHA-256。通过 `--build` 指向候选二进制，从仓库根目录运行，并使用新的 `--output` 目录。

@@ -123,12 +123,12 @@ Authorization: Bearer your-password
 |---|---|---|---|
 | `model` | string | 已加载模型名 | 兼容 OpenAI 客户端的字段。推理始终使用当前已加载模型；该字段不会触发加载或切换，也不会改变实际推理模型。 |
 | `max_tokens` | integer | `8192` | 最多生成的 token 数。 |
-| `temperature` | number | `1.0` | 采样温度。 |
-| `top_k` | integer | `20` | Top-K 采样参数。 |
-| `top_p` | number | `0.3` | Top-P 采样参数。 |
-| `alpha_presence` | number | `2.0` | presence repetition penalty。 |
-| `alpha_frequency` | number | `0.2` | frequency repetition penalty。 |
-| `alpha_decay` | number | `0.996` | repetition penalty 衰减。 |
+| `temperature` | number | `1.0` | 非正值时贪心解码，正值最低按 `0.2` 计算。 |
+| `top_k` | integer | `500` | 先选得分最高的 K 个 token，再在其中计算 softmax。非正值使用全词表。 |
+| `top_p` | number | `0.5` | 保留累计概率首次达到阈值的 token 及之前的所有候选。非正值时贪心解码。 |
+| `alpha_presence` | number | `1.0` | 对本次解码已生成过的 token 施加固定惩罚，不随时间衰减。 |
+| `alpha_frequency` | number | `0.1` | 乘以衰减后的出现次数，从首次生成起生效，可单独使用。 |
+| `alpha_decay` | number | `0.99` | 每步采样后仅将频次计数乘以此值，再给选中的 token 加一次计数。 |
 | `stop_tokens` | integer[] | `[0,261,24281]` | 停止 token ID；命中的 token 不出现在输出中。与 `stop` 互斥，一次请求只能传其中一个字段。 |
 | `stop` | string[] | 不启用字符串停止 | 非空字符串组成的停止序列数组，例如 `["</tool_call>", "\nUser:"]`；命中的字符串保留在输出中。与 `stop_tokens` 互斥。 |
 | `stream` | boolean | `false` | 是否使用 SSE。 |
@@ -138,6 +138,10 @@ Authorization: Bearer your-password
 | `adapter_version` | string | 最新注册版本 | 可选的内容版本；请求准入时固定，不会在生成中途切换。 |
 | `adapter_scale` | number | manifest scale | 可选的绝对有效 scale 覆盖值。 |
 | `password` | string | 无 | 可选的 JSON 鉴权凭据。 |
+
+**采样兼容性**  CUDA 和 HIP 使用 [Albatross 的采样顺序](docs/sampling.zh-CN.md)。HTTP 字段名和类型保持不变。升级后，省略字段的请求会采用表中的新默认值。需要固定配置的客户端应显式传入全部六个采样字段。
+
+提示词不计入重复惩罚。设 `alpha_presence=0.5`、`alpha_frequency=0.8`、`alpha_decay=0.9`，首次生成某个 token 后，下一步对它的惩罚约为 `1.3`。连续两次生成后约为 `2.02`。若要只按频次惩罚，显式传入 `"alpha_presence": 0` 并设置正的 `alpha_frequency`。
 
 `chunk_size` 是输出刷新粒度，不是 prefill 分块。prefill 分块由进程启动参数
 `--chunk-size` 全局控制，默认 `128`。

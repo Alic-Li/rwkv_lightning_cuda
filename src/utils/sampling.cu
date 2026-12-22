@@ -1,1433 +1,283 @@
-#include <iostream>
-#include <math.h>
-#include <assert.h>
-#include <cfloat>
-#ifndef RWKV_SAMPLING_NO_TORCH
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#endif
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <curand_kernel.h>
-#include <stdexcept>
-#include <string>
 
+namespace rwkv_sampling {
+using RandomState = curandStatePhilox4_32_10_t;
+
+__device__ void init_rng(RandomState* state, unsigned long long seed, int slot) {
+  curand_init(seed, slot, 0, state);
+}
+
+__device__ float uniform(RandomState* state) {
+  return curand_uniform(state);
+}
+}  // namespace rwkv_sampling
+
+#include <cfloat>
+#include <cmath>
+#include <type_traits>
 #include "sampling.h"
 #include "score_rows.cuh"
-typedef curandStatePhilox4_32_10_t RAND;
-constexpr double kLog2E = 1.44269504088896340736;
 
-template <typename T, typename ReduceOp>
-__device__ __forceinline__ void warpReduceAll(T& val, ReduceOp op) {
-    #pragma unroll
-    for (int offset = 16; offset>0; offset/=2) {
-        val = op(val, __shfl_xor_sync(0xFFFFFFFF, val, offset));
-    }
-}
-
-template <typename T, typename ReduceOp, int BLOCK_SIZE=1024, bool monotone_sum=false>
-__device__ __forceinline__ void blockReduceAll(T& val, ReduceOp op, T identity, void* buf) {
-    T* warpResults = reinterpret_cast<T*>(buf);
-    const int lane = threadIdx.x % 32;
-    const int warpId = threadIdx.x / 32;
-    const int numWarps = (BLOCK_SIZE + 31) / 32;
-    warpReduceAll(val, op);
-    if (lane == 31) warpResults[warpId] = val;
-    __syncthreads();
-    T warpVal;
-    if constexpr (!monotone_sum) {
-        warpVal = (threadIdx.x < numWarps) ? warpResults[threadIdx.x] : identity;
-        if (threadIdx.x < 32) warpReduceAll(warpVal, op);
-        if (threadIdx.x == 0) warpResults[0] = warpVal;
-    }
-    else {
-        if (threadIdx.x == 0){
-            warpVal = warpResults[0];
-            #pragma unroll
-            for (int i=1; i<numWarps; i++){
-                warpVal += warpResults[i];
-            }
-            warpResults[0] = warpVal;
-        }
-    }
-    __syncthreads();
-    val = warpResults[0];
-}
-
-template <typename T>
-__device__ __forceinline__ T warpInclusiveScan(T val) {
-    #pragma unroll
-    for (int offset = 16; offset>0; offset/=2) {
-        T n = __shfl_up_sync(0xFFFFFFFF, val, offset);
-        if (threadIdx.x % 32 >= offset) {
-            val += n;
-        }
-    }
-    return val;
-}
-
-// Block-level inclusive scan - each thread gets sum of itself and all preceding threads
-template <typename T, int BLOCK_SIZE = 1024>
-__device__ __forceinline__ T blockInclusiveScan(T val, void* buf /* shared */ , void* total=nullptr) {
-    T* warpSums = reinterpret_cast<T*>(buf);
-    
-    const int lane = threadIdx.x % 32;
-    const int warpId = threadIdx.x / 32;
-    constexpr int numWarps = (BLOCK_SIZE + 31) / 32;
-    
-    // Step 1: Inclusive scan within each warp (ok)
-    T val1 = warpInclusiveScan(val);
-    
-    // Step 2: Last lane of each warp stores its total
-    if (lane == 31) {
-        warpSums[warpId] = val1;
-    }
-    __syncthreads();
-    
-    // Step 3: First warp does inclusive scan of warp totals
-    // if (threadIdx.x < numWarps) {
-    //     T warpTotal = warpSums[threadIdx.x];
-    //     warpTotal = warpInclusiveScan(warpTotal);
-    //     warpSums[threadIdx.x] = warpTotal;
-    // }
-    // MUST sum this way to ensure numerical MONOTONICITY (not STABILITY)
-    if (threadIdx.x == 0){
-        T s = warpSums[0];
-        #pragma unroll
-        for (int i=1; i<numWarps; i++){
-            s += warpSums[i];
-            warpSums[i] = s;
-        }
-    }
-    __syncthreads();
-    
-    // Step 4: Add previous warp's prefix to current value
-    if (warpId > 0) {
-        val1 += warpSums[warpId - 1];
-    }
-    if (threadIdx.x == BLOCK_SIZE-1 && total != nullptr) {
-        *reinterpret_cast<T*>(total) = val1;
-    }
-    __syncthreads();
-    return val1;
-}
-
-// Reduction operation functors
-template <typename T>
-struct SumOp {
-    __device__ __forceinline__ T operator()(T a, T b) const { return a + b; }
-    static __host__ __device__ constexpr T identity() { return T(0); }
-};
-
-template <typename T>
-struct MaxOp {
-    __device__ __forceinline__ T operator()(T a, T b) const { return max(a, b); }
-    static __host__ __device__ constexpr T identity() { return -INFINITY; }  // For float
-};
-
-template <typename T>
-struct MinOp {
-    __device__ __forceinline__ T operator()(T a, T b) const { return min(a, b); }
-    static __host__ __device__ constexpr T identity() { return INFINITY; }   // For float
-};
-
-template <typename T>
-struct ProdOp {
-    __device__ __forceinline__ T operator()(T a, T b) const { return a * b; }
-    static __host__ __device__ constexpr T identity() { return T(1); }
-};
-
-__device__ __forceinline__ float sf(float x){
-    float y = isnan(x) ? 0.0f : x;
-    return (isinf(y) ? copysignf(FLT_MAX, y) : y);
-}
-
-__global__ void setup_rand_kernel(RAND* states, unsigned long long seed) {
-    curand_init(seed, blockIdx.x, 0, &states[blockIdx.x]);
-}
-
-#ifndef RWKV_SAMPLING_NO_TORCH
-at::Tensor setup_rand(int64_t seed, int64_t B){
-    at::Tensor state = at::zeros({(long)(B*sizeof(RAND))}, at::TensorOptions().dtype(at::kChar).device(at::kCUDA));
-    setup_rand_kernel<<<((int)B), 1>>>((RAND*)(state.data_ptr()), (unsigned long long)seed);
-    return state;
-}
-#endif
-
+// Sampling order and history follow BlinkDL/Albatross, faster3a_2607/app4b.py
+// (545dd18), sample_logits_batch_cuda and generate_batch_text.
 namespace rwkv_sampling {
+namespace {
+
+constexpr int kThreads = 512;
+constexpr int kCache = 1024;
+using Key = unsigned long long;
+
+// A descending key orders finite floats numerically and breaks ties by lower
+// token ID. 24 bits suffice for the supported vocabularies (at most 2^20).
+__device__ Key sort_key(float score, int token) {
+  unsigned bits = __float_as_uint(score == 0 ? 0.0f : score);
+  unsigned ordered = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+  return (Key(ordered) << 24) | (0xffffffu - token);
+}
+
+__device__ int token_id(Key key) {
+  return 0xffffffu - (key & 0xffffffu);
+}
+
+__device__ half history_half(float x) {
+#ifdef __HIP_DEVICE_COMPILE__
+  // Keep the FP32 rounding point before narrowing. gfx90a can otherwise
+  // contract a mixed multiply into v_fma_mixlo_f16 and change midpoint ties.
+  asm("" : "+v"(x));
+#endif
+  return __float2half_rn(x);
+}
+
+struct BlockData {
+  Key best[kThreads];
+  double mass[kThreads];
+  int ids[kCache];
+  int size;
+  float draw;
+};
+
+template <bool Weighted>
+struct Histogram {
+  using T = std::conditional_t<Weighted, double, unsigned>;
+  static constexpr int stripes = Weighted ? 12 : 16;
+  T tree[512];
+  Key prefix;
+  T bins[256 * stripes];
+  T cumulative;
+};
+
+// Search the descending sequence without materializing a full vocabulary sort.
+// A bucket contributes its size for top-k, or its softmax mass for a CDF
+// lookup. The cutoff includes the entire token crossing the requested mass.
+template <bool Weighted>
+__device__ Key select_key(const float* values, const int* ids, int size,
+                          typename Histogram<Weighted>::T target, Histogram<Weighted>& hist,
+                          double denominator = 1) {
+  using T = typename Histogram<Weighted>::T;
+  constexpr int stripes = Histogram<Weighted>::stripes;
+  const double inv_mass = 1.0 / denominator;
+  const int t = threadIdx.x;
+  if (t == 0) {
+    hist.prefix = 0;
+    hist.cumulative = 0;
+  }
+  __syncthreads();
+  for (int shift = 48; shift >= 0; shift -= 8) {
+    // Stripe popular buckets across banks to limit atomic contention.
+    for (int i = t; i < 256 * stripes; i += kThreads) hist.bins[i] = 0;
+    __syncthreads();
+    const Key prefix = hist.prefix;
+    for (int i = t; i < size; i += kThreads) {
+      const int id = ids ? ids[i] : i;
+      const float v = values[id];
+      if (Weighted && v == 0) continue;
+      const Key key = sort_key(v, id);
+      if ((key >> (shift + 8)) == prefix) {
+        const int bucket = 255 - ((key >> shift) & 255);
+        atomicAdd(&hist.bins[bucket * stripes + t % stripes], Weighted ? T(v) : T(1));
+      }
+    }
+    __syncthreads();
+    if (t < 256) {
+      T sum = 0;
+      for (int j = 0; j < stripes; ++j) sum += hist.bins[t * stripes + j];
+      hist.tree[256 + t] = sum;
+    }
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+      if (t < stride) {
+        const int node = stride + t;
+        hist.tree[node] = hist.tree[2 * node] + hist.tree[2 * node + 1];
+      }
+      __syncthreads();
+    }
+    if (t == 0) {
+      int node = 1;
+      while (node < 256) {
+        node *= 2;
+        const T left = hist.tree[node];
+        const T end = hist.cumulative + left;
+        const bool below = Weighted ? float(end * inv_mass) < target : end < target;
+        if ((left == 0 || below) && hist.tree[node + 1] > 0) {
+          hist.cumulative += left;
+          ++node;
+        }
+      }
+      hist.prefix = (prefix << 8) | (511 - node);
+      if (shift == 0) hist.cumulative += hist.tree[node];
+    }
+    __syncthreads();
+  }
+  return hist.prefix;
+}
+
+__global__ void setup_kernel(RandomState* states, unsigned long long seed) {
+  init_rng(states + blockIdx.x, seed, blockIdx.x);
+}
+
+__global__ void sample_kernel(const float* logits, TokenHistory* history,
+                              int* outputs, RandomState* states, float* scratch,
+                              int steps, int vocab, RowSamplingOptions defaults,
+                              const RowSamplingOptions* rows) {
+  const int b = blockIdx.x, t = threadIdx.x;
+  const RowSamplingOptions opt = rows ? rows[b] : defaults;
+  const int slot = opt.slot_index >= 0 ? opt.slot_index : b;
+  logits += (static_cast<int64_t>(slot) * steps + steps - 1) * vocab;
+  float* values = scratch + static_cast<int64_t>(b) * vocab;
+  if (!opt.skip_penalties) history += static_cast<int64_t>(slot) * vocab;
+  __shared__ BlockData data;
+  // Top-k and CDF passes never overlap. Reuse their shared storage.
+  __shared__ union {
+    Histogram<false> counts;
+    Histogram<true> weights;
+  } hist;
+
+  Key best = 0;
+  for (int i = t; i < vocab; i += kThreads) {
+    float x = logits[i];
+    if (isnan(x)) x = 0;
+    if (!opt.skip_penalties) {
+      const TokenHistory h = history[i];
+      // The model exports FP16 head values widened to float. Match the two
+      // in-place FP16 subtractions, then round decay before incrementing.
+      const float count = __half2float(h.count);
+      if (opt.frequency != 0)
+        x = __half2float(history_half(fmaf(-opt.frequency, count, x)));
+      if (opt.presence != 0)
+        x = __half2float(__float2half_rn(x - __half2float(h.presence)));
+      history[i].count = history_half(count * opt.decay);
+    }
+    x = fmaxf(-FLT_MAX, fminf(x, FLT_MAX));
+    if (opt.force_reasoning_mask && (i == 111 || i == 754)) x = -FLT_MAX;
+    if (opt.top_k > 1) values[i] = x;
+    const Key key = sort_key(x, i);
+    if (key > best) best = key;
+  }
+  data.best[t] = best;
+  __syncthreads();
+  for (int d = kThreads / 2; d; d /= 2) {
+    if (t < d && data.best[t + d] > data.best[t]) data.best[t] = data.best[t + d];
+    __syncthreads();
+  }
+  int winner = token_id(data.best[0]);
+  if (opt.top_k > 1) {
+    // Restrict the softmax denominator to the selected top-k. Store weights
+    // relative to the maximum, so the most likely token has unit mass.
+    const float maximum = values[winner] / opt.temperature;
+    const Key cutoff = opt.top_k < vocab
+        ? select_key<false>(values, nullptr, vocab, unsigned(opt.top_k), hist.counts) : 0;
+    if (t == 0) {
+      data.size = 0;
+      const float u = uniform(states + slot);
+      data.draw = u == 1.0f ? 0.0f : u;  // torch.rand uses [0, 1).
+    }
+    __syncthreads();
+    const bool cache = opt.top_k <= kCache;
+    double total = 0;
+    for (int i = t; i < vocab; i += kThreads) {
+      const float x = values[i];
+      float mass = 0;
+      if (sort_key(x, i) >= cutoff) {
+        mass = expf(x / opt.temperature - maximum);
+        if (cache) data.ids[atomicAdd(&data.size, 1)] = i;
+        total += mass;
+      }
+      values[i] = mass;
+    }
+    data.mass[t] = total;
+    __syncthreads();
+    for (int d = kThreads / 2; d; d /= 2) {
+      if (t < d) data.mass[t] += data.mass[t + d];
+      __syncthreads();
+    }
+    const int* ids = cache ? data.ids : nullptr;
+    const int size = cache ? data.size : vocab;
+    const double denominator = data.mass[0];
+    const float first = float(1.0 / denominator);
+    if (opt.top_p > first) {
+      float mass = 1.0f;
+      if (opt.top_p < 1) {
+        select_key<true>(values, ids, size, opt.top_p, hist.weights, denominator);
+        mass = float(hist.weights.cumulative / denominator);
+        __syncthreads();
+      }
+      // searchsorted(cdf, rand * cdf[keep]) uses the original CDF.
+      const float target = data.draw * mass;
+      if (target > first)
+        winner = token_id(select_key<true>(values, ids, size, target, hist.weights, denominator));
+    }
+  }
+  if (t == 0) {
+    outputs[b] = winner;
+    if (!opt.skip_penalties) {
+      history[winner].count = __float2half_rn(__half2float(history[winner].count) + 1.0f);
+      history[winner].presence = __float2half_rn(opt.presence);
+    }
+  }
+}
+
+cudaError_t launch(const float* logits, TokenHistory* penalties, int* outputs,
+                   void* states, float* probs, int batch, int steps, int vocab,
+                   RowSamplingOptions defaults, const RowSamplingOptions* rows,
+                   cudaStream_t stream) {
+  if (batch <= 0 || steps <= 0 || vocab <= 0 || vocab > 1048576)
+    throw std::invalid_argument("invalid sampler shape");
+  sample_kernel<<<batch, kThreads, 0, stream>>>(logits, penalties, outputs,
+      static_cast<RandomState*>(states), probs, steps, vocab, defaults, rows);
+  return cudaGetLastError();
+}
+
+}  // namespace
 
 std::size_t rand_state_bytes(int batch_size) {
-    return batch_size > 0 ? static_cast<std::size_t>(batch_size) * sizeof(RAND) : 0;
+  return batch_size > 0 ? sizeof(RandomState) * batch_size : 0;
 }
 
-cudaError_t setup_rand_raw(
-    void* states,
-    std::uint64_t seed,
-    int batch_size,
-    cudaStream_t stream
-) {
-    if (batch_size <= 0) {
-        return cudaSuccess;
-    }
-    setup_rand_kernel<<<batch_size, 1, 0, stream>>>(
-        reinterpret_cast<RAND*>(states),
-        static_cast<unsigned long long>(seed));
-    return cudaGetLastError();
+cudaError_t setup_rand_raw(void* states, std::uint64_t seed, int batch, cudaStream_t stream) {
+  if (batch <= 0) return cudaSuccess;
+  setup_kernel<<<batch, 1, 0, stream>>>(static_cast<RandomState*>(states), seed);
+  return cudaGetLastError();
 }
 
-}  // namespace rwkv_sampling
-
-// #define P0i(x) do{printf(#x":%d\n",x);}while(0)
-// #define P0f(x) do{printf(#x":%8e\n",x);}while(0)
-
-__device__ __forceinline__ void print_bits_u32(unsigned v)
-{
-    for (int bit = 0; bit < 32; ++bit) {
-        if(bit%8==0) printf(" ");
-        printf("%d", int(bool(v & (1<<bit))));
-    }
-    printf("\n");
+cudaError_t sample_rows_raw(const float* logits, TokenHistory* penalties, int* outputs,
+    void* states, float* probs, int batch, int vocab,
+    const RowSamplingOptions* rows, cudaStream_t stream) {
+  return launch(logits, penalties, outputs, states, probs, batch, 1, vocab, {}, rows, stream);
 }
-
-__device__ __forceinline__ void dump_thread_states(const unsigned int* s_state, int nthreads)
-{
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-
-    for (int i = 0; i < nthreads; ++i) {
-        printf("%3d:", i*32);
-        print_bits_u32(s_state[i]);
-    }
-    printf("\n");
-}
-
-
-#define BLOCKDIM_X_SAMPLE 1024
-__global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_repetition_temperature_topk_topp_kernel(
-    const int B,
-    const int T,                         // should be 1 typically; may not be 1 if full output is obtained
-    const int V,                         // vocabulary size, 60,000 ~ 120,000
-    const float *__restrict__ logits,    // (B, V) if T == 1; If T != 1, only logits[:, T-1, :] is read. This avoids another copying operation
-          float *__restrict__ penalties, // (B, V), can set some to -INF for masking
-          int   *__restrict__ outputs,   // (B,)
-          RAND  *__restrict__ states,    // random state, typedef curandStatePhilox4_32_10_t RAND;
-          float *__restrict__ probs,     // probs (in L2 cache)
-    const float uniform_presence_penalty,
-    const float uniform_repetition_penalty,
-    const float uniform_penalty_decay,
-    const float uniform_log2_inv_temp,
-    const int   uniform_top_k,
-    const float uniform_top_p,
-    const rwkv_sampling::RowSamplingOptions* row_options = nullptr
-) {
-    const int b = blockIdx.x;
-    const int slot = (row_options && row_options[b].slot_index >= 0) ? row_options[b].slot_index : b;
-    const bool skip_penalties = (row_options && row_options[b].skip_penalties != 0);
-    const float presence_penalty = row_options ? row_options[b].presence : uniform_presence_penalty;
-    const float repetition_penalty = row_options ? row_options[b].frequency : uniform_repetition_penalty;
-    const float penalty_decay = row_options ? row_options[b].decay : uniform_penalty_decay;
-    const float log2_inv_temp = row_options ? row_options[b].log2_inv_temperature : uniform_log2_inv_temp;
-    const int top_k = row_options ? row_options[b].top_k : uniform_top_k;
-    const float top_p = row_options ? row_options[b].top_p : uniform_top_p;
-    const int d = blockDim.x;
-    const int t = threadIdx.x;
-    const int w = t / 32;
-    const int l = t % 32;
-    // constexpr int W = (BLOCKDIM_X_SAMPLE + 31) / 32;
-    __shared__ __align__(256) char reduce_buf[256];
-    __shared__ unsigned hist_cnt[256];
-    __shared__ float hist_sum[256];
-    __builtin_assume(BLOCKDIM_X_SAMPLE == d);
-    __builtin_assume(V % 4 == 0);
-    __builtin_assume(V <= 1048576);
-    __builtin_assume(log2_inv_temp > 0.f);
-    const int V4 = V / 4;
-    float4 l4, p4;
-
-    logits    += (static_cast<int64_t>(slot)*T+(T-1)) * V;  // S T V
-    penalties += static_cast<int64_t>(slot) * V;  // S V
-    outputs   +=           b    ;  // B (compact output)
-    states    +=        slot    ;  // S
-    probs     += static_cast<int64_t>(b) * V;  // Scratch is [B,V].
-
-    float maxu = -INFINITY;
-    const bool mask_reasoning = row_options && row_options[b].force_reasoning_mask;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)logits)[i];
-        if (mask_reasoning) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                if (i * 4 + j == 111 || i * 4 + j == 754)
-                    ((float*)&l4)[j] = -1.0e30f;
-        }
-        if (skip_penalties) {
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &fl = ((float*)&l4)[j];
-                fl = sf(sf(fl) * log2_inv_temp);
-                maxu = max(maxu, fl);
-            }
-        } else {
-            p4 = ((float4*)penalties)[i];
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &fl = ((float*)&l4)[j];
-                float &fp = ((float*)&p4)[j];
-                fl = sf((sf(fl)-fp) * log2_inv_temp);
-                maxu = max(maxu, fl);
-            }
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(maxu, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    // Greedy rows use a stable token-ID tie break. Besides avoiding random
-    // choices among equal FP16 logits, this skips the top-p search entirely.
-    if (row_options && top_k == 1) {
-        int winner = V;
-        for (int i = t; i < V; i += d)
-            if (probs[i] == maxu) winner = min(winner, i);
-        blockReduceAll(winner, MinOp<int>{}, V, reduce_buf);
-        __syncthreads();
-        if (t == 0) outputs[0] = winner;
-        if (!skip_penalties) {
-            for (int i = t; i < V; i += d) {
-                const float p = penalties[i];
-                penalties[i] = fmaf(p, penalty_decay,
-                    i == winner ? (p == 0 ? presence_penalty : repetition_penalty) : 0);
-            }
-        }
-        return;
-    }
-    float exp_denom = 0;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        float em = 0.f;
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            em += exp2f(fr-maxu);
-        }
-        exp_denom += em;
-    }
-    blockReduceAll(exp_denom, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    float pmax = -INFINITY;
-    float pmin = +INFINITY;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            fr = exp2f(fr-maxu) / exp_denom;
-            pmax = max(pmax, fr);
-            pmin = min(pmin, fr);
-            // ((float*)&l4)[j] = fr;
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(pmax, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    blockReduceAll(pmin, MinOp<float>{}, MinOp<float>::identity(), reduce_buf);
-    __syncthreads();
-
-    // if(t==0) P0f(pmax);
-    unsigned left =  __float_as_uint(pmin), right =  __float_as_uint(pmax) + 1;
-
-    uint4 cnt = {(unsigned)V, 0, 0, 0};
-    l4 = {1, 0, 0, 0};
-
-    // Fast 256-bin histogram narrowing cuts ~15 global passes over probs[V]
-    // down to 2-3 passes while preserving a conservative bracket around the
-    // exact monotone-sum threshold refined by the 4-way loop below.
-    if ((cnt.x > top_k || l4.x > top_p) && right > left) {
-        __shared__ unsigned coarse_bounds[2];
-        for (int hpass = 0; hpass < 3; ++hpass) {
-            const unsigned span = right - left;
-            if (span < 512u) break;
-            const unsigned step = (span + 255u) >> 8;
-            if (t < 256) {
-                hist_cnt[t] = 0u;
-                hist_sum[t] = 0.0f;
-            }
-            __syncthreads();
-            unsigned above_cnt = 0u, bin0_cnt = 0u;
-            float above_sum = 0.0f, bin0_sum = 0.0f;
-            for (int i = t; i < V4; i += d) {
-                p4 = ((float4*)probs)[i];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float p = ((float*)&p4)[j];
-                    const unsigned u = __float_as_uint(p);
-                    if (u >= right) {
-                        ++above_cnt;
-                        above_sum += p;
-                    } else if (u >= left) {
-                        const unsigned bin = min(255u, (u - left) / step);
-                        if (bin == 0u) {
-                            ++bin0_cnt;
-                            bin0_sum += p;
-                        } else {
-                            atomicAdd(&hist_cnt[bin], 1u);
-                            atomicAdd(&hist_sum[bin], p);
-                        }
-                    }
-                }
-            }
-            blockReduceAll(above_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
-            __syncthreads();
-            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(above_sum, SumOp<float>{}, 0.0f, reduce_buf);
-            __syncthreads();
-            blockReduceAll(bin0_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
-            __syncthreads();
-            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(bin0_sum, SumOp<float>{}, 0.0f, reduce_buf);
-            __syncthreads();
-            if (t == 0) {
-                hist_cnt[0] = bin0_cnt;
-                hist_sum[0] = bin0_sum;
-                constexpr float kHistEps = 2.0e-3f;
-                unsigned suf_cnt = above_cnt;
-                float suf_sum = above_sum;
-                int k_hi = -1;
-                int k_lo = 0;
-                for (int k = 255; k >= 0; --k) {
-                    suf_cnt += hist_cnt[k];
-                    suf_sum += hist_sum[k];
-                    if (k_hi < 0 && (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p - kHistEps)) {
-                        k_hi = k;
-                    }
-                    if (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p + kHistEps) {
-                        k_lo = k;
-                        break;
-                    }
-                }
-                if (k_hi < 0) k_hi = 0;
-                const uint64_t nl = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_lo) * step;
-                uint64_t nr = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_hi + 1) * step;
-                if (nr > static_cast<uint64_t>(right)) nr = static_cast<uint64_t>(right);
-                if (nr > nl && (nr - nl) <= static_cast<uint64_t>(span) / 2u) {
-                    coarse_bounds[0] = static_cast<unsigned>(nl);
-                    coarse_bounds[1] = static_cast<unsigned>(nr);
-                } else {
-                    coarse_bounds[0] = left;
-                    coarse_bounds[1] = right;
-                }
-            }
-            __syncthreads();
-            if (coarse_bounds[0] == left && coarse_bounds[1] == right) break;
-            left = coarse_bounds[0];
-            right = coarse_bounds[1];
-        }
-    }
-
-    uint4 pivot;
-    while ((cnt.x > top_k || l4.x > top_p) && left < right-1) {
-        // if(t==0){
-        //     P0i(top_k);
-        //     P0i(left);
-        //     P0i(right);
-        //     P0i(cnt.x);
-        //     printf("\n");
-        // }
-        pivot.x = left;
-        pivot.z = (left            + right) / 2;
-        pivot.y = (left  + pivot.z        ) / 2;
-        pivot.w = (        pivot.z + right) / 2;
-        l4.y = l4.z = l4.w = 0;
-        cnt.y = cnt.z = cnt.w = 0;
-        for (int i=t; i<V4; i+=d) {
-            p4 = ((float4*)probs)[i];
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &p = ((float*)&p4)[j];
-                if (p >= __uint_as_float(pivot.y)) {cnt.y ++; l4.y += p;}
-                if (p >= __uint_as_float(pivot.z)) {cnt.z ++; l4.z += p;}
-                if (p >= __uint_as_float(pivot.w)) {cnt.w ++; l4.w += p;}
-            }
-        }
-        blockReduceAll(cnt.y, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.y, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.y < top_k && l4.y < top_p){
-            left = pivot.x;
-            right = pivot.y;
-            // cnt.x = cnt.x;
-            // l4.x = l4.x;
-            continue;
-        }
-        blockReduceAll(cnt.z, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.z, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.z < top_k && l4.z < top_p){
-            left = pivot.y;
-            right = pivot.z;
-            cnt.x = cnt.y;
-            l4.x = l4.y;
-            continue;
-        }
-        blockReduceAll(cnt.w, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.w, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.w < top_k && l4.w < top_p){
-            left = pivot.z;
-            right = pivot.w;
-            cnt.x = cnt.z;
-            l4.x = l4.z;
-            continue;
-        }
-        left = pivot.w;
-        // right = right;
-        cnt.x = cnt.w;
-        l4.x = l4.w;
-    }
-    // return left
-    float threshold =  __uint_as_float(left);
-    // if(t==0) P0f(threshold);
-    // 5. recompute (read once)
-    float gtp=0;
-    unsigned eqk=0, gtk=0;
-    __shared__ float /* seqp, */ sgtp;
-    __shared__ unsigned seqk, sgtk;
-
-    for (int i=t; i<V4; i+=d) {
-        p4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &p = ((float*)&p4)[j];
-            if (p == threshold) eqk ++;
-            if (p >  threshold) {gtk ++; gtp += p;}
-        }
-    }
-    // s: shared all
-    // c: cumulative
-    // -: per thread
-    // __syncthreads();
-    float    cgtp = blockInclusiveScan(gtp, reduce_buf, &sgtp);
-    __syncthreads();
-    unsigned ceqk = blockInclusiveScan(eqk, reduce_buf, &seqk);
-    __syncthreads();
-    unsigned cgtk = blockInclusiveScan(gtk, reduce_buf, &sgtk);
-    __syncthreads();
-    // if(t==0) P0f(sgtp);
-    // if(t==0) P0i(seqk);
-    // if(t==0) P0i(sgtk);
-
-    // compute compensation
-    // seqk == total number of tokens that equals threshold
-    // _gtp + threshold * _eqk == _eqp
-    // (top_p - sgtp) == delta_p
-    // delta_p / seqp
-    unsigned neqk = seqk;
-    float comp=1.0f;
-    if (neqk > 0){
-        comp = min(sf((top_p - sgtp) / (threshold * neqk)), comp);
-        comp = min(sf(float(top_k - sgtk) / neqk), comp);
-        comp = max(comp, 0.0f);
-    }
-
-    // 6. Yield sampled tokens
-    __shared__ float randp, sum_p;
-    __shared__ float4 rand4;
-    __shared__ int idxt;
-    float actual_p = gtp + (threshold * eqk) * comp;
-    __syncthreads();
-    float cumu_p = blockInclusiveScan(actual_p, reduce_buf, &sum_p);
-    __syncthreads();
-    if (t==0){
-        idxt = 0;
-        rand4 = curand_uniform4(states);
-        randp = sum_p * rand4.x; // only once 
-    }
-    __syncthreads();
-    
-    bool u = (randp <= cumu_p);
-    // at last thread: randp = sum_p * rand4.x < cumu_p == sum_p, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    __syncthreads();
-    bool u_ = __shfl_up_sync(0xffffffff, u, 1);
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    if (u!=u_) idxt=t;
-    __syncthreads();
-
-    // a sub-tile (of no more than 1024)
-    int idn = idxt*4 + (t/4)*4*d + (t%4);
-    // .... .... (idxt) |||| .... .... .... |||| .... .... .... |||| ....
-    float o0 = (idn<V) ? (probs[idn]) : 0;
-    float o = (o0 < threshold) ? 0 : (o0 == threshold) ? (o0 * comp) : o0;
-
-    __shared__ float sum_o;
-    float cumu_o = blockInclusiveScan(o, reduce_buf, &sum_o); // monotone
-    __syncthreads();
-    float rand_2 = sum_o * rand4.y;
-    u = (rand_2 <= cumu_o);
-    // at last thread: cumu_o == sum_o, rand4.y < 1, sum_o * rand4.y < cumu_o, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    // u: current u_: prev
-    // at first thread: u_ == 0
-    u_ = __shfl_up_sync(0xffffffff, u, 1);
-    __syncthreads();
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    // write idn
-    __shared__ int out_id;
-    if (u!=u_) out_id = (idn<V)? idn: 0;
-    __syncthreads();
-    idn = out_id;
-    if (t==0) *outputs = idn;
-    // 7. Update penalties 
-    if (!skip_penalties) {
-        for (int i=t; i<V4; i+=d) {
-            p4 = ((float4*)penalties)[i];
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &p = ((float*)&p4)[j];
-                int idp = i*4+j;
-                p = fmaf(p, penalty_decay, ((idn != idp) ? 0 : (p == 0 ? presence_penalty : repetition_penalty)));
-            }
-            ((float4*)penalties)[i] = p4;
-        }
-    }
-}
-
-namespace rwkv_sampling {
 
 cudaError_t batch_sampling_repetition_temperature_topk_topp_raw(
-    const float* logits,
-    float* penalties,
-    int* outputs,
-    void* states,
-    float* probs,
-    int batch_size,
-    int time_steps,
-    int vocab_size,
-    double presence_penalty,
-    double repetition_penalty,
-    double penalty_decay,
-    double temperature,
-    int top_k,
-    double top_p,
-    cudaStream_t stream
-) {
-    if (!(vocab_size > 0 && vocab_size <= 1048576 && vocab_size % 4 == 0)) {
-        throw std::invalid_argument(
-            "Vocabulary size must be multiple of 4, and no larger than 1048576, got " +
-            std::to_string(vocab_size) + " !\n");
-    }
-    if (!(batch_size > 0 && time_steps > 0)) {
-        throw std::invalid_argument(
-            "B and T must be positive, got B=" + std::to_string(batch_size) +
-            ", T=" + std::to_string(time_steps) + " !\n");
-    }
-    if (!(temperature >= 0.001 && temperature <= 1000)) {
-        throw std::invalid_argument(
-            "Temperature outside range, got " + std::to_string(temperature) +
-            ", expect [0.001, 1000]!\n");
-    }
-    if (top_k <= 0 || top_k > vocab_size) top_k = vocab_size;
-    if (top_p < 0 || top_p > 1) top_p = 1;
-    if (top_p == 0) {
-        top_k = 1;
-        top_p = 1;
-    }
-
-    batch_sampling_repetition_temperature_topk_topp_kernel<<<batch_size, 1024, 0, stream>>>(
-        batch_size,
-        time_steps,
-        vocab_size,
-        logits,
-        penalties,
-        outputs,
-        reinterpret_cast<RAND*>(states),
-        probs,
-        static_cast<float>(presence_penalty),
-        static_cast<float>(repetition_penalty),
-        static_cast<float>(penalty_decay),
-        static_cast<float>(kLog2E / temperature),
-        top_k,
-        static_cast<float>(top_p));
-    return cudaGetLastError();
+    const float* logits, TokenHistory* penalties, int* outputs, void* states,
+    float* probs, int batch, int steps, int vocab, double presence, double frequency,
+    double decay, double temperature, int top_k, double top_p, cudaStream_t stream) {
+  const auto opts = sampling_options(vocab, temperature, top_k, top_p, presence, frequency, decay);
+  return launch(logits, penalties, outputs, states, probs, batch, steps, vocab, opts, nullptr, stream);
 }
-
-
-cudaError_t sample_rows_raw(
-    const float* logits, float* penalties, int* outputs, void* states,
-    float* probs, int batch_size, int vocab_size,
-    const RowSamplingOptions* options, cudaStream_t stream) {
-    if (batch_size <= 0 || vocab_size <= 0 || vocab_size % 4 || vocab_size > 1048576)
-        throw std::invalid_argument("invalid row sampler shape");
-    batch_sampling_repetition_temperature_topk_topp_kernel<<<batch_size, 1024, 0, stream>>>(
-        batch_size, 1, vocab_size, logits, penalties, outputs,
-        reinterpret_cast<RAND*>(states), probs, 0, 0, 1, 1, vocab_size, 1, options);
-    return cudaGetLastError();
-}
-
-}  // namespace rwkv_sampling
-
-#ifndef RWKV_SAMPLING_NO_TORCH
-at::Tensor batch_sampling_repetition_temperature_topk_topp(
-    at::Tensor& logits,
-    at::Tensor& penalties,
-    at::Tensor& states,
-    double      presence_penalty,
-    double      repetition_penalty,
-    double      penalty_decay,
-    double      temperature,
-    int64_t     top_k,
-    double      top_p
-) {
-    int B, T, V;
-    if (logits.dtype() != at::kFloat) {
-        throw std::invalid_argument(
-            "Logits tensor must be of type float32 (FP32), got " + 
-            std::string(logits.dtype().name()) + " !\n"
-        );
-    }
-    V = logits.size(-1);
-    B = (penalties.dim() == 2)? penalties.size(0): 1;
-    T = (logits.dim() == 3)? logits.size(1): 1;
-    if (!(V > 0 && V <= 1048576 && V % 4 == 0)){
-        throw std::invalid_argument(
-            "Vocabulary size must be multiple of 4, and no larger than 1048576, got " + std::to_string(V) 
-            + " !\n"
-        );
-    }
-    if (!(B > 0 && T > 0)){
-        throw std::invalid_argument(
-            "B and T must be positive, got B=" + std::to_string(B)
-            + ", T=" + std::to_string(T)
-            + " !\n"
-        );
-    }
-    if (!(temperature >= 0.001 && temperature <= 1000)){
-        throw std::invalid_argument(
-            "Temperature outside range, got " + std::to_string(temperature)
-            + ", expect [0.001, 1000]!\n"
-        );
-    }
-    if (top_k <= 0 || top_k > V) top_k = V;
-    if (top_p < 0 || top_p > 1)  top_p = 1;
-    if (top_p == 0) {
-        top_k = 1;
-        top_p = 1;
-    }
-    double log2e_inv_temp = kLog2E / temperature;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    auto probs = at::empty({B,V}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
-    if (B*V*4 <= 4194304) {
-        cudaStreamAttrValue stream_attribute;
-        stream_attribute.accessPolicyWindow.base_ptr  = probs.data_ptr();
-        stream_attribute.accessPolicyWindow.num_bytes = B*V*4;
-        stream_attribute.accessPolicyWindow.hitRatio  = 1;
-        stream_attribute.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-        stream_attribute.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-        cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &stream_attribute);
-    }
-    auto out = at::empty({B}, at::TensorOptions().dtype(at::kInt).device(at::kCUDA));
-    
-    batch_sampling_repetition_temperature_topk_topp_kernel<<<B, 1024, 0, stream>>>(
-        B, T, V, 
-        (float*)logits.data_ptr(),
-        (float*)penalties.data_ptr(),
-        (int*)  out.data_ptr(),
-        (RAND*) states.data_ptr(),
-        (float*)probs.data_ptr(),
-        (float) presence_penalty,
-        (float) repetition_penalty,
-        (float) penalty_decay,
-        (float) log2e_inv_temp,
-        (int)   top_k,
-        (float) top_p
-    );
-    return out;
-}
-#endif
-
-__global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_temperature_topk_topp_kernel(
-    const int B,
-    const int T,                         // should be 1 typically; may not be 1 if full output is obtained
-    const int V,                         // vocabulary size, 60,000 ~ 120,000
-    const float *__restrict__ logits,    // (B, V) if T == 1; If T != 1, only logits[:, T-1, :] is read. This avoids another copying operation
-          int   *__restrict__ outputs,   // (B,)
-          RAND  *__restrict__ states,    // random state, typedef curandStatePhilox4_32_10_t RAND;
-          float *__restrict__ probs,     // probs (in L2 cache)
-    const float log2e_inv_temp,
-    const int   top_k,
-    const float top_p
-) {
-    const int b = blockIdx.x;
-    const int d = blockDim.x;
-    const int t = threadIdx.x;
-    const int w = t / 32;
-    const int l = t % 32;
-    __shared__ __align__(256) char reduce_buf[256];
-    __shared__ unsigned hist_cnt[256];
-    __shared__ float hist_sum[256];
-    __builtin_assume(BLOCKDIM_X_SAMPLE == d);
-    __builtin_assume(V % 4 == 0);
-    __builtin_assume(V <= 1048576);
-    __builtin_assume(log2e_inv_temp > 0.f);
-    const int V4 = V / 4;
-    float4 l4, p4;
-
-    logits    += (static_cast<int64_t>(b)*T+(T-1)) * V;  // B T V
-    outputs   +=           b    ;  // B
-    states    +=           b    ;  // B
-    probs     += static_cast<int64_t>(b) * V;  // Scratch is [B,V].
-
-    float maxu = -INFINITY;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)logits)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fl = ((float*)&l4)[j];
-            fl = sf(fl * log2e_inv_temp);
-            maxu = max(maxu, fl);
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(maxu, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    float exp_denom = 0;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        float em = 0.f;
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            em += exp2f(fr-maxu);
-        }
-        exp_denom += em;
-    }
-    blockReduceAll(exp_denom, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    float pmax = -INFINITY;
-    float pmin = +INFINITY;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            fr = exp2f(fr-maxu) / exp_denom;
-            pmax = max(pmax, fr);
-            pmin = min(pmin, fr);
-            // ((float*)&l4)[j] = fr;
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(pmax, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    blockReduceAll(pmin, MinOp<float>{}, MinOp<float>::identity(), reduce_buf);
-    __syncthreads();
-
-    // if(t==0) P0f(pmax);
-    unsigned left =  __float_as_uint(pmin), right =  __float_as_uint(pmax) + 1;
-
-    uint4 cnt = {(unsigned)V, 0, 0, 0};
-    l4 = {1, 0, 0, 0};
-
-    // Fast 256-bin histogram narrowing cuts ~15 global passes over probs[V]
-    // down to 2-3 passes while preserving a conservative bracket around the
-    // exact monotone-sum threshold refined by the 4-way loop below.
-    if ((cnt.x > top_k || l4.x > top_p) && right > left) {
-        __shared__ unsigned coarse_bounds[2];
-        for (int hpass = 0; hpass < 3; ++hpass) {
-            const unsigned span = right - left;
-            if (span < 512u) break;
-            const unsigned step = (span + 255u) >> 8;
-            if (t < 256) {
-                hist_cnt[t] = 0u;
-                hist_sum[t] = 0.0f;
-            }
-            __syncthreads();
-            unsigned above_cnt = 0u, bin0_cnt = 0u;
-            float above_sum = 0.0f, bin0_sum = 0.0f;
-            for (int i = t; i < V4; i += d) {
-                p4 = ((float4*)probs)[i];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float p = ((float*)&p4)[j];
-                    const unsigned u = __float_as_uint(p);
-                    if (u >= right) {
-                        ++above_cnt;
-                        above_sum += p;
-                    } else if (u >= left) {
-                        const unsigned bin = min(255u, (u - left) / step);
-                        if (bin == 0u) {
-                            ++bin0_cnt;
-                            bin0_sum += p;
-                        } else {
-                            atomicAdd(&hist_cnt[bin], 1u);
-                            atomicAdd(&hist_sum[bin], p);
-                        }
-                    }
-                }
-            }
-            blockReduceAll(above_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
-            __syncthreads();
-            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(above_sum, SumOp<float>{}, 0.0f, reduce_buf);
-            __syncthreads();
-            blockReduceAll(bin0_cnt, SumOp<unsigned>{}, 0u, reduce_buf);
-            __syncthreads();
-            blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(bin0_sum, SumOp<float>{}, 0.0f, reduce_buf);
-            __syncthreads();
-            if (t == 0) {
-                hist_cnt[0] = bin0_cnt;
-                hist_sum[0] = bin0_sum;
-                constexpr float kHistEps = 2.0e-3f;
-                unsigned suf_cnt = above_cnt;
-                float suf_sum = above_sum;
-                int k_hi = -1;
-                int k_lo = 0;
-                for (int k = 255; k >= 0; --k) {
-                    suf_cnt += hist_cnt[k];
-                    suf_sum += hist_sum[k];
-                    if (k_hi < 0 && (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p - kHistEps)) {
-                        k_hi = k;
-                    }
-                    if (suf_cnt >= static_cast<unsigned>(top_k) || suf_sum >= top_p + kHistEps) {
-                        k_lo = k;
-                        break;
-                    }
-                }
-                if (k_hi < 0) k_hi = 0;
-                const uint64_t nl = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_lo) * step;
-                uint64_t nr = static_cast<uint64_t>(left) + static_cast<uint64_t>(k_hi + 1) * step;
-                if (nr > static_cast<uint64_t>(right)) nr = static_cast<uint64_t>(right);
-                if (nr > nl && (nr - nl) <= static_cast<uint64_t>(span) / 2u) {
-                    coarse_bounds[0] = static_cast<unsigned>(nl);
-                    coarse_bounds[1] = static_cast<unsigned>(nr);
-                } else {
-                    coarse_bounds[0] = left;
-                    coarse_bounds[1] = right;
-                }
-            }
-            __syncthreads();
-            if (coarse_bounds[0] == left && coarse_bounds[1] == right) break;
-            left = coarse_bounds[0];
-            right = coarse_bounds[1];
-        }
-    }
-
-    uint4 pivot;
-    while ((cnt.x > top_k || l4.x > top_p) && left < right-1) {
-        pivot.x = left;
-        pivot.z = (left            + right) / 2;
-        pivot.y = (left  + pivot.z        ) / 2;
-        pivot.w = (        pivot.z + right) / 2;
-        l4.y = l4.z = l4.w = 0;
-        cnt.y = cnt.z = cnt.w = 0;
-        for (int i=t; i<V4; i+=d) {
-            p4 = ((float4*)probs)[i];
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &p = ((float*)&p4)[j];
-                if (p >= __uint_as_float(pivot.y)) {cnt.y ++; l4.y += p;}
-                if (p >= __uint_as_float(pivot.z)) {cnt.z ++; l4.z += p;}
-                if (p >= __uint_as_float(pivot.w)) {cnt.w ++; l4.w += p;}
-            }
-        }
-        blockReduceAll(cnt.y, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.y, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.y < top_k && l4.y < top_p){
-            left = pivot.x;
-            right = pivot.y;
-            // cnt.x = cnt.x;
-            // l4.x = l4.x;
-            continue;
-        }
-        blockReduceAll(cnt.z, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.z, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.z < top_k && l4.z < top_p){
-            left = pivot.y;
-            right = pivot.z;
-            cnt.x = cnt.y;
-            l4.x = l4.y;
-            continue;
-        }
-        blockReduceAll(cnt.w, SumOp<unsigned>{}, SumOp<unsigned>::identity(), reduce_buf);
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.w, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (cnt.w < top_k && l4.w < top_p){
-            left = pivot.z;
-            right = pivot.w;
-            cnt.x = cnt.z;
-            l4.x = l4.z;
-            continue;
-        }
-        left = pivot.w;
-        // right = right;
-        cnt.x = cnt.w;
-        l4.x = l4.w;
-    }
-    // return left
-    float threshold =  __uint_as_float(left);
-    // if(t==0) P0f(threshold);
-    // 5. recompute (read once)
-    float gtp=0;
-    unsigned eqk=0, gtk=0;
-    __shared__ float /* seqp, */ sgtp;
-    __shared__ unsigned seqk, sgtk;
-
-    for (int i=t; i<V4; i+=d) {
-        p4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &p = ((float*)&p4)[j];
-            if (p == threshold) eqk ++;
-            if (p >  threshold) {gtk ++; gtp += p;}
-        }
-    }
-    // s: shared all
-    // c: cumulative
-    // -: per thread
-    // __syncthreads();
-    float    cgtp = blockInclusiveScan(gtp, reduce_buf, &sgtp);
-    __syncthreads();
-    unsigned ceqk = blockInclusiveScan(eqk, reduce_buf, &seqk);
-    __syncthreads();
-    unsigned cgtk = blockInclusiveScan(gtk, reduce_buf, &sgtk);
-    __syncthreads();
-    // if(t==0) P0f(sgtp);
-    // if(t==0) P0i(seqk);
-    // if(t==0) P0i(sgtk);
-
-    // compute compensation
-    // seqk == total number of tokens that equals threshold
-    // _gtp + threshold * _eqk == _eqp
-    // (top_p - sgtp) == delta_p
-    // delta_p / seqp
-    unsigned neqk = seqk;
-    float comp=1.0f;
-    if (neqk > 0){
-        comp = min(sf((top_p - sgtp) / (threshold * neqk)), comp);
-        comp = min(sf(float(top_k - sgtk) / neqk), comp);
-        comp = max(comp, 0.0f);
-    }
-
-    // 6. Yield sampled tokens
-    __shared__ float randp, sum_p;
-    __shared__ float4 rand4;
-    __shared__ int idxt;
-    float actual_p = gtp + (threshold * eqk) * comp;
-    __syncthreads();
-    float cumu_p = blockInclusiveScan(actual_p, reduce_buf, &sum_p);
-    __syncthreads();
-    if (t==0){
-        idxt = 0;
-        rand4 = curand_uniform4(states);
-        randp = sum_p * rand4.x; // only once 
-    }
-    __syncthreads();
-    
-    bool u = (randp <= cumu_p);
-    // at last thread: randp = sum_p * rand4.x < cumu_p == sum_p, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    __syncthreads();
-    bool u_ = __shfl_up_sync(0xffffffff, u, 1);
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    if (u!=u_) idxt=t;
-    __syncthreads();
-
-    // a sub-tile (of no more than 1024)
-    int idn = idxt*4 + (t/4)*4*d + (t%4);
-    // .... .... (idxt) |||| .... .... .... |||| .... .... .... |||| ....
-    float o0 = (idn<V) ? (probs[idn]) : 0;
-    float o = (o0 < threshold) ? 0 : (o0 == threshold) ? (o0 * comp) : o0;
-
-    __shared__ float sum_o;
-    float cumu_o = blockInclusiveScan(o, reduce_buf, &sum_o); // monotone
-    __syncthreads();
-    float rand_2 = sum_o * rand4.y;
-    u = (rand_2 <= cumu_o);
-    // at last thread: cumu_o == sum_o, rand4.y < 1, sum_o * rand4.y < cumu_o, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    // u: current u_: prev
-    // at first thread: u_ == 0
-    u_ = __shfl_up_sync(0xffffffff, u, 1);
-    __syncthreads();
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    // write idn
-    __shared__ int out_id;
-    if (u!=u_) out_id = (idn<V)? idn: 0;
-    __syncthreads();
-    idn = out_id;
-    if (t==0) *outputs = idn;
-}
-
-
-
-
-__global__ void __launch_bounds__(BLOCKDIM_X_SAMPLE, 1) batch_sampling_topp_kernel(
-    const int B,
-    const int T,                         // should be 1 typically; may not be 1 if full output is obtained
-    const int V,                         // vocabulary size, 60,000 ~ 120,000
-    const float *__restrict__ logits,    // (B, V) if T == 1; If T != 1, only logits[:, T-1, :] is read. This avoids another copying operation
-          int   *__restrict__ outputs,   // (B,)
-          RAND  *__restrict__ states,    // random state, typedef curandStatePhilox4_32_10_t RAND;
-          float *__restrict__ probs,     // probs (in L2 cache)
-    const float top_p
-) {
-    const int b = blockIdx.x;
-    const int d = blockDim.x;
-    const int t = threadIdx.x;
-    const int w = t / 32;
-    const int l = t % 32;
-    __shared__ __align__(256) char reduce_buf[256];
-    __builtin_assume(BLOCKDIM_X_SAMPLE == d);
-    __builtin_assume(V % 4 == 0);
-    __builtin_assume(V <= 1048576);
-    const int V4 = V / 4;
-    float4 l4, p4;
-
-    logits    += (static_cast<int64_t>(b)*T+(T-1)) * V;  // B T V
-    outputs   +=           b    ;  // B
-    states    +=           b    ;  // B
-    probs     += static_cast<int64_t>(b) * V;  // Scratch is [B,V].
-
-    float maxu = -INFINITY;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)logits)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fl = ((float*)&l4)[j];
-            fl = sf(fl * static_cast<float>(kLog2E));
-            maxu = max(maxu, fl);
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(maxu, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    float exp_denom = 0;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        float em = 0.f;
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            em += exp2f(fr-maxu);
-        }
-        exp_denom += em;
-    }
-    blockReduceAll(exp_denom, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    float pmax = -INFINITY;
-    float pmin = +INFINITY;
-    for (int i=t; i<V4; i+=d) {
-        l4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &fr = ((float*)&l4)[j];
-            fr = exp2f(fr-maxu) / exp_denom;
-            pmax = max(pmax, fr);
-            pmin = min(pmin, fr);
-        }
-        ((float4*)probs)[i] = l4;
-    }
-    blockReduceAll(pmax, MaxOp<float>{}, MaxOp<float>::identity(), reduce_buf);
-    __syncthreads();
-    blockReduceAll(pmin, MinOp<float>{}, MinOp<float>::identity(), reduce_buf);
-    __syncthreads();
-
-    // if(t==0) P0f(pmax);
-    unsigned left =  __float_as_uint(pmin), right =  __float_as_uint(pmax) + 1;
-
-    // uint4 cnt = {(unsigned)V, 0, 0, 0};
-    l4 = {1, 0, 0, 0};
-    uint4 pivot;
-    while ((l4.x > top_p) && left < right-1) {
-        pivot.x = left;
-        pivot.z = (left            + right) / 2;
-        pivot.y = (left  + pivot.z        ) / 2;
-        pivot.w = (        pivot.z + right) / 2;
-        l4.y = l4.z = l4.w = 0;
-        for (int i=t; i<V4; i+=d) {
-            p4 = ((float4*)probs)[i];
-            #pragma unroll
-            for (int j=0; j<4; j++){
-                float &p = ((float*)&p4)[j];
-                if (p >= __uint_as_float(pivot.y)) l4.y += p;
-                if (p >= __uint_as_float(pivot.z)) l4.z += p;
-                if (p >= __uint_as_float(pivot.w)) l4.w += p;
-            }
-        }
-        __syncthreads();
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.y, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (l4.y < top_p){
-            left = pivot.x;
-            right = pivot.y;
-            continue;
-        }
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.z, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (l4.z < top_p){
-            left = pivot.y;
-            right = pivot.z;
-            l4.x = l4.y;
-            continue;
-        }
-        blockReduceAll<float, SumOp<float>, BLOCKDIM_X_SAMPLE, true>(l4.w, SumOp<float>{}, SumOp<float>::identity(), reduce_buf);
-        __syncthreads();
-        if (l4.w < top_p){
-            left = pivot.z;
-            right = pivot.w;
-            l4.x = l4.z;
-            continue;
-        }
-        left = pivot.w;
-        l4.x = l4.w;
-    }
-    // return left
-    float threshold =  __uint_as_float(left);
-    // if(t==0) P0f(threshold);
-    // 5. recompute (read once)
-    float gtp=0;
-    unsigned eqk=0;
-    __shared__ float /* seqp, */ sgtp;
-    __shared__ unsigned seqk;
-
-    for (int i=t; i<V4; i+=d) {
-        p4 = ((float4*)probs)[i];
-        #pragma unroll
-        for (int j=0; j<4; j++){
-            float &p = ((float*)&p4)[j];
-            // bool u0 = (p == threshold);
-            // bool u1 = (p > threshold);
-            // eqk += u0;
-            // gtp = fmaf(p, u1, gtp);
-            if (p == threshold) eqk ++;
-            if (p >  threshold) gtp += p;
-        }
-    }
-    float    cgtp = blockInclusiveScan(gtp, reduce_buf, &sgtp);
-    __syncthreads();
-    unsigned ceqk = blockInclusiveScan(eqk, reduce_buf, &seqk);
-    __syncthreads();
-    unsigned neqk = seqk;
-    float comp=1.0f;
-    if (neqk > 0){
-        comp = min(sf((top_p - sgtp) / (threshold * neqk)), comp);
-        comp = max(comp, 0.0f);
-    }
-
-    // 6. Yield sampled tokens
-    __shared__ float randp, sum_p;
-    __shared__ float4 rand4;
-    __shared__ int idxt;
-    float actual_p = gtp + (threshold * eqk) * comp;
-    __syncthreads();
-    float cumu_p = blockInclusiveScan(actual_p, reduce_buf, &sum_p);
-    __syncthreads();
-    if (t==0){
-        idxt = 0;
-        rand4 = curand_uniform4(states);
-        randp = sum_p * rand4.x; // only once 
-    }
-    __syncthreads();
-    
-    bool u = (randp <= cumu_p);
-    // at last thread: randp = sum_p * rand4.x < cumu_p == sum_p, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    __syncthreads();
-    bool u_ = __shfl_up_sync(0xffffffff, u, 1);
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    if (u!=u_) idxt=t;
-    __syncthreads();
-
-    // a sub-tile (of no more than 1024)
-    int idn = idxt*4 + (t/4)*4*d + (t%4);
-    // .... .... (idxt) |||| .... .... .... |||| .... .... .... |||| ....
-    float o0 = (idn<V) ? (probs[idn]) : 0;
-    float o = (o0 < threshold) ? 0 : (o0 == threshold) ? (o0 * comp) : o0;
-
-    __shared__ float sum_o;
-    float cumu_o = blockInclusiveScan(o, reduce_buf, &sum_o); // monotone
-    __syncthreads();
-    float rand_2 = sum_o * rand4.y;
-    u = (rand_2 <= cumu_o);
-    // at last thread: cumu_o == sum_o, rand4.y < 1, sum_o * rand4.y < cumu_o, u == 1
-    if(l==31) ((unsigned*)reduce_buf)[w] = u;
-    // u: current u_: prev
-    // at first thread: u_ == 0
-    u_ = __shfl_up_sync(0xffffffff, u, 1);
-    __syncthreads();
-    if(t==0) u_=0;
-    else if(l==0) u_ = ((unsigned*)reduce_buf)[w-1];
-    __syncthreads();
-
-    // write idn
-    __shared__ int out_id;
-    if (u!=u_) out_id = (idn<V)? idn: 0;
-    __syncthreads();
-    idn = out_id;
-    if (t==0) *outputs = idn;
-}
-
-namespace rwkv_sampling {
 
 cudaError_t batch_sampling_temperature_topk_topp_raw(
-    const float* logits,
-    int* outputs,
-    void* states,
-    float* probs,
-    int batch_size,
-    int time_steps,
-    int vocab_size,
-    double temperature,
-    int top_k,
-    double top_p,
-    cudaStream_t stream
-) {
-    if (!(vocab_size > 0 && vocab_size <= 1048576 && vocab_size % 4 == 0)) {
-        throw std::invalid_argument(
-            "Vocabulary size must be multiple of 4, and no larger than 1048576, got " +
-            std::to_string(vocab_size) + " !\n");
-    }
-    if (!(batch_size > 0 && time_steps > 0)) {
-        throw std::invalid_argument(
-            "B and T must be positive, got B=" + std::to_string(batch_size) +
-            ", T=" + std::to_string(time_steps) + " !\n");
-    }
-    if (!(temperature >= 0.001 && temperature <= 1000)) {
-        throw std::invalid_argument(
-            "Temperature outside range, got " + std::to_string(temperature) +
-            ", expect [0.001, 1000]!\n");
-    }
-    if (top_k <= 0 || top_k > vocab_size) top_k = vocab_size;
-    if (top_p < 0 || top_p > 1) top_p = 1;
-    if (top_p == 0) {
-        top_k = 1;
-        top_p = 1;
-    }
-
-    if (temperature == 1 && top_k == vocab_size) {
-        batch_sampling_topp_kernel<<<batch_size, 1024, 0, stream>>>(
-            batch_size,
-            time_steps,
-            vocab_size,
-            logits,
-            outputs,
-            reinterpret_cast<RAND*>(states),
-            probs,
-            static_cast<float>(top_p));
-    } else {
-        batch_sampling_temperature_topk_topp_kernel<<<batch_size, 1024, 0, stream>>>(
-            batch_size,
-            time_steps,
-            vocab_size,
-            logits,
-            outputs,
-            reinterpret_cast<RAND*>(states),
-            probs,
-            static_cast<float>(kLog2E / temperature),
-            top_k,
-            static_cast<float>(top_p));
-    }
-    return cudaGetLastError();
+    const float* logits, int* outputs, void* states, float* probs, int batch,
+    int steps, int vocab, double temperature, int top_k, double top_p, cudaStream_t stream) {
+  const auto opts = sampling_options(vocab, temperature, top_k, top_p);
+  return launch(logits, nullptr, outputs, states, probs, batch, steps, vocab, opts, nullptr, stream);
 }
 
 }  // namespace rwkv_sampling
-
-
-
-#ifndef RWKV_SAMPLING_NO_TORCH
-at::Tensor batch_sampling_temperature_topk_topp(
-    at::Tensor& logits,
-    at::Tensor& states,
-    double      temperature,
-    int64_t     top_k,
-    double      top_p
-) {
-    int B, T, V;
-    if (logits.dtype() != at::kFloat) {
-        throw std::invalid_argument(
-            "Logits tensor must be of type float32 (FP32), got " + 
-            std::string(logits.dtype().name()) + " !\n"
-        );
-    }
-    V = logits.size(-1);
-    B = (logits.dim() >= 2)? logits.size(0): 1;
-    T = (logits.dim() == 3)? logits.size(1): 1;
-
-    if (!(V > 0 && V <= 1048576 && V % 4 == 0)){
-        throw std::invalid_argument(
-            "Vocabulary size must be multiple of 4, and no larger than 1048576, got " + std::to_string(V) 
-            + " !\n"
-        );
-    }
-    if (!(B > 0 && T > 0)){
-        throw std::invalid_argument(
-            "B and T must be positive, got B=" + std::to_string(B)
-            + ", T=" + std::to_string(T)
-            + " !\n"
-        );
-    }
-    if (!(temperature >= 0.001 && temperature <= 1000)){
-        throw std::invalid_argument(
-            "Temperature outside range, got " + std::to_string(temperature)
-            + ", expect [0.001, 1000]!\n"
-        );
-    }
-    if (top_k <= 0 || top_k > V) top_k = V;
-    if (top_p < 0 || top_p > 1)  top_p = 1;
-    if (top_p == 0) {
-        top_k = 1;
-        top_p = 1;
-    }
-    double log2e_inv_temp = kLog2E / temperature;
-
-    auto stream = at::cuda::getCurrentCUDAStream();
-    auto probs = at::empty({B,V}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
-    if (B*V*4 <= 4194304) {
-        cudaStreamAttrValue stream_attribute;
-        stream_attribute.accessPolicyWindow.base_ptr  = probs.data_ptr();
-        stream_attribute.accessPolicyWindow.num_bytes = B*V*4;
-        stream_attribute.accessPolicyWindow.hitRatio  = 1;
-        stream_attribute.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-        stream_attribute.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-        cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &stream_attribute);
-    }
-    auto out = at::empty({B}, at::TensorOptions().dtype(at::kInt).device(at::kCUDA));
-    if(temperature == 1 && top_k == V) batch_sampling_topp_kernel<<<B, 1024, 0, stream>>>(
-        B, T, V, 
-        (float*)logits.data_ptr(),
-        (int*)  out.data_ptr(),
-        (RAND*) states.data_ptr(),
-        (float*)probs.data_ptr(),
-        (float) top_p
-    );
-    else batch_sampling_temperature_topk_topp_kernel<<<B, 1024, 0, stream>>>(
-        B, T, V, 
-        (float*)logits.data_ptr(),
-        (int*)  out.data_ptr(),
-        (RAND*) states.data_ptr(),
-        (float*)probs.data_ptr(),
-        (float) log2e_inv_temp,
-        (int)   top_k,
-        (float) top_p
-    );
-    return out;
-}
-#endif

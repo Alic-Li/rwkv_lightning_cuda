@@ -33,6 +33,16 @@ rwkv_add_unit_test(rwkv_uploaded_state_store_test ${CMAKE_CURRENT_SOURCE_DIR}/in
 rwkv_add_unit_test(rwkv_pth_archive_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/pth_archive_test.cpp)
 rwkv_add_unit_test(rwkv_quantized_archive_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/quantized_archive_test.cpp)
 rwkv_add_unit_test(rwkv_sampler_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/sampler_test.cpp)
+target_include_directories(rwkv_sampler_test PRIVATE ${RWKV_SAMPLING_DIR})
+
+# Explicit opt-in only. Each full-vocabulary trace needs a model and about 6 GiB.
+if(RWKV_GPU_BACKEND STREQUAL "HIP")
+  set_source_files_properties(inference/sampler_trace.cu PROPERTIES LANGUAGE HIP)
+endif()
+add_executable(rwkv_sampler_trace EXCLUDE_FROM_ALL inference/sampler_trace.cu)
+target_include_directories(rwkv_sampler_trace PRIVATE ${RWKV_SAMPLING_DIR} ${RWKV_MODELING_DIR}/include)
+target_link_libraries(rwkv_sampler_trace PRIVATE rwkv::backend)
+
 rwkv_add_unit_test(rwkv_state_cache_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/state_cache_test.cpp)
 rwkv_add_unit_test(rwkv_inference_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/inference_engine_test.cpp)
 rwkv_add_unit_test(rwkv_embed_forward_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/embed_forward_test.cpp)

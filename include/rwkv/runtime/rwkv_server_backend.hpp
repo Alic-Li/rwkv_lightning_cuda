@@ -67,11 +67,11 @@ struct GenerateOptions {
   // Presence selects text matching, including an explicitly empty list.
   std::optional<std::vector<std::string>> stop;
   double temperature = 1.0;
-  int top_k = 20;
-  double top_p = 0.3;
-  double alpha_presence = 2.0;
-  double alpha_frequency = 0.2;
-  double alpha_decay = 0.996;
+  int top_k = 500;
+  double top_p = 0.5;
+  double alpha_presence = 1.0;
+  double alpha_frequency = 0.1;
+  double alpha_decay = 0.99;
   bool force_reasoning = false;
   int force_reasoning_token_offset = 0;
   std::shared_ptr<TokenScores> scores;
