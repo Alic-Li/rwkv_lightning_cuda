@@ -940,7 +940,7 @@ void run_backend_forward(
           workspace->last_eager_key == key) {
         // Legacy-stream state creation must not run between the sync and the
         // end of capture. Hold the process-wide guard for the whole window.
-        [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+        [[maybe_unused]] rwkv7_server::HipCaptureWriteGuard capture_guard;
         check_hip(hipStreamSynchronize(stream), "pre-capture decode sync");
         const hipError_t cap_err =
             hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
@@ -1431,7 +1431,7 @@ void run_backend_forward_indexed_decode(
       if (workspace->has_last_indexed_eager &&
           workspace->last_indexed_eager_thread == cur_tid &&
           workspace->last_indexed_eager_key == key) {
-        [[maybe_unused]] rwkv7_server::HipCaptureGuard capture_guard;
+        [[maybe_unused]] rwkv7_server::HipCaptureWriteGuard capture_guard;
         check_hip(hipStreamSynchronize(stream), "pre-capture indexed decode sync");
         const hipError_t cap_err =
             hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
