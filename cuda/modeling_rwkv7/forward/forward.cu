@@ -540,11 +540,15 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
   half* xx_next = buf.xx1;
   bool pre_mix_ready = false;
 
-  const bool use_3way_allowed = allow_3way_rkv();
-  const bool use_wkv_fused_one = allow_wkv_fused_one();
+  // Preserve the pre-refactor reduction order for indexed and varlen batches.
+  // The fused single-token WKV path remains available by explicit opt-in.
+  const bool dense = ctx.mode == ForwardMode::Dense;
+  const bool use_3way_allowed = dense && allow_3way_rkv();
+  const bool use_wkv_fused_one = allow_wkv_fused_one() &&
+      (dense || std::getenv("RWKV_WKV_FUSED_ONE") != nullptr);
   const bool use_wkv_fused_seq = allow_wkv_fused_seq();
   const int sparse_min_c = allow_sparse_2560() ? 2560 : 4096;
-  const bool use_fuse_relu2 = allow_fuse_relu2();
+  const bool use_fuse_relu2 = dense && allow_fuse_relu2();
   const int lr_limit = lowrank_rows_limit(C);
 
   for (int layer = 0; layer < dims.layers; ++layer) {
@@ -661,7 +665,7 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
     bool v_done = false;
 
     const bool use_lr_mma =
-        rows >= 5 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
+        rows >= (dense ? 5 : 9) && C >= kLowrankFusedMinC && (C % 64 == 0) &&
         (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
         (layer == 0 || (Rv % 32 == 0)) &&
         rwkv7_v3a_lowrank_mma_supported();
