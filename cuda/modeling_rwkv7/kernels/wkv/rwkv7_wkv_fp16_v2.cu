@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 #include <cuda/pipeline>
@@ -17,6 +18,7 @@ namespace {
 
 constexpr int N = 64;
 constexpr int HALF2_N = N / 2;
+constexpr int LDG_ELEMS = sizeof(int4) / sizeof(half);
 constexpr float TWO_NEG_41 = 4.547473508864641e-13f;
 constexpr float NEXP_HALF_LOG2_E = -0.8750387749145276f;
 constexpr float NLOG2_E = -1.4426950408889634f;
@@ -163,7 +165,7 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     state[j] = load_state_kv(state_ptr, i, j);
   }
 
-  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2], bvec_dummy[CLONE_N / 2];
+  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2];
 #pragma unroll
   for (int tt = 0; tt < T; tt++) {
     int64_t t = (static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N;
@@ -171,9 +173,9 @@ __global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
     cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
     cp_commit(RWKV_ASYNC_PIPE_PASS);
     cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    // A predicated-off cp.async zero-fills its destination. Warp 1 must use a
-    // disjoint target or it races warp 0's real bvec copy.
-    cp_async<4>((i < 32 ? bvec : bvec_dummy) + lane, (half2*)(b_ptr + t) + lane, i < 32 RWKV_ASYNC_PIPE_TAIL_PASS);
+    if (i < 32) {
+      cp_async<4>(bvec + lane, (half2*)(b_ptr + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
+    }
     cp_commit(RWKV_ASYNC_PIPE_PASS);
 
     half vv = v_ptr[t + i];
@@ -398,6 +400,246 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_cp_kernel(
     const int row = chunk * 8 + s_row_off;
     *reinterpret_cast<uint4*>(state_base + row * N + s_col) =
         *reinterpret_cast<const uint4*>(&s_smem[row][s_col]);
+  }
+}
+
+// Albatross faster3a_2607 one-warp [K,V] pair kernel: each lane owns two
+// adjacent V columns so each K row is a single coalesced 128-byte warp request.
+// StreamState=true uses evict-first loads/stores at T=1 to avoid thrashing L2 weights.
+template <bool StreamState>
+__global__ __launch_bounds__(32, 8) void wkv_fp16_kv_warp_pair_kernel(
+    int T,
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ a_ptr,
+    const half* __restrict__ b_ptr,
+    half* __restrict__ y_ptr,
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
+  const int head = static_cast<int>(blockIdx.x);
+  const int batch = static_cast<int>(blockIdx.y);
+  const int lane = threadIdx.x;
+  const int slot = slot_indices ? slot_indices[batch] : batch;
+  if (slot < 0) {
+    for (int tt = 0; tt < T; ++tt) {
+      const int64_t token = (static_cast<int64_t>(batch) * T + tt) * C + head * N;
+      reinterpret_cast<half2*>(y_ptr)[(token >> 1) + lane] = __float2half2_rn(0.0f);
+    }
+    return;
+  }
+
+  half* const state_base = state_ptr + (static_cast<int64_t>(slot) * H + head) * N * N;
+  half2 state[N];
+#pragma unroll
+  for (int key = 0; key < N; ++key) {
+    const half2* const state_row = reinterpret_cast<const half2*>(state_base + key * N) + lane;
+    state[key] = StreamState ? __ldcs(state_row) : __ldg(state_row);
+  }
+
+  __shared__ __align__(128) half2 r[HALF2_N], w[HALF2_N], k[HALF2_N], a[HALF2_N], bvec[HALF2_N];
+  const int el_base = elapsed_t[slot] + head * N + 2 * lane;
+
+  for (int tt = 0; tt < T; ++tt) {
+    const int64_t token = (static_cast<int64_t>(batch) * T + tt) * C + head * N;
+    const int64_t idx2 = (token >> 1) + lane;
+    r[lane] = __ldg(reinterpret_cast<const half2*>(r_ptr) + idx2);
+    k[lane] = __ldg(reinterpret_cast<const half2*>(k_ptr) + idx2);
+    a[lane] = __ldg(reinterpret_cast<const half2*>(a_ptr) + idx2);
+    bvec[lane] = __ldg(reinterpret_cast<const half2*>(b_ptr) + idx2);
+    const half2 raw_w = __ldg(reinterpret_cast<const half2*>(w_ptr) + idx2);
+    const int phase = el_base + tt;
+    w[lane] = __halves2half2(
+        w_delta(raw_w.x, w0_ptr, head * N + 2 * lane, phase),
+        w_delta(raw_w.y, w0_ptr, head * N + 2 * lane + 1, phase + 1));
+    __syncwarp();
+
+    half2 sa_even = __float2half2_rn(0.0f);
+    half2 sa_odd = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int key2 = 0; key2 < HALF2_N; ++key2) {
+      const half2 av = a[key2];
+      sa_even = __hfma2(state[2 * key2], __halves2half2(av.x, av.x), sa_even);
+      sa_odd = __hfma2(state[2 * key2 + 1], __halves2half2(av.y, av.y), sa_odd);
+    }
+    const half2 sa = __hadd2(sa_even, sa_odd);
+    const half2 vv = __ldg(reinterpret_cast<const half2*>(v_ptr) + idx2);
+    half2 y_even = __float2half2_rn(0.0f);
+    half2 y_odd = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int key2 = 0; key2 < HALF2_N; ++key2) {
+      const half2 rv = r[key2];
+      const half2 wv = w[key2];
+      const half2 kv = k[key2];
+      const half2 bv = bvec[key2];
+      half2& even = state[2 * key2];
+      half2& odd = state[2 * key2 + 1];
+      even = __hfma2(
+          even, __halves2half2(wv.x, wv.x),
+          __hfma2(__halves2half2(kv.x, kv.x), vv,
+                  __hfma2(sa, __halves2half2(bv.x, bv.x), even)));
+      odd = __hfma2(
+          odd, __halves2half2(wv.y, wv.y),
+          __hfma2(__halves2half2(kv.y, kv.y), vv,
+                  __hfma2(sa, __halves2half2(bv.y, bv.y), odd)));
+      y_even = __hfma2(even, __halves2half2(rv.x, rv.x), y_even);
+      y_odd = __hfma2(odd, __halves2half2(rv.y, rv.y), y_odd);
+    }
+    reinterpret_cast<half2*>(y_ptr)[idx2] = __hadd2(y_even, y_odd);
+    __syncwarp();
+  }
+
+#pragma unroll
+  for (int key = 0; key < N; ++key) {
+    half2* const state_row = reinterpret_cast<half2*>(state_base + key * N) + lane;
+    if constexpr (StreamState) {
+      __stcs(state_row, state[key]);
+    } else {
+      *state_row = state[key];
+    }
+  }
+}
+
+// Albatross faster3a_2607 vectorized [K,V] kernel for very large T=1 state streams
+// (B*H >= 20000): int4 evict-first loads/stores with XOR-swizzled shared transpose.
+template <bool StreamState>
+__global__ __launch_bounds__(N, 2) void wkv_fp16_kv_vector_kernel(
+    int T,
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ a_ptr,
+    const half* __restrict__ b_ptr,
+    half* __restrict__ y_ptr,
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
+  const int bh = static_cast<int>(blockIdx.x);
+  const int batch = bh / H;
+  const int head = bh - batch * H;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int slot = slot_indices ? slot_indices[batch] : batch;
+  if (slot < 0) {
+    for (int tt = 0; tt < T; ++tt) {
+      const int64_t token = (static_cast<int64_t>(batch) * T + tt) * C + head * N;
+      y_ptr[token + tid] = __float2half_rn(0.0f);
+    }
+    return;
+  }
+
+  RWKV_ASYNC_PIPE_INIT
+  half* const state_base = state_ptr + (static_cast<int64_t>(slot) * H + head) * N * N;
+  __shared__ __align__(256) half2 state_smem[N][HALF2_N];
+
+#pragma unroll
+  for (int pair_segment = tid; pair_segment < HALF2_N * (N / LDG_ELEMS); pair_segment += N) {
+    const int key2 = pair_segment >> 3;
+    const int segment = pair_segment & 7;
+    const int4* const lo_ptr = reinterpret_cast<const int4*>(state_base + (2 * key2) * N) + segment;
+    const int4* const hi_ptr = reinterpret_cast<const int4*>(state_base + (2 * key2 + 1) * N) + segment;
+    const int4 lo = StreamState ? __ldcs(lo_ptr) : __ldg(lo_ptr);
+    const int4 hi = StreamState ? __ldcs(hi_ptr) : __ldg(hi_ptr);
+    const int value0 = segment * LDG_ELEMS;
+#pragma unroll
+    for (int q = 0; q < LDG_ELEMS; ++q) {
+      const int value = value0 + q;
+      state_smem[value][(value & 31) ^ key2] = __halves2half2(
+          reinterpret_cast<const half*>(&lo)[q],
+          reinterpret_cast<const half*>(&hi)[q]);
+    }
+  }
+  __syncthreads();
+
+  half2 state[HALF2_N];
+#pragma unroll
+  for (int key2 = 0; key2 < HALF2_N; ++key2) {
+    state[key2] = state_smem[tid][lane ^ key2];
+  }
+
+  __shared__ __align__(128) half2 r[HALF2_N], w[HALF2_N], k[HALF2_N], v_s[HALF2_N], a[HALF2_N], bvec[HALF2_N];
+  const int el_base = elapsed_t[slot] + head * N + tid;
+
+  for (int tt = 0; tt < T; ++tt) {
+    const int64_t token = (static_cast<int64_t>(batch) * T + tt) * C + head * N;
+    if (tt != 0) {
+      __syncthreads();
+    }
+    cp_async<4>((tid < 32 ? w : a) + lane,
+                reinterpret_cast<const half2*>(tid < 32 ? w_ptr + token : a_ptr + token) + lane,
+                true RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_commit(RWKV_ASYNC_PIPE_PASS);
+    cp_async<4>((tid < 32 ? r : k) + lane,
+                reinterpret_cast<const half2*>(tid < 32 ? r_ptr + token : k_ptr + token) + lane,
+                true RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_async<4>((tid < 32 ? bvec : v_s) + lane,
+                reinterpret_cast<const half2*>(tid < 32 ? b_ptr + token : v_ptr + token) + lane,
+                true RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_commit(RWKV_ASYNC_PIPE_PASS);
+
+    half2 sa2 = __float2half2_rn(0.0f);
+    cp_wait<1>(RWKV_ASYNC_PIPE_PASS);
+    __syncthreads();
+#pragma unroll
+    for (int key2 = 0; key2 < HALF2_N; ++key2) {
+      sa2 = __hfma2(a[key2], state[key2], sa2);
+    }
+    const half sa = sa2.x + sa2.y;
+    sa2 = __halves2half2(sa, sa);
+    reinterpret_cast<half*>(w)[tid] = w_delta(
+        reinterpret_cast<half*>(w)[tid], w0_ptr, head * N + tid, el_base + tt);
+
+    cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
+    __syncthreads();
+    const half vv = reinterpret_cast<const half*>(v_s)[tid];
+    const half2 vv2 = __halves2half2(vv, vv);
+    half2 y2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int key2 = 0; key2 < HALF2_N; ++key2) {
+      half2& s = state[key2];
+      s = __hfma2(s, w[key2], __hfma2(k[key2], vv2, __hfma2(sa2, bvec[key2], s)));
+      y2 = __hfma2(s, r[key2], y2);
+    }
+    y_ptr[token + tid] = y2.x + y2.y;
+  }
+
+#pragma unroll
+  for (int key2 = 0; key2 < HALF2_N; ++key2) {
+    state_smem[tid][lane ^ key2] = state[key2];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pair_segment = tid; pair_segment < HALF2_N * (N / LDG_ELEMS); pair_segment += N) {
+    int4 lo;
+    int4 hi;
+    const int key2 = pair_segment >> 3;
+    const int segment = pair_segment & 7;
+    const int value0 = segment * LDG_ELEMS;
+#pragma unroll
+    for (int q = 0; q < LDG_ELEMS; ++q) {
+      const int value = value0 + q;
+      const half2 packed = state_smem[value][(value & 31) ^ key2];
+      reinterpret_cast<half*>(&lo)[q] = packed.x;
+      reinterpret_cast<half*>(&hi)[q] = packed.y;
+    }
+    int4* const lo_ptr = reinterpret_cast<int4*>(state_base + (2 * key2) * N) + segment;
+    int4* const hi_ptr = reinterpret_cast<int4*>(state_base + (2 * key2 + 1) * N) + segment;
+    if constexpr (StreamState) {
+      __stcs(lo_ptr, lo);
+      __stcs(hi_ptr, hi);
+    } else {
+      *lo_ptr = lo;
+      *hi_ptr = hi;
+    }
   }
 }
 
@@ -1379,55 +1621,45 @@ __global__ __launch_bounds__(128, 2) void wkv_fp16_chunk_dplr_kernel(
 #endif
 }
 
-struct ChunkDplrConfig {
+struct ChunkDplrDevice {
   bool supported = false;
   int sm_count = 0;
-  int env_override = -1;  // -1: auto, 0: force seq_v2, 1: force chunk_dplr
 };
 
-const ChunkDplrConfig& get_chunk_dplr_config() {
-  static const ChunkDplrConfig cfg = []() {
-    ChunkDplrConfig c;
-    if (const char* env = std::getenv("RWKV_WKV_DPLR")) {
-      if (env[0] == '0' && env[1] == '\0') {
-        c.env_override = 0;
-      } else if (env[0] == '1' && env[1] == '\0') {
-        c.env_override = 1;
-      }
-    }
+const ChunkDplrDevice& get_chunk_dplr_device() {
+  static const ChunkDplrDevice dev_info = []() {
+    ChunkDplrDevice d;
     int dev = 0;
     int major = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         major >= 8) {
-      c.supported = true;
+      d.supported = true;
       int sms = 0;
       if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
-        c.sm_count = sms;
+        d.sm_count = sms;
       }
     }
-    return c;
+    return d;
   }();
-  return cfg;
+  return dev_info;
 }
 
 bool use_chunk_dplr(int B, int T, int H) {
   if (T < 16) return false;
-  const auto& cfg = get_chunk_dplr_config();
-  if (!cfg.supported) return false;
-  if (cfg.env_override == 0) return false;
-  if (cfg.env_override == 1) return true;
+  // Default off so FP16 WKV preserves Albatross rotator1 dithering and exact FP16 recurrence.
+  // Opt in with RWKV_WKV_DPLR=1 (always) or RWKV_WKV_DPLR=auto (SM-normalized heuristic).
+  const char* env = std::getenv("RWKV_WKV_DPLR");
+  if (!env || std::strcmp(env, "0") == 0) return false;
+  const auto& dev = get_chunk_dplr_device();
+  if (!dev.supported) return false;
+  if (std::strcmp(env, "1") == 0) return true;
+  if (std::strcmp(env, "auto") != 0) return false;
 
-  // Auto-routing based on SM-normalized grid occupancy (B * H / sm_count) and
-  // 16-step chunk fill efficiency (T / ceil_16(T)):
-  //   - T < 32: seq_v2 wins (1-chunk prologue / partial-chunk padding waste)
-  //   - <= 1 blk/SM (single wave, ~1.5x-1.8x): T >= 32, fill >= 85%
-  //   - <= 6 blk/SM (mid wave,    ~1.1x-1.4x): T >= 48, fill >= 89%
-  //   -  > 6 blk/SM (saturated,   ~1.05x-1.1x): T >= 64, fill >= 94%
   if (T < 32) return false;
   const int padded_T = ((T + 15) / 16) * 16;
   const int64_t blocks = static_cast<int64_t>(B) * H;
-  const int64_t sm = (cfg.sm_count > 0) ? cfg.sm_count : 46;
+  const int64_t sm = (dev.sm_count > 0) ? dev.sm_count : 46;
   if (blocks <= sm) {
     return T * 100 >= padded_T * 85;
   }
@@ -1437,150 +1669,18 @@ bool use_chunk_dplr(int B, int T, int H) {
   return T >= 64 && T * 100 >= padded_T * 94;
 }
 
-}  // namespace
-
-bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H) {
-  return use_chunk_dplr(B, T, H);
+bool use_kv_vector_auto(int B, int T, int H) {
+  return T == 1 && static_cast<int64_t>(B) * H >= 20000;
 }
 
-void rwkv7_wkv_fp16_seq_launch(
-    cudaStream_t stream,
-    int B,
-    int T,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
+bool use_kv_warp_auto(int B, int T, int H) {
   if (T == 1) {
-    rwkv7_wkv_fp16_one_launch(stream, B, C, H, state, r, w, k, v, a, b, y, elapsed_t);
-    return;
+    return static_cast<int64_t>(B) * H >= 15000;
   }
-  if (use_chunk_dplr(B, T, H)) {
-    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
-        T, C, H, state, r, w, nullptr, k, v, a, b, y);
-  } else {
-    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        T,
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  }
+  return static_cast<int64_t>(B) * H >= 1280;
 }
 
-void rwkv7_wkv_fp16_one_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t);
-
-void rwkv7_wkv_fp16_seq_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int T,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (T == 1) {
-    rwkv7_wkv_fp16_one_w0_launch(stream, B, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-    return;
-  }
-  if (use_chunk_dplr(B, T, H)) {
-    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
-        T, C, H, state, r, w, w0, k, v, a, b, y);
-  } else {
-    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (B <= 2) {
-    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
-        B,
-        1,
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  } else {
-    wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_w0_launch(
-    cudaStream_t stream,
-    int B,
-    int C,
-    int H,
-    half* state,
-    const half* r,
-    const half* w,
-    const half* w0,
-    const half* k,
-    const half* v,
-    const half* a,
-    const half* b,
-    half* y,
-    const int* elapsed_t) {
-  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (B <= 2) {
-    wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
-        B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  } else {
-    wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  }
-}
-
-void rwkv7_wkv_fp16_one_w0_indexed_launch(
+void wkv_fp16_one_impl(
     cudaStream_t stream,
     int B,
     int C,
@@ -1597,14 +1697,96 @@ void rwkv7_wkv_fp16_one_w0_indexed_launch(
     half* y,
     const int* elapsed_t) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
-    throw std::invalid_argument("invalid indexed WKV dimensions or grid size");
-  if (B <= 2) {
+    throw std::invalid_argument(slot_indices ? "invalid indexed WKV dimensions or grid size"
+                                             : "invalid WKV dimensions or grid size");
+  if (use_kv_vector_auto(B, 1, H)) {
+    wkv_fp16_kv_vector_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  } else if (use_kv_warp_auto(B, 1, H) && B <= 65535 && H <= 65535) {
+    wkv_fp16_kv_warp_pair_kernel<true><<<dim3(H, B), dim3(32), 0, stream>>>(
+        1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+  } else if (B <= 2) {
     wkv_fp16_v1_clone_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
   } else {
     wkv_fp16_one_cp_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
         C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
   }
+}
+
+void wkv_fp16_seq_impl(
+    cudaStream_t stream,
+    int B,
+    int T,
+    int C,
+    int H,
+    half* state,
+    const half* r,
+    const half* w,
+    const half* w0,
+    const half* k,
+    const half* v,
+    const half* a,
+    const half* b,
+    half* y,
+    const int* elapsed_t) {
+  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
+    throw std::invalid_argument("invalid WKV dimensions or grid size");
+  if (T == 1) {
+    wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, w0, k, v, a, b, y, elapsed_t);
+    return;
+  }
+  if (use_chunk_dplr(B, T, H)) {
+    wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y);
+  } else if (use_kv_warp_auto(B, T, H) && B <= 65535 && H <= 65535) {
+    wkv_fp16_kv_warp_pair_kernel<false><<<dim3(H, B), dim3(32), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
+  } else {
+    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
+  }
+}
+
+}  // namespace
+
+bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H) {
+  return use_chunk_dplr(B, T, H);
+}
+
+void rwkv7_wkv_fp16_seq_launch(
+    cudaStream_t stream, int B, int T, int C, int H, half* state,
+    const half* r, const half* w, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_seq_impl(stream, B, T, C, H, state, r, w, nullptr, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_seq_w0_launch(
+    cudaStream_t stream, int B, int T, int C, int H, half* state,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_seq_impl(stream, B, T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_launch(
+    cudaStream_t stream, int B, int C, int H, half* state,
+    const half* r, const half* w, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, nullptr, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_w0_launch(
+    cudaStream_t stream, int B, int C, int H, half* state,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, nullptr, r, w, w0, k, v, a, b, y, elapsed_t);
+}
+
+void rwkv7_wkv_fp16_one_w0_indexed_launch(
+    cudaStream_t stream, int B, int C, int H, half* state, const int32_t* slot_indices,
+    const half* r, const half* w, const half* w0, const half* k, const half* v,
+    const half* a, const half* b, half* y, const int* elapsed_t) {
+  wkv_fp16_one_impl(stream, B, C, H, state, slot_indices, r, w, w0, k, v, a, b, y, elapsed_t);
 }
 
 void rwkv7_wkv_fp16_varlen_w0_launch(
