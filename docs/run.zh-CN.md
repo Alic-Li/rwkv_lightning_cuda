@@ -87,7 +87,7 @@ curl -fsS http://127.0.0.1:18000/v1/batch/completions \
 本例中主模型前向 93 次，三个深度分别命中 77、50、36 次，共提交 93 + 163 = 256 个 token。平均每轮提交 2.75 个 token。计算实际加速比时，用相同设置下开启与关闭 MTP 的实测 tokens/s 相除。
 
 - 仅在启动时传入 `--mtp-path "$MTP"` 才会加载草稿模型。省略即关闭，空路径、文件不存在或同时指定 `--wkv32` 会报错。动态加载的所有模型共用该配置，HTTP 无法覆盖。旧环境变量 `RWKV_MTP_PATH`、`RWKV_MTP_K`、`RWKV_MTP_STATS` 均已停用。
-- `--mtp-max-batch-size` 默认 32，范围 1–128，含上限。按纯解码组当前活动行数判定。默认 32 行可用，33 行走普通解码，回落到 32 行可重新启用。它独立于调度上限 `--decode-batch-size`。测试 128 行要同时指定 `--decode-batch-size 128 --mtp-max-batch-size 128`，K=3 时仅 WKV 前缀就需 8 GiB。
+- `--mtp-max-batch-size` 默认 32，范围 1–128，含上限。按纯解码组当前活动行数判定。默认 32 行可用，33 行走普通解码，回落到 32 行可重新启用。它独立于调度上限 `--decode-batch-size`。测试 128 行要同时指定 `--decode-batch-size 128 --mtp-max-batch-size 128`，K=3 时 WKV 前缀缓冲在 CUDA 上占 640 MiB，在 HIP 上占 8 GiB。
 - `--mtp-k` 默认 3，范围 1–8，仅前三个深度经过训练。保留 GPU embedding、FP16 WKV 和混合调度。混合 prefill、adapter 或 `RWKV_HYBRID_VARLEN=0` 走常规路径。组成员变化或缓存恢复后草稿滑窗从空开始。
 - `--cmix-sparse on` 是默认 `no-fc` 的别名，日志显示 `cmix_sparse=no-fc`。稀疏派发取决于行数和权重类型。测试稠密基线时显式传 `--cmix-sparse off`。
 - `--mtp-stats` 按连续解码段输出统计。两端每段均满足 `tokens = batch × sweeps + accepted`。预热也可能产生短日志。原采样器使用主模型全词表 logits，批量验证的浮点舍入差异可能改变接近并列时的结果。

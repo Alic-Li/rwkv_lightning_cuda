@@ -13,7 +13,7 @@
 1. CUDA 和 HIP 均支持 G1l、G1m、G1n 7.2B 同架构基模的 PTH、SB6 W4/W6 和 W8A16。`--mtp-path` 指向匹配基模的 safetensors。公开 OpenMOSE 权重配 G1l-20261031，G1n 配对应 checkpoint 训练的权重。有来源记录时，核对 `mtp.json` 的 `base_sha256` 与 `.rwkvq.source.json` 的 `source_sha256` 或原始 PTH 的 SHA-256。动态加载共享同一份启动配置，给不同模型做测试时隔离进程。
 2. 保留 GPU embedding（CUDA 用 `RWKV_GPU_EMBEDDING=1`，HIP 用 `RWKV_HIP_GPU_EMB=1`）、FP16 WKV 和默认混合调度。加载日志应含 `[mtp]`、目标名、`taps=9,19` 和期望的 K。检查[加载入口](../../../../cuda/modeling_rwkv7/backend/lifecycle.cu)和[张量校验](../../../../cuda/modeling_rwkv7/mtp/weights.cu)定位启动失败。
 3. 省略 `--mtp-path` 关闭。仅传阈值、K 或日志开关不会启用。旧的三个 MTP 环境变量已停用。检查[启动配置](../../../../include/rwkv/runtime/mtp_options.hpp)，`--mtp-k` 取 1–8，默认 3。HTTP 无覆盖参数。
-4. `--mtp-max-batch-size` 取 1–128，默认 32，含上限。检查 [step_hybrid](../../../../src/inference/engine_modules/hybrid.cpp) 和后端 `speculative_decoder`，沿 [sample_decode_rows](../../../../src/inference/engine_modules/decode.cpp) 核对采样与提交。组成员变化查 [slots.cpp](../../../../src/inference/engine_modules/slots.cpp) 的 `discard_draft` 调用。按当前纯解码组行数判断，独立于 `--decode-batch-size`。超过阈值、混合 prefill 或 adapter 走普通路径。成员变化、恢复会话或回落到阈值后草稿重新开始。测 128 行要将两个上限都设为 128，K=3 时仅 WKV 前缀就需 8 GiB。
+4. `--mtp-max-batch-size` 取 1–128，默认 32，含上限。检查 [step_hybrid](../../../../src/inference/engine_modules/hybrid.cpp) 和后端 `speculative_decoder`，沿 [sample_decode_rows](../../../../src/inference/engine_modules/decode.cpp) 核对采样与提交。组成员变化查 [slots.cpp](../../../../src/inference/engine_modules/slots.cpp) 的 `discard_draft` 调用。按当前纯解码组行数判断，独立于 `--decode-batch-size`。超过阈值、混合 prefill 或 adapter 走普通路径。成员变化、恢复会话或回落到阈值后草稿重新开始。测 128 行要将两个上限都设为 128，K=3 时 CUDA 的 WKV 增量占 640 MiB，HIP 的 WKV 快照占 8 GiB。
 5. 用 `--mtp-stats` 查看每段 `batch` 和 `hits_by_depth`，排除预热短记录。加载日志仅证明权重已加载。核对启动日志中的 `mtp`、`mtp_max_batch_size`、`mtp_k`、`mtp_stats`。
 
 ## 审查架构和实现
@@ -21,7 +21,7 @@
 - 按实际输出头确认 `head=FP16`、`head=SB6-W4`、`head=SB6-W6` 或 `head=W8A16`。量化基模可以保留浮点头。加载时只把选中的 16384 行展开为 FP16 草稿头，主头保持原格式。对照 [CUDA](../../../../cuda/modeling_rwkv7/mtp/weights.cu) 和 [HIP](../../../../hip/modeling_rwkv7/mtp/weights.hip) 的行索引和舍入。
 - [草稿块](../../../../cuda/modeling_rwkv7/mtp/drafter.cu)首个深度按 final、层 9、层 19 融合三路 4096 维特征。若上一轮验证宽度为 T、命中 a 个候选，实际更新 a+1 行，批量特征平面步长为 B×T×4096。后续深度共享权重，隔离推测 shift。检查 16384 行草稿头的索引映射，主采样仍用 65536 个 logits。
 - [原生注意力](../../../../cuda/modeling_rwkv7/mtp/attention.cu)为 16Q/4KV、头宽 128，前 32 维 RoPE。检查 512 可见位置与 520 物理槽的区别、分组布局、未来行掩码及拒绝后的覆盖。复用 CUDA、CUB 和 cuBLAS。
-- [验证与提交](../../../../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次每行只处理一个 token，之后每行验证 K+1 个位置。逐次核对 cursor、活动槽、两路 shift、WKV、elapsed 和对应行 logits。拒绝后从最后提交的状态继续。改[主模型前向](../../../../cuda/modeling_rwkv7/forward/forward.cu)时同步检查 CUDA Graph 键的验证输出地址和 FP16 WKV 前缀快照。
+- [验证与提交](../../../../cuda/modeling_rwkv7/mtp/speculative_decode.cu)首次每行只处理一个 token，之后每行验证 K+1 个位置。逐次核对 cursor、活动槽、两路 shift、WKV、elapsed 和对应行 logits。拒绝后从最后提交的状态继续。改[主模型前向](../../../../cuda/modeling_rwkv7/forward/forward.cu)时同步检查 CUDA Graph 键的验证输出地址和 FP16 WKV 增量重放的逐步舍入。
 
 ## 回归和吞吐
 

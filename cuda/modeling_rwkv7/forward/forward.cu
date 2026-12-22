@@ -86,7 +86,7 @@ struct DecodeGraphKey {
            out_p == o.out_p && tokens_p == o.tokens_p &&
            slots_p == o.slots_p && gpu_emb_p == o.gpu_emb_p &&
            verify.features == o.verify.features && verify.shifts == o.verify.shifts &&
-           verify.wkv == o.verify.wkv && cmix_sparse == o.cmix_sparse;
+           verify.deltas == o.verify.deltas && cmix_sparse == o.cmix_sparse;
   }
 };
 
@@ -114,7 +114,7 @@ struct DecodeGraphKeyHash {
     if (k.verify.features) {
       mix(reinterpret_cast<std::size_t>(k.verify.features));
       mix(reinterpret_cast<std::size_t>(k.verify.shifts));
-      mix(reinterpret_cast<std::size_t>(k.verify.wkv));
+      mix(reinterpret_cast<std::size_t>(k.verify.deltas));
     }
     return h;
   }
@@ -770,7 +770,7 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
           buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
           buf.y2, state.elapsed.p,
-          ctx.verify ? ctx.verify->wkv + static_cast<std::size_t>(layer) * rows * C * N : nullptr);
+          ctx.verify ? ctx.verify->deltas + static_cast<std::size_t>(layer) * rows * H : nullptr);
       profiler.end(stream, profile_wkv_fused);
     } else {
       const int profile_kk_gate = profiler.begin(stream, "tmix_kk_a_gate");
@@ -1119,13 +1119,19 @@ void run_backend_forward(
   const int V = dims.vocab;
   PathConfig path = select_path(run, C);
   const int rows = B * T;
-  if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
+  if (verify && (B > mtp::MaxBatch || S != B || T > verify->max_width ||
+                 verify->max_width > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
   const int output_rows = verify ? rows : B;
 
   auto resources = ensure_workspace(out);
-  HalfArena& active_arena = (T == 1) ? resources->decode_arena : resources->prefill_arena;
-  const ArenaBuffers buf = allocate_arena_buffers(active_arena, rows, output_rows, dims);
+  // The verifier owns its workspace. Share the full sweep allocation between
+  // its T=1 warmup and K+1 verification, keeping the actual shape in ctx.
+  const bool use_decode_storage = T == 1 && !verify;
+  const int row_capacity = verify ? B * verify->max_width : rows;
+  const int output_capacity = verify ? row_capacity : output_rows;
+  HalfArena& active_arena = use_decode_storage ? resources->decode_arena : resources->prefill_arena;
+  const ArenaBuffers buf = allocate_arena_buffers(active_arena, row_capacity, output_capacity, dims);
 
   cudaStream_t stream = (embed_in != nullptr && embed_in->stream != nullptr) ? embed_in->stream : nullptr;
   if (stream == nullptr) {
@@ -1145,14 +1151,14 @@ void run_backend_forward(
   std::uint16_t* host_x_ptr = nullptr;
   std::size_t host_x_bytes = 0;
   if (use_gpu_emb) {
-    DeviceBuffer<int32_t>& tok_buf = (T == 1) ? resources->d_decode_meta : resources->d_prefill_tokens;
-    const std::size_t tok_cap = (T == 1)
+    DeviceBuffer<int32_t>& tok_buf = use_decode_storage ? resources->d_decode_meta : resources->d_prefill_tokens;
+    const std::size_t tok_cap = use_decode_storage
         ? std::max<std::size_t>(static_cast<std::size_t>(rows) * 2, 512)
-        : std::max<std::size_t>(static_cast<std::size_t>(rows), 256);
+        : std::max<std::size_t>(row_capacity, 256);
     tok_buf.resize(tok_cap, "alloc backend d_tokens");
     d_tokens_ptr = tok_buf.p;
     auto& hmeta = resources->host_meta[resources->meta_slot++ & 1];
-    hmeta.resize(static_cast<std::size_t>(rows) * sizeof(int32_t));
+    hmeta.resize(static_cast<std::size_t>(row_capacity) * sizeof(int32_t));
     auto* h_tok = reinterpret_cast<int32_t*>(hmeta.p);
     for (int b = 0; b < B; ++b) {
       for (int t = 0; t < T; ++t) {
@@ -1198,7 +1204,7 @@ void run_backend_forward(
 
   out.rows = output_rows;
   out.vocab_size = V;
-  out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
+  out.values.resize(static_cast<std::size_t>(output_capacity) * V, "alloc backend logits f32");
 
   const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
   if (embed_in != nullptr) {

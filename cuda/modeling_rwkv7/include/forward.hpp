@@ -3,6 +3,8 @@
 #include "weights.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 
+struct Rwkv7WkvDelta;
+
 namespace rwkv7_server::modeling {
 
 struct MtpWeights;
@@ -14,7 +16,8 @@ std::unique_ptr<SpeculativeDecoder> make_decoder(
 struct VerifyOutputs {
   half* features;  // [3, B, T, C]: ln_out, block 9 and block 19
   half* shifts;    // [2 * layers, B, T, C]
-  half* wkv;       // [layers, B, T, C, head_size]
+  Rwkv7WkvDelta* deltas;  // [layers, B, T, heads], relative to the sweep's input state
+  int max_width;  // K+1, including during the T=1 warmup
 };
 
 struct ForwardEmbedInput {
