@@ -4,14 +4,6 @@
 #include <limits>
 
 namespace {
-template<int Bits>
-__device__ __forceinline__ unsigned code(const unsigned char* group, int k) {
-  unsigned v = (group[k / 2] >> ((k & 1) * 4)) & 15;
-  if constexpr (Bits == 6) v |= ((*reinterpret_cast<const unsigned*>(group + 16) >> k) & 1) << 4;
-  if constexpr (Bits == 6) v |= ((*reinterpret_cast<const unsigned*>(group + 20) >> k) & 1) << 5;
-  return v;
-}
-
 // Inject both high planes directly into half mantissas; no integer->float
 // conversion and no extra floating add per high bit. k is even and < 32.
 template<int Bits>
@@ -187,38 +179,44 @@ __global__ void mma_direct(int M, int K, int N, const half* x, const unsigned ch
     }
     __syncthreads();
 #pragma unroll
-    for (int jj = 0; jj < 2; ++jj) {
-      const int n = n0 + warp * 16 + jj * 8 + lane / 4;
+    for (int kk = 0; kk < 4; ++kk) {
+      const int k = tile * 64 + kk * 16 + (lane & 3) * 2;
+      const int k_grp = k / 32, k_off = k % 32;
+      unsigned bb0[2], bb1[2];
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const int k = tile * 64 + kk * 16 + (lane & 3) * 2;
-        const auto group = std::size_t(n) * groups + k / 32;
+      for (int jj = 0; jj < 2; ++jj) {
+        const int n = n0 + warp * 16 + jj * 8 + lane / 4;
+        const auto group = std::size_t(n) * groups + k_grp;
         const auto* packed = q + group * (16 + 4 * (Bits - 4));
         const half2 params = sm[group];
-        const half2 b0 = pair<Bits>(packed, k % 32, params);
-        const half2 b1 = pair<Bits>(packed, k % 32 + 8, params);
-        const unsigned bb0 = *reinterpret_cast<const unsigned*>(&b0), bb1 = *reinterpret_cast<const unsigned*>(&b1);
+        const half2 b0 = pair<Bits>(packed, k_off, params);
+        const half2 b1 = pair<Bits>(packed, k_off + 8, params);
+        bb0[jj] = *reinterpret_cast<const unsigned*>(&b0);
+        bb1[jj] = *reinterpret_cast<const unsigned*>(&b1);
+      }
 #pragma unroll
-        for (int mm = 0; mm < BM / 16; ++mm) {
-          unsigned av[4];
-          const int row = mm * 16 + lane % 16, chunk = kk * 2 + lane / 16;
-          const unsigned addr = __cvta_generic_to_shared(a + row * 64 + (chunk ^ (row & 7)) * 8);
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-              : "=r"(av[0]), "=r"(av[1]), "=r"(av[2]), "=r"(av[3]) : "r"(addr) : "memory");
+      for (int mm = 0; mm < BM / 16; ++mm) {
+        unsigned av[4];
+        const int row = mm * 16 + lane % 16, chunk = kk * 2 + lane / 16;
+        const unsigned addr = __cvta_generic_to_shared(a + row * 64 + (chunk ^ (row & 7)) * 8);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(av[0]), "=r"(av[1]), "=r"(av[2]), "=r"(av[3]) : "r"(addr) : "memory");
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
 #if __CUDA_ARCH__ >= 800
           asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
               : "+f"(acc[mm][jj][0]), "+f"(acc[mm][jj][1]), "+f"(acc[mm][jj][2]), "+f"(acc[mm][jj][3])
-              : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bb0), "r"(bb1));
+              : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bb0[jj]), "r"(bb1[jj]));
 #else
           asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
               : "+f"(acc[mm][jj][0]), "+f"(acc[mm][jj][1]), "+f"(acc[mm][jj][2]), "+f"(acc[mm][jj][3])
-              : "r"(av[0]), "r"(av[1]), "r"(bb0));
+              : "r"(av[0]), "r"(av[1]), "r"(bb0[jj]));
           asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
               : "+f"(acc[mm][jj][0]), "+f"(acc[mm][jj][1]), "+f"(acc[mm][jj][2]), "+f"(acc[mm][jj][3])
-              : "r"(av[2]), "r"(av[3]), "r"(bb1));
+              : "r"(av[2]), "r"(av[3]), "r"(bb1[jj]));
 #endif
         }
       }
