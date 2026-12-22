@@ -413,18 +413,28 @@ void Trainer::bind_layout_to_view(rwkv_bf16_training::FrozenModelView &model,
 }
 rwkv_bf16_training::DeviceBuffer<bf16>
 Trainer::snapshot(rwkv_bf16_training::FrozenModelView &model) const {
+  const bool pack_twice = nora_ && forward_twice_.p != nullptr && forward_twice_.n > 0;
+  // Align repeated-factor section to 16 bytes (8 BF16 elements) within the single buffer.
+  const std::size_t twice_offset = (forward_.n + 7u) & ~std::size_t(7u);
   rwkv_bf16_training::DeviceBuffer<bf16> result;
-  result.resize(forward_.n, "actor BF16 adapter snapshot");
+  result.resize(pack_twice ? (twice_offset + forward_twice_.n) : forward_.n,
+                "actor BF16 adapter snapshot");
   check(cudaMemcpyAsync(result.p, forward_.p, forward_.n * 2,
                         cudaMemcpyDeviceToDevice, stream_));
+  if (pack_twice) {
+    check(cudaMemcpyAsync(result.p + twice_offset, forward_twice_.p,
+                          forward_twice_.n * 2, cudaMemcpyDeviceToDevice,
+                          stream_));
+  }
+  bf16 *const twice_base = pack_twice ? (result.p + twice_offset) : nullptr;
   for (const auto &t : targets_) {
     auto &linear = model.blocks[t.layer].miss[t.target];
     linear.d = result.p + t.offset;
     linear.gradient = nullptr;
     linear.a = nora_ ? result.p + t.a_offset : nullptr;
     linear.gradient_a = nullptr;
-    linear.d_twice = nullptr;
-    linear.a_twice = nullptr;
+    linear.d_twice = pack_twice ? (twice_base + 2 * t.offset) : nullptr;
+    linear.a_twice = pack_twice ? (twice_base + 2 * t.a_offset) : nullptr;
   }
   check(cudaStreamSynchronize(stream_));
   return result;
