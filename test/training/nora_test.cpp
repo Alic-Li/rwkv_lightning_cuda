@@ -247,6 +247,28 @@ void frozen_a_and_graph_safety() {
       auto snap_b = view_b;
       auto buf_b = tr2.snapshot(snap_b);
 
+      // Verify snapshot packs non-aliasing d_twice/a_twice inside buf_a when
+      // fast_bf16 is off so actor inference can reuse Tensor Core repeated factors
+      // without racing subsequent trainer updates.
+      if (!rwkv_bf16_nora::fast_bf16_enabled()) {
+        int checked = 0;
+        for (int idx = 0; idx < rwkv_bf16_miss::TargetCount; ++idx) {
+          const auto &lin_a = snap_a.blocks[0].miss[idx];
+          const auto &orig_a = view_a.blocks[0].miss[idx];
+          if (!lin_a.d) continue;
+          ++checked;
+          if (!lin_a.d_twice || !lin_a.a_twice)
+            throw std::runtime_error("expected snapshot to populate d_twice/a_twice");
+          if (lin_a.d_twice == orig_a.d_twice || lin_a.a_twice == orig_a.a_twice)
+            throw std::runtime_error("snapshot d_twice/a_twice must not alias trainer buffer");
+          if (lin_a.d_twice < buf_a.p || lin_a.d_twice >= buf_a.p + buf_a.n ||
+              lin_a.a_twice < buf_a.p || lin_a.a_twice >= buf_a.p + buf_a.n)
+            throw std::runtime_error("snapshot d_twice/a_twice out of snapshot buffer bounds");
+        }
+        if (checked == 0)
+          throw std::runtime_error("expected at least one active adapter target in snapshot");
+      }
+
       DeviceBuffer<float> init_state;
       init_state.resize(size_t(snap_a.layers) * snap_a.heads * 4096, "init");
       init_state.zero("zero init");
@@ -308,9 +330,17 @@ void frozen_a_and_graph_safety() {
       }
       if (diff_ab < 1e-3)
         throw std::runtime_error("expected distinct logits between snap_a/snap_b");
+
+      // Mutate tr1 weights after snapshot and confirm snap_a logits stay unchanged.
+      fill_nonzero_b(tr1, view_a, 5.0f);
+      eager.reset(init_state.p);
+      eager.forward(snap_a, &t_check, 1, LogitsMode::Last);
+      auto ref_a_after_mutate = eager.last_logits();
+      for (size_t i = 0; i < ref_a.size(); ++i)
+        near(ref_a_after_mutate[i], ref_a[i], 1e-6, "snapshot isolation after trainer update");
       check(cudaStreamDestroy(stream));
     } catch (...) {
-      cudaStreamDestroy(stream);
+      (void)cudaStreamDestroy(stream);
       throw;
     }
   }
