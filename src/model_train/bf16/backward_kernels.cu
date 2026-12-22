@@ -14,11 +14,17 @@ namespace {
 
 constexpr int kThreads = 256;
 
+__device__ __forceinline__ float warp_sum(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  return value;
+}
+
 __device__ __forceinline__ float warp_all_sum(float value) {
 #pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1) {
+  for (int mask = 16; mask > 0; mask >>= 1)
     value += __shfl_xor_sync(0xffffffffu, value, mask);
-  }
   return value;
 }
 
@@ -58,21 +64,45 @@ __global__ void group_norm_64_backward_kernel(int group_count,
   dx[offset + lane + 32] = to_bf16(rstd * (sdy1 - mean_d - xhat1 * mean_dxh));
 }
 
-__device__ __forceinline__ float block_sum(float value, float *scratch) {
-  __syncthreads(); // Previous reduction readers must finish before reuse.
+__device__ __forceinline__ float block_sum_slot(float value, float *scratch) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  value = warp_all_sum(value);
-  if (lane == 0)
-    scratch[warp] = value;
+  value = warp_sum(value);
+  if (lane == 0) scratch[warp] = value;
   __syncthreads();
-  value = threadIdx.x < (blockDim.x >> 5) ? scratch[lane] : 0.0f;
-  if (warp == 0)
-    value = warp_all_sum(value);
-  if (threadIdx.x == 0)
-    scratch[0] = value;
+  if (warp == 0) {
+    float v = lane < 8 ? scratch[lane] : 0.0f;
+    v = warp_sum(v);
+    if (lane == 0) scratch[0] = v;
+  }
   __syncthreads();
   return scratch[0];
+}
+
+__device__ __forceinline__ void block_sum2_slot(
+    float a, float b, float *sa, float *sb, float &out_a, float &out_b) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  a = warp_sum(a);
+  b = warp_sum(b);
+  if (lane == 0) {
+    sa[warp] = a;
+    sb[warp] = b;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float va = lane < 8 ? sa[lane] : 0.0f;
+    float vb = lane < 8 ? sb[lane] : 0.0f;
+    va = warp_sum(va);
+    vb = warp_sum(vb);
+    if (lane == 0) {
+      sa[0] = va;
+      sb[0] = vb;
+    }
+  }
+  __syncthreads();
+  out_a = sa[0];
+  out_b = sb[0];
 }
 
 __global__ void norm_backward_kernel(int group_size, int group_count,
@@ -89,15 +119,15 @@ __global__ void norm_backward_kernel(int group_size, int group_count,
     const float value = to_float(x[offset + i]);
     local_x += value;
   }
-  __shared__ float scratch[8];
-  const float sum_x = block_sum(local_x, scratch);
+  __shared__ float s_mean[8], s_var[8], s_d[8], s_dxh[8];
+  const float sum_x = block_sum_slot(local_x, s_mean);
   const float mean = sum_x / group_size;
   float local_x2 = 0.0f;
   for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
     const float centered = to_float(x[offset + i]) - mean;
     local_x2 += centered * centered;
   }
-  const float variance = block_sum(local_x2, scratch) / group_size;
+  const float variance = block_sum_slot(local_x2, s_var) / group_size;
   const float rstd = rsqrtf(variance + eps);
 
   float local_d = 0.0f;
@@ -109,8 +139,8 @@ __global__ void norm_backward_kernel(int group_size, int group_count,
     local_d += scaled_dy;
     local_dxhat_xhat += scaled_dy * xhat;
   }
-  const float sum_d = block_sum(local_d, scratch);
-  const float sum_d_xhat = block_sum(local_dxhat_xhat, scratch);
+  float sum_d = 0.0f, sum_d_xhat = 0.0f;
+  block_sum2_slot(local_d, local_dxhat_xhat, s_d, s_dxh, sum_d, sum_d_xhat);
   for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
     const float xhat = (to_float(x[offset + i]) - mean) * rstd;
     const float scaled_dy =
@@ -140,14 +170,14 @@ __global__ void norm_backward_cached_kernel(
     reg_sdy[n] = to_float(dy[offset + i]) * to_float(weight[i]);
     local_x += xv;
   }
-  __shared__ float scratch[8];
-  const float mean = block_sum(local_x, scratch) / C;
+  __shared__ float s_mean[8], s_var[8], s_d[8], s_dxh[8];
+  const float mean = block_sum_slot(local_x, s_mean) / C;
   float local_x2 = 0.0f;
   for (int k = 0; k < n; ++k) {
     const float centered = reg_x[k] - mean;
     local_x2 += centered * centered;
   }
-  const float rstd = rsqrtf(block_sum(local_x2, scratch) / C + eps);
+  const float rstd = rsqrtf(block_sum_slot(local_x2, s_var) / C + eps);
   float local_d = 0.0f;
   float local_dxhat_xhat = 0.0f;
   for (int k = 0; k < n; ++k) {
@@ -156,8 +186,8 @@ __global__ void norm_backward_cached_kernel(
     local_d += sdy;
     local_dxhat_xhat += sdy * xhat;
   }
-  const float sum_d = block_sum(local_d, scratch);
-  const float sum_d_xhat = block_sum(local_dxhat_xhat, scratch);
+  float sum_d = 0.0f, sum_d_xhat = 0.0f;
+  block_sum2_slot(local_d, local_dxhat_xhat, s_d, s_dxh, sum_d, sum_d_xhat);
   n = 0;
   for (int i = threadIdx.x; i < C; i += kThreads, ++n) {
     const float xhat = (reg_x[n] - mean) * rstd;

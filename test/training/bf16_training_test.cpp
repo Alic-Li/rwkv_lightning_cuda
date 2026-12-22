@@ -1223,6 +1223,7 @@ int main() {
           upload(da, ha);
           upload(db, hb);
           dz.resize(n + off, "vec elem out");
+          dz.zero("vec elem out");
 
           rwkv7_v3a_add_bf16_launch(nullptr, da.p + off, db.p + off, dz.p + off,
                                     static_cast<long long>(n));
@@ -1301,6 +1302,7 @@ int main() {
           DeviceBuffer<float> df, df_out;
           upload(df, hf);
           df_out.resize(n + off, "cast f32 out");
+          df_out.zero("cast f32 out");
           cast_f32_to_bf16(nullptr, df.p + off, dz.p + off, n);
           cast_bf16_to_f32(nullptr, dz.p + off, df_out.p + off, n);
           const auto got_b = download(dz);

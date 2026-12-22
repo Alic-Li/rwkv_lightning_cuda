@@ -11,6 +11,9 @@
 #include <string>
 namespace rwkv_bf16_training {
 namespace {
+inline bool is_aligned16(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1)
@@ -18,30 +21,24 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 __device__ __forceinline__ float warp_sum_bcast(float v) {
-  v = warp_sum(v);
-  return __shfl_sync(0xffffffffu, v, 0);
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1)
+    v += __shfl_xor_sync(0xffffffffu, v, mask);
+  return v;
 }
-__device__ __forceinline__ float sum256(float v, float *s) {
+__device__ __forceinline__ float block_sum_256(float v, float *s) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  v = warp_sum(v);
+  if (lane == 0) s[warp] = v;
   __syncthreads();
-  int t = threadIdx.x;
-  s[t] = v;
-  __syncthreads();
-  if (t < 128)
-    s[t] += s[t + 128];
-  __syncthreads();
-  if (t < 64)
-    s[t] += s[t + 64];
-  __syncthreads();
-  if (t < 32) {
-    v = warp_sum(s[t] + s[t + 32]);
-    if (t == 0)
-      s[0] = v;
+  if (warp == 0) {
+    float t = lane < 8 ? s[lane] : 0.0f;
+    t = warp_sum(t);
+    if (lane == 0) s[0] = t;
   }
   __syncthreads();
   return s[0];
-}
-inline bool is_aligned16(const void *p) {
-  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 enum class FwdElementOp { Add, Tanh, Sigmoid, ReluSquare };
 template <FwdElementOp Op>
@@ -127,18 +124,18 @@ __global__ void add_vec_row_vec8_kernel(int C8, const bf16 *x,
 }
 __global__ void norm(int C, const bf16 *x, const bf16 *w, const bf16 *b,
                      bf16 *y, float eps) {
-  __shared__ float s[256];
+  __shared__ float s_mean[8], s_var[8];
   size_t off = size_t(blockIdx.x) * C;
   float v = 0;
   for (int i = threadIdx.x; i < C; i += blockDim.x)
     v += to_float(x[off + i]);
-  float mean = sum256(v, s) / C;
+  float mean = block_sum_256(v, s_mean) / C;
   v = 0;
   for (int i = threadIdx.x; i < C; i += blockDim.x) {
     float d = to_float(x[off + i]) - mean;
     v += d * d;
   }
-  float inv = rsqrtf(sum256(v, s) / C + eps);
+  float inv = rsqrtf(block_sum_256(v, s_var) / C + eps);
   for (int i = threadIdx.x; i < C; i += blockDim.x)
     y[off + i] = to_bf16((to_float(x[off + i]) - mean) * inv * to_float(w[i]) +
                          to_float(b[i]));
@@ -152,7 +149,7 @@ __global__ void norm_cached(int C, const bf16 *__restrict__ x,
                             const bf16 *__restrict__ w,
                             const bf16 *__restrict__ b,
                             bf16 *__restrict__ y, float eps) {
-  __shared__ float s[256];
+  __shared__ float s_mean[8], s_var[8];
   const size_t off = size_t(blockIdx.x) * C;
   float reg[32];
   float v = 0.0f;
@@ -168,13 +165,13 @@ __global__ void norm_cached(int C, const bf16 *__restrict__ x,
     reg[n] = val;
     v += val;
   }
-  const float mean = sum256(v, s) / C;
+  const float mean = block_sum_256(v, s_mean) / C;
   v = 0.0f;
   for (int k = 0; k < n; ++k) {
     const float d = reg[k] - mean;
     v += d * d;
   }
-  const float inv = rsqrtf(sum256(v, s) / C + eps);
+  const float inv = rsqrtf(block_sum_256(v, s_var) / C + eps);
   n = 0;
   for (int i = threadIdx.x; i < C; i += 256, ++n) {
     y[off + i] =
@@ -218,10 +215,11 @@ __global__ void mix_row_scalar_kernel(int B, int T, int C, const int *offsets,
     y_row[c] = to_bf16(v + (p - v) * to_float(w[c]));
   }
 }
+template <bool UpdateShift>
 __global__ void mix_row_vec8_kernel(int B, int T, int C, int C8,
                                     const int *__restrict__ offsets,
                                     const std::uint8_t *__restrict__ doc_start,
-                                    const bf16 *x, const bf16 *shift,
+                                    const bf16 *x, bf16 *shift,
                                     const bf16 *__restrict__ w,
                                     bf16 *__restrict__ y) {
   const long long row = blockIdx.x;
@@ -234,11 +232,13 @@ __global__ void mix_row_vec8_kernel(int B, int T, int C, int C8,
                               : (shift + static_cast<size_t>(at.lane) * C));
   }
   __syncthreads();
-  const uint4 *x4 =
-      reinterpret_cast<const uint4 *>(x + static_cast<size_t>(row) * C);
+  const size_t row_off8 = static_cast<size_t>(row) * C8;
+  const uint4 *x4 = reinterpret_cast<const uint4 *>(x) + row_off8;
   const uint4 *p4 = reinterpret_cast<const uint4 *>(s_prev);
   const uint4 *w4 = reinterpret_cast<const uint4 *>(w);
-  uint4 *y4 = reinterpret_cast<uint4 *>(y + static_cast<size_t>(row) * C);
+  uint4 *y4 = reinterpret_cast<uint4 *>(y) + row_off8;
+  uint4 *sh4 = UpdateShift ? (reinterpret_cast<uint4 *>(shift) + row_off8)
+                           : nullptr;
   for (int c = threadIdx.x; c < C8; c += blockDim.x) {
     const uint4 xu = x4[c];
     const uint4 pu = p4 ? p4[c] : uint4{0, 0, 0, 0};
@@ -251,6 +251,8 @@ __global__ void mix_row_vec8_kernel(int B, int T, int C, int C8,
       d[k] = to_float(pp[k]) - v[k];
     }
     y4[c] = mix_branch_vec8(v, d, w4[c]);
+    if constexpr (UpdateShift)
+      sh4[c] = xu;
   }
 }
 __global__ void mix6_row_scalar_kernel(
@@ -283,15 +285,15 @@ __global__ void mix6_row_scalar_kernel(
     yg[row_off + c] = to_bf16(v + d * to_float(wg[c]));
   }
 }
+template <bool UpdateShift>
 __global__ void mix6_row_vec8_kernel(
     int B, int T, int C, int C8, const int *__restrict__ offsets,
-    const std::uint8_t *__restrict__ doc_start, const bf16 *x,
-    const bf16 *shift, const bf16 *__restrict__ wr,
-    const bf16 *__restrict__ ww, const bf16 *__restrict__ wk,
-    const bf16 *__restrict__ wv, const bf16 *__restrict__ wa,
-    const bf16 *__restrict__ wg, bf16 *__restrict__ yr, bf16 *__restrict__ yw,
-    bf16 *__restrict__ yk, bf16 *__restrict__ yv, bf16 *__restrict__ ya,
-    bf16 *__restrict__ yg) {
+    const std::uint8_t *__restrict__ doc_start, const bf16 *x, bf16 *shift,
+    const bf16 *__restrict__ wr, const bf16 *__restrict__ ww,
+    const bf16 *__restrict__ wk, const bf16 *__restrict__ wv,
+    const bf16 *__restrict__ wa, const bf16 *__restrict__ wg,
+    bf16 *__restrict__ yr, bf16 *__restrict__ yw, bf16 *__restrict__ yk,
+    bf16 *__restrict__ yv, bf16 *__restrict__ ya, bf16 *__restrict__ yg) {
   const long long row = blockIdx.x;
   __shared__ const bf16 *s_prev;
   if (threadIdx.x == 0) {
@@ -317,6 +319,8 @@ __global__ void mix6_row_vec8_kernel(
   uint4 *yv4 = reinterpret_cast<uint4 *>(yv) + row_off8;
   uint4 *ya4 = reinterpret_cast<uint4 *>(ya) + row_off8;
   uint4 *yg4 = reinterpret_cast<uint4 *>(yg) + row_off8;
+  uint4 *sh4 = UpdateShift ? (reinterpret_cast<uint4 *>(shift) + row_off8)
+                           : nullptr;
   for (int c = threadIdx.x; c < C8; c += blockDim.x) {
     const uint4 xu = x4[c];
     const uint4 pu = p4 ? p4[c] : uint4{0, 0, 0, 0};
@@ -334,6 +338,8 @@ __global__ void mix6_row_vec8_kernel(
     yv4[c] = mix_branch_vec8(v, d, wv4[c]);
     ya4[c] = mix_branch_vec8(v, d, wa4[c]);
     yg4[c] = mix_branch_vec8(v, d, wg4[c]);
+    if constexpr (UpdateShift)
+      sh4[c] = xu;
   }
 }
 // An empty packed lane keeps its incoming shift.
@@ -517,6 +523,8 @@ struct LtLayouts {
     lt_check(cublasLtMatrixLayoutCreate(&c, output, N, M, N),
              "output layout");
   }
+  LtLayouts(const LtLayouts &) = delete;
+  LtLayouts &operator=(const LtLayouts &) = delete;
   ~LtLayouts() {
     for (auto layout : {a, b, c})
       if (layout)
@@ -541,11 +549,25 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
     DeviceBuffer<unsigned char> ws;
     std::map<std::tuple<int, int, bool, bool, int, cudaDataType_t>, LtGemm>
         pinned;
+    std::map<std::tuple<int, int, int, bool, cudaDataType_t>, LtLayouts>
+        layouts;
     Handle() {
       lt_check(cublasLtCreate(&h), "create");
       ws.resize(32ULL << 20, "cuBLASLt pinned workspace");
     }
+    const LtLayouts &get_layouts(int m, int k, int n, bool is_orig,
+                                 cudaDataType_t out_type) {
+      const auto key = std::make_tuple(m, k, n, is_orig, out_type);
+      auto it = layouts.find(key);
+      if (it == layouts.end()) {
+        if (layouts.size() >= 256)
+          layouts.clear();
+        it = layouts.try_emplace(key, m, k, n, is_orig, out_type).first;
+      }
+      return it->second;
+    }
     ~Handle() {
+      layouts.clear();
       for (auto &item : pinned)
         cublasLtMatmulDescDestroy(item.second.desc);
       cublasLtDestroy(h);
@@ -602,7 +624,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
             pref, CUBLASLT_MATMUL_PREF_IMPL_MASK, &impl, sizeof impl);
       }
       if (status == CUBLAS_STATUS_SUCCESS) {
-        LtLayouts l(pin_rows, K, N, orig, output);
+        const LtLayouts &l = h.get_layouts(pin_rows, K, N, orig, output);
         status = cublasLtMatmulAlgoGetHeuristic(h.h, g.desc, l.a, l.b, l.c,
                                                 l.c, pref, 1, &result, &found);
       }
@@ -619,7 +641,7 @@ void gemm_pinned(cudaStream_t st, int M, int K, int N, const bf16 *x,
     }
   }
   const float one = 1, beta = accumulate ? 1.0f : 0.0f;
-  LtLayouts l(M, K, N, orig, output);
+  const LtLayouts &l = h.get_layouts(M, K, N, orig, output);
   lt_check(cublasLtMatmul(h.h, g.desc, &one, w, l.a, x, l.b, &beta, y, l.c, y,
                           l.c, &g.algo, h.ws.p, h.ws.n, st),
            "pinned BF16 matmul");
@@ -838,29 +860,6 @@ __global__ __launch_bounds__(128, 4) void cmix_sparse_down_relu_bf16_kernel(
   atomicAdd(dst + 2, acc2);
   atomicAdd(dst + 3, acc3);
 }
-__global__ void f32_to_bf16_scalar_kernel(const float *__restrict__ src,
-                                          bf16 *__restrict__ dst,
-                                          std::size_t n) {
-  const std::size_t i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    dst[i] = to_bf16(src[i]);
-}
-__global__ void f32_to_bf16_vec4_kernel(const float *__restrict__ src,
-                                        bf16 *__restrict__ dst,
-                                        std::size_t n_vec4) {
-  const std::size_t i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n_vec4)
-    return;
-  const float4 v = reinterpret_cast<const float4 *>(src)[i];
-  const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
-  const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
-  uint2 out;
-  out.x = *reinterpret_cast<const unsigned int *>(&lo);
-  out.y = *reinterpret_cast<const unsigned int *>(&hi);
-  reinterpret_cast<uint2 *>(dst)[i] = out;
-}
 } // namespace
 int rl_cmix_sparse_max_rows() {
   static const int cached = []() {
@@ -892,16 +891,7 @@ void rwkv7_cmix_sparse_down_relu_bf16_launch(cudaStream_t s, int rows, int C,
   cmix_sparse_down_relu_bf16_kernel<<<dim3(f_blocks, c_blocks, rows), 128, 0,
                                       s>>>(C, F, preact, value_fc,
                                            fp32_scratch);
-  const bool aligned = ((reinterpret_cast<std::uintptr_t>(fp32_scratch) & 15u) == 0u) &&
-                       ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u);
-  if (aligned) {
-    const std::size_t n_vec4 = total / 4;
-    f32_to_bf16_vec4_kernel<<<static_cast<int>((n_vec4 + 255) / 256), 256, 0,
-                              s>>>(fp32_scratch, out, n_vec4);
-  } else {
-    f32_to_bf16_scalar_kernel<<<static_cast<int>((total + 255) / 256), 256, 0,
-                                s>>>(fp32_scratch, out, total);
-  }
+  cast_f32_to_bf16(s, fp32_scratch, out, total);
 }
 void rwkv7_add_vec_launch(cudaStream_t s, int C, const bf16 *x, const bf16 *v,
                           bf16 *y, long long n) {
@@ -919,17 +909,26 @@ void rwkv7_cmix_mix_launch(cudaStream_t s, int B, int T, int C, const bf16 *x,
                            bf16 *sh, const bf16 *w, bf16 *y,
                            const int *offsets, const std::uint8_t *doc_start) {
   const size_t total_rows = size_t(offsets ? 1 : B) * T;
+  bool shift_updated = false;
   if (total_rows > 0 && C > 0) {
     if ((C & 7) == 0 && x != y && sh != y && is_aligned16(x) &&
         is_aligned16(sh) && is_aligned16(w) && is_aligned16(y)) {
-      mix_row_vec8_kernel<<<static_cast<unsigned int>(total_rows), 256, 0, s>>>(
-          B, T, C, C >> 3, offsets, doc_start, x, sh, w, y);
+      if (!offsets && T == 1 && x != sh) {
+        mix_row_vec8_kernel<true>
+            <<<static_cast<unsigned int>(total_rows), 256, 0, s>>>(
+                B, T, C, C >> 3, offsets, doc_start, x, sh, w, y);
+        shift_updated = true;
+      } else {
+        mix_row_vec8_kernel<false>
+            <<<static_cast<unsigned int>(total_rows), 256, 0, s>>>(
+                B, T, C, C >> 3, offsets, doc_start, x, sh, w, y);
+      }
     } else {
       mix_row_scalar_kernel<<<static_cast<unsigned int>(total_rows), 256, 0,
                               s>>>(B, T, C, offsets, doc_start, x, sh, w, y);
     }
   }
-  if (B > 0 && C > 0 && (offsets || T > 0)) {
+  if (!shift_updated && B > 0 && C > 0 && (offsets || T > 0)) {
     if ((C & 7) == 0 && x != sh && is_aligned16(x) && is_aligned16(sh)) {
       shift_last_vec8<<<B, 256, 0, s>>>(T, C >> 3, offsets, x, sh);
     } else {
@@ -944,6 +943,7 @@ void rwkv7_tmix_mix6_launch(cudaStream_t s, int B, int T, int C, const bf16 *x,
                             bf16 *a, bf16 *g, const int *offsets,
                             const std::uint8_t *doc_start) {
   const size_t total_rows = size_t(offsets ? 1 : B) * T;
+  bool shift_updated = false;
   if (total_rows > 0 && C > 0) {
     const bool vec_ok = (C & 7) == 0 && is_aligned16(x) && is_aligned16(sh) &&
                         is_aligned16(wr) && is_aligned16(ww) &&
@@ -953,16 +953,28 @@ void rwkv7_tmix_mix6_launch(cudaStream_t s, int B, int T, int C, const bf16 *x,
                         is_aligned16(k) && is_aligned16(v) &&
                         is_aligned16(a) && is_aligned16(g);
     if (vec_ok) {
-      mix6_row_vec8_kernel<<<static_cast<unsigned int>(total_rows), 256, 0,
-                             s>>>(B, T, C, C >> 3, offsets, doc_start, x, sh,
-                                  wr, ww, wk, wv, wa, wg, r, w, k, v, a, g);
+      const bool can_fuse_shift = !offsets && T == 1 && x != sh && sh != r &&
+                                  sh != w && sh != k && sh != v && sh != a &&
+                                  sh != g;
+      if (can_fuse_shift) {
+        mix6_row_vec8_kernel<true>
+            <<<static_cast<unsigned int>(total_rows), 256, 0, s>>>(
+                B, T, C, C >> 3, offsets, doc_start, x, sh, wr, ww, wk, wv, wa,
+                wg, r, w, k, v, a, g);
+        shift_updated = true;
+      } else {
+        mix6_row_vec8_kernel<false>
+            <<<static_cast<unsigned int>(total_rows), 256, 0, s>>>(
+                B, T, C, C >> 3, offsets, doc_start, x, sh, wr, ww, wk, wv, wa,
+                wg, r, w, k, v, a, g);
+      }
     } else {
       mix6_row_scalar_kernel<<<static_cast<unsigned int>(total_rows), 256, 0,
                                s>>>(B, T, C, offsets, doc_start, x, sh, wr, ww,
                                     wk, wv, wa, wg, r, w, k, v, a, g);
     }
   }
-  if (B > 0 && C > 0 && (offsets || T > 0)) {
+  if (!shift_updated && B > 0 && C > 0 && (offsets || T > 0)) {
     if ((C & 7) == 0 && x != sh && is_aligned16(x) && is_aligned16(sh)) {
       shift_last_vec8<<<B, 256, 0, s>>>(T, C >> 3, offsets, x, sh);
     } else {
@@ -996,10 +1008,31 @@ void rwkv7_tmix_lnx_rkvres_xg_launch(cudaStream_t s, int B, int T, int C, int H,
 }
 } // namespace rwkv_bf16_training
 namespace rwkv_bf16_training {
-__global__ void transpose_kernel(int rows, int cols, const bf16 *x, bf16 *y) {
-  size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
-  if (i < size_t(rows) * cols)
-    y[(i % cols) * rows + i / cols] = x[i];
+__global__ void transpose_kernel(int rows, int cols,
+                                 const bf16 *__restrict__ x,
+                                 bf16 *__restrict__ y) {
+  constexpr int kTile = 32;
+  constexpr int kBlockRows = 8;
+  __shared__ bf16 tile[kTile][kTile + 1];
+  const int col = blockIdx.x * kTile + threadIdx.x;
+  const int row0 = blockIdx.y * kTile + threadIdx.y;
+#pragma unroll
+  for (int k = 0; k < kTile; k += kBlockRows) {
+    const int r = row0 + k;
+    if (r < rows && col < cols)
+      tile[threadIdx.y + k][threadIdx.x] =
+          x[static_cast<size_t>(r) * cols + col];
+  }
+  __syncthreads();
+  const int out_row = blockIdx.y * kTile + threadIdx.x;
+  const int out_col0 = blockIdx.x * kTile + threadIdx.y;
+#pragma unroll
+  for (int k = 0; k < kTile; k += kBlockRows) {
+    const int c = out_col0 + k;
+    if (c < cols && out_row < rows)
+      y[static_cast<size_t>(c) * rows + out_row] =
+          tile[threadIdx.x][threadIdx.y + k];
+  }
 }
 __global__ void gather_rows_scalar_kernel(int C, const bf16 *__restrict__ src,
                                           const int *__restrict__ row_indices,
@@ -1069,8 +1102,11 @@ void rwkv7_scatter_rows_bf16_launch(cudaStream_t stream, int total_rows,
   }
 }
 void transpose_bf16(int rows, int cols, const bf16 *x, bf16 *y) {
-  transpose_kernel<<<(size_t(rows) * cols + 255) / 256, 256>>>(rows, cols, x,
-                                                               y);
+  if (rows <= 0 || cols <= 0)
+    return;
+  const dim3 grid((cols + 31) / 32, (rows + 31) / 32);
+  const dim3 block(32, 8);
+  transpose_kernel<<<grid, block>>>(rows, cols, x, y);
   gpu_check(cudaDeviceSynchronize(), "transpose BF16 weight");
 }
 } // namespace rwkv_bf16_training
