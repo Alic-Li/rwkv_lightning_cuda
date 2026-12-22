@@ -119,12 +119,22 @@ __global__ void grad_b_16(int m, int n, int rows, const L *left, const R *right,
                       : 0.0f;
     }
     __syncthreads();
+    if (t0 + Step <= rows) {
 #pragma unroll
-    for (int k = 0; k < Step; ++k) {
-      const float lv = s_l[k][r];
+      for (int k = 0; k < Step; ++k) {
+        const float lv = s_l[k][r];
 #pragma unroll
-      for (int u = 0; u < 8; ++u)
-        acc[u] = fmaf(lv, s_r[k][j0 + u], acc[u]);
+        for (int u = 0; u < 8; ++u)
+          acc[u] = fmaf(lv, s_r[k][j0 + u], acc[u]);
+      }
+    } else {
+      const int lim = rows - t0;
+      for (int k = 0; k < lim; ++k) {
+        const float lv = s_l[k][r];
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+          acc[u] = fmaf(lv, s_r[k][j0 + u], acc[u]);
+      }
     }
     __syncthreads();
   }
@@ -164,12 +174,22 @@ __global__ void grad_a_16(int m, int n, int rows, const L *left, const R *right,
                         : 0.0f;
     }
     __syncthreads();
+    if (t0 + Step <= rows) {
 #pragma unroll
-    for (int k = 0; k < Step; ++k) {
-      const float rv = s_r[k][c];
+      for (int k = 0; k < Step; ++k) {
+        const float rv = s_r[k][c];
 #pragma unroll
-      for (int u = 0; u < 8; ++u)
-        acc[u] = fmaf(s_l[k][j0 + u], rv, acc[u]);
+        for (int u = 0; u < 8; ++u)
+          acc[u] = fmaf(s_l[k][j0 + u], rv, acc[u]);
+      }
+    } else {
+      const int lim = rows - t0;
+      for (int k = 0; k < lim; ++k) {
+        const float rv = s_r[k][c];
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+          acc[u] = fmaf(s_l[k][j0 + u], rv, acc[u]);
+      }
     }
     __syncthreads();
   }
@@ -187,8 +207,13 @@ __global__ void grad_a_16(int m, int n, int rows, const L *left, const R *right,
 template <class L, class R>
 void grad_weight(cudaStream_t stream, int m, int n, int rows, const L *left,
                  const R *right, float *out, float scale = 1) {
-  if (m >= 8192 && (n & 15) == 0) {
+  if (m >= 256 && (n & 15) == 0 && m >= n) {
     grad_b_16<<<dim3((n + 15) / 16, (m + 63) / 64), 128, 0, stream>>>(
+        m, n, rows, left, right, out, scale);
+    return;
+  }
+  if (n >= 256 && (m & 15) == 0 && n > m) {
+    grad_a_16<<<dim3((n + 63) / 64, (m + 15) / 16), 128, 0, stream>>>(
         m, n, rows, left, right, out, scale);
     return;
   }
@@ -202,13 +227,21 @@ void projection(cudaStream_t stream, int rows, int rank, int width,
                 float scale = 1) {
   if (width >= 256) {
     if constexpr (TR) {
-      if (rank <= 32) {
+      if (rank <= 64) {
         project<TR><<<(rows * rank + 3) / 4, 128, 0, stream>>>(
             rows, rank, width, x, weight, out, scale);
         return;
       }
     } else if (rank == 16) {
       project_nt<16>
+          <<<rows, 128, 0, stream>>>(rows, width, x, weight, out, scale);
+      return;
+    } else if (rank == 32) {
+      project_nt<32>
+          <<<rows, 128, 0, stream>>>(rows, width, x, weight, out, scale);
+      return;
+    } else if (rank == 64) {
+      project_nt<64>
           <<<rows, 128, 0, stream>>>(rows, width, x, weight, out, scale);
       return;
     }
@@ -221,6 +254,18 @@ void expansion(cudaStream_t stream, int rows, int cols, int rank,
                const float *x, const bf16 *weight, bf16 *out, float scale = 1) {
   if (rank == 16) {
     expand<TR, 16>
+        <<<dim3((cols + 63) / 64, (rows + 15) / 16), 128, 0, stream>>>(
+            rows, cols, x, weight, out, scale);
+    return;
+  }
+  if (rank == 32) {
+    expand<TR, 32>
+        <<<dim3((cols + 63) / 64, (rows + 15) / 16), 128, 0, stream>>>(
+            rows, cols, x, weight, out, scale);
+    return;
+  }
+  if (rank == 64) {
+    expand<TR, 64>
         <<<dim3((cols + 63) / 64, (rows + 15) / 16), 128, 0, stream>>>(
             rows, cols, x, weight, out, scale);
     return;
