@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "rwkv/bf16_training/bf16_vec.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 
 namespace rwkv_bf16_training {
@@ -234,28 +235,10 @@ __device__ __forceinline__ const bf16 *select_ptr(SixPointers p, int i) {
   }
 }
 
-struct Bf16x8Bwd {
-  bf16 v[8];
-};
-__device__ __forceinline__ Bf16x8Bwd ld8_b(const bf16 *p) {
-  union {
-    uint4 u;
-    Bf16x8Bwd b;
-  } r;
-  r.u = *reinterpret_cast<const uint4 *>(p);
-  return r.b;
-}
-__device__ __forceinline__ void st8_b(bf16 *p, Bf16x8Bwd b) {
-  union {
-    uint4 u;
-    Bf16x8Bwd b;
-  } r;
-  r.b = b;
-  *reinterpret_cast<uint4 *>(p) = r.u;
-}
-static inline bool aligned16_b(const void *p) {
-  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
-}
+using Bf16x8Bwd = Bf16x8;
+__device__ __forceinline__ Bf16x8Bwd ld8_b(const bf16 *p) { return ld8(p); }
+__device__ __forceinline__ void st8_b(bf16 *p, Bf16x8Bwd b) { st8(p, b); }
+static inline bool aligned16_b(const void *p) { return rwkv_gpu::is_aligned16(p); }
 __global__ void time_mix_backward_kernel_v8(
     int B, int T, int C, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start, int branches, SixPointers grads,

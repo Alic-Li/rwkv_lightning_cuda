@@ -1,6 +1,8 @@
 // Training-only BF16 copies of the inference linear/norm/mix semantics.
+#include "rwkv/bf16_training/bf16_vec.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/hip/gemm_tune_cache.hpp"
+#include "rwkv/runtime/gpu_primitives.hpp"
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 #include <algorithm>
@@ -13,89 +15,24 @@
 namespace rwkv_bf16_training {
 namespace {
 __device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1)
-    v += __shfl_down(v, offset, 32);
-  return v;
+  return rwkv_gpu::warp_sum32(v);
 }
 __device__ __forceinline__ float sum64(float v, float *s) {
-  __syncthreads();
-  int t = threadIdx.x;
-  if (t >= 32)
-    s[t - 32] = v;
-  __syncthreads();
-  if (t < 32) {
-    v = warp_sum(v + s[t]);
-    if (t == 0)
-      s[0] = v;
-  }
-  __syncthreads();
-  return s[0];
+  return rwkv_gpu::block_sum_slot(v, s);
 }
 __device__ __forceinline__ float sum256(float v, float *s) {
-  __syncthreads();
-  int t = threadIdx.x;
-  s[t] = v;
-  __syncthreads();
-  if (t < 128)
-    s[t] += s[t + 128];
-  __syncthreads();
-  if (t < 64)
-    s[t] += s[t + 64];
-  __syncthreads();
-  if (t < 32) {
-    v = warp_sum(s[t] + s[t + 32]);
-    if (t == 0)
-      s[0] = v;
-  }
-  __syncthreads();
-  return s[0];
+  return rwkv_gpu::block_sum_slot(v, s);
 }
 __device__ __forceinline__ float sum256_hip(float v, float *s) {
-#if defined(__GFX8__) || defined(__GFX9__)
-  v += __shfl_xor(v, 32, 64);
-  v += __shfl_xor(v, 16, 64);
-  v += __shfl_xor(v, 8, 64);
-  v += __shfl_xor(v, 4, 64);
-  v += __shfl_xor(v, 2, 64);
-  v += __shfl_xor(v, 1, 64);
-  const int lane = threadIdx.x & 63;
-  const int wid = threadIdx.x >> 6;
-  if (lane == 0)
-    s[wid] = v;
-  __syncthreads();
-  const float tot = s[0] + s[1] + s[2] + s[3];
-  __syncthreads();
-  return tot;
-#else
-  return sum256(v, s);
-#endif
+  return rwkv_gpu::block_sum_slot(v, s);
 }
 __device__ __forceinline__ float wave64_sum_ops(float v) {
-#if defined(__GFX8__) || defined(__GFX9__)
-  v += __shfl_xor(v, 32, 64);
-  v += __shfl_xor(v, 16, 64);
-  v += __shfl_xor(v, 8, 64);
-  v += __shfl_xor(v, 4, 64);
-  v += __shfl_xor(v, 2, 64);
-  v += __shfl_xor(v, 1, 64);
-#endif
-  return v;
+  return rwkv_gpu::warp_sum_bcast(v);
 }
-struct alignas(16) Bf16x8Ops {
-  bf16 v[8];
-};
-__device__ __forceinline__ Bf16x8Ops ld8_ops(const bf16 *p) {
-  Bf16x8Ops out;
-  *reinterpret_cast<uint4 *>(&out) = *reinterpret_cast<const uint4 *>(p);
-  return out;
-}
-__device__ __forceinline__ void st8_ops(bf16 *p, Bf16x8Ops val) {
-  *reinterpret_cast<uint4 *>(p) = *reinterpret_cast<const uint4 *>(&val);
-}
-static inline bool aligned16_ops(const void *p) {
-  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
-}
+using Bf16x8Ops = Bf16x8;
+__device__ __forceinline__ Bf16x8Ops ld8_ops(const bf16 *p) { return ld8(p); }
+__device__ __forceinline__ void st8_ops(bf16 *p, Bf16x8Ops val) { st8(p, val); }
+static inline bool aligned16_ops(const void *p) { return rwkv_gpu::is_aligned16(p); }
 template <int Op>
 __global__ __launch_bounds__(256) void element_v8(const bf16 *__restrict__ x,
                                                   const bf16 *__restrict__ y,
@@ -148,7 +85,7 @@ __global__ void element(const bf16 *x, const bf16 *y, bf16 *z, long long n,
 }
 __global__ void norm(int C, const bf16 *x, const bf16 *w, const bf16 *b,
                      bf16 *y, float eps) {
-  __shared__ float s[256];
+  __shared__ float s[16];
   size_t off = size_t(blockIdx.x) * C;
   float v = 0;
   for (int i = threadIdx.x; i < C; i += blockDim.x)
@@ -159,7 +96,7 @@ __global__ void norm(int C, const bf16 *x, const bf16 *w, const bf16 *b,
     float d = to_float(x[off + i]) - mean;
     v += d * d;
   }
-  float inv = rsqrtf(sum256(v, s) / C + eps);
+  float inv = rsqrtf(sum256(v, s + 8) / C + eps);
   for (int i = threadIdx.x; i < C; i += blockDim.x)
     y[off + i] = to_bf16((to_float(x[off + i]) - mean) * inv * to_float(w[i]) +
                          to_float(b[i]));
@@ -173,7 +110,7 @@ __global__ void norm_cached(int C, const bf16 *__restrict__ x,
                             const bf16 *__restrict__ w,
                             const bf16 *__restrict__ b,
                             bf16 *__restrict__ y, float eps) {
-  __shared__ float s[256];
+  __shared__ float s[16];
   const size_t off = size_t(blockIdx.x) * C;
   float reg[32];
   float v = 0.0f;
@@ -195,7 +132,7 @@ __global__ void norm_cached(int C, const bf16 *__restrict__ x,
     const float d = reg[k] - mean;
     v += d * d;
   }
-  const float inv = rsqrtf(sum256(v, s) / C + eps);
+  const float inv = rsqrtf(sum256(v, s + 8) / C + eps);
   n = 0;
   for (int i = threadIdx.x; i < C; i += 256, ++n) {
     y[off + i] =
@@ -209,11 +146,7 @@ __global__ __launch_bounds__(256) void norm_cached_v8(
     int C, const bf16 *__restrict__ x, const bf16 *__restrict__ residual,
     bf16 *__restrict__ sum_out, const bf16 *__restrict__ w,
     const bf16 *__restrict__ b, bf16 *__restrict__ y, float eps) {
-#if defined(__GFX8__) || defined(__GFX9__)
-  __shared__ float s[4];
-#else
-  __shared__ float s[256];
-#endif
+  __shared__ float s[16];
   const int C8 = C >> 3;
   const size_t off8 = static_cast<size_t>(blockIdx.x) * C8;
   float reg[32];
@@ -249,7 +182,7 @@ __global__ __launch_bounds__(256) void norm_cached_v8(
     const float d = reg[k] - mean;
     v += d * d;
   }
-  const float inv = rsqrtf(sum256_hip(v, s) / C + eps);
+  const float inv = rsqrtf(sum256_hip(v, s + 8) / C + eps);
   n = 0;
   for (int i8 = threadIdx.x; i8 < C8; i8 += 256) {
     const Bf16x8Ops wv = ld8_ops(w + (static_cast<size_t>(i8) << 3));
@@ -509,7 +442,7 @@ __global__ void post(int H, const bf16 *x, const bf16 *r, const bf16 *k,
   float mean = s[0] * (1.0f / 64.0f);
   float q = s[1];
   float d = a - mean;
-  float inv = rsqrtf(sum64(d * d, s) * (1.0f / 64.0f) + 64e-5f);
+  float inv = rsqrtf(sum64(d * d, s + 8) * (1.0f / 64.0f) + 64e-5f);
   float gn = d * inv * to_float(w[c]) + to_float(b[c]);
   if (gn_out)
     gn_out[i] = to_bf16(gn);
@@ -764,8 +697,14 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
   constexpr int tile = 32;
   thread_local DeviceBuffer<bf16> padded_x, padded_y;
   for (int row = 0; row < M; row += tile) {
-    int count = std::min(tile, M - row);
-    // Reuse staging buffers sized for the largest linear width.
+    const int count = std::min(tile, M - row);
+    if (count == tile) {
+      // Full 32-row slice is already contiguous: execute directly with zero D2D copies.
+      gemm_raw(st, tile, K, N, x + size_t(row) * K, w, y + size_t(row) * N,
+               orig, accumulate);
+      continue;
+    }
+    // Partial tail slice (< 32 rows): pad once into reusable staging buffers.
     if (padded_x.n < size_t(tile) * K)
       padded_x.resize(size_t(tile) * K, "BF16 fixed-tile input");
     if (padded_y.n < size_t(tile) * N)
@@ -774,19 +713,17 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
                               size_t(count) * K * 2, hipMemcpyDeviceToDevice,
                               st),
               "pad GEMM input");
-    if (count < tile)
-      gpu_check(hipMemsetAsync(padded_x.p + size_t(count) * K, 0,
-                                size_t(tile - count) * K * 2, st),
-                "zero GEMM padding");
+    gpu_check(hipMemsetAsync(padded_x.p + size_t(count) * K, 0,
+                              size_t(tile - count) * K * 2, st),
+              "zero GEMM padding");
     if (accumulate) {
       gpu_check(hipMemcpyAsync(padded_y.p, y + size_t(row) * N,
                                 size_t(count) * N * 2, hipMemcpyDeviceToDevice,
                                 st),
                 "load GEMM accum");
-      if (count < tile)
-        gpu_check(hipMemsetAsync(padded_y.p + size_t(count) * N, 0,
-                                 size_t(tile - count) * N * 2, st),
-                  "zero GEMM accum padding");
+      gpu_check(hipMemsetAsync(padded_y.p + size_t(count) * N, 0,
+                               size_t(tile - count) * N * 2, st),
+                "zero GEMM accum padding");
     }
     gemm_raw(st, tile, K, N, padded_x.p, w, padded_y.p, orig, accumulate);
     gpu_check(hipMemcpyAsync(y + size_t(row) * N, padded_y.p,

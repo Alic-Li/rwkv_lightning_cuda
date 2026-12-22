@@ -2,6 +2,7 @@
 // Copied from src/state_tuning; independent BF16 training implementation.
 #include "rwkv/bf16_training/training.hpp"
 
+#include "rwkv/bf16_training/bf16_vec.hpp"
 #include "rwkv/bf16_training/runtime.hpp"
 
 #include <algorithm>
@@ -200,28 +201,10 @@ __global__ __launch_bounds__(kN) void kk_backward_kernel(
   d_a12[idx] = to_bf16(da * av * (1.0f - av));
 }
 
-struct Bf16x8BlkBwd {
-  bf16 v[8];
-};
-__device__ __forceinline__ Bf16x8BlkBwd ld8_bb(const bf16 *p) {
-  union {
-    uint4 u;
-    Bf16x8BlkBwd b;
-  } r;
-  r.u = *reinterpret_cast<const uint4 *>(p);
-  return r.b;
-}
-__device__ __forceinline__ void st8_bb(bf16 *p, Bf16x8BlkBwd b) {
-  union {
-    uint4 u;
-    Bf16x8BlkBwd b;
-  } r;
-  r.b = b;
-  *reinterpret_cast<uint4 *>(p) = r.u;
-}
-static inline bool aligned16_bb(const void *p) {
-  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
-}
+using Bf16x8BlkBwd = Bf16x8;
+__device__ __forceinline__ Bf16x8BlkBwd ld8_bb(const bf16 *p) { return ld8(p); }
+__device__ __forceinline__ void st8_bb(bf16 *p, Bf16x8BlkBwd b) { st8(p, b); }
+static inline bool aligned16_bb(const void *p) { return rwkv_gpu::is_aligned16(p); }
 __global__ __launch_bounds__(256) void
 vres_backward_kernel_v8(const bf16 *__restrict__ v_base,
                         const bf16 *__restrict__ v_first,

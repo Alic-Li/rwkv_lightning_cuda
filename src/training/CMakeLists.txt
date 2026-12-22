@@ -43,7 +43,7 @@ add_library(rwkv_bf16_training STATIC
   executor_modules/workspace.cpp
   adapter_trainer.cpp
   adapter_checkpoint.cpp
-  ${RWKV_MODEL_TRAIN_DIR}/model_backward.cpp
+  ${RWKV_TRAINING_SOURCE_ROOT}/model_train/bf16/model_backward.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/io/bf16_model_loader.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/io/bf16_state.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/io/bf16_adapter_writer.cpp
@@ -53,7 +53,7 @@ add_library(rwkv_bf16_training STATIC
   ${RWKV_TRAINING_SOURCE_ROOT}/io/fingerprint.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/inference/rwkv_tokenizer.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/utils/tokenizer.cpp
-  ${RWKV_MODEL_TRAIN_DIR}/rwkv7_statepassing_clampw.cpp
+  ${RWKV_TRAINING_SOURCE_ROOT}/model_train/bf16/rwkv7_statepassing_clampw.cpp
 )
 add_library(rwkv::training ALIAS rwkv_bf16_training)
 target_include_directories(rwkv_bf16_training

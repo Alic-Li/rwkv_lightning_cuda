@@ -1,11 +1,14 @@
 // Copied from src/state_tuning; independent BF16 training implementation.
 #include "rwkv/bf16_training/training.hpp"
 
+#include "rwkv/bf16_training/bf16_vec.hpp"
 #include "rwkv/bf16_training/runtime.hpp"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 
 namespace rwkv_bf16_training {
@@ -180,6 +183,8 @@ __device__ __forceinline__ void compute_rl_row_terms(
 __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                             const int *__restrict__ targets, int ignore_index,
                             float base_scale, float *__restrict__ loss,
+                            float *__restrict__ row_losses,
+                            bool accumulate_loss,
                             bf16 *__restrict__ d_logits,
                             const float *row_weights, float temperature,
                             bool soft_unlikelihood,
@@ -259,25 +264,72 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                       temperature;
     d_logits[base + token] = to_bf16(gradient);
   }
-  if (threadIdx.x == 0 && !ignored) {
-    atomicAdd(loss, row_loss);
+  if (threadIdx.x == 0) {
+    const float v = ignored ? 0.0f : row_loss;
+    if (row_losses) {
+      row_losses[row] = v;
+    } else if (gridDim.x == 1) {
+      *loss = accumulate_loss ? (*loss + v) : v;
+    } else if (!ignored) {
+      atomicAdd(loss, row_loss);
+    }
   }
 }
 
-struct alignas(16) Bf16x8Tk {
-  bf16 v[8];
-};
-__device__ __forceinline__ Bf16x8Tk ld8_tk(const bf16 *p) {
-  Bf16x8Tk out;
-  *reinterpret_cast<uint4 *>(&out) = *reinterpret_cast<const uint4 *>(p);
-  return out;
+__global__ void reduce_row_losses_kernel(const float *__restrict__ row_losses,
+                                         int rows, float *__restrict__ loss,
+                                         bool accumulate_loss) {
+  double local = 0.0;
+  for (int r = threadIdx.x; r < rows; r += kThreads)
+    local += static_cast<double>(row_losses[r]);
+  __shared__ double partial[kThreads];
+  partial[threadIdx.x] = local;
+  __syncthreads();
+  for (int stride = kThreads >> 1; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride)
+      partial[threadIdx.x] += partial[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float total = static_cast<float>(partial[0]);
+    *loss = accumulate_loss ? (*loss + total) : total;
+  }
 }
-__device__ __forceinline__ void st8_tk(bf16 *p, Bf16x8Tk val) {
-  *reinterpret_cast<uint4 *>(p) = *reinterpret_cast<const uint4 *>(&val);
+
+float *try_row_loss_scratch(hipStream_t stream, int rows) {
+  if (rows <= 1)
+    return nullptr;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+    return nullptr;
+  static thread_local std::map<int, DeviceBuffer<float>> bufs;
+  auto &buf = bufs[dev];
+  const std::size_t need = static_cast<std::size_t>(rows);
+  if (buf.n < need) {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+        status != hipStreamCaptureStatusNone) {
+      (void)hipGetLastError();
+      return nullptr;
+    }
+    const std::size_t alloc_n = std::max<std::size_t>(need, 4096);
+    float *p = nullptr;
+    if (hipMalloc(&p, alloc_n * sizeof(float)) != hipSuccess) {
+      (void)hipGetLastError();
+      return nullptr;
+    }
+    if (buf.p)
+      hipFree(buf.p);
+    buf.p = p;
+    buf.n = alloc_n;
+  }
+  return buf.p;
 }
-static inline bool aligned16_tk(const void *p) {
-  return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0;
-}
+
+using Bf16x8Tk = Bf16x8;
+__device__ __forceinline__ Bf16x8Tk ld8_tk(const bf16 *p) { return ld8(p); }
+__device__ __forceinline__ void st8_tk(bf16 *p, Bf16x8Tk val) { st8(p, val); }
+static inline bool aligned16_tk(const void *p) { return rwkv_gpu::is_aligned16(p); }
 
 struct OnlineSoftmax {
   float m;
@@ -358,7 +410,8 @@ block_online_softmax_hip(OnlineSoftmax acc, float *sm, float *ss) {
 __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     int vocab, const bf16 *__restrict__ logits,
     const int *__restrict__ targets, int ignore_index, float base_scale,
-    float *__restrict__ loss, bf16 *__restrict__ d_logits,
+    float *__restrict__ loss, float *__restrict__ row_losses,
+    bool accumulate_loss, bf16 *__restrict__ d_logits,
     const float *row_weights, float temperature, bool soft_unlikelihood,
     const float *teacher_logprobs, const int *span_start, const int *span_len,
     const float *student_logprobs_scratch, float rkl_clip, RlKernelConfig rl) {
@@ -387,6 +440,13 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
       zeros.v[k] = to_bf16(0.0f);
     for (int t8 = threadIdx.x; t8 < vocab8; t8 += blockDim.x)
       st8_tk(d_logits + base + (static_cast<long long>(t8) << 3), zeros);
+    if (threadIdx.x == 0) {
+      if (row_losses) {
+        row_losses[row] = 0.0f;
+      } else if (gridDim.x == 1 && !accumulate_loss) {
+        *loss = 0.0f;
+      }
+    }
     return;
   }
 
@@ -476,8 +536,15 @@ __global__ __launch_bounds__(kThreads) void xent_kernel_v8(
     }
     st8_tk(d_logits + base + tok_base, out);
   }
-  if (threadIdx.x == 0)
-    atomicAdd(loss, row_loss);
+  if (threadIdx.x == 0) {
+    if (row_losses) {
+      row_losses[row] = row_loss;
+    } else if (gridDim.x == 1) {
+      *loss = accumulate_loss ? (*loss + row_loss) : row_loss;
+    } else {
+      atomicAdd(loss, row_loss);
+    }
+  }
 }
 
 // Wave64/Wave32-portable fused GPU online-softmax inverse-CDF sampler.
@@ -655,18 +722,66 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_scalar(
     }
     return;
   }
-  if (tid == 0) {
-    const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
-    const float threshold = u * tot.s;
-    float sum_p = 0.0f;
-    int tok = vocab - 1;
-    for (int t = 0; t < vocab; ++t) {
-      sum_p += expf(to_float(logits[base + t]) * inv_temp - tot.m);
-      if (sum_p >= threshold) {
-        tok = t;
-        break;
+#if defined(__GFX8__) || defined(__GFX9__)
+  constexpr int kWave = 64;
+#else
+  constexpr int kWave = 32;
+#endif
+  constexpr int kNumWaves = kThreads / kWave;
+  const int lane = tid & (kWave - 1);
+  const int wave = tid / kWave;
+  const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
+  const float threshold = u * tot.s;
+  float running_sum = 0.0f;
+  __shared__ float wave_sums[kNumWaves];
+  __shared__ int found_tok;
+  if (tid == 0)
+    found_tok = vocab;
+  __syncthreads();
+  for (int chunk_base = 0; chunk_base < vocab; chunk_base += kThreads) {
+    const int t = chunk_base + tid;
+    const float p =
+        (t < vocab) ? expf(to_float(logits[base + t]) * inv_temp - tot.m)
+                    : 0.0f;
+    float w_inc = p;
+#pragma unroll
+    for (int offset = 1; offset < kWave; offset <<= 1) {
+      const float prev = __shfl_up(w_inc, offset, kWave);
+      if (lane >= offset)
+        w_inc += prev;
+    }
+    if (lane == kWave - 1)
+      wave_sums[wave] = w_inc;
+    __syncthreads();
+    if (tid == 0) {
+      float run = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kNumWaves; ++w) {
+        run += wave_sums[w];
+        wave_sums[w] = run;
       }
     }
+    __syncthreads();
+    const float wave_excl = (wave > 0) ? wave_sums[wave - 1] : 0.0f;
+    const float chunk_total = wave_sums[kNumWaves - 1];
+    if (running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + wave_excl + w_inc;
+      const float t_start = t_end - p;
+      if (t < vocab && t_start <= threshold && t_end >= threshold && p > 0.0f)
+        atomicMin(&found_tok, t);
+      __syncthreads();
+      if (tid == 0 && found_tok >= vocab) {
+        const int last = chunk_base + kThreads - 1;
+        found_tok = (last < vocab) ? last : (vocab - 1);
+      }
+      __syncthreads();
+      break;
+    }
+    running_sum += chunk_total;
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
     out_tokens[row] = tok;
     out_logprobs[row] =
         to_float(logits[base + tok]) * inv_temp - tot.m - logf(tot.s);
@@ -1041,7 +1156,8 @@ void cross_entropy_forward_backward_bf16(
         "multi-token RKL spans require teacher_logprobs, span_start, span_len, "
         "and student_logprobs_scratch");
   }
-  if (!accumulate_loss) {
+  float *row_losses = try_row_loss_scratch(stream, rows);
+  if (!accumulate_loss && rows > 1 && row_losses == nullptr) {
     const hipError_t error = hipMemsetAsync(loss, 0, sizeof(float), stream);
     if (error != hipSuccess)
       throw std::runtime_error(hipGetErrorString(error));
@@ -1055,20 +1171,26 @@ void cross_entropy_forward_backward_bf16(
   if ((vocab & 7) == 0 && aligned16_tk(logits) && aligned16_tk(d_logits)) {
     xent_kernel_v8<<<rows, kThreads, 0, stream>>>(
         vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-        d_logits, row_weights, temperature, options.soft_unlikelihood,
-        options.teacher_logprobs, options.span_start, options.span_len,
+        row_losses, accumulate_loss, d_logits, row_weights, temperature,
+        options.soft_unlikelihood, options.teacher_logprobs, options.span_start,
+        options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
         options.rkl_clip, rl_cfg);
-    return;
+  } else {
+    xent_kernel<<<rows, kThreads, 0, stream>>>(
+        vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
+        row_losses, accumulate_loss, d_logits, row_weights, temperature,
+        options.soft_unlikelihood, options.teacher_logprobs, options.span_start,
+        options.span_len,
+        options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
+                                          : nullptr,
+        options.rkl_clip, rl_cfg);
   }
-  xent_kernel<<<rows, kThreads, 0, stream>>>(
-      vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-      d_logits, row_weights, temperature, options.soft_unlikelihood,
-      options.teacher_logprobs, options.span_start, options.span_len,
-      options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
-                                        : nullptr,
-      options.rkl_clip, rl_cfg);
+  if (row_losses != nullptr) {
+    reduce_row_losses_kernel<<<1, kThreads, 0, stream>>>(
+        row_losses, rows, loss, accumulate_loss);
+  }
 }
 
 void gradient_norm_and_check_f32(hipStream_t stream, const float *gradient,

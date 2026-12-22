@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <cstddef>
+#include <cstdint>
 
 void rwkv7_v4_bf16_to_f16_launch(
     hipStream_t stream, const uint16_t* src_bf16, uint16_t* dst_f16, long long elems);
@@ -22,6 +23,9 @@ void rwkv7_v4_bf16_to_f16_transpose_rows_launch(
 
 void rwkv7_v4_f16_transpose_launch(
     hipStream_t stream, const uint16_t* src_f16, uint16_t* dst_f16, int rows, int cols);
+
+void rwkv7_v4_i8_transpose_launch(
+    hipStream_t stream, const std::int8_t* src_i8, std::int8_t* dst_i8, int rows, int cols);
 
 void rwkv7_v4_emb_ln0_bf16_to_f16_launch(
     hipStream_t stream, int V, int C,
