@@ -71,147 +71,6 @@ __device__ __forceinline__ void store_state_kv(
 }
 
 template <int Bytes>
-__device__ __forceinline__ void clone_cp_async(
-    void const* smem_addr,
-    void const* global_ptr,
-    bool cond
-    RWKV_ASYNC_PIPE_TAIL_DECL) {
-  static_assert(Bytes == 16 || Bytes == 8 || Bytes == 4);
-  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ <= 750)
-  if (cond) {
-    cuda::memcpy_async(
-        const_cast<void*>(smem_addr),
-        global_ptr,
-        cuda::aligned_size_t<Bytes>(Bytes),
-        pipe);
-  } else {
-    if constexpr (Bytes == 16) {
-      *reinterpret_cast<int4*>(const_cast<void*>(smem_addr)) = make_int4(0, 0, 0, 0);
-    } else if constexpr (Bytes == 8) {
-      *reinterpret_cast<int2*>(const_cast<void*>(smem_addr)) = make_int2(0, 0);
-    } else {
-      *reinterpret_cast<int*>(const_cast<void*>(smem_addr)) = 0;
-    }
-  }
-  #else
-  int bytes = cond ? Bytes : 0;
-  unsigned int addr = __cvta_generic_to_shared(smem_addr);
-  if constexpr (Bytes == 16) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes) : "memory");
-  } else {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(addr), "l"(global_ptr), "n"(Bytes), "r"(bytes) : "memory");
-  }
-  #endif
-}
-
-template <int NWait>
-__device__ __forceinline__ void clone_cp_wait(RWKV_ASYNC_PIPE_DECL) {
-  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ <= 750)
-  cuda::pipeline_consumer_wait_prior<NWait>(pipe);
-  #else
-  if constexpr (NWait == 0) {
-    asm volatile("cp.async.wait_all;\n" ::: "memory");
-  } else {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(NWait) : "memory");
-  }
-  #endif
-}
-
-__device__ __forceinline__ void clone_cp_commit(RWKV_ASYNC_PIPE_DECL) {
-  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ <= 750)
-  pipe.producer_commit();
-  #else
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-  #endif
-}
-
-template <bool Tis1 = false>
-__global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
-    const int B,
-    const int T,
-    const int C,
-    const int H,
-    F* __restrict__ state_ptr,
-    const F* __restrict__ r_ptr,
-    const F* __restrict__ w_ptr,
-    const F* __restrict__ w0_ptr,
-    const F* __restrict__ k_ptr,
-    const F* __restrict__ v_ptr,
-    const F* __restrict__ a_ptr,
-    const F* __restrict__ b_ptr,
-    F* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t,
-    const int32_t* __restrict__ slot_indices = nullptr) {
-  if constexpr (Tis1) {
-    __builtin_assume(T == 1);
-  }
-  const int b = blockIdx.x / H;
-  const int h = blockIdx.x % H;
-  const int i = threadIdx.x;
-  const int lane = i % 32;
-  const int slot = slot_indices ? slot_indices[b] : b;
-  if (slot < 0) {
-    for (int tt = 0; tt < T; tt++) {
-      y_ptr[(static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N + i] = __float2half_rn(0.0f);
-    }
-    return;
-  }
-
-  RWKV_ASYNC_PIPE_INIT
-
-  state_ptr += static_cast<int64_t>(slot) * C * CLONE_N + h * CLONE_N * CLONE_N;
-
-  half2 state[CLONE_N / 2];
-#pragma unroll
-  for (int j = 0; j < CLONE_N / 2; j++) {
-    state[j] = load_state_kv(state_ptr, i, j);
-  }
-
-  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2], bvec_dummy[CLONE_N / 2];
-#pragma unroll
-  for (int tt = 0; tt < T; tt++) {
-    int64_t t = (static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N;
-    __syncthreads();
-    clone_cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    clone_cp_commit(RWKV_ASYNC_PIPE_PASS);
-    clone_cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    // A predicated-off cp.async zero-fills its destination. Warp 1 must use a
-    // disjoint target or it races warp 0's real bvec copy.
-    clone_cp_async<4>((i < 32 ? bvec : bvec_dummy) + lane, (half2*)(b_ptr + t) + lane, i < 32 RWKV_ASYNC_PIPE_TAIL_PASS);
-    clone_cp_commit(RWKV_ASYNC_PIPE_PASS);
-
-    half vv = v_ptr[t + i];
-    half2 vv2 = {vv, vv};
-    half2 y2 = {0.0, 0.0};
-    half2 sa2 = {0.0, 0.0};
-    clone_cp_wait<1>(RWKV_ASYNC_PIPE_PASS);
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < CLONE_N / 2; j++) {
-      sa2 = __hfma2(a[j], state[j], sa2);
-    }
-    half sa = sa2.x + sa2.y;
-    sa2 = {sa, sa};
-    ((F*)w)[i] = w_delta(((F*)w)[i], w0_ptr, h * CLONE_N + i, elapsed_t[slot] + h * CLONE_N + i + tt);
-
-    clone_cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < CLONE_N / 2; j++) {
-      half2& s = state[j];
-      s = __hfma2(s, w[j], __hfma2(k[j], vv2, __hfma2(sa2, bvec[j], s)));
-      y2 = __hfma2(s, r[j], y2);
-    }
-    y_ptr[t + i] = y2.x + y2.y;
-  }
-
-#pragma unroll
-  for (int j = 0; j < CLONE_N / 2; j++) {
-    store_state_kv(state_ptr, i, j, state[j]);
-  }
-}
-
-template <int Bytes>
 __device__ __forceinline__ void cp_async(
     void* smem,
     const void* global,
@@ -262,6 +121,92 @@ __device__ __forceinline__ void cp_wait(RWKV_ASYNC_PIPE_DECL) {
   #endif
 }
 
+template <bool Tis1 = false>
+__global__ void __launch_bounds__(CLONE_N, 2) wkv_fp16_v1_clone_kernel(
+    const int B,
+    const int T,
+    const int C,
+    const int H,
+    F* __restrict__ state_ptr,
+    const F* __restrict__ r_ptr,
+    const F* __restrict__ w_ptr,
+    const F* __restrict__ w0_ptr,
+    const F* __restrict__ k_ptr,
+    const F* __restrict__ v_ptr,
+    const F* __restrict__ a_ptr,
+    const F* __restrict__ b_ptr,
+    F* __restrict__ y_ptr,
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
+  if constexpr (Tis1) {
+    __builtin_assume(T == 1);
+  }
+  const int b = blockIdx.x / H;
+  const int h = blockIdx.x % H;
+  const int i = threadIdx.x;
+  const int lane = i % 32;
+  const int slot = slot_indices ? slot_indices[b] : b;
+  if (slot < 0) {
+    for (int tt = 0; tt < T; tt++) {
+      y_ptr[(static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N + i] = __float2half_rn(0.0f);
+    }
+    return;
+  }
+
+  RWKV_ASYNC_PIPE_INIT
+
+  state_ptr += static_cast<int64_t>(slot) * C * CLONE_N + h * CLONE_N * CLONE_N;
+
+  half2 state[CLONE_N / 2];
+#pragma unroll
+  for (int j = 0; j < CLONE_N / 2; j++) {
+    state[j] = load_state_kv(state_ptr, i, j);
+  }
+
+  __shared__ __align__(128) half2 r[CLONE_N / 2], k[CLONE_N / 2], w[CLONE_N / 2], a[CLONE_N / 2], bvec[CLONE_N / 2], bvec_dummy[CLONE_N / 2];
+#pragma unroll
+  for (int tt = 0; tt < T; tt++) {
+    int64_t t = (static_cast<int64_t>(b) * T + tt) * C + h * CLONE_N;
+    __syncthreads();
+    cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_commit(RWKV_ASYNC_PIPE_PASS);
+    cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
+    // A predicated-off cp.async zero-fills its destination. Warp 1 must use a
+    // disjoint target or it races warp 0's real bvec copy.
+    cp_async<4>((i < 32 ? bvec : bvec_dummy) + lane, (half2*)(b_ptr + t) + lane, i < 32 RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_commit(RWKV_ASYNC_PIPE_PASS);
+
+    half vv = v_ptr[t + i];
+    half2 vv2 = {vv, vv};
+    half2 y2 = {0.0, 0.0};
+    half2 sa2 = {0.0, 0.0};
+    cp_wait<1>(RWKV_ASYNC_PIPE_PASS);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < CLONE_N / 2; j++) {
+      sa2 = __hfma2(a[j], state[j], sa2);
+    }
+    half sa = sa2.x + sa2.y;
+    sa2 = {sa, sa};
+    ((F*)w)[i] = w_delta(((F*)w)[i], w0_ptr, h * CLONE_N + i, elapsed_t[slot] + h * CLONE_N + i + tt);
+
+    cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < CLONE_N / 2; j++) {
+      half2& s = state[j];
+      s = __hfma2(s, w[j], __hfma2(k[j], vv2, __hfma2(sa2, bvec[j], s)));
+      y2 = __hfma2(s, r[j], y2);
+    }
+    y_ptr[t + i] = y2.x + y2.y;
+  }
+
+#pragma unroll
+  for (int j = 0; j < CLONE_N / 2; j++) {
+    store_state_kv(state_ptr, i, j, state[j]);
+  }
+}
+
 __device__ __forceinline__ void prefetch_token(
     int tid,
     int lane,
@@ -285,81 +230,6 @@ __device__ __forceinline__ void prefetch_token(
   // and the uncached global LDG.E.U16 stall on v_ptr).
   cp_async<4>((tid < 32 ? b : v) + lane, (const half2*)(tid < 32 ? b_ptr + token : v_ptr + token) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
   cp_commit(RWKV_ASYNC_PIPE_PASS);
-}
-
-template <bool Tis1 = false>
-__global__ __launch_bounds__(N, 2) void wkv_fp16_v1_exact_kernel(
-    const int B,
-    const int T,
-    const int C,
-    const int H,
-    half* __restrict__ state_ptr,
-    const half* __restrict__ r_ptr,
-    const half* __restrict__ w_ptr,
-    const half* __restrict__ w0_ptr,
-    const half* __restrict__ k_ptr,
-    const half* __restrict__ v_ptr,
-    const half* __restrict__ a_ptr,
-    const half* __restrict__ b_ptr,
-    half* __restrict__ y_ptr,
-    const int* __restrict__ elapsed_t) {
-  if constexpr (Tis1) {
-    __builtin_assume(T == 1);
-  }
-  const int b_id = blockIdx.x / H;
-  const int h = blockIdx.x % H;
-  const int i = threadIdx.x;
-  const int lane = i % 32;
-
-  RWKV_ASYNC_PIPE_INIT
-  state_ptr += static_cast<int64_t>(b_id) * C * N + h * N * N;
-
-  half2 state[HALF2_N];
-#pragma unroll
-  for (int j = 0; j < HALF2_N; j++) {
-    state[j] = load_state_kv(state_ptr, i, j);
-  }
-
-  __shared__ __align__(128) half2 r[HALF2_N], k[HALF2_N], w[HALF2_N], a[HALF2_N], bvec[HALF2_N], bvec_dummy[HALF2_N];
-#pragma unroll
-  for (int tt = 0; tt < T; tt++) {
-    int64_t t = (static_cast<int64_t>(b_id) * T + tt) * C + h * N;
-    __syncthreads();
-    cp_async<4>((half2*)(i < 32 ? w : a) + lane, (half2*)((i < 32 ? w_ptr : a_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    cp_commit(RWKV_ASYNC_PIPE_PASS);
-    cp_async<4>((half2*)(i < 32 ? r : k) + lane, (half2*)((i < 32 ? r_ptr : k_ptr) + t) + lane, true RWKV_ASYNC_PIPE_TAIL_PASS);
-    cp_async<4>((i < 32 ? bvec : bvec_dummy) + lane, (half2*)(b_ptr + t) + lane, i < 32 RWKV_ASYNC_PIPE_TAIL_PASS);
-    cp_commit(RWKV_ASYNC_PIPE_PASS);
-
-    half vv = v_ptr[t + i];
-    half2 vv2 = {vv, vv};
-    half2 y2 = {0.0, 0.0};
-    half2 sa2 = {0.0, 0.0};
-    cp_wait<1>(RWKV_ASYNC_PIPE_PASS);
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < HALF2_N; j++) {
-      sa2 = __hfma2(a[j], state[j], sa2);
-    }
-    half sa = sa2.x + sa2.y;
-    sa2 = {sa, sa};
-    ((half*)w)[i] = w_delta(((half*)w)[i], w0_ptr, h * N + i, elapsed_t[b_id] + h * N + i + tt);
-
-    cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < HALF2_N; j++) {
-      half2& s = state[j];
-      s = __hfma2(s, w[j], __hfma2(k[j], vv2, __hfma2(sa2, bvec[j], s)));
-      y2 = __hfma2(s, r[j], y2);
-    }
-    y_ptr[t + i] = y2.x + y2.y;
-  }
-
-#pragma unroll
-  for (int j = 0; j < HALF2_N; j++) {
-    store_state_kv(state_ptr, i, j, state[j]);
-  }
 }
 
 __global__ __launch_bounds__(N, 2) void wkv_fp16_seq_v2_kernel(
@@ -562,16 +432,23 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
     const half* __restrict__ ln_x_b_ptr,
     const half* __restrict__ g_ptr,
     half* __restrict__ y2_ptr,
-    const int* __restrict__ elapsed_t) {
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
   const int bh = blockIdx.x;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
   const int i = threadIdx.x;
   const int warp = i >> 5;
   const int lane = i & 31;
+  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (slot < 0) {
+    y2_ptr[token + i] = __float2half_rn(0.0f);
+    return;
+  }
 
   RWKV_ASYNC_PIPE_INIT
-  half* state_base = state_ptr + static_cast<int64_t>(b_id) * C * N + h * N * N;
+  half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
 
   __shared__ __align__(128) half s_smem[N][N + 8];
   __shared__ __align__(128) half r_s[N], w_s[N], k_s[N], a_s[N], b_s[N];
@@ -588,7 +465,6 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   }
   cp_commit(RWKV_ASYNC_PIPE_PASS);
 
-  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
   const int c_off = h * N + i;
 
   // Stage 1: tmix_kk_a_gate (exact FP32 math + FP16 intermediate rounding)
@@ -610,7 +486,7 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   const half neg_kk_h = __float2half_rn(-kk);
   const half kka_h = __float2half_rn(kk * av);
   const half r_h = __ldg(r_ptr + token + i);
-  const half w_h = w_delta(__ldg(w12_ptr + token + i), w0_ptr, c_off, elapsed_t[b_id] + c_off);
+  const half w_h = w_delta(__ldg(w12_ptr + token + i), w0_ptr, c_off, elapsed_t[slot] + c_off);
   const half v_h = __ldg(v_ptr + token + i);
 
   r_s[i] = r_h;
@@ -1554,11 +1430,6 @@ bool use_chunk_dplr(int B, int T, int H) {
   return T >= 64 && T * 100 >= padded_T * 94;
 }
 
-bool use_v2_seq(int B, int T) {
-  (void)B;
-  return T >= 2;
-}
-
 }  // namespace
 
 bool rwkv7_wkv_fp16_uses_chunk_dplr(int B, int T, int H) {
@@ -1589,15 +1460,8 @@ void rwkv7_wkv_fp16_seq_launch(
   if (use_chunk_dplr(B, T, H)) {
     wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
         T, C, H, state, r, w, nullptr, k, v, a, b, y);
-  } else if (use_v2_seq(B, T)) {
-    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        T,
-        C,
-        H,
-        state, r, w, nullptr, k, v, a, b, y, elapsed_t);
   } else {
-    wkv_fp16_v1_exact_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        B,
+    wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
         T,
         C,
         H,
@@ -1646,12 +1510,9 @@ void rwkv7_wkv_fp16_seq_w0_launch(
   if (use_chunk_dplr(B, T, H)) {
     wkv_fp16_chunk_dplr_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
         T, C, H, state, r, w, w0, k, v, a, b, y);
-  } else if (use_v2_seq(B, T)) {
+  } else {
     wkv_fp16_seq_v2_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
         T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
-  } else {
-    wkv_fp16_v1_exact_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-        B, T, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t);
   }
 }
 
@@ -1799,11 +1660,12 @@ void rwkv7_wkv_fp16_one_fused_launch(
     const half* ln_x_b,
     const half* g,
     half* y2,
-    const int* elapsed_t) {
+    const int* elapsed_t,
+    const int32_t* slot_indices) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   wkv_fp16_one_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-      C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t);
+      C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, slot_indices);
 }
 
 void rwkv7_wkv_fp16_seq_fused_launch(

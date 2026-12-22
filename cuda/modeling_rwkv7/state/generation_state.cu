@@ -320,11 +320,18 @@ void ModelBackend::run_device_copies(const std::vector<std::vector<DeviceCopy>>&
   // sampler kernels); order the copies after it like cudaMemcpy did.
   check_cuda(cudaEventRecord(impl_->copy_ready, 0), "record legacy stream");
   check_cuda(cudaStreamWaitEvent(impl_->copy_stream, impl_->copy_ready, 0), "order device copies");
-  std::vector<DeviceCopy> flat;
-  flat.reserve(total);
-  for (const auto& phase : phases) flat.insert(flat.end(), phase.begin(), phase.end());
-  impl_->copy_descriptors.resize(flat.size() * sizeof(DeviceCopy), "alloc copy descriptors");
-  check_cuda(cudaMemcpyAsync(impl_->copy_descriptors.p, flat.data(), flat.size() * sizeof(DeviceCopy),
+  const std::size_t desc_bytes = total * sizeof(DeviceCopy);
+  impl_->copy_descriptors_host.resize(desc_bytes);
+  auto* host_desc = reinterpret_cast<DeviceCopy*>(impl_->copy_descriptors_host.p);
+  std::size_t write_pos = 0;
+  for (const auto& phase : phases) {
+    if (!phase.empty()) {
+      std::memcpy(host_desc + write_pos, phase.data(), phase.size() * sizeof(DeviceCopy));
+      write_pos += phase.size();
+    }
+  }
+  impl_->copy_descriptors.resize(desc_bytes, "alloc copy descriptors");
+  check_cuda(cudaMemcpyAsync(impl_->copy_descriptors.p, host_desc, desc_bytes,
                              cudaMemcpyHostToDevice, impl_->copy_stream),
              "upload copy descriptors");
   const auto* descriptors = reinterpret_cast<const DeviceCopy*>(impl_->copy_descriptors.p);
