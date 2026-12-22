@@ -30,23 +30,32 @@ void ModelBackend::prepare_adapter(GenerationState& state) const {
   if (state.adapter_cold) state.adapter_h2d_ms = state.adapter_gpu->h2d_ms;
 }
 
-void ModelBackend::forward_prefill(
-    const std::vector<std::vector<int64_t>>& token_batches,
-    GenerationState& state,
-    DeviceLogits& logits) const {
+namespace {
+void prepare_forward_state(
+    const ModelBackend& backend,
+    const std::string& runtime_identity,
+    GenerationState& state) {
   if (state.request_started == std::chrono::steady_clock::time_point{})
     state.request_started = std::chrono::steady_clock::now();
   const auto key = rwkv7_miss::effective_model_key(
-      impl_->runtime_identity, state.adapter.get(),
+      runtime_identity, state.adapter.get(),
       state.initial_state_identity, state.wkv32);
   if (state.advanced && state.effective_key != key)
     throw std::runtime_error(
         "incompatible model/adapter/initial-state cache identity");
-  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
+  if (state.adapter && !state.adapter_gpu) backend.prepare_adapter(state);
   state.effective_key = key;
   state.advanced = true;
   state.adapter_identity =
       state.adapter ? state.adapter->identity : std::string{};
+}
+}  // namespace
+
+void ModelBackend::forward_prefill(
+    const std::vector<std::vector<int64_t>>& token_batches,
+    GenerationState& state,
+    DeviceLogits& logits) const {
+  prepare_forward_state(*this, impl_->runtime_identity, state);
   run_backend_forward(impl_->decode_workspace, impl_->weights, token_batches, impl_->use_wkv32, impl_->cmix_sparse, state, logits);
 }
 
@@ -67,19 +76,7 @@ void ModelBackend::forward_decode_async(
   for (int64_t token : token_batch) {
     batch.push_back({token});
   }
-  if (state.request_started == std::chrono::steady_clock::time_point{})
-    state.request_started = std::chrono::steady_clock::now();
-  const auto key = rwkv7_miss::effective_model_key(
-      impl_->runtime_identity, state.adapter.get(),
-      state.initial_state_identity, state.wkv32);
-  if (state.advanced && state.effective_key != key)
-    throw std::runtime_error(
-        "incompatible model/adapter/initial-state cache identity");
-  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
-  state.effective_key = key;
-  state.advanced = true;
-  state.adapter_identity =
-      state.adapter ? state.adapter->identity : std::string{};
+  prepare_forward_state(*this, impl_->runtime_identity, state);
   // Same contract as CUDA: kernels are queued, not waited for. The caller runs
   // CPU work and then calls sync_decode() before consuming the logits.
   // RWKV_HIP_ASYNC_DECODE=0 keeps the identical kernels but waits per step, so
@@ -110,19 +107,7 @@ void ModelBackend::forward_decode_indexed_async(
     const std::vector<int32_t>& slot_indices,
     GenerationState& state,
     DeviceLogits& logits) const {
-  if (state.request_started == std::chrono::steady_clock::time_point{})
-    state.request_started = std::chrono::steady_clock::now();
-  const auto key = rwkv7_miss::effective_model_key(
-      impl_->runtime_identity, state.adapter.get(),
-      state.initial_state_identity, state.wkv32);
-  if (state.advanced && state.effective_key != key)
-    throw std::runtime_error(
-        "incompatible model/adapter/initial-state cache identity");
-  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
-  state.effective_key = key;
-  state.advanced = true;
-  state.adapter_identity =
-      state.adapter ? state.adapter->identity : std::string{};
+  prepare_forward_state(*this, impl_->runtime_identity, state);
   run_backend_forward_indexed_decode(
       impl_->weights, token_batch, slot_indices,
       impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
@@ -132,19 +117,7 @@ void ModelBackend::forward_varlen_async(
     const VarlenForwardBatch& batch,
     GenerationState& state,
     DeviceLogits& logits) const {
-  if (state.request_started == std::chrono::steady_clock::time_point{})
-    state.request_started = std::chrono::steady_clock::now();
-  const auto key = rwkv7_miss::effective_model_key(
-      impl_->runtime_identity, state.adapter.get(),
-      state.initial_state_identity, state.wkv32);
-  if (state.advanced && state.effective_key != key)
-    throw std::runtime_error(
-        "incompatible model/adapter/initial-state cache identity");
-  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
-  state.effective_key = key;
-  state.advanced = true;
-  state.adapter_identity =
-      state.adapter ? state.adapter->identity : std::string{};
+  prepare_forward_state(*this, impl_->runtime_identity, state);
   run_backend_forward_varlen(
       impl_->weights, batch,
       impl_->use_wkv32, impl_->cmix_sparse, state, logits, false);
@@ -189,19 +162,7 @@ void ModelBackend::forward_embeds(
     DeviceLogits& logits,
     half* d_hidden_out,
     cudaStream_t stream) const {
-  if (state.request_started == std::chrono::steady_clock::time_point{})
-    state.request_started = std::chrono::steady_clock::now();
-  const auto key = rwkv7_miss::effective_model_key(
-      impl_->runtime_identity, state.adapter.get(),
-      state.initial_state_identity, state.wkv32);
-  if (state.advanced && state.effective_key != key)
-    throw std::runtime_error(
-        "incompatible model/adapter/initial-state cache identity");
-  if (state.adapter && !state.adapter_gpu) prepare_adapter(state);
-  state.effective_key = key;
-  state.advanced = true;
-  state.adapter_identity =
-      state.adapter ? state.adapter->identity : std::string{};
+  prepare_forward_state(*this, impl_->runtime_identity, state);
   ForwardEmbedInput embed_in;
   embed_in.d_embeds = d_embeds;
   embed_in.B = batch_size;

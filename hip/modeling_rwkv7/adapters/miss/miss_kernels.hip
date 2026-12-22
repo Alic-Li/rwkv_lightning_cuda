@@ -1,3 +1,4 @@
+#include "rwkv/hip/runtime_compat.hpp"
 #include "rwkv/runtime/adapter_options.hpp"
 #include "adapter_producer.hip.hpp"
 #include "adapter_merge.hpp"
@@ -441,7 +442,7 @@ __global__ void packed_expand(MergePlan plan, int rows, const int *slots, float 
 }
 
 template <int R> __global__ void compact64(MergePlan plan, int rows, const int *slots, float *lat) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx90a__)
+#if defined(__HIP_DEVICE_COMPILE__) && !RWKV_HIP_CDNA_MFMA
   // Host dispatch selects this wave64 instruction path only on MI250.
   __builtin_trap();
 #else
@@ -567,7 +568,7 @@ template <bool Chunked> __global__ void direct_one(DirectPlan plan, float *lat, 
   }
 }
 template <int K, int O, int R, int Q> __global__ void direct_latent(DirectPlan plan, float *lat) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx90a__)
+#if defined(__HIP_DEVICE_COMPILE__) && !RWKV_HIP_CDNA_MFMA
   // Host dispatch selects this wave64 instruction path only on MI250.
   __builtin_trap();
 #else
@@ -616,7 +617,7 @@ template <int K, int O, int R, int Q> __global__ void direct_latent(DirectPlan p
 }
 template <int O, int Waves, bool Relu = false>
 __global__ void direct_expand(DirectPlan plan, float *lat) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx90a__)
+#if defined(__HIP_DEVICE_COMPILE__) && !RWKV_HIP_CDNA_MFMA
   // Host dispatch selects this wave64 instruction path only on MI250.
   __builtin_trap();
 #else
@@ -659,7 +660,7 @@ __global__ void direct_expand(DirectPlan plan, float *lat) {
 #endif
 }
 __global__ void compact_expand64(MergePlan plan, int rows, const int *slots, const float *lat) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx90a__)
+#if defined(__HIP_DEVICE_COMPILE__) && !RWKV_HIP_CDNA_MFMA
   // Host dispatch selects this wave64 instruction path only on MI250.
   __builtin_trap();
 #else

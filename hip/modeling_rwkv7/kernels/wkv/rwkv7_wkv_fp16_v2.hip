@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include "rwkv/hip/runtime_compat.hpp"
 #include "wkv.hip.hpp"
 
 namespace {
@@ -360,7 +361,7 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     state[j] = load_state_kv(state_ptr, i, j);
   }
 
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
   // On gfx90a (wave64), blockDim.x == 64 is a single lockstep wavefront:
   // - All 64 lanes load r/w/k/a/b/v as coalesced 128B cachelines directly into registers
   //   (prefetched 1 token ahead to hide HBM latency behind the 32x half2 FMA inner loop).
@@ -662,7 +663,7 @@ bool is_gfx90a_wkv_device() {
   if (cache[dev] == 0) {
     hipDeviceProp_t prop{};
     cache[dev] = (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-                  std::string(prop.gcnArchName).rfind("gfx90a", 0) == 0) ? 1 : -1;
+                  rwkv_hip::is_cdna_arch(prop.gcnArchName)) ? 1 : -1;
   }
   return cache[dev] == 1;
 }
