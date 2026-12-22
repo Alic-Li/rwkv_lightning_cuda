@@ -128,7 +128,7 @@ void odd_linear() {
 }
 void sliced_exact_output() {
   constexpr int M=2,K=128,N=8;
-  Buffer<half> x(pattern(M*K)), w(pattern(N*K)), out(M*N+1), ref(M*N);
+  Buffer<half> x(pattern(M*K)), w(pattern(N*K)), out(std::vector<half>(M*N+1, __float2half(0.0f))), ref(M*N);
   rwkv7_v3a_linear_f16_orig_launch(nullptr,M,K,N,x.p,w.p,ref.p);
   rwkv7_v3a_linear_orig_rows_exact_f16_launch(nullptr,M,K,N,x.p,w.p,64,2,true,out.p+1);
   auto actual=out.get();
