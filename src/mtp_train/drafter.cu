@@ -2,7 +2,6 @@
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <cmath>
-#include <cub/block/block_reduce.cuh>
 #include <cublas_v2.h>
 #include <functional>
 #include <math_constants.h>
@@ -18,78 +17,173 @@ void blas(cublasStatus_t status) {
     throw std::runtime_error("MTP cuBLAS error " + std::to_string(int(status)));
 }
 
-template <int Threads, bool Maximum = false> __device__ float reduce(float x) {
-  using R = cub::BlockReduce<float, Threads>;
-  __shared__ typename R::TempStorage scratch;
-  __shared__ float result;
-  __syncthreads();
-  if constexpr (Maximum)
-    x = R(scratch).Reduce(x, [](float a, float b) { return fmaxf(a, b); });
-  else
-    x = R(scratch).Sum(x);
-  if (!threadIdx.x)
-    result = x;
-  __syncthreads();
-  float value = result;
-  __syncthreads();
-  return value;
+template <bool Maximum> __device__ __forceinline__ float warp_reduce(float x) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    float other = __shfl_down_sync(0xffffffffu, x, offset);
+    if constexpr (Maximum)
+      x = fmaxf(x, other);
+    else
+      x += other;
+  }
+  return x;
 }
 
-__global__ void ln_backward(Tensor x, Tensor w, Tensor b, Tensor y) {
-  int base = blockIdx.x * C;
-  float mu = 0, var = 0, a = 0, dot = 0;
-  for (int j = threadIdx.x; j < C; j += T)
-    mu += to_float(x.x[base + j]);
-  mu = reduce<T>(mu) / C;
-  for (int j = threadIdx.x; j < C; j += T) {
-    float z = to_float(x.x[base + j]) - mu;
-    var += z * z;
+template <int Threads, bool Maximum = false>
+__device__ __forceinline__ float block_reduce(float x, float *scratch) {
+  constexpr int kWarps = Threads >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  x = warp_reduce<Maximum>(x);
+  if (lane == 0)
+    scratch[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < kWarps ? scratch[lane]
+                            : (Maximum ? -CUDART_INF_F : 0.0f);
+    v = warp_reduce<Maximum>(v);
+    if (lane == 0)
+      scratch[0] = v;
   }
-  float inv = rsqrtf(reduce<T>(var) / C + 1.e-5f);
-  for (int j = threadIdx.x; j < C; j += T) {
-    float z = (to_float(x.x[base + j]) - mu) * inv;
-    float g = y.g[base + j];
-    atomicAdd(w.g + j, g * z);
-    atomicAdd(b.g + j, g);
-    float h = g * to_float(w.x[j]);
-    a += h;
-    dot += h * z;
+  __syncthreads();
+  return scratch[0];
+}
+
+template <int Threads, bool Maximum = false>
+__device__ __forceinline__ void block_reduce2(float a, float b, float *sa,
+                                              float *sb, float &out_a,
+                                              float &out_b) {
+  constexpr int kWarps = Threads >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  a = warp_reduce<Maximum>(a);
+  b = warp_reduce<Maximum>(b);
+  if (lane == 0) {
+    sa[warp] = a;
+    sb[warp] = b;
   }
-  if (!x.g)
-    return;
-  a = reduce<T>(a) / C;
-  dot = reduce<T>(dot) / C;
-  for (int j = threadIdx.x; j < C; j += T) {
-    float z = (to_float(x.x[base + j]) - mu) * inv;
-    x.g[base + j] += inv * (to_float(w.x[j]) * y.g[base + j] - a - z * dot);
+  __syncthreads();
+  if (warp == 0) {
+    const float init = Maximum ? -CUDART_INF_F : 0.0f;
+    float va = lane < kWarps ? sa[lane] : init;
+    float vb = lane < kWarps ? sb[lane] : init;
+    va = warp_reduce<Maximum>(va);
+    vb = warp_reduce<Maximum>(vb);
+    if (lane == 0) {
+      sa[0] = va;
+      sb[0] = vb;
+    }
+  }
+  __syncthreads();
+  out_a = sa[0];
+  out_b = sb[0];
+}
+
+__global__ void ln_backward(int rows, Tensor x, Tensor w, Tensor b, Tensor y) {
+  static_assert(C % T == 0, "MTP channel width must divide block threads");
+  constexpr int kPerThread = C / T;
+  __shared__ float s_mu[T >> 5], s_var[T >> 5], s_a[T >> 5], s_dot[T >> 5];
+  float w_reg[kPerThread], dw[kPerThread], db[kPerThread];
+#pragma unroll
+  for (int k = 0; k < kPerThread; ++k) {
+    w_reg[k] = to_float(w.x[k * T + threadIdx.x]);
+    dw[k] = 0.0f;
+    db[k] = 0.0f;
+  }
+  for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+    const size_t base = static_cast<size_t>(r) * C;
+    float x_reg[kPerThread], g_reg[kPerThread];
+    float mu = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) {
+      const size_t idx = base + k * T + threadIdx.x;
+      const float xv = to_float(x.x[idx]);
+      x_reg[k] = xv;
+      g_reg[k] = y.g[idx];
+      mu += xv;
+    }
+    mu = block_reduce<T>(mu, s_mu) / C;
+    float var = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) {
+      const float d = x_reg[k] - mu;
+      var += d * d;
+    }
+    const float inv = rsqrtf(block_reduce<T>(var, s_var) / C + 1.e-5f);
+    float a = 0.0f, dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) {
+      const float z = (x_reg[k] - mu) * inv;
+      const float g = g_reg[k];
+      dw[k] += g * z;
+      db[k] += g;
+      const float h = g * w_reg[k];
+      a += h;
+      dot += h * z;
+    }
+    if (x.g) {
+      float sum_a = 0.0f, sum_dot = 0.0f;
+      block_reduce2<T>(a, dot, s_a, s_dot, sum_a, sum_dot);
+      sum_a /= C;
+      sum_dot /= C;
+#pragma unroll
+      for (int k = 0; k < kPerThread; ++k) {
+        const float z = (x_reg[k] - mu) * inv;
+        x.g[base + k * T + threadIdx.x] +=
+            inv * (w_reg[k] * g_reg[k] - sum_a - z * sum_dot);
+      }
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < kPerThread; ++k) {
+    const int j = k * T + threadIdx.x;
+    if (gridDim.x == 1) {
+      w.g[j] += dw[k];
+      b.g[j] += db[k];
+    } else {
+      atomicAdd(w.g + j, dw[k]);
+      atomicAdd(b.g + j, db[k]);
+    }
   }
 }
 
 // RMSNorm is per head. The first 32 channels rotate in pairs (j,j+16).
 template <bool Backward>
-__global__ void rms_rope(Tensor x, Tensor w, Tensor y, int heads,
-                         int position, const PackedRow *layout) {
-  int c = threadIdx.x, i = blockIdx.x * D + c;
-  float v = to_float(x.x[i]);
-  float inv = rsqrtf(reduce<D>(v * v) / D + 1e-6f);
-  float scale = to_float(w.x[c]);
-  float u = Backward ? y.g[i] : v * inv * scale;
-  if (c < 32) {
-    const int row = int(blockIdx.x) / heads;
-    const int pos = layout ? layout[row].position : row;
-    float angle = (position + pos) * powf(1e6f, -float(c % 16) / 16);
-    float s, co;
-    sincosf(angle, &s, &co);
-    float other = __shfl_xor_sync(0xffffffff, u, 16);
-    u = u * co + other * s * ((c < 16) != Backward ? -1.f : 1.f);
+__global__ void rms_rope(int total_heads, Tensor x, Tensor w, Tensor y,
+                         int heads, int position, const PackedRow *layout) {
+  __shared__ float s_v2[D >> 5], s_dot[D >> 5];
+  const int c = threadIdx.x;
+  const float scale = to_float(w.x[c]);
+  float dw = 0.0f;
+  for (int bh = blockIdx.x; bh < total_heads; bh += gridDim.x) {
+    const size_t i = static_cast<size_t>(bh) * D + c;
+    const float v = to_float(x.x[i]);
+    const float inv = rsqrtf(block_reduce<D>(v * v, s_v2) / D + 1e-6f);
+    float u = Backward ? y.g[i] : v * inv * scale;
+    if (c < 32) {
+      const int row = bh / heads;
+      const int pos = layout ? layout[row].position : row;
+      const float angle = (position + pos) * powf(1e6f, -float(c % 16) / 16);
+      float s, co;
+      sincosf(angle, &s, &co);
+      const float other = __shfl_xor_sync(0xffffffffu, u, 16);
+      u = u * co + other * s * ((c < 16) != Backward ? -1.f : 1.f);
+    }
+    if constexpr (Backward) {
+      dw += u * v * inv;
+      const float g = u * scale;
+      const float dot = block_reduce<D>(g * v, s_dot) / D;
+      x.g[i] += inv * (g - v * inv * inv * dot);
+    } else {
+      y.x[i] = to_bf16(u);
+    }
   }
   if constexpr (Backward) {
-    atomicAdd(w.g + c, u * v * inv);
-    float g = u * scale;
-    float dot = reduce<D>(g * v) / D;
-    x.g[i] += inv * (g - v * inv * inv * dot);
-  } else
-    y.x[i] = to_bf16(u);
+    if (gridDim.x == 1)
+      w.g[c] += dw;
+    else
+      atomicAdd(w.g + c, dw);
+  }
 }
 
 __global__ void add_grad(int n, float *dst, const float *src) {
@@ -97,19 +191,26 @@ __global__ void add_grad(int n, float *dst, const float *src) {
   if (i < n)
     dst[i] += src[i];
 }
-__global__ void sum_bias(int n, const float *src, float *dst) {
-  int i = blockDim.x * blockIdx.x + threadIdx.x;
-  if (i < n)
-    atomicAdd(dst + i % C, src[i]);
+__global__ void sum_bias(int rows, const float *__restrict__ src,
+                         float *__restrict__ dst) {
+  const int c = blockDim.x * blockIdx.x + threadIdx.x;
+  if (c >= C)
+    return;
+  float acc = 0.0f;
+  for (int r = blockIdx.y; r < rows; r += gridDim.y)
+    acc += src[static_cast<size_t>(r) * C + c];
+  if (gridDim.y == 1)
+    dst[c] += acc;
+  else
+    atomicAdd(dst + c, acc);
 }
 __global__ void relu_grad(int n, Tensor x, Tensor y) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n)
     x.g[i] += 2 * fmaxf(0.f, to_float(x.x[i])) * y.g[i];
 }
-template <bool Backward>
-__global__ void mix(int n, Tensor x, Tensor prev, Tensor w, Tensor y,
-                    const PackedRow *layout) {
+__global__ void mix_forward(int n, Tensor x, Tensor prev, Tensor w, Tensor y,
+                            const PackedRow *layout) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
@@ -120,34 +221,68 @@ __global__ void mix(int n, Tensor x, Tensor prev, Tensor w, Tensor y,
   Tensor p = prev.x ? prev : x;
   float a = to_float(x.x[i]), b = j < 0 ? 0 : to_float(p.x[j]),
         k = to_float(w.x[i % C]);
-  if constexpr (Backward) {
-    float g = y.g[i];
-    atomicAdd(w.g + i % C, g * (b - a));
-    atomicAdd(x.g + i, g * (1 - k));
-    if (j >= 0)
-      atomicAdd(p.g + j, g * k);
-  } else
-    y.x[i] = to_bf16(a + (b - a) * k);
+  y.x[i] = to_bf16(a + (b - a) * k);
+}
+__global__ void mix_backward(int rows, Tensor x, Tensor prev, Tensor w,
+                             Tensor y, const PackedRow *layout) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C)
+    return;
+  const float k = to_float(w.x[c]);
+  const float one_minus_k = 1.0f - k;
+  float dw = 0.0f;
+  if (prev.x) {
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+      const size_t i = static_cast<size_t>(r) * C + c;
+      const float a = to_float(x.x[i]);
+      const float b = to_float(prev.x[i]);
+      const float g = y.g[i];
+      dw += g * (b - a);
+      x.g[i] += g * one_minus_k;
+      prev.g[i] += g * k;
+    }
+  } else {
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+      const size_t i = static_cast<size_t>(r) * C + c;
+      const bool has_prev = r > 0 && !(layout && layout[r].begin == r);
+      const bool has_next =
+          r + 1 < rows && !(layout && layout[r + 1].begin == r + 1);
+      const float a = to_float(x.x[i]);
+      const float b = has_prev ? to_float(x.x[i - C]) : 0.0f;
+      const float g = y.g[i];
+      dw += g * (b - a);
+      float dx = g * one_minus_k;
+      if (has_next)
+        dx += y.g[i + C] * k;
+      x.g[i] += dx;
+    }
+  }
+  if (gridDim.y == 1)
+    w.g[c] += dw;
+  else
+    atomicAdd(w.g + c, dw);
 }
 
 // One block per target. Inputs are full-vocabulary logits at temperature 1.
 // Reuse the draft buffer for d_logits after both softmax reductions.
 __global__ void teacher_kl(const bf16 *teacher, bf16 *draft,
                            const float *weight, float scale, float *loss) {
+  __shared__ float s0[T >> 5], s1[T >> 5], s2[T >> 5], s3[T >> 5], s4[T >> 5];
   int base = blockIdx.x * V;
   float a = -CUDART_INF_F, b = -CUDART_INF_F;
   for (int j = threadIdx.x; j < V; j += T) {
     a = fmaxf(a, to_float(teacher[base + j]));
     b = fmaxf(b, to_float(draft[base + j]));
   }
-  a = reduce<T, true>(a);
-  b = reduce<T, true>(b);
+  block_reduce2<T, true>(a, b, s0, s1, a, b);
   float pa = 0, pb = 0;
   for (int j = threadIdx.x; j < V; j += T) {
     pa += expf(to_float(teacher[base + j]) - a);
     pb += expf(to_float(draft[base + j]) - b);
   }
-  float lpa = logf(reduce<T>(pa)), lpb = logf(reduce<T>(pb));
+  float sum_pa = 0, sum_pb = 0;
+  block_reduce2<T, false>(pa, pb, s2, s3, sum_pa, sum_pb);
+  float lpa = logf(sum_pa), lpb = logf(sum_pb);
   float kl = 0, s = weight[blockIdx.x] * scale;
   for (int j = threadIdx.x; j < V; j += T) {
     int i = base + j;
@@ -156,7 +291,7 @@ __global__ void teacher_kl(const bf16 *teacher, bf16 *draft,
     kl += prob * (p - q);
     draft[i] = to_bf16((expf(q) - prob) * s);
   }
-  kl = reduce<T>(kl);
+  kl = block_reduce<T>(kl, s4);
   if (!threadIdx.x)
     atomicAdd(loss, s * kl);
 }
@@ -238,15 +373,18 @@ struct Drafter::Impl {
     auto w = params[name + ".weight"], b = params[name + ".bias"],
          y = tensor(C);
     rwkv7_v3a_layer_norm_bf16_launch(nullptr, m, C, x.x, w.x, b.x, y.x, 1.e-5f);
-    tape.emplace_back([=] { ln_backward<<<m, T>>>(x, w, b, y); });
+    tape.emplace_back([=] {
+      ln_backward<<<std::min(m, 128), T>>>(m, x, w, b, y);
+    });
     return y;
   }
   Tensor rope(Tensor x, const std::string &name, int heads, int pos) {
     int m = rows * heads;
     auto y = tensor(heads * D), w = params[name + ".weight"];
-    rms_rope<false><<<m, D>>>(x, w, y, heads, pos, layout);
-    tape.emplace_back(
-        [=] { rms_rope<true><<<m, D>>>(x, w, y, heads, pos, layout); });
+    rms_rope<false><<<m, D>>>(m, x, w, y, heads, pos, layout);
+    tape.emplace_back([=] {
+      rms_rope<true><<<std::min(m, 256), D>>>(m, x, w, y, heads, pos, layout);
+    });
     return y;
   }
   Tensor concat(std::initializer_list<Tensor> inputs) {
@@ -283,8 +421,10 @@ struct Drafter::Impl {
     auto proj = linear(concat({u, norm(emb, "le")}), "proj");
     auto bias = params["dep"];
     rwkv7_add_vec_launch(nullptr, C, proj.x, bias.x + d * C, proj.x, n);
-    tape.emplace_back(
-        [=] { sum_bias<<<grid(n), T>>>(n, proj.g, bias.g + d * C); });
+    tape.emplace_back([=] {
+      const int split_r = m <= 64 ? 1 : std::min(8, (m + 15) / 16);
+      sum_bias<<<dim3(grid(C), split_r), T>>>(m, proj.g, bias.g + d * C);
+    });
     auto x = norm(proj, "blk.ln0"), z = norm(x, "blk.ln1");
     auto q = rope(linear(z, "attn.q"), "attn.q_norm", H, position);
     branch.key[d] = rope(linear(z, "attn.k"), "attn.k_norm", KV, position);
@@ -296,9 +436,11 @@ struct Drafter::Impl {
         [=] { attend(true, m, d, branch, q, g, y, probs, layout); });
     auto r = residual(x, linear(y, "attn.o"));
     auto b = norm(r, "blk.ln2"), w = params["blk.ffn.x_k"], mixed = tensor(C);
-    mix<false><<<grid(n), T>>>(n, b, prev, w, mixed, layout);
-    tape.emplace_back(
-        [=] { mix<true><<<grid(n), T>>>(n, b, prev, w, mixed, layout); });
+    mix_forward<<<grid(n), T>>>(n, b, prev, w, mixed, layout);
+    tape.emplace_back([=] {
+      const int split_r = m <= 64 ? 1 : std::min(8, (m + 15) / 16);
+      mix_backward<<<dim3(grid(C), split_r), T>>>(m, b, prev, w, mixed, layout);
+    });
     prev = b;
     auto key = linear(mixed, "blk.ffn.key"), ff = tensor(4 * C);
     rwkv7_relu_square_launch(nullptr, key.x, ff.x, 4 * n);

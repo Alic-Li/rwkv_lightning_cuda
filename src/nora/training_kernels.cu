@@ -231,21 +231,71 @@ void backward_tensor(cudaStream_t stream, int rows,
             1.f, dx);
   }
 }
-__global__ void replay_mix(int lanes, int time, int C, int rows,
-                           const int *offsets, const std::uint8_t *doc_start,
-                           const bf16 *x, const bf16 *shift, const bf16 *mix,
-                           bf16 *y) {
-  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= size_t(rows) * C)
-    return;
-  int c = i % C;
-  long long row = static_cast<long long>(i / C);
-  auto at = rwkv_bf16_training::lane_row(offsets, lanes, time, row);
-  float v = to_float(x[i]),
-        p = (doc_start && doc_start[row])
-                ? 0.0f
-                : to_float(!at.first ? x[i - C] : shift[at.lane * C + c]);
-  y[i] = to_bf16(v + (p - v) * to_float(mix[c]));
+inline bool is_aligned16(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+__global__ void replay_mix_row_scalar(int lanes, int time, int C,
+                                      const int *offsets,
+                                      const std::uint8_t *doc_start,
+                                      const bf16 *x, const bf16 *shift,
+                                      const bf16 *mix, bf16 *y) {
+  const long long row = blockIdx.x;
+  __shared__ const bf16 *s_prev;
+  if (threadIdx.x == 0) {
+    const auto at = rwkv_bf16_training::lane_row(offsets, lanes, time, row);
+    s_prev = (doc_start && doc_start[row])
+                 ? nullptr
+                 : (!at.first ? (x + static_cast<size_t>(row - 1) * C)
+                              : (shift + static_cast<size_t>(at.lane) * C));
+  }
+  __syncthreads();
+  const bf16 *x_row = x + static_cast<size_t>(row) * C;
+  const bf16 *p_row = s_prev;
+  bf16 *y_row = y + static_cast<size_t>(row) * C;
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    const float v = to_float(x_row[c]);
+    const float p = p_row ? to_float(p_row[c]) : 0.0f;
+    y_row[c] = to_bf16(v + (p - v) * to_float(mix[c]));
+  }
+}
+__global__ void replay_mix_row_vec8(int lanes, int time, int C, int C8,
+                                    const int *__restrict__ offsets,
+                                    const std::uint8_t *__restrict__ doc_start,
+                                    const bf16 *x, const bf16 *shift,
+                                    const bf16 *__restrict__ mix,
+                                    bf16 *__restrict__ y) {
+  const long long row = blockIdx.x;
+  __shared__ const bf16 *s_prev;
+  if (threadIdx.x == 0) {
+    const auto at = rwkv_bf16_training::lane_row(offsets, lanes, time, row);
+    s_prev = (doc_start && doc_start[row])
+                 ? nullptr
+                 : (!at.first ? (x + static_cast<size_t>(row - 1) * C)
+                              : (shift + static_cast<size_t>(at.lane) * C));
+  }
+  __syncthreads();
+  const size_t row_off8 = static_cast<size_t>(row) * C8;
+  const uint4 *x4 = reinterpret_cast<const uint4 *>(x) + row_off8;
+  const uint4 *p4 = reinterpret_cast<const uint4 *>(s_prev);
+  const uint4 *m4 = reinterpret_cast<const uint4 *>(mix);
+  uint4 *y4 = reinterpret_cast<uint4 *>(y) + row_off8;
+  for (int c = threadIdx.x; c < C8; c += blockDim.x) {
+    const uint4 xu = x4[c];
+    const uint4 pu = p4 ? p4[c] : uint4{0, 0, 0, 0};
+    const uint4 mu = m4[c];
+    const bf16 *xp = reinterpret_cast<const bf16 *>(&xu);
+    const bf16 *pp = reinterpret_cast<const bf16 *>(&pu);
+    const bf16 *mp = reinterpret_cast<const bf16 *>(&mu);
+    uint4 yu;
+    bf16 *yp = reinterpret_cast<bf16 *>(&yu);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float v = to_float(xp[k]);
+      const float p = to_float(pp[k]);
+      yp[k] = to_bf16(v + (p - v) * to_float(mp[k]));
+    }
+    y4[c] = yu;
+  }
 }
 } // namespace
 void set_fast_bf16(bool enabled) { fast_bf16_mode = enabled; }
@@ -340,9 +390,16 @@ void backward_target(cudaStream_t stream,
       const bf16 *shift = target == 4 ? t.nora_ffn_shift : t.nora_att_shift;
       if (!shift)
         throw std::invalid_argument("missing NoRA incoming shift");
-      replay_mix<<<(size_t(rows) * C + 255) / 256, 256, 0, stream>>>(
-          t.batch, t.time, C, rows, t.offsets, t.doc_start,
-          target == 4 ? t.ln2 : t.ln1, shift, mix, x);
+      const bf16 *src = target == 4 ? t.ln2 : t.ln1;
+      if ((C & 7) == 0 && src != x && shift != x && is_aligned16(src) &&
+          is_aligned16(shift) && is_aligned16(mix) && is_aligned16(x)) {
+        replay_mix_row_vec8<<<rows, 256, 0, stream>>>(
+            t.batch, t.time, C, C >> 3, t.offsets, t.doc_start, src, shift,
+            mix, x);
+      } else {
+        replay_mix_row_scalar<<<rows, 256, 0, stream>>>(
+            t.batch, t.time, C, t.offsets, t.doc_start, src, shift, mix, x);
+      }
     }
     x_in = x;
   }
