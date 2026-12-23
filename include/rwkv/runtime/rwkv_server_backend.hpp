@@ -59,6 +59,13 @@ struct TokenScores {
   std::vector<float> logprobs;
 };
 
+// One cursor per constrained decode row, owned by the scheduler during generation.
+struct TokenConstraint {
+  virtual ~TokenConstraint() = default;
+  virtual const std::vector<std::uint32_t>& allowed_tokens() = 0;
+  virtual bool advance(const std::string& bytes) = 0;  // true at the end of a document
+};
+
 struct GenerateOptions {
   std::string adapter_id;
   std::shared_ptr<const rwkv7_miss::AdapterHandle> adapter;
@@ -75,6 +82,7 @@ struct GenerateOptions {
   bool force_reasoning = false;
   int force_reasoning_token_offset = 0;
   std::shared_ptr<TokenScores> scores;
+  std::shared_ptr<TokenConstraint> constraint;
 };
 
 // Adapter selection for a packed continuous-decode batch. Rows are independent

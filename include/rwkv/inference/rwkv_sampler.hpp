@@ -10,6 +10,7 @@ namespace rwkv7_server {
 
 struct SamplerPenaltyState {
   rwkv7_fast_v4::DeviceBuffer<std::uint8_t> row_options;
+  rwkv7_fast_v4::DeviceBuffer<std::uint32_t> token_masks;
   std::vector<std::uint8_t> cached_row_options_bytes;
   std::shared_ptr<std::uint8_t> pinned_options_host;
   std::size_t pinned_options_cap = 0;

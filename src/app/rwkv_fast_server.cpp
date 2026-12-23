@@ -316,6 +316,8 @@ int run_server(int argc, char* argv[]) {
            "/v1/server/resume",
            "/v1/tokens/count",
            "/v1/chat/completions",
+           "/v1/completions",
+           "/v1/responses",
            "/v1/state/upload",
            "/v1/state/delete",
            "/v1/state/list",

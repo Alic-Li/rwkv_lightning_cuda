@@ -166,8 +166,7 @@ curl -sS -X POST "http://127.0.0.1:8000/v1/model/load" \
   --data '{"model":"rwkv7-g1i-7.2b-20260805-ctx16384"}'
 ```
 
-推理请求始终使用已加载的模型：请求中的 `model` 字段仅为兼容 OpenAI 而保留，不会触发
-加载或切换。并发推理共享该已加载模型。不同加载请求按 FIFO 排队；切换会等待在途推理
+推理请求使用已加载的模型。Chat Completions、Completions 和 Responses 传入的 `model` 与已加载 ID 不符时返回 HTTP 404。推理请求不会触发模型切换。并发推理共享该已加载模型。不同加载请求按 FIFO 排队；切换会等待在途推理
 结束，从显存释放旧模型，然后加载所选模型。
 
 ## 独立 state 调优（CUDA）

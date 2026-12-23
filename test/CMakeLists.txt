@@ -29,6 +29,7 @@ target_include_directories(rwkv_capture_guard_test PRIVATE ${PROJECT_SOURCE_DIR}
 target_link_libraries(rwkv_capture_guard_test PRIVATE Threads::Threads)
 add_test(NAME rwkv_capture_guard_test COMMAND rwkv_capture_guard_test)
 rwkv_add_unit_test(rwkv_tokenizer_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/tokenizer_test.cpp)
+rwkv_add_unit_test(rwkv_json_schema_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/json_schema_test.cpp)
 rwkv_add_unit_test(rwkv_uploaded_state_store_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/uploaded_state_store_test.cpp)
 rwkv_add_unit_test(rwkv_pth_archive_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/pth_archive_test.cpp)
 rwkv_add_unit_test(rwkv_quantized_archive_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/quantized_archive_test.cpp)

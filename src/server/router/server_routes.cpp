@@ -200,6 +200,7 @@ void register_server_routes(
           return;
         }
 
+        const auto stream_opts = completion_stream_options(req, *json, 0);
         auto paused = RequestRegistry::instance().take_paused(request_id);
         if (!paused.has_value()) {
           cb(json_response(make_error("Paused request not found"), k404NotFound));
@@ -252,7 +253,7 @@ void register_server_routes(
         });
         cb(make_sse_response([lease, admission, active, finish_guard, paused_holder, restore_guard,
                               state_ptr, logits_ptr, options, chunk_size, request_id, model,
-                              saved_generated_tokens](ResponseStreamPtr stream) {
+                              saved_generated_tokens, stream_opts](ResponseStreamPtr stream) {
           (void)restore_guard;
           paused_holder->reset();
           start_streaming_task(
@@ -310,7 +311,7 @@ void register_server_routes(
               [active, finish_guard]() {
                 (void)finish_guard;
                 RequestRegistry::instance().finish(active);
-              });
+              }, {}, stream_opts);
         }));
       }),
       {Post});

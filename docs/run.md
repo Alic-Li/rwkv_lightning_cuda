@@ -171,8 +171,9 @@ curl -sS -X POST "http://127.0.0.1:8000/v1/model/load" \
   --data '{"model":"rwkv7-g1i-7.2b-20260805-ctx16384"}'
 ```
 
-Inference requests always use the already loaded model: their `model` field is
-kept only for OpenAI compatibility and does not trigger a load or switch.
+Inference requests use the loaded model. Chat Completions, Completions and Responses
+return HTTP 404 if the supplied `model` differs from the loaded ID. Only the load
+endpoint switches models.
 Concurrent inference shares that loaded model. Different load requests are FIFO
 queued; a switch waits for active inference to finish, releases the old model
 from VRAM, and then loads the selected model.

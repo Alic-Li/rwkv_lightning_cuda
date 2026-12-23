@@ -105,7 +105,6 @@ curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/state/upload" \
 curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Continue from the supplied state."}],
     "state_id":"state01-01a1086e-6d3a-744f-b79d-7e67754de680",
     "stream":false,
@@ -222,7 +221,6 @@ curl -sS "${AUTH_HEADER[@]}" "http://127.0.0.1:8000/v1/adapters"
 curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"你好，请介绍一下自己。"}],
     "adapter_id":"task-a",
     "adapter_scale":1.0,
@@ -275,7 +273,6 @@ token，仍返回 `stop`。批量请求逐条记录原因。SSE 内容包为
 curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Say hello in one short sentence."}],
     "think_type":"fast",
     "stream":false,
@@ -303,10 +300,10 @@ curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions"
 curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Say hello in one short sentence."}],
     "think_type":"fast",
     "stream":true,
+    "stream_options":{"include_usage":true},
     "max_tokens":8,
     "temperature":1.0,
     "top_k":5,
@@ -318,6 +315,8 @@ curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/chat/completio
     "chunk_size":1
   }'
 ```
+
+最后一个 JSON 块的 `choices` 为空，`usage` 包含整次请求的 token 统计。传入 `model` 时，请使用 `/v1/models` 返回的已加载 ID。另见[原始续写、Responses 和 JSON Schema](../rwkv_lightning_api_doc.md#json-schema-约束解码)。
 
 ## 请求停止条件：token ID 与字符串
 

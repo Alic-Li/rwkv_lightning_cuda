@@ -215,6 +215,36 @@ int main() {
       TEST_EQ(rwkv7_server::sample_rows(logits, state, {opt}, {0})[0], 2);
     }
 
+    // Schema masks apply before top-k, follow logical rows across indexed
+    // compaction and are refreshed even if the device pointer stays constant.
+    {
+      struct Mask final : rwkv7_server::TokenConstraint {
+        std::vector<std::uint32_t> bits{1u};
+        const std::vector<std::uint32_t>& allowed_tokens() override { return bits; }
+        bool advance(const std::string&) override { return false; }
+      };
+      auto logits = make_logits({0.f, 1.f, 2.f, 3.f, 4.f, 5.f});
+      logits.rows = 2;
+      logits.vocab_size = 3;
+      auto state = rwkv7_server::make_sampler_penalties(3, 2);
+      rwkv7_server::GenerateOptions greedy;
+      greedy.temperature = 0;
+      greedy.alpha_presence = greedy.alpha_frequency = 0;
+      auto constrained = greedy;
+      auto mask = std::make_shared<Mask>();
+      constrained.constraint = mask;
+      for (int i = 0; i < 8; ++i) {
+        mask->bits[0] = 1u << (i % 2);
+        constrained.temperature = i < 4 ? 0 : 1;
+        auto result = rwkv7_server::sample_rows_indexed(
+            logits, state, {1, 0}, {constrained, greedy}, {i, i}, nullptr);
+        TEST_EQ(result[0], i % 2);
+        TEST_EQ(result[1], 2);
+      }
+      TEST_EQ(rwkv7_server::sample_rows_indexed(
+          logits, state, {1}, {greedy}, {0}, nullptr)[0], 2);
+    }
+
     // Ties at the top-k and nucleus boundaries must not enlarge either set.
     // Exercise both cached candidates and a search over the full vocabulary.
     {

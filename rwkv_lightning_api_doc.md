@@ -101,6 +101,8 @@ Authorization: Bearer your-password
 | `GET` | `/v1/adapters` | 列出 adapter、版本与缓存指标 | 否 |
 | `DELETE` | `/v1/adapters` | 删除 adapter 注册 | 否 |
 | `POST` | `/v1/chat/completions` | OpenAI 风格单请求聊天补全 | 是 |
+| `POST` | `/v1/completions` | OpenAI 风格原始文本续写，支持多个 prompt | 是 |
+| `POST` | `/v1/responses` | 无状态文本输入与 Responses 事件流 | 是 |
 | `POST` | `/v1/batch/completions` | 多 prompt 批量补全 | 是 |
 | `POST` | `/v1/score` | 给指定续写逐词元打分 | 否 |
 | `POST` | `/translate/v1/batch-translate` | 批量翻译 | 否 |
@@ -121,7 +123,7 @@ Authorization: Bearer your-password
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `model` | string | 已加载模型名 | 兼容 OpenAI 客户端的字段。推理始终使用当前已加载模型；该字段不会触发加载或切换，也不会改变实际推理模型。 |
+| `model` | string | 已加载模型名 | Chat Completions、Completions 和 Responses 要求显式传入的 ID 与当前加载的模型一致，否则在开始流式传输前返回 HTTP 404 和 `model_not_found`。省略时使用已加载模型。切换模型请调用 `/v1/model/load`。 |
 | `max_tokens` | integer | `8192` | 最多生成的 token 数。 |
 | `temperature` | number | `1.0` | 非正值时贪心解码，正值最低按 `0.2` 计算。 |
 | `top_k` | integer | `500` | 先选得分最高的 K 个 token，再在其中计算 softmax。非正值使用全词表。 |
@@ -140,6 +142,9 @@ Authorization: Bearer your-password
 | `password` | string | 无 | 可选的 JSON 鉴权凭据。 |
 
 **采样兼容性**  CUDA 和 HIP 使用 [Albatross 的采样顺序](docs/sampling.zh-CN.md)。HTTP 字段名和类型保持不变。升级后，省略字段的请求会采用表中的新默认值。需要固定配置的客户端应显式传入全部六个采样字段。
+
+**零温度**　设 $s_i$ 为应用惩罚和约束后的 token 得分。在 Top-K 候选集合 $K$ 内，正温度的概率为
+$p_i=\exp((s_i-\max_K s)/T)/\sum_{j\in K}\exp((s_j-\max_K s)/T)$，随后应用 Top-P。这里 $T$ 为有效温度，正值下限为 0.2。理论上，最高分唯一时，$T\to0^+$ 会使该 token 的概率趋于 1。传 `temperature: 0` 时直接走 `top_k: 1`，取最高分，平分时选 ID 较小者，跳过 softmax 和随机抽样。
 
 提示词不计入重复惩罚。设 `alpha_presence=0.5`、`alpha_frequency=0.8`、`alpha_decay=0.9`，首次生成某个 token 后，下一步对它的惩罚约为 `1.3`。连续两次生成后约为 `2.02`。若要只按频次惩罚，显式传入 `"alpha_presence": 0` 并设置正的 `alpha_frequency`。
 
@@ -225,7 +230,6 @@ SSE 会立即刷新该行待输出文本，再发送带空 `delta`、`finish_rea
 
 ```json
 {
-  "model": "api-test",
   "messages": [
     {"role": "system", "content": "You are a helpful assistant."},
     {"role": "user", "content": "你好，请简单介绍 RWKV。"}
@@ -244,14 +248,13 @@ SSE 会立即刷新该行待输出文本，再发送带空 `delta`、`finish_rea
 ```
 
 也可传顶层 `system` 字段。为了兼容旧客户端，接口还接受 `contents` 数组，但在聊天接口中
-只使用第一项，并把它作为额外的 User 消息。当前仅处理文本，不支持图片、音频、tool call、
-structured output 或 `n > 1`。
+只使用第一项，并把它作为额外的 User 消息。当前仅处理文本，不支持图片、音频、tool call 或 `n > 1`。可用 `max_completion_tokens` 指定输出上限。
 
 非流式响应：
 
 ```json
 {
-  "id": "chatcmpl-rwkv-fast",
+  "id": "req-1785945600-1",
   "object": "chat.completion",
   "created": 1785945600,
   "model": "api-test",
@@ -277,7 +280,6 @@ curl -N 'http://127.0.0.1:8000/v1/chat/completions' \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer your-password' \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"你好"}],
     "stream":true,
     "max_tokens":128,
@@ -294,6 +296,50 @@ data: {"id":"req-...","object":"chat.completion.chunk","created":1785945600,"mod
 
 data: [DONE]
 ```
+
+#### JSON Schema 约束解码
+
+```json
+{
+  "messages": [{"role": "user", "content": "Only output London."}],
+  "temperature": 0, "max_tokens": 32,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "place", "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string", "enum": ["Paris"]}},
+        "required": ["city"], "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+正常完成时 `choices[0].message.content` 是 `{"city":"Paris"}`。服务把 Schema 编译成字节状态机，每次采样前只允许能延续合法前缀的 token。闭合根对象后立即停止。此模式自动关闭 thinking 前缀，不能同时指定 `stop` 或 `stop_tokens`。
+
+- 根节点须是带 `properties` 的对象。所有声明的字段均按键名顺序生成，包含可选字段，不添加其他字段。支持嵌套对象、带 `items` 的数组、`string`、`integer`、`number`、`boolean`、`null`、标量 `enum` 和 `const`。`title`、`description` 只作为注解。
+- 使用 `json_schema` 即启用约束。深度上限为 32，状态数上限为 4096。超限或使用 `$ref`、`anyOf`、`pattern`、数值范围等未支持的约束时，在开始 SSE 前返回 HTTP 400。
+- 生成预算不足时，Chat 返回 `finish_reason: "length"`，Responses 返回 `status: "incomplete"`。中断或截断的部分文本可能不是完整 JSON，调用方应检查结束状态再解析。
+
+#### `POST /v1/completions`
+
+```json
+{"prompt":["English: Hello\n\nChinese:","1 + 1 ="],"temperature":0,"max_tokens":16}
+```
+
+`prompt` 可以是非空字符串或非空字符串数组。每个输入直接续写一次，不套用聊天模板。普通响应和 SSE 均使用 `object: "text_completion"` 和 `choices[].text`，按 `index` 对应输入。`usage` 汇总整批。暂不支持 token ID 输入、`echo`、`suffix`、多候选和 `logprobs`。
+
+#### `POST /v1/responses`
+
+```json
+{"instructions":"用中文回答。","input":"介绍一下 RWKV。","max_output_tokens":64,"stream":true}
+```
+
+`input` 接受字符串或消息数组，支持 `user`、`assistant`、`system`、`developer` 角色。内容可以是字符串或 `input_text`、`output_text` 文本段数组。默认关闭 thinking 前缀。将上例的 `json_schema` 对象加上 `"type":"json_schema"` 放在 `text.format` 即可使用相同约束。该接口只处理无状态文本，不支持工具、存储、后台运行或 `previous_response_id`。
+
+普通响应读取 `output[0].content[0].text`，Python SDK 可读 `response.output_text`。SSE 从 `response.created` 开始，拼接 `response.output_text.delta` 的 `delta`。检查 `response.completed` 或 `response.incomplete` 事件的 `response.usage`，字段为 `input_tokens`、`output_tokens` 和 `total_tokens`。该流以具名终止事件结束。
 
 ### 7. `POST /v1/batch/completions`
 
@@ -620,7 +666,7 @@ pause 只会令当前生成提前结束，不会产生可供 `/v1/server/resume`
 时仍为 `stop`。批量请求逐行记录结束原因，显式调用服务端 stop/pause 也使用 `stop`。
 字符串停止额外返回 `matched_stop`，其余结束方式不返回该字段。
 
-SSE 内容事件不含 `finish_reason`，每行结束时发送空 `delta` 和实际结束原因，
+Chat SSE 内容事件的 `finish_reason` 为 `null`，每行结束时发送空 `delta` 和实际结束原因，
 字符串命中时还包含 `matched_stop`，最后发送 `data: [DONE]`。例如：
 
 ```json
@@ -631,15 +677,19 @@ SSE 内容事件不含 `finish_reason`，每行结束时发送空 `delta` 和实
 }
 ```
 
-当前流式响应也不会返回 `usage`，即使请求传入：
+在 Chat、Completions、原生 batch、stateful 或 resume 请求中启用流式统计。
 
 ```json
-{"stream_options":{"include_usage":true}}
+{"stream":true,"stream_options":{"include_usage":true}}
 ```
 
-原因是服务尚未解析 `stream_options.include_usage`，SSE 生产器也没有把 prompt/completion
-token 统计传递给最终事件。普通 `/v1/chat/completions` 的非流式响应会返回 usage；batch、
-stateful 和所有流式响应当前均不返回标准 usage 对象。
+其他块的 `usage` 为 `null`。所有行结束后、`data: [DONE]` 前会追加一个统计块，下例省略了公共字段。
+
+```text
+data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+```
+
+统计使用实际生成的 token 数，与 `chunk_size` 无关。恢复请求只统计本段，`prompt_tokens` 为 0。默认不额外发送统计块。Chat 和 Completions 的非流式响应始终带 `usage`。
 
 ### 13. 错误与状态码
 
