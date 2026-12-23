@@ -11,6 +11,10 @@
 #define RWKV_HIP_CDNA_MFMA 0
 #endif
 
+// Advertises HIP training_kernels fixes (Pass-2 sampling zero-prob fallback &
+// capture-safe CE row-loss scratch) so cross-PR tests remain merge-order independent.
+#define RWKV_HIP_TRAINING_KERNELS_HARDENED 1
+
 namespace rwkv_hip {
 inline bool is_cdna_arch(const char* arch) {
   if (!arch) return false;
