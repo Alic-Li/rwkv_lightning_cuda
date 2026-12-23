@@ -10,7 +10,6 @@ namespace {
 
 constexpr int N = 64;
 constexpr int WARP_THREADS = 32;
-constexpr int BLOCK_THREADS = 32;
 constexpr int VALUE_TILE = 4;
 constexpr int KEYS_PER_WARP = WARP_THREADS / VALUE_TILE;
 constexpr float W_SCALE_LOG2_E = -0.8750387749145276f;
@@ -32,39 +31,6 @@ __device__ __forceinline__ float w_eff(float w) {
 
 __device__ __forceinline__ float load_io(const io_t* ptr, int64_t idx) {
   return io_to_float(__ldg(ptr + idx));
-}
-
-__device__ __forceinline__ float warp_sum(float x) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    x += __shfl_down_sync(0xffffffffu, x, offset);
-  }
-  return x;
-}
-
-__device__ __forceinline__ float warp_sum_broadcast(float x) {
-  return __shfl_sync(0xffffffffu, warp_sum(x), 0);
-}
-
-__device__ __forceinline__ float block_sum_broadcast(float x) {
-  __syncthreads(); // Protect the previous broadcast from the next reduction.
-  __shared__ float partial[BLOCK_THREADS / WARP_THREADS];
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  x = warp_sum(x);
-  if (lane == 0) {
-    partial[warp] = x;
-  }
-  __syncthreads();
-  x = (threadIdx.x < (BLOCK_THREADS / WARP_THREADS)) ? partial[lane] : 0.0f;
-  if (warp == 0) {
-    x = warp_sum(x);
-  }
-  if (threadIdx.x == 0) {
-    partial[0] = x;
-  }
-  __syncthreads();
-  return partial[0];
 }
 
 // One warp owns four adjacent V columns. Groups of four lanes share a K index,
@@ -141,8 +107,8 @@ __global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_kv_tile_kernel(
   }
 }
 
-template <int HeadSize>
-__launch_bounds__(HeadSize, 2)
+template <int HeadSize, int MinBlocksPerSm = 2>
+__launch_bounds__(HeadSize, MinBlocksPerSm)
 __global__ void wkv_fp32_v2_kernel(
     int T_in,
     int C,
@@ -192,7 +158,9 @@ __global__ void wkv_fp32_v2_kernel(
 
   for (int t = 0; t < T; ++t) {
     const int64_t idx = bt_base + static_cast<int64_t>(t) * C + i;
-    __syncthreads();
+    if (t != 0) {
+      __syncthreads();
+    }
     r[i] = load_io(r_ptr, idx);
     w[i] = w_eff(load_io(w_ptr, idx));
     k[i] = load_io(k_ptr, idx);
@@ -224,7 +192,10 @@ __global__ void wkv_fp32_v2_kernel(
   }
 }
 
-__global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_v2_small_warp_kernel(
+// Albatross faster3a_2607 register-resident [K,V] single-warp token-loop kernel:
+// one 32-lane warp owns ValueTile adjacent V columns across all T tokens.
+template <int ValueTile>
+__global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_kv_tloop_kernel(
     int T,
     int C,
     int H,
@@ -236,39 +207,89 @@ __global__ __launch_bounds__(WARP_THREADS, 4) void wkv_fp32_v2_small_warp_kernel
     const io_t* __restrict__ a_ptr,
     const io_t* __restrict__ b_ptr,
     io_t* __restrict__ y_ptr) {
-  const int row = blockIdx.x;
-  const int h = blockIdx.y;
-  const int b_id = blockIdx.z;
-  const int lane = threadIdx.x;
-  const int c_base = h * N;
-  const int64_t state_base =
-      (static_cast<int64_t>(b_id) * H + h) * N * N;
+  static_assert(ValueTile == 4 || ValueTile == 8 || ValueTile == 16);
+  constexpr int kKeyLanes = WARP_THREADS / ValueTile;
+  constexpr int kStatesPerLane = N / kKeyLanes;
 
-  for (int t = 0; t < T; ++t) {
-    const int64_t token = (static_cast<int64_t>(b_id) * T + t) * C + c_base;
-    float sa = 0.0f;
-    for (int j = lane; j < N; j += WARP_THREADS) {
-      sa += state_ptr[state_base + j * N + row] * load_io(a_ptr, token + j);
-    }
-    sa = warp_sum_broadcast(sa);
+  const int head = static_cast<int>(blockIdx.x);
+  const int batch = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int value_lane = lane & (ValueTile - 1);
+  const int key_lane = lane / ValueTile;
+  const int value_index = static_cast<int>(blockIdx.z) * ValueTile + value_lane;
+  const int64_t token_base = static_cast<int64_t>(batch) * T * C + head * N;
+  float* state_base = state_ptr + (static_cast<int64_t>(batch) * H + head) * N * N;
 
-    float yy = 0.0f;
-    const float vv = load_io(v_ptr, token + row);
-    for (int j = lane; j < N; j += WARP_THREADS) {
-      const int64_t idx = token + j;
-      const int64_t state_index = state_base + j * N + row;
-      const float s = state_ptr[state_index] * w_eff(load_io(w_ptr, idx)) + vv * load_io(k_ptr, idx) + sa * load_io(b_ptr, idx);
-      state_ptr[state_index] = s;
-      yy += s * load_io(r_ptr, idx);
+  float state[kStatesPerLane];
+#pragma unroll
+  for (int slot = 0; slot < kStatesPerLane; ++slot) {
+    const int key_index = slot * kKeyLanes + key_lane;
+    state[slot] = state_base[key_index * N + value_index];
+  }
+
+  const int source_lane = key_lane * ValueTile;
+  for (int token = 0; token < T; ++token) {
+    const int64_t input_base = token_base + static_cast<int64_t>(token) * C;
+    float a_state = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < kStatesPerLane; ++slot) {
+      const int key_index = slot * kKeyLanes + key_lane;
+      float a_value = value_lane == 0 ? load_io(a_ptr, input_base + key_index) : 0.0f;
+      a_value = __shfl_sync(0xffffffffu, a_value, source_lane);
+      a_state += state[slot] * a_value;
     }
-    yy = warp_sum(yy);
-    if (lane == 0) {
-      y_ptr[token + row] = float_to_io(yy);
+#pragma unroll
+    for (int offset = WARP_THREADS / 2; offset >= ValueTile; offset >>= 1) {
+      a_state += __shfl_down_sync(0xffffffffu, a_state, offset);
     }
+    a_state = __shfl_sync(0xffffffffu, a_state, value_lane);
+
+    float value = lane < ValueTile ? load_io(v_ptr, input_base + value_index) : 0.0f;
+    value = __shfl_sync(0xffffffffu, value, value_lane);
+
+    float result = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < kStatesPerLane; ++slot) {
+      const int key_index = slot * kKeyLanes + key_lane;
+      float decay = 0.0f;
+      float b_value = 0.0f;
+      float k_value = 0.0f;
+      float r_value = 0.0f;
+      if (value_lane == 0) {
+        decay = w_eff(load_io(w_ptr, input_base + key_index));
+        b_value = load_io(b_ptr, input_base + key_index);
+        k_value = load_io(k_ptr, input_base + key_index);
+        r_value = load_io(r_ptr, input_base + key_index);
+      }
+      decay = __shfl_sync(0xffffffffu, decay, source_lane);
+      b_value = __shfl_sync(0xffffffffu, b_value, source_lane);
+      k_value = __shfl_sync(0xffffffffu, k_value, source_lane);
+      r_value = __shfl_sync(0xffffffffu, r_value, source_lane);
+
+      const float updated = state[slot] * decay + a_state * b_value + k_value * value;
+      state[slot] = updated;
+      result += updated * r_value;
+    }
+#pragma unroll
+    for (int offset = WARP_THREADS / 2; offset >= ValueTile; offset >>= 1) {
+      result += __shfl_down_sync(0xffffffffu, result, offset);
+    }
+    if (lane < ValueTile) {
+      y_ptr[input_base + value_index] = float_to_io(result);
+    }
+  }
+
+#pragma unroll
+  for (int slot = 0; slot < kStatesPerLane; ++slot) {
+    const int key_index = slot * kKeyLanes + key_lane;
+    state_base[key_index * N + value_index] = state[slot];
   }
 }
 
-__global__ __launch_bounds__(BLOCK_THREADS, 4) void wkv_fp32_v2_short_block_kernel(
+// Albatross faster3a_2607 4-warp grouped [K,V] token-loop kernel: four 32-lane
+// value-tile warps share one CTA and one copy of the token vectors in SMEM.
+template <int ValueTile>
+__global__ __launch_bounds__(WARP_THREADS * 4, 2) void wkv_fp32_kv_tloop_group4_kernel(
     int T,
     int C,
     int H,
@@ -280,36 +301,88 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void wkv_fp32_v2_short_block_kern
     const io_t* __restrict__ a_ptr,
     const io_t* __restrict__ b_ptr,
     io_t* __restrict__ y_ptr) {
-  const int row = blockIdx.x;
-  const int h = blockIdx.y;
-  const int b_id = blockIdx.z;
-  const int tid = threadIdx.x;
-  const int c_base = h * N;
-  const int64_t state_base =
-      (static_cast<int64_t>(b_id) * H + h) * N * N;
+  static_assert(ValueTile == 4 || ValueTile == 8 || ValueTile == 16);
+  constexpr int kWarpsPerBlock = 4;
+  constexpr int kKeyLanes = WARP_THREADS / ValueTile;
+  constexpr int kStatesPerLane = N / kKeyLanes;
 
-  for (int t = 0; t < T; ++t) {
-    const int64_t token = (static_cast<int64_t>(b_id) * T + t) * C + c_base;
-    float sa = 0.0f;
-    for (int j = tid; j < N; j += BLOCK_THREADS) {
-      sa += state_ptr[state_base + j * N + row] * load_io(a_ptr, token + j);
-    }
-    sa = block_sum_broadcast(sa);
+  const int head = static_cast<int>(blockIdx.x);
+  const int batch = static_cast<int>(blockIdx.y);
+  const int thread = static_cast<int>(threadIdx.x);
+  const int warp = thread / WARP_THREADS;
+  const int lane = thread & (WARP_THREADS - 1);
+  const int value_lane = lane & (ValueTile - 1);
+  const int key_lane = lane / ValueTile;
+  const int value_tile = static_cast<int>(blockIdx.z) * kWarpsPerBlock + warp;
+  const int value_index = value_tile * ValueTile + value_lane;
+  const int64_t token_base = static_cast<int64_t>(batch) * T * C + head * N;
+  float* state_base = state_ptr + (static_cast<int64_t>(batch) * H + head) * N * N;
 
-    float yy = 0.0f;
-    const float vv = load_io(v_ptr, token + row);
-    for (int j = tid; j < N; j += BLOCK_THREADS) {
-      const int64_t idx = token + j;
-      const int64_t state_index = state_base + j * N + row;
-      const float s = state_ptr[state_index] * w_eff(load_io(w_ptr, idx)) + vv * load_io(k_ptr, idx) + sa * load_io(b_ptr, idx);
-      state_ptr[state_index] = s;
-      yy += s * load_io(r_ptr, idx);
+  float state[kStatesPerLane];
+#pragma unroll
+  for (int slot = 0; slot < kStatesPerLane; ++slot) {
+    const int key_index = slot * kKeyLanes + key_lane;
+    state[slot] = state_base[key_index * N + value_index];
+  }
+
+  __shared__ float shared_r[N];
+  __shared__ float shared_decay[N];
+  __shared__ float shared_k[N];
+  __shared__ float shared_v[N];
+  __shared__ float shared_a[N];
+  __shared__ float shared_b[N];
+
+  for (int token = 0; token < T; ++token) {
+    const int64_t input_base = token_base + static_cast<int64_t>(token) * C;
+    if (token != 0) {
+      __syncthreads();
     }
-    yy = block_sum_broadcast(yy);
-    if (tid == 0) {
-      y_ptr[token + row] = float_to_io(yy);
+    if (thread < N) {
+      const int64_t input_index = input_base + thread;
+      shared_r[thread] = load_io(r_ptr, input_index);
+      shared_decay[thread] = w_eff(load_io(w_ptr, input_index));
+      shared_k[thread] = load_io(k_ptr, input_index);
+      shared_v[thread] = load_io(v_ptr, input_index);
+      shared_a[thread] = load_io(a_ptr, input_index);
+      shared_b[thread] = load_io(b_ptr, input_index);
     }
     __syncthreads();
+
+    float a_state = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < kStatesPerLane; ++slot) {
+      const int key_index = slot * kKeyLanes + key_lane;
+      a_state += state[slot] * shared_a[key_index];
+    }
+#pragma unroll
+    for (int offset = WARP_THREADS / 2; offset >= ValueTile; offset >>= 1) {
+      a_state += __shfl_down_sync(0xffffffffu, a_state, offset);
+    }
+    a_state = __shfl_sync(0xffffffffu, a_state, value_lane);
+
+    const float value = shared_v[value_index];
+    float result = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < kStatesPerLane; ++slot) {
+      const int key_index = slot * kKeyLanes + key_lane;
+      const float updated = state[slot] * shared_decay[key_index] +
+          a_state * shared_b[key_index] + shared_k[key_index] * value;
+      state[slot] = updated;
+      result += updated * shared_r[key_index];
+    }
+#pragma unroll
+    for (int offset = WARP_THREADS / 2; offset >= ValueTile; offset >>= 1) {
+      result += __shfl_down_sync(0xffffffffu, result, offset);
+    }
+    if (lane < ValueTile) {
+      y_ptr[input_base + value_index] = float_to_io(result);
+    }
+  }
+
+#pragma unroll
+  for (int slot = 0; slot < kStatesPerLane; ++slot) {
+    const int key_index = slot * kKeyLanes + key_lane;
+    state_base[key_index * N + value_index] = state[slot];
   }
 }
 
@@ -332,62 +405,61 @@ void rwkv7_wkv_fp32io16_launch(
     half* y) {
   if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
-  if (T == 1 && (mode == 2 || (mode == 0 && B == 1))) {
+  const auto* r_io = reinterpret_cast<const io_t*>(r);
+  const auto* w_io = reinterpret_cast<const io_t*>(w);
+  const auto* k_io = reinterpret_cast<const io_t*>(k);
+  const auto* v_io = reinterpret_cast<const io_t*>(v);
+  const auto* a_io = reinterpret_cast<const io_t*>(a);
+  const auto* b_io = reinterpret_cast<const io_t*>(b);
+  auto* y_io = reinterpret_cast<io_t*>(y);
+
+  if ((mode == 2 && T == 1) || (mode == 0 && B == 1 && T == 1)) {
     wkv_fp32_kv_tile_kernel<<<dim3(H, B, N / VALUE_TILE), dim3(WARP_THREADS), 0, stream>>>(
-        C,
-        H,
-        state,
-        reinterpret_cast<const io_t*>(r),
-        reinterpret_cast<const io_t*>(w),
-        reinterpret_cast<const io_t*>(k),
-        reinterpret_cast<const io_t*>(v),
-        reinterpret_cast<const io_t*>(a),
-        reinterpret_cast<const io_t*>(b),
-        reinterpret_cast<io_t*>(y));
+        C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
     return;
   }
-  // The old automatic row-kernel thresholds were tuned for physical [V,K].
-  // Keep that compatibility path only when explicitly requested with mode 2.
-  const bool use_small = mode == 2;
-  if (mode == 3) {
-    wkv_fp32_v2_short_block_kernel<<<dim3(N, H, B), dim3(BLOCK_THREADS), 0, stream>>>(
-        T,
-        C,
-        H,
-        state,
-        reinterpret_cast<const io_t*>(r),
-        reinterpret_cast<const io_t*>(w),
-        reinterpret_cast<const io_t*>(k),
-        reinterpret_cast<const io_t*>(v),
-        reinterpret_cast<const io_t*>(a),
-        reinterpret_cast<const io_t*>(b),
-        reinterpret_cast<io_t*>(y));
-  } else if (use_small) {
-    wkv_fp32_v2_small_warp_kernel<<<dim3(N, H, B), dim3(WARP_THREADS), 0, stream>>>(
-        T,
-        C,
-        H,
-        state,
-        reinterpret_cast<const io_t*>(r),
-        reinterpret_cast<const io_t*>(w),
-        reinterpret_cast<const io_t*>(k),
-        reinterpret_cast<const io_t*>(v),
-        reinterpret_cast<const io_t*>(a),
-        reinterpret_cast<const io_t*>(b),
-        reinterpret_cast<io_t*>(y));
+  if (mode == 0) {
+    const int batch_heads = B * H;
+    if (T == 5 && batch_heads <= 80) {
+      mode = 7;
+    } else if (T >= 6 && T <= 9 && batch_heads <= 80) {
+      mode = batch_heads <= 40 ? 6 : 7;
+    } else if (T >= 10 && batch_heads <= 48) {
+      mode = 6;
+    }
+  }
+  if (mode >= 3 && mode <= 5) {
+    if (mode == 3) {
+      wkv_fp32_kv_tloop_kernel<4><<<dim3(H, B, N / 4), dim3(WARP_THREADS), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    } else if (mode == 4) {
+      wkv_fp32_kv_tloop_kernel<8><<<dim3(H, B, N / 8), dim3(WARP_THREADS), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    } else {
+      wkv_fp32_kv_tloop_kernel<16><<<dim3(H, B, N / 16), dim3(WARP_THREADS), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    }
+    return;
+  }
+  if (mode >= 6 && mode <= 8) {
+    if (mode == 6) {
+      wkv_fp32_kv_tloop_group4_kernel<4><<<dim3(H, B, N / (4 * 4)), dim3(WARP_THREADS * 4), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    } else if (mode == 7) {
+      wkv_fp32_kv_tloop_group4_kernel<8><<<dim3(H, B, N / (8 * 4)), dim3(WARP_THREADS * 4), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    } else {
+      wkv_fp32_kv_tloop_group4_kernel<16><<<dim3(H, B, N / (16 * 4)), dim3(WARP_THREADS * 4), 0, stream>>>(
+          T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
+    }
+    return;
+  }
+  if (mode == 9) {
+    wkv_fp32_v2_kernel<N, 8><<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
   } else {
-    wkv_fp32_v2_kernel<N><<<dim3(B * H), dim3(N), 0, stream>>>(
-        T,
-        C,
-        H,
-        state,
-        reinterpret_cast<const io_t*>(r),
-        reinterpret_cast<const io_t*>(w),
-        reinterpret_cast<const io_t*>(k),
-        reinterpret_cast<const io_t*>(v),
-        reinterpret_cast<const io_t*>(a),
-        reinterpret_cast<const io_t*>(b),
-        reinterpret_cast<io_t*>(y));
+    wkv_fp32_v2_kernel<N, 2><<<dim3(B * H), dim3(N), 0, stream>>>(
+        T, C, H, state, r_io, w_io, k_io, v_io, a_io, b_io, y_io);
   }
 }
 

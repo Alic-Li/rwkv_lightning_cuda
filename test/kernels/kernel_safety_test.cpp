@@ -90,7 +90,7 @@ void wkv(int B, int T) {
   rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,1,ref32.p,x.p,x.p,x.p,x.p,x.p,x.p,reference_y.p);
   const auto ref_out = reference_y.get();
   const auto ref_state = ref32.get();
-  for (int mode : {0,2,3}) {
+  for (int mode : {0,2,3,4,5,6,7,8,9}) {
     state32.set(initial32);
     rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,mode,state32.p,x.p,x.p,x.p,x.p,x.p,x.p,y.p);
     near(y.get(), ref_out, 0.001f, "FP32 WKV modes");
