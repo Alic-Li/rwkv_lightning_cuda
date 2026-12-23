@@ -1,0 +1,177 @@
+#define RWKV_STATE_TUNE_DEFAULT_VOCAB ""
+#include "app/tune_modules/batch.hpp"
+#include "app/tune_modules/options.hpp"
+#include "bf16_model_fixture.hpp"
+#include "rwkv/bf16_training/executor.hpp"
+#include "rwkv/bf16_training/trainer.hpp"
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace rwkv_tune;
+
+void require(bool ok, const char *reason) {
+  if (!ok)
+    throw std::runtime_error(reason);
+}
+
+void near(double a, double b, double tol, const char *label) {
+  if (!std::isfinite(a) || !std::isfinite(b) || std::abs(a - b) > tol)
+    throw std::runtime_error(std::string(label) + ": " + std::to_string(a) +
+                             " vs " + std::to_string(b));
+}
+
+void test_lr_schedules() {
+  // 1. Legacy exp schedule exact parity
+  Options exp_opt;
+  exp_opt.lr = 1.0e-3f;
+  exp_opt.lr_final = 1.0e-4f;
+  exp_opt.warmup_steps = 10;
+  exp_opt.lr_schedule = "exp";
+  near(compute_scheduled_lr(exp_opt, 1, 100), 1.0e-4f, 1e-7, "exp warmup 1");
+  near(compute_scheduled_lr(exp_opt, 10, 100), 1.0e-3f, 1e-7, "exp warmup end");
+  near(compute_scheduled_lr(exp_opt, 55, 100),
+       std::sqrt(1.0e-3 * 1.0e-4), 1e-6, "exp midpoint");
+  near(compute_scheduled_lr(exp_opt, 100, 100), 1.0e-4f, 1e-7, "exp end");
+
+  // 2. WSD step-space: warmup -> constant plateau -> cosine decay
+  Options wsd_opt = exp_opt;
+  wsd_opt.lr_schedule = "wsd";
+  wsd_opt.warmup_steps = 10;
+  wsd_opt.stable_steps = 40;
+  near(compute_scheduled_lr(wsd_opt, 5, 100), 5.0e-4f, 1e-7, "wsd warmup");
+  near(compute_scheduled_lr(wsd_opt, 11, 100), 1.0e-3f, 1e-7, "wsd stable start");
+  near(compute_scheduled_lr(wsd_opt, 50, 100), 1.0e-3f, 1e-7, "wsd stable end");
+  near(compute_scheduled_lr(wsd_opt, 75, 100), 0.5f * (1.0e-3f + 1.0e-4f),
+       1e-6, "wsd cosine midpoint");
+  near(compute_scheduled_lr(wsd_opt, 100, 100), 1.0e-4f, 1e-7, "wsd end");
+
+  // 3. WSD token-space progress hits lr_final at exact target_tokens
+  Options tok_opt = wsd_opt;
+  tok_opt.target_tokens = 10000;
+  near(compute_scheduled_lr(tok_opt, 51, 999, 4000, 4000), 1.0e-3f, 1e-7,
+       "wsd tok decay start");
+  near(compute_scheduled_lr(tok_opt, 60, 999, 7000, 4000),
+       0.5f * (1.0e-3f + 1.0e-4f), 1e-6, "wsd tok decay mid");
+  near(compute_scheduled_lr(tok_opt, 70, 999, 10000, 4000), 1.0e-4f, 1e-7,
+       "wsd tok decay exact end");
+}
+
+void test_eval_buckets(const char *vocab) {
+  namespace fs = std::filesystem;
+  rwkv7_server::TrieTokenizer tokenizer;
+  require(tokenizer.load(vocab) == rwkv7_server::kTokenizerSuccess, "vocab");
+  const fs::path dir = fs::temp_directory_path() / "rwkv_eval_buckets_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  try {
+    {
+      std::ofstream f(dir / "pretrain.jsonl");
+      f << R"({"text":"Hello world from pretrain bucket."})" << '\n';
+    }
+    {
+      std::ofstream f(dir / "agent_tool.jsonl");
+      f << R"({"segments":[{"text":"User: check","train":false},{"text":"ok","train":true,"weight":1.0,"end_target":0},{"text":"\n","train":false}]})"
+        << '\n';
+    }
+    const auto buckets = load_eval_buckets(dir.string(), tokenizer, 64);
+    require(buckets.size() == 2, "expected 2 sorted buckets");
+    require(buckets[0].name == "agent_tool" && buckets[1].name == "pretrain",
+            "buckets must be sorted alphabetically by stem");
+    require(buckets[0].samples.size() == 1 &&
+                buckets[0].samples[0].labels.back() == 0,
+            "EOS label preserved in eval bucket");
+    require(buckets[1].samples.size() == 1 &&
+                buckets[1].samples[0].tokens.size() >= 2,
+            "pretrain bucket loaded");
+  } catch (...) {
+    fs::remove_all(dir);
+    throw;
+  }
+  fs::remove_all(dir);
+}
+
+void test_gpu_score_and_spike_guard() {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    std::cout << "[SKIP] no GPU available for score/spike-guard GPU check\n";
+    return;
+  }
+  Bf16ModelFixture fix(/*layers=*/2);
+  cudaStream_t stream = nullptr;
+  require(cudaStreamCreate(&stream) == cudaSuccess, "stream");
+  auto view = fix.view;
+  rwkv_bf16_training::DeviceBuffer<float> state;
+  state.resize(static_cast<std::size_t>(view.layers) * view.heads * 64 * 64,
+               "zero state");
+  require(cudaMemsetAsync(state.p, 0, state.n * sizeof(float), stream) ==
+              cudaSuccess,
+          "zero state");
+
+  // 1. Executor::score with lanes=2 and custom label_ids matches lanes=1 bit-for-bit
+  const std::vector<int> tokens = {1, 2, 3, 4, 5, 6, 7};
+  std::vector<int> labels = tokens;
+  labels.back() = 0; // EOS override at final target
+  rwkv_bf16_training::Executor exec1(view, 4, stream, /*lanes=*/1);
+  rwkv_bf16_training::Executor exec2(view, 4, stream, /*lanes=*/2);
+  const auto lp1 = exec1.score(view, tokens, state.p, 1.0f, &labels);
+  const auto lp2 = exec2.score(view, tokens, state.p, 1.0f, &labels);
+  const auto lp_no_eos = exec1.score(view, tokens, state.p, 1.0f, nullptr);
+  require(lp1.size() == tokens.size() - 1 && lp2.size() == lp1.size(),
+          "score output length");
+  for (std::size_t i = 0; i < lp1.size(); ++i)
+    near(lp1[i], lp2[i], 1e-4, "score lanes=1 vs lanes=2 parity");
+  require(std::abs(lp1.back() - lp_no_eos.back()) > 1e-6,
+          "custom label_ids EOS target must affect final logp");
+
+  // 2. Trainer::check_gradient catches injected NaN cleanly without crashing
+  Json::Value cfg(Json::objectValue);
+  cfg["method"] = "nora";
+  cfg["initialization"] = "nora_init";
+  rwkv_bf16_miss::Trainer trainer(view, /*rank=*/4, /*alpha=*/4.0f, "all",
+                                  /*time=*/8, cfg, stream);
+  trainer.zero_gradient();
+  double gnorm = -1.0;
+  require(trainer.check_gradient(gnorm) && gnorm == 0.0,
+          "zero gradient check must pass with norm 0");
+  // Inject NaN into gradient buffer and verify check_gradient returns false cleanly
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  require(cudaMemcpyAsync(trainer.gradient_data(), &nan_val, sizeof(float),
+                          cudaMemcpyHostToDevice, stream) == cudaSuccess,
+          "inject nan");
+  require(!trainer.check_gradient(gnorm),
+          "check_gradient must return false on NaN without throwing");
+  // Clear and apply damped update cleanly
+  trainer.zero_gradient();
+  const float one = 1.0f;
+  require(cudaMemcpyAsync(trainer.gradient_data(), &one, sizeof(float),
+                          cudaMemcpyHostToDevice, stream) == cudaSuccess,
+          "inject finite grad");
+  require(trainer.check_gradient(gnorm) && std::abs(gnorm - 1.0) < 1e-5,
+          "finite grad check");
+  trainer.apply_update(1e-3f, 1, 1.0f, gnorm, 0.25f);
+  require(cudaStreamSynchronize(stream) == cudaSuccess, "sync");
+  (void)cudaStreamDestroy(stream);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    require(argc == 2, "expected vocab path");
+    test_lr_schedules();
+    test_eval_buckets(argv[1]);
+    test_gpu_score_and_spike_guard();
+    std::cout << "[PASS] tune_hardening_test (WSD/Cosine LR, eval buckets, "
+                 "multi-lane score+EOS, NaN-safe spike guard)\n";
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+  return 0;
+}

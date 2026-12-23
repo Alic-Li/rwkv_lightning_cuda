@@ -465,8 +465,7 @@ int main() {
                                        dense_y.begin() + 5 * N)))
         throw std::runtime_error("packed lane output differs from dense");
     }
-#ifdef RWKV_USE_HIP
-    // Each wave reduces a contiguous group of 16 values in the original HIP
+    // Each 64-lane slice reduces a contiguous group of 16 values in the WKV
     // backward kernel. With sa=1, db[0] sums the first row of ds_final.
     // Grouping value 32 with 0 instead of 8 loses the unit term in FP32.
     {
@@ -491,9 +490,8 @@ int main() {
                          gpu[2].p, gpu[3].p, gpu[4].p, gpu[5].p, dy.p, dst.p,
                          view, ds0.p, grad[0].p, grad[1].p, grad[2].p,
                          grad[3].p, grad[4].p, grad[5].p);
-      near(to_float(download(grad[5])[0]), 1, 0, "HIP WKV reduction order");
+      near(to_float(download(grad[5])[0]), 1, 0, "WKV reduction order");
     }
-#endif
     // Determinism at a training-sized shape: 32 heads over four packed lanes
     // keeps both warps of many blocks racing, so a missing barrier shows up.
     {
@@ -1192,10 +1190,329 @@ int main() {
       }
     }
 
+    // Regression test for vectorized / single-warp BF16 forward & backward ops
+    // across aligned, tail-length, unaligned-pointer, and packed+doc_start inputs.
+    {
+      std::mt19937 rng(20261220);
+      std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+      auto rand_bf16 = [&](size_t n) {
+        std::vector<bf16> v(n);
+        for (auto &x : v)
+          x = to_bf16(dist(rng));
+        return v;
+      };
+      auto check_bf16_vec = [&](const std::vector<bf16> &got,
+                                const std::vector<bf16> &ref, double tol,
+                                const char *label) {
+        if (got.size() != ref.size())
+          throw std::runtime_error(std::string(label) + ": size mismatch");
+        for (size_t i = 0; i < got.size(); ++i)
+          near(to_float(got[i]), to_float(ref[i]), tol, label);
+      };
+      auto bf16_tol = [](double ref, double floor_tol = 2e-2) {
+        return std::max(floor_tol, 2e-2 * std::abs(ref));
+      };
+
+      // Elementwise forward & backward + casts across aligned/tail/unaligned offsets.
+      for (size_t n : {size_t(1), size_t(5), size_t(7), size_t(8), size_t(13),
+                       size_t(256), size_t(261)}) {
+        for (size_t off : {size_t(0), size_t(1)}) {
+          const auto ha = rand_bf16(n + off);
+          const auto hb = rand_bf16(n + off);
+          DeviceBuffer<bf16> da, db, dz;
+          upload(da, ha);
+          upload(db, hb);
+          dz.resize(n + off, "vec elem out");
+          dz.zero("vec elem out");
+
+          rwkv7_v3a_add_bf16_launch(nullptr, da.p + off, db.p + off, dz.p + off,
+                                    static_cast<long long>(n));
+          auto got = download(dz);
+          for (size_t i = 0; i < n; ++i)
+            near(to_float(got[off + i]),
+                 to_float(to_bf16(to_float(ha[off + i]) + to_float(hb[off + i]))),
+                 0.0, "vec add_bf16");
+
+          rwkv7_act_tanh_launch(nullptr, da.p + off, dz.p + off,
+                                static_cast<long long>(n));
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const double r = std::tanh(to_float(ha[off + i]));
+            near(to_float(got[off + i]), r, bf16_tol(r), "vec tanh");
+          }
+
+          rwkv7_act_sigmoid_launch(nullptr, da.p + off, dz.p + off,
+                                   static_cast<long long>(n));
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const double r = 1.0 / (1.0 + std::exp(-double(to_float(ha[off + i]))));
+            near(to_float(got[off + i]), r, bf16_tol(r), "vec sigmoid");
+          }
+
+          rwkv7_relu_square_launch(nullptr, da.p + off, dz.p + off,
+                                   static_cast<long long>(n));
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const float x = std::max(to_float(ha[off + i]), 0.0f);
+            near(to_float(got[off + i]), to_float(to_bf16(x * x)), 0.0,
+                 "vec relu_square");
+          }
+
+          relu_square_backward_input_bf16(nullptr, da.p + off, db.p + off,
+                                          dz.p + off, n);
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const float x = to_float(ha[off + i]), dyv = to_float(hb[off + i]);
+            near(to_float(got[off + i]),
+                 to_float(to_bf16(x > 0.0f ? 2.0f * x * dyv : 0.0f)), 0.0,
+                 "vec relu_square_bwd");
+          }
+
+          sigmoid_backward_input_bf16(nullptr, da.p + off, db.p + off,
+                                      dz.p + off, n);
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const float x = to_float(ha[off + i]), dyv = to_float(hb[off + i]);
+            const float r = x * (1.0f - x) * dyv;
+            near(to_float(got[off + i]), to_float(to_bf16(r)), bf16_tol(r, 1e-3),
+                 "vec sigmoid_bwd");
+          }
+
+          tanh_backward_input_bf16(nullptr, da.p + off, db.p + off, dz.p + off,
+                                   n);
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i) {
+            const float x = to_float(ha[off + i]), dyv = to_float(hb[off + i]);
+            const float r = (1.0f - x * x) * dyv;
+            near(to_float(got[off + i]), to_float(to_bf16(r)), bf16_tol(r, 1e-3),
+                 "vec tanh_bwd");
+          }
+
+          upload(dz, ha);
+          add_inplace_bf16(nullptr, dz.p + off, db.p + off, n);
+          got = download(dz);
+          for (size_t i = 0; i < n; ++i)
+            near(to_float(got[off + i]),
+                 to_float(to_bf16(to_float(ha[off + i]) + to_float(hb[off + i]))),
+                 0.0, "vec add_inplace");
+
+          std::vector<float> hf(n + off);
+          for (auto &x : hf)
+            x = dist(rng);
+          DeviceBuffer<float> df, df_out;
+          upload(df, hf);
+          df_out.resize(n + off, "cast f32 out");
+          df_out.zero("cast f32 out");
+          cast_f32_to_bf16(nullptr, df.p + off, dz.p + off, n);
+          cast_bf16_to_f32(nullptr, dz.p + off, df_out.p + off, n);
+          const auto got_b = download(dz);
+          const auto got_f = download(df_out);
+          for (size_t i = 0; i < n; ++i) {
+            const bf16 ref_b = to_bf16(hf[off + i]);
+            near(to_float(got_b[off + i]), to_float(ref_b), 0.0,
+                 "vec cast_f32_to_bf16");
+            near(got_f[off + i], to_float(ref_b), 0.0, "vec cast_bf16_to_f32");
+          }
+        }
+      }
+
+      // add_vec (in-place and out-of-place), gather/scatter, mix/mix6 & time_mix_backward
+      // across aligned C=128 and odd C=13 with packed lanes + empty lane + doc_start.
+      for (int C : {13, 128}) {
+        constexpr int B = 3, rows = 9;
+        const std::vector<int> h_offs{0, 4, 4, rows};
+        const std::vector<std::uint8_t> h_ds{1, 0, 1, 0, 1, 0, 0, 1, 0};
+        const auto hx = rand_bf16(rows * C);
+        const auto hsh = rand_bf16(B * C);
+        const auto hv = rand_bf16(C);
+        DeviceBuffer<int> d_offs;
+        DeviceBuffer<std::uint8_t> d_ds;
+        DeviceBuffer<bf16> d_x, d_v, d_y;
+        upload(d_offs, h_offs);
+        upload(d_ds, h_ds);
+        upload(d_x, hx);
+        upload(d_v, hv);
+        d_y.resize(rows * C, "add_vec out");
+        rwkv7_add_vec_launch(nullptr, C, d_x.p, d_v.p, d_y.p, rows * C);
+        auto hy = download(d_y);
+        for (int r = 0; r < rows; ++r)
+          for (int c = 0; c < C; ++c)
+            near(to_float(hy[r * C + c]),
+                 to_float(to_bf16(to_float(hx[r * C + c]) + to_float(hv[c]))),
+                 0.0, "vec add_vec");
+        // In-place add_vec (used by MTP drafter)
+        rwkv7_add_vec_launch(nullptr, C, d_x.p, d_v.p, d_x.p, rows * C);
+        check_bf16_vec(download(d_x), hy, 0.0, "vec add_vec inplace");
+        upload(d_x, hx);
+
+        // Gather & scatter rows
+        const std::vector<int> h_idx{7, 1, 4, 0};
+        DeviceBuffer<int> d_idx;
+        upload(d_idx, h_idx);
+        DeviceBuffer<bf16> d_g, d_sc;
+        d_g.resize(h_idx.size() * C, "gather out");
+        d_sc.resize(rows * C, "scatter out");
+        rwkv7_gather_rows_bf16_launch(nullptr, int(h_idx.size()), C, d_x.p,
+                                      d_idx.p, d_g.p);
+        rwkv7_scatter_rows_bf16_launch(nullptr, rows, int(h_idx.size()), C,
+                                       d_g.p, d_idx.p, d_sc.p);
+        const auto hg = download(d_g), hsc = download(d_sc);
+        for (size_t a = 0; a < h_idx.size(); ++a)
+          for (int c = 0; c < C; ++c) {
+            near(to_float(hg[a * C + c]), to_float(hx[h_idx[a] * C + c]), 0.0,
+                 "vec gather_rows");
+            near(to_float(hsc[h_idx[a] * C + c]),
+                 to_float(hx[h_idx[a] * C + c]), 0.0, "vec scatter_rows");
+          }
+
+        // mix6 + shift_last + time_mix_backward (branches=1, 3, 6)
+        std::array<std::vector<bf16>, 6> hw;
+        std::array<DeviceBuffer<bf16>, 6> dw, dy6;
+        for (int b = 0; b < 6; ++b) {
+          hw[b] = rand_bf16(C);
+          upload(dw[b], hw[b]);
+          dy6[b].resize(rows * C, "mix6 out");
+        }
+        DeviceBuffer<bf16> d_sh;
+        upload(d_sh, hsh);
+        rwkv7_tmix_mix6_launch(nullptr, B, rows, C, d_x.p, d_sh.p, dw[0].p,
+                               dw[1].p, dw[2].p, dw[3].p, dw[4].p, dw[5].p,
+                               dy6[0].p, dy6[1].p, dy6[2].p, dy6[3].p,
+                               dy6[4].p, dy6[5].p, d_offs.p, d_ds.p);
+        for (int br = 0; br < 6; ++br) {
+          const auto got_y = download(dy6[br]);
+          for (int r = 0; r < rows; ++r) {
+            const LaneRow at = lane_row(h_offs.data(), B, rows, r);
+            for (int c = 0; c < C; ++c) {
+              const float xv = to_float(hx[r * C + c]);
+              const float pv =
+                  h_ds[r] ? 0.0f
+                          : to_float(!at.first ? hx[(r - 1) * C + c]
+                                               : hsh[at.lane * C + c]);
+              const float ref = xv + (pv - xv) * to_float(hw[br][c]);
+              near(to_float(got_y[r * C + c]), to_float(to_bf16(ref)),
+                   bf16_tol(ref, 1e-3), "vec mix6");
+            }
+          }
+        }
+        const auto got_sh = download(d_sh);
+        for (int b = 0; b < B; ++b)
+          for (int c = 0; c < C; ++c) {
+            const bf16 exp_s = h_offs[b + 1] > h_offs[b]
+                                   ? hx[(h_offs[b + 1] - 1) * C + c]
+                                   : hsh[b * C + c];
+            near(to_float(got_sh[b * C + c]), to_float(exp_s), 0.0,
+                 "vec shift_last");
+          }
+
+        std::array<std::vector<bf16>, 6> hgr;
+        std::array<DeviceBuffer<bf16>, 6> dgr;
+        for (int br = 0; br < 6; ++br) {
+          hgr[br] = rand_bf16(rows * C);
+          upload(dgr[br], hgr[br]);
+        }
+        DeviceBuffer<bf16> d_dx, d_dsh;
+        d_dx.resize(rows * C, "tmix bwd dx");
+        d_dsh.resize(B * C, "tmix bwd dsh");
+        for (int n_br : {1, 3, 6}) {
+          const bf16 *g_ptrs[6], *m_ptrs[6];
+          for (int br = 0; br < n_br; ++br) {
+            g_ptrs[br] = dgr[br].p;
+            m_ptrs[br] = dw[br].p;
+          }
+          time_mix_backward_input_bf16(nullptr, B, rows, C, n_br, g_ptrs,
+                                       m_ptrs, d_dx.p, d_dsh.p, d_offs.p,
+                                       d_ds.p);
+          const auto got_dx = download(d_dx);
+          for (int r = 0; r < rows; ++r) {
+            const bool last = lane_row(h_offs.data(), B, rows, r).last;
+            const bool has_next = !last && !h_ds[r + 1];
+            for (int c = 0; c < C; ++c) {
+              float acc = 0.0f;
+              for (int br = 0; br < n_br; ++br) {
+                const float m = to_float(hw[br][c]);
+                acc += to_float(hgr[br][r * C + c]) * (1.0f - m);
+                if (has_next)
+                  acc += to_float(hgr[br][(r + 1) * C + c]) * m;
+              }
+              near(to_float(got_dx[r * C + c]), to_float(to_bf16(acc)),
+                   bf16_tol(acc, 1e-3), "vec time_mix_backward");
+            }
+          }
+        }
+      }
+
+      // Single-warp multi-head kk & post kernels vs FP64 reference.
+      {
+        constexpr int rows = 11, H = 4, C = H * 64, E = rows * C;
+        const auto hk = rand_bf16(E), ha12 = rand_bf16(E), hx = rand_bf16(E),
+                   hr = rand_bf16(E), hv = rand_bf16(E), hg = rand_bf16(E);
+        const auto hkw = rand_bf16(C), ha0 = rand_bf16(C), hka = rand_bf16(C),
+                   hrk = rand_bf16(C), hgw = rand_bf16(C), hgb = rand_bf16(C);
+        DeviceBuffer<bf16> dk, da12, dx, dr, dv, dg, dkw, da0, dka, drk, dgw,
+            dgb, dnk, dneg, dkka, dalpha, dy, dgn;
+        upload(dk, hk); upload(da12, ha12); upload(dx, hx); upload(dr, hr);
+        upload(dv, hv); upload(dg, hg); upload(dkw, hkw); upload(da0, ha0);
+        upload(dka, hka); upload(drk, hrk); upload(dgw, hgw); upload(dgb, hgb);
+        for (auto *b : {&dnk, &dneg, &dkka, &dalpha, &dy, &dgn})
+          b->resize(E, "kk/post test out");
+        rwkv7_tmix_kk_a_gate_launch(nullptr, 1, rows, C, H, dk.p, dkw.p, da0.p,
+                                    da12.p, dka.p, dnk.p, dneg.p, dkka.p,
+                                    dalpha.p);
+        rwkv7_tmix_lnx_rkvres_xg_launch(nullptr, 1, rows, C, H, dx.p, dr.p,
+                                        dnk.p, dv.p, drk.p, dgw.p, dgb.p, dg.p,
+                                        dy.p, dgn.p);
+        const auto gnk = download(dnk), gneg = download(dneg),
+                   gkka = download(dkka), galpha = download(dalpha),
+                   gy = download(dy), ggn = download(dgn);
+        for (int r = 0; r < rows; ++r) {
+          for (int h = 0; h < H; ++h) {
+            const int base = (r * H + h) * 64, cb = h * 64;
+            double ss = 0.0;
+            for (int j = 0; j < 64; ++j) {
+              const double u = double(to_float(hk[base + j])) * to_float(hkw[cb + j]);
+              ss += u * u;
+            }
+            const double inv_n = 1.0 / std::max(std::sqrt(ss), 1e-12);
+            double mean = 0.0, q = 0.0;
+            for (int j = 0; j < 64; ++j) {
+              const double v = to_float(hk[base + j]);
+              const double u = v * to_float(hkw[cb + j]);
+              const double a = 1.0 / (1.0 + std::exp(-(double(to_float(ha0[cb + j])) + to_float(ha12[base + j]))));
+              const double b = to_float(hka[cb + j]);
+              const double nk_ref = v * (1.0 - b + a * b);
+              const double neg_ref = -u * inv_n;
+              const double kka_ref = u * inv_n * a;
+              near(to_float(galpha[base + j]), a, bf16_tol(a), "warp kk alpha");
+              near(to_float(gnk[base + j]), nk_ref, bf16_tol(nk_ref), "warp kk nk");
+              near(to_float(gneg[base + j]), neg_ref, bf16_tol(neg_ref), "warp kk neg");
+              near(to_float(gkka[base + j]), kka_ref, bf16_tol(kka_ref), "warp kk kka");
+              mean += to_float(hx[base + j]);
+              q += double(to_float(hr[base + j])) * to_float(gnk[base + j]) * to_float(hrk[cb + j]);
+            }
+            mean /= 64.0;
+            double var = 0.0;
+            for (int j = 0; j < 64; ++j) {
+              const double d = to_float(hx[base + j]) - mean;
+              var += d * d;
+            }
+            const double inv_g = 1.0 / std::sqrt(var / 64.0 + 64e-5);
+            for (int j = 0; j < 64; ++j) {
+              const double gn = (to_float(hx[base + j]) - mean) * inv_g * to_float(hgw[cb + j]) + to_float(hgb[cb + j]);
+              const double y_ref = (gn + q * to_float(hv[base + j])) * to_float(hg[base + j]);
+              near(to_float(ggn[base + j]), gn, bf16_tol(gn), "warp post gn");
+              near(to_float(gy[base + j]), y_ref, bf16_tol(y_ref), "warp post y");
+            }
+          }
+        }
+      }
+    }
+
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
                  "replay, packed lanes, determinism), chunk adjoint, LN, "
                  "long-batch, masked, soft-UL, RKL CE, AdamW/clip, empty-lane shift, "
-                 "PPO/GRPO/TIS/k3-KL, sparse BF16 CMix, and unaligned BF16 GEMM passed\n";
+                 "PPO/GRPO/TIS/k3-KL, sparse BF16 CMix, unaligned BF16 GEMM, "
+                 "and vectorized BF16 ops passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -127,6 +127,11 @@ if(RWKV7_STATE_TUNING)
   add_test(NAME rwkv_tune_batch_test COMMAND rwkv_tune_batch_test
     ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/training/tune_batch.jsonl)
+  add_executable(rwkv_tune_hardening_test training/tune_hardening_test.cpp)
+  target_include_directories(rwkv_tune_hardening_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(rwkv_tune_hardening_test PRIVATE rwkv_tune_data rwkv::training)
+  add_test(NAME rwkv_tune_hardening_test COMMAND rwkv_tune_hardening_test
+    ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt)
   add_executable(rwkv_token_partition_test training/token_partition_test.cpp)
   target_include_directories(rwkv_token_partition_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   add_test(NAME rwkv_token_partition_test COMMAND rwkv_token_partition_test)

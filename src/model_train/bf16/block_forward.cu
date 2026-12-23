@@ -31,6 +31,60 @@ vres_forward_kernel(int C, const bf16 *__restrict__ base,
   out[i] = to_bf16(b + (to_float(first[i]) - b) * g);
 }
 
+__global__ void vres_forward_vec8_kernel(
+    int C8, const bf16 *__restrict__ base, const bf16 *__restrict__ first,
+    const bf16 *__restrict__ v0, const bf16 *__restrict__ v12,
+    bf16 *__restrict__ gate, bf16 *__restrict__ out) {
+  const std::size_t row = blockIdx.x;
+  const std::size_t row_off = row * static_cast<std::size_t>(C8);
+  const uint4 *v0_4 = reinterpret_cast<const uint4 *>(v0);
+  const uint4 *b_4 = reinterpret_cast<const uint4 *>(base) + row_off;
+  const uint4 *f_4 = reinterpret_cast<const uint4 *>(first) + row_off;
+  const uint4 *v12_4 = reinterpret_cast<const uint4 *>(v12) + row_off;
+  uint4 *g_4 = reinterpret_cast<uint4 *>(gate) + row_off;
+  uint4 *o_4 = reinterpret_cast<uint4 *>(out) + row_off;
+  for (int c = threadIdx.x; c < C8; c += blockDim.x) {
+    const uint4 v0u = v0_4[c];
+    const uint4 bu = b_4[c];
+    const uint4 fu = f_4[c];
+    const uint4 v12u = v12_4[c];
+    const bf16 *v0p = reinterpret_cast<const bf16 *>(&v0u);
+    const bf16 *bp = reinterpret_cast<const bf16 *>(&bu);
+    const bf16 *fp = reinterpret_cast<const bf16 *>(&fu);
+    const bf16 *v12p = reinterpret_cast<const bf16 *>(&v12u);
+    uint4 gu, ou;
+    bf16 *gp = reinterpret_cast<bf16 *>(&gu);
+    bf16 *op = reinterpret_cast<bf16 *>(&ou);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float x = to_float(v0p[k]) + to_float(v12p[k]);
+      const float g = 1.0f / (1.0f + expf(-x));
+      const float b = to_float(bp[k]);
+      gp[k] = to_bf16(g);
+      op[k] = to_bf16(b + (to_float(fp[k]) - b) * g);
+    }
+    g_4[c] = gu;
+    o_4[c] = ou;
+  }
+}
+
+__global__ void copy_dual_vec8_kernel(const uint4 *__restrict__ src,
+                                      uint4 *__restrict__ dst0,
+                                      uint4 *__restrict__ dst1,
+                                      std::size_t n_vec8) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec8)
+    return;
+  const uint4 v = src[i];
+  dst0[i] = v;
+  dst1[i] = v;
+}
+
+bool is_aligned16(const void *p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
 struct Arena {
   bf16 *data;
   std::size_t size;
@@ -220,14 +274,31 @@ void block_forward_state_tuning_bf16(
                                tape.att_gate);
 
   if (layer_zero) {
-    copy(stream, tape.v_base, v_first, R);
-    copy(stream, tape.v_base, tape.v, R);
+    if ((R & 7u) == 0u && v_first != tape.v_base && tape.v != tape.v_base &&
+        v_first != tape.v && is_aligned16(tape.v_base) &&
+        is_aligned16(v_first) && is_aligned16(tape.v)) {
+      const std::size_t n8 = R >> 3;
+      copy_dual_vec8_kernel<<<blocks(n8), kThreads, 0, stream>>>(
+          reinterpret_cast<const uint4 *>(tape.v_base),
+          reinterpret_cast<uint4 *>(v_first), reinterpret_cast<uint4 *>(tape.v),
+          n8);
+    } else {
+      copy(stream, tape.v_base, v_first, R);
+      copy(stream, tape.v_base, tape.v, R);
+    }
   } else {
     bf16 *v1 = arena.take(static_cast<std::size_t>(rows) * w.rank_v);
     rwkv7_v3a_linear_bf16_launch(stream, rows, C, w.rank_v, xv, w.v1, v1);
     rwkv7_v3a_linear_bf16_launch(stream, rows, w.rank_v, C, v1, w.v2, v12);
-    vres_forward_kernel<<<blocks(R), kThreads, 0, stream>>>(
-        C, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v, R);
+    if ((C & 7) == 0 && is_aligned16(tape.v_base) && is_aligned16(v_first) &&
+        is_aligned16(w.v0) && is_aligned16(v12) && is_aligned16(tape.v_gate) &&
+        is_aligned16(tape.v)) {
+      vres_forward_vec8_kernel<<<rows, kThreads, 0, stream>>>(
+          C >> 3, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v);
+    } else {
+      vres_forward_kernel<<<blocks(R), kThreads, 0, stream>>>(
+          C, tape.v_base, v_first, w.v0, v12, tape.v_gate, tape.v, R);
+    }
   }
   tape.v_first = v_first;
 

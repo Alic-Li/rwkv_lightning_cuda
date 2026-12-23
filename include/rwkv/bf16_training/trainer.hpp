@@ -9,6 +9,13 @@ public:
           const std::string &targets, int time, Json::Value config,
           cudaStream_t stream);
   void bind_tapes(std::vector<rwkv_bf16_training::BlockTapeView> &);
+  // Checks accumulated FP32 gradients on device. Returns false if any entry is
+  // non-finite or overflows; otherwise stores the global L2 norm in `out_grad_norm`.
+  bool check_gradient(double &out_grad_norm);
+  // Applies AdamW update using pre-checked `grad_norm` and optional extra damping
+  // factor (applied on top of `max_grad_norm` clipping), then syncs BF16 weights.
+  void apply_update(float lr, std::uint64_t step, float max_grad_norm,
+                    double grad_norm, float extra_scale = 1.0f);
   double update(float lr, std::uint64_t step, float max_grad_norm = 0.0f);
   void zero_gradient();
   // Contiguous FP32 trainable gradients, reduced before optimizer execution.

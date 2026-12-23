@@ -46,16 +46,9 @@ std::size_t wkv_checkpoint_elements(const WkvShape &shape) {
 }
 
 std::size_t wkv_tape_elements(const WkvShape &shape) {
-  const std::size_t scratch = product(
-      {static_cast<std::size_t>(shape.batch),
-       static_cast<std::size_t>(shape.heads),
-       static_cast<std::size_t>(kWkvCheckpointInterval),
-       static_cast<std::size_t>(shape.head_size),
-       static_cast<std::size_t>(shape.head_size)});
-  const std::size_t checkpoints = wkv_checkpoint_elements(shape);
-  if (checkpoints > std::numeric_limits<std::size_t>::max() - scratch)
-    throw std::overflow_error("state-tuning WKV tape size overflow");
-  return checkpoints + scratch;
+  // Both CUDA and HIP 4-slice backward kernels keep K=4 replay states in
+  // registers (zero HBM scratch beyond checkpoints).
+  return wkv_checkpoint_elements(shape);
 }
 
 } // namespace rwkv7_state_tuning
