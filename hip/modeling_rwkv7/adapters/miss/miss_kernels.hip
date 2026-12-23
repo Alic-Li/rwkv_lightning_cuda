@@ -11,6 +11,12 @@
 namespace rwkv7_miss {
 namespace {
 constexpr int threads = 256;
+__device__ __forceinline__ float subwarp32_sum(float v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    v += __shfl_down(v, offset, 32);
+  return v;
+}
 __global__ void reduce(int rows, int in, int rank, const half *x, float *s) {
   const int q = blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= rows * rank)
@@ -19,6 +25,114 @@ __global__ void reduce(int rows, int in, int rank, const half *x, float *s) {
   for (int k = q % rank; k < in; k += rank)
     sum += __half2float(x[(q / rank) * (size_t)in + k]);
   s[q] = sum;
+}
+// Coalesced MiSS reduction of one row into s[0..rank-1] for rank <= threads.
+__device__ __forceinline__ void reduce_row_to_smem(int in, int rank,
+                                                   const half *x_row,
+                                                   float *s, float *partial) {
+  const int groups = threads / rank;
+  const int j = threadIdx.x % rank, group = threadIdx.x / rank;
+  float sum = 0.0f;
+  if (group < groups) {
+    for (int k = j + group * rank; k < in; k += groups * rank)
+      sum += __half2float(x_row[k]);
+  }
+  partial[threadIdx.x] = sum;
+  __syncthreads();
+  if (threadIdx.x < rank) {
+    sum = 0.0f;
+    for (int g = 0; g < groups; ++g)
+      sum += partial[g * rank + threadIdx.x];
+    s[threadIdx.x] = sum;
+  }
+}
+// Multi-row fused MiSS forward: each CTA owns up to RowTile rows and a slice
+// of outputs, reading x once per row-group and reusing each D weight load
+// across RowTile rows in registers.
+template <int RowTile>
+__global__ void project_multirow(int rows, int in, int out, int rank,
+                                 float scale, const half *__restrict__ x,
+                                 float *__restrict__ saved, bool read_saved,
+                                 const half *__restrict__ d,
+                                 half *__restrict__ y) {
+  extern __shared__ float s[];
+  __shared__ float partial[threads];
+  const int row0 = blockIdx.y * RowTile;
+  const int active_rows = min(RowTile, rows - row0);
+  for (int r = 0; r < active_rows; ++r) {
+    const int row = row0 + r;
+    float *sr = s + r * rank;
+    if (read_saved) {
+      for (int j = threadIdx.x; j < rank; j += threads)
+        sr[j] = saved[row * (size_t)rank + j];
+    } else {
+      reduce_row_to_smem(in, rank, x + row * (size_t)in, sr, partial);
+      if (saved && blockIdx.x == 0 && threadIdx.x < rank)
+        saved[row * (size_t)rank + threadIdx.x] = sr[threadIdx.x];
+    }
+    if (r + 1 < active_rows && !read_saved)
+      __syncthreads();
+  }
+  __syncthreads();
+
+  const bool d_vec8 = (rank & 7) == 0 &&
+                      (reinterpret_cast<uintptr_t>(d) & 15) == 0;
+  const bool d_vec2 = !d_vec8 && (rank & 1) == 0 &&
+                      (reinterpret_cast<uintptr_t>(d) & 3) == 0;
+  const int out_stride = gridDim.x * threads;
+  for (int o = blockIdx.x * threads + threadIdx.x; o < out; o += out_stride) {
+    float delta[RowTile];
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r)
+      delta[r] = 0.0f;
+    const half *d_row = d + o * (size_t)rank;
+    if (d_vec8) {
+      for (int j = 0; j < rank; j += 8) {
+        const uint4 raw = *reinterpret_cast<const uint4 *>(d_row + j);
+        const __half2 *h2 = reinterpret_cast<const __half2 *>(&raw);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float2 dv = __half22float2(h2[e]);
+          const int jj = j + 2 * e;
+#pragma unroll
+          for (int r = 0; r < RowTile; ++r) {
+            if (r < active_rows) {
+              delta[r] = fmaf(s[r * rank + jj], dv.x, delta[r]);
+              delta[r] = fmaf(s[r * rank + jj + 1], dv.y, delta[r]);
+            }
+          }
+        }
+      }
+    } else if (d_vec2) {
+      const __half2 *d2 = reinterpret_cast<const __half2 *>(d_row);
+      for (int j = 0; j < rank; j += 2) {
+        const float2 dv = __half22float2(d2[j >> 1]);
+#pragma unroll
+        for (int r = 0; r < RowTile; ++r) {
+          if (r < active_rows) {
+            delta[r] = fmaf(s[r * rank + j], dv.x, delta[r]);
+            delta[r] = fmaf(s[r * rank + j + 1], dv.y, delta[r]);
+          }
+        }
+      }
+    } else {
+      for (int j = 0; j < rank; ++j) {
+        const float dv = __half2float(d_row[j]);
+#pragma unroll
+        for (int r = 0; r < RowTile; ++r) {
+          if (r < active_rows)
+            delta[r] = fmaf(s[r * rank + j], dv, delta[r]);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+      if (r < active_rows) {
+        const size_t i = (row0 + r) * (size_t)out + o;
+        y[i] = __float2half_rn(fmaf(scale, delta[r], __half2float(y[i])));
+      }
+    }
+  }
 }
 // A CTA shares the reduced input across 256 output channels. Inference needs
 // no global scratch, including decode. FP32 accumulation, one FP16 rounding.
@@ -106,9 +220,9 @@ __device__ __forceinline__ void latent_chunk_body(int in, int rank, int k0,
                                                   int n, const Linear &w,
                                                   const half *xr, float *out) {
   __shared__ float xs[latent_chunk];
-  // Padded rows keep the column folds below bank-conflict free.
-  __shared__ float red[16][threads + 16];
-  float *partial = &red[0][0];
+  // Double-buffered 32-lane sub-warp reductions: 1 barrier per 16-rank tile
+  // instead of 4, portable across RDNA Wave32 and CDNA Wave64.
+  __shared__ float warp_red[2][16][threads >> 5];
   // NoRA: thread t owns inputs 2t and 2t+1 for sixteen coordinates. The first
   // tile of A does not depend on x, so its loads are in flight while the
   // chunk is staged below (one DRAM round trip instead of two).
@@ -181,30 +295,27 @@ __device__ __forceinline__ void latent_chunk_body(int in, int rank, int k0,
   __syncthreads();
   if (nora) {
     const float x0 = k < n ? xs[k] : 0.0f, x1 = k + 1 < n ? xs[k + 1] : 0.0f;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
     for (int start = 0; start < rank; start += 16) {
       const int count = min(16, rank - start);
+      const int buf = (start >> 4) & 1;
       if (start)
         load_a(start);
 #pragma unroll
-      for (int j = 0; j < 16; ++j)
-        red[j][threadIdx.x] = fmaf(x1, av[j].y, x0 * av[j].x);
-      __syncthreads();
-      const int j = threadIdx.x / 16, part = threadIdx.x % 16;
-      float sum = 0.0f;
-#pragma unroll
-      for (int i = part; i < threads; i += 16)
-        sum += red[j][i];
-      __syncthreads();
-      partial[threadIdx.x] = sum;
-      __syncthreads();
-      if (threadIdx.x < count) {
-        sum = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i)
-          sum += partial[threadIdx.x * 16 + i];
-        out[start + threadIdx.x] = sum;
+      for (int j = 0; j < 16; ++j) {
+        const float v = subwarp32_sum(fmaf(x1, av[j].y, x0 * av[j].x));
+        if (lane == 0)
+          warp_red[buf][j][warp] = v;
       }
       __syncthreads();
+      if (threadIdx.x < count) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int wi = 0; wi < (threads >> 5); ++wi)
+          sum += warp_red[buf][threadIdx.x][wi];
+        out[start + threadIdx.x] = sum;
+      }
     }
   } else {
     // MiSS modulo-rank sum restricted to this chunk, read from shared.
@@ -1151,6 +1262,74 @@ bool adapter_rowshare_enabled() {
   static const bool enabled = rwkv_adapter::enabled("RWKV_HIP_ADAPTER_ROWSHARE");
   return enabled;
 }
+// Stage 2 (uniform single-adapter prefill): reuse each D weight vector across
+// RowTile rows in registers when row_slot is null.
+template <int RowTile>
+__global__ void expand_uniform_kernel(int rows, int out, int chunks,
+                                      int max_rank, const Linear *table,
+                                      const float *latent, half *y) {
+  extern __shared__ float s[];
+  const Linear w = table[0];
+  if (!w.d || w.scale == 0.0f)
+    return;
+  const int rank = w.rank;
+  const int row0 = blockIdx.y * RowTile;
+  const int active_rows = min(RowTile, rows - row0);
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total_lat = active_rows * rank;
+  for (int idx = threadIdx.x; idx < total_lat; idx += threads) {
+    const int r = idx / rank;
+    const int j = idx % rank;
+    const float *lat = latent + size_t(row0 + r) * chunks * max_rank;
+    float sum = 0.0f;
+#pragma unroll 4
+    for (int c = 0; c < chunks; ++c)
+      sum += lat[size_t(c) * max_rank + j];
+    s[idx] = sum;
+  }
+  __syncthreads();
+  if (o >= out)
+    return;
+  const half *d = w.d + o * (size_t)rank;
+  float delta[RowTile];
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r)
+    delta[r] = 0.0f;
+  if ((rank & 7) == 0 && (reinterpret_cast<uintptr_t>(d) & 15) == 0) {
+    for (int j = 0; j < rank; j += 8) {
+      const uint4 v = *reinterpret_cast<const uint4 *>(d + j);
+      const __half2 *h = reinterpret_cast<const __half2 *>(&v);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 f = __half22float2(h[e]);
+        const int jj = j + 2 * e;
+#pragma unroll
+        for (int r = 0; r < RowTile; ++r) {
+          if (r < active_rows) {
+            delta[r] = fmaf(s[r * rank + jj], f.x, delta[r]);
+            delta[r] = fmaf(s[r * rank + jj + 1], f.y, delta[r]);
+          }
+        }
+      }
+    }
+  } else {
+    for (int j = 0; j < rank; ++j) {
+      const float dv = __half2float(d[j]);
+#pragma unroll
+      for (int r = 0; r < RowTile; ++r) {
+        if (r < active_rows)
+          delta[r] = fmaf(s[r * rank + j], dv, delta[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r) {
+    if (r < active_rows) {
+      const size_t i = (row0 + r) * (size_t)out + o;
+      y[i] = __float2half_rn(fmaf(w.scale, delta[r], __half2float(y[i])));
+    }
+  }
+}
 } // namespace
 std::size_t forward_rows_scratch(int rows, int in, int max_rank) {
   return size_t(rows) * ((in + latent_chunk - 1) / latent_chunk) * max_rank;
@@ -1186,10 +1365,18 @@ void forward_rows(hipStream_t stream, int rows, int in, int out, int max_rank,
     else
       latent_kernel<false><<<dim3(chunks, n), threads, 0, stream>>>(
           in, chunks, max_rank, slots, table, xs, lat);
-    const int et = (n <= 8) ? 64 : threads;
-    expand_kernel<<<dim3((out + et - 1) / et, n), et,
-                    size_t(max_rank) * sizeof(float), stream>>>(
-        out, chunks, max_rank, slots, table, lat, ys);
+    if (!slots && n > 8 && max_rank <= 256) {
+      constexpr int RowTile = 4;
+      expand_uniform_kernel<RowTile>
+          <<<dim3((out + threads - 1) / threads, (n + RowTile - 1) / RowTile),
+             threads, size_t(RowTile) * max_rank * sizeof(float), stream>>>(
+              n, out, chunks, max_rank, table, lat, ys);
+    } else {
+      const int et = (n <= 8) ? 64 : threads;
+      expand_kernel<<<dim3((out + et - 1) / et, n), et,
+                      size_t(max_rank) * sizeof(float), stream>>>(
+          out, chunks, max_rank, slots, table, lat, ys);
+    }
   }
   checked();
 }
@@ -1413,13 +1600,37 @@ void forward(hipStream_t stream, int rows, const Linear &w, const half *x,
   validate(rows, w);
   if (!x || !y)
     throw std::invalid_argument("null MiSS forward input");
+  const int out_tiles = (w.out + threads - 1) / threads;
+  if (rows >= 4 && w.rank <= threads) {
+    // HIP CDNA GPUs (104-110 CUs/GCD) need more CTAs to saturate medium row counts.
+    constexpr int kTargetBlocks = 512;
+    const int row_tile = (rows >= 512 && w.rank <= 128) ? 4 : 2;
+    const int row_blocks = (rows + row_tile - 1) / row_tile;
+    const int out_blocks =
+        std::min(out_tiles, std::max(1, (kTargetBlocks + row_blocks - 1) / row_blocks));
+    const bool separate = s && out_blocks > 1;
+    if (separate)
+      reduce<<<(rows * w.rank + threads - 1) / threads, threads, 0, stream>>>(
+          rows, w.in, w.rank, x, s);
+    const size_t smem = size_t(row_tile) * w.rank * sizeof(float);
+    if (row_tile == 4) {
+      project_multirow<4><<<dim3(out_blocks, row_blocks), threads, smem,
+                            stream>>>(rows, w.in, w.out, w.rank, w.scale, x, s,
+                                      separate, w.d, y);
+    } else {
+      project_multirow<2><<<dim3(out_blocks, row_blocks), threads, smem,
+                            stream>>>(rows, w.in, w.out, w.rank, w.scale, x, s,
+                                      separate, w.d, y);
+    }
+    checked();
+    return;
+  }
   const bool separate = s && w.out > threads;
   if (separate)
     reduce<<<(rows * w.rank + threads - 1) / threads, threads, 0, stream>>>(
         rows, w.in, w.rank, x, s);
-  project<<<dim3((w.out + threads - 1) / threads, rows), threads,
-            w.rank * sizeof(float), stream>>>(w.in, w.out, w.rank, w.scale, x,
-                                              s, separate, w.d, y);
+  project<<<dim3(out_tiles, rows), threads, w.rank * sizeof(float), stream>>>(
+      w.in, w.out, w.rank, w.scale, x, s, separate, w.d, y);
   checked();
 }
 } // namespace rwkv7_miss
