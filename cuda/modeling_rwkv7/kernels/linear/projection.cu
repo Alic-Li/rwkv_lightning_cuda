@@ -2118,9 +2118,19 @@ void linear_wagv_rank_in_launch_impl(
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1) {
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
+      reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(w1_t) |
+      reinterpret_cast<std::uintptr_t>(a1_t) | reinterpret_cast<std::uintptr_t>(g1_t) |
+      (Groups == 4 ? (reinterpret_cast<std::uintptr_t>(xv) | reinterpret_cast<std::uintptr_t>(v1_t)) : 0u);
+  const std::uintptr_t out_align_mask =
+      reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
+      reinterpret_cast<std::uintptr_t>(g1) |
+      (Groups == 4 ? reinterpret_cast<std::uintptr_t>(v1) : 0u);
   const bool ranks_mma_ok = (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0) &&
                             (Groups < 4 || (Rv % 16 == 0));
-  if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (K % 64 == 0) && ranks_mma_ok) {
+  if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (K % 64 == 0) && ranks_mma_ok &&
+      (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
     const int n_tiles_16 = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) +
                            (Groups == 4 ? ceil_div(Rv, 16) : 0);
     if (M <= 16) {
@@ -2144,11 +2154,6 @@ void linear_wagv_rank_in_launch_impl(
     }
     return;
   }
-  const std::uintptr_t align_mask =
-      reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
-      reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(w1_t) |
-      reinterpret_cast<std::uintptr_t>(a1_t) | reinterpret_cast<std::uintptr_t>(g1_t) |
-      (Groups == 4 ? (reinterpret_cast<std::uintptr_t>(xv) | reinterpret_cast<std::uintptr_t>(v1_t)) : 0u);
   if (M >= 1 && M <= 8 && (K % 8 == 0) && (align_mask & 15u) == 0) {
     const int blocks = static_cast<int>(ceil_div(Rw + Ra + Rg + (Groups == 4 ? Rv : 0), 4));
     if (M == 1) {
@@ -2187,11 +2192,23 @@ void linear_wagv_rank_out_launch_impl(
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
     half* w, half* a, half* g, half* v_out) {
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
+      reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(w2_t) |
+      reinterpret_cast<std::uintptr_t>(a2_t) | reinterpret_cast<std::uintptr_t>(g2_t) |
+      (Groups == 4 ? (reinterpret_cast<std::uintptr_t>(v1) | reinterpret_cast<std::uintptr_t>(v2_t)) : 0u);
+  const std::uintptr_t out_align_mask =
+      reinterpret_cast<std::uintptr_t>(w) | reinterpret_cast<std::uintptr_t>(a) |
+      reinterpret_cast<std::uintptr_t>(g) |
+      (Groups == 4 ? (reinterpret_cast<std::uintptr_t>(v) | reinterpret_cast<std::uintptr_t>(v_first) |
+                      reinterpret_cast<std::uintptr_t>(v0) | reinterpret_cast<std::uintptr_t>(v_out))
+                   : 0u);
   const bool k_mma_ok = (Kw % 32 == 0) && (Ka % 32 == 0) && (Kg % 32 == 0) &&
                         (Groups < 4 || (Kv % 32 == 0));
   const bool k_mma64_ok = (Kw % 64 == 0) && (Ka % 64 == 0) && (Kg % 64 == 0) &&
                           (Groups < 4 || (Kv % 64 == 0));
-  if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (C % 64 == 0) && k_mma_ok) {
+  if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (C % 64 == 0) && k_mma_ok &&
+      (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
     if (k_mma64_ok) {
       // BK=64 reads full 128B L2/DRAM cache lines per row of W_t[C, K].
       if (M <= 16) {
@@ -2220,12 +2237,8 @@ void linear_wagv_rank_out_launch_impl(
   }
   const bool k_vec_ok = (Kw % 8 == 0) && (Ka % 8 == 0) && (Kg % 8 == 0) &&
                         (Groups < 4 || (Kv % 8 == 0));
-  const std::uintptr_t align_mask =
-      reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(a1) |
-      reinterpret_cast<std::uintptr_t>(g1) | reinterpret_cast<std::uintptr_t>(w2_t) |
-      reinterpret_cast<std::uintptr_t>(a2_t) | reinterpret_cast<std::uintptr_t>(g2_t) |
-      (Groups == 4 ? (reinterpret_cast<std::uintptr_t>(v1) | reinterpret_cast<std::uintptr_t>(v2_t)) : 0u);
-  if (M >= 1 && M <= 8 && (C % 32 == 0) && k_vec_ok && (align_mask & 15u) == 0) {
+  if (M >= 1 && M <= 8 && (C % 32 == 0) && k_vec_ok &&
+      (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
     const dim3 grid(static_cast<unsigned>(C / 32), 1, Groups);
     if (M == 1) {
       linear_wagv_rank_out_vec_kernel<Groups, 1><<<grid, 128, 0, stream>>>(

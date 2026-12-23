@@ -549,13 +549,15 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_kv_vector_kernel(
     const int4* const hi_ptr = reinterpret_cast<const int4*>(state_base + (2 * key2 + 1) * N) + segment;
     const int4 lo = StreamState ? __ldcs(lo_ptr) : __ldg(lo_ptr);
     const int4 hi = StreamState ? __ldcs(hi_ptr) : __ldg(hi_ptr);
+    half lo_h[LDG_ELEMS];
+    half hi_h[LDG_ELEMS];
+    std::memcpy(lo_h, &lo, sizeof(lo_h));
+    std::memcpy(hi_h, &hi, sizeof(hi_h));
     const int value0 = segment * LDG_ELEMS;
 #pragma unroll
     for (int q = 0; q < LDG_ELEMS; ++q) {
       const int value = value0 + q;
-      state_smem[value][(value & 31) ^ key2] = __halves2half2(
-          reinterpret_cast<const half*>(&lo)[q],
-          reinterpret_cast<const half*>(&hi)[q]);
+      state_smem[value][(value & 31) ^ key2] = __halves2half2(lo_h[q], hi_h[q]);
     }
   }
   __syncthreads();
@@ -619,8 +621,8 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_kv_vector_kernel(
   __syncthreads();
 #pragma unroll
   for (int pair_segment = tid; pair_segment < HALF2_N * (N / LDG_ELEMS); pair_segment += N) {
-    int4 lo;
-    int4 hi;
+    half lo_h[LDG_ELEMS];
+    half hi_h[LDG_ELEMS];
     const int key2 = pair_segment >> 3;
     const int segment = pair_segment & 7;
     const int value0 = segment * LDG_ELEMS;
@@ -628,9 +630,13 @@ __global__ __launch_bounds__(N, 2) void wkv_fp16_kv_vector_kernel(
     for (int q = 0; q < LDG_ELEMS; ++q) {
       const int value = value0 + q;
       const half2 packed = state_smem[value][(value & 31) ^ key2];
-      reinterpret_cast<half*>(&lo)[q] = packed.x;
-      reinterpret_cast<half*>(&hi)[q] = packed.y;
+      lo_h[q] = packed.x;
+      hi_h[q] = packed.y;
     }
+    int4 lo;
+    int4 hi;
+    std::memcpy(&lo, lo_h, sizeof(lo));
+    std::memcpy(&hi, hi_h, sizeof(hi));
     int4* const lo_ptr = reinterpret_cast<int4*>(state_base + (2 * key2) * N) + segment;
     int4* const hi_ptr = reinterpret_cast<int4*>(state_base + (2 * key2 + 1) * N) + segment;
     if constexpr (StreamState) {

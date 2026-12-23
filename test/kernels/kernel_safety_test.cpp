@@ -44,8 +44,13 @@ std::vector<half> pattern(std::size_t n, float scale = 0.02f) {
 }
 void near(const std::vector<half>& a, const std::vector<half>& b, float tol, const char* msg) {
   require(a.size() == b.size(), msg);
-  for (std::size_t i = 0; i < a.size(); ++i)
-    require(std::fabs(__half2float(a[i]) - __half2float(b[i])) <= tol, msg);
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const float fa = __half2float(a[i]), fb = __half2float(b[i]);
+    if (std::fabs(fa - fb) > tol) {
+      throw std::runtime_error(std::string(msg) + " idx=" + std::to_string(i) +
+          " got=" + std::to_string(fa) + " ref=" + std::to_string(fb));
+    }
+  }
 }
 void sampling() {
   constexpr int B = 3, T = 5, V = 4100;
@@ -67,40 +72,67 @@ void sampling() {
     for (int b = 0; b < B; ++b) require(values[b] == V-1-b, "sampling last time step / scratch stride");
   }
 }
+struct ScopedEnv {
+  std::string name;
+  bool had_prev = false;
+  std::string prev;
+  explicit ScopedEnv(const char* n) : name(n) {
+    if (const char* v = std::getenv(n)) {
+      had_prev = true;
+      prev = v;
+    }
+  }
+  void set(const char* val) const {
+#ifdef _WIN32
+    _putenv_s(name.c_str(), val ? val : "");
+#else
+    if (val) setenv(name.c_str(), val, 1);
+    else unsetenv(name.c_str());
+#endif
+  }
+  ~ScopedEnv() { set(had_prev ? prev.c_str() : nullptr); }
+};
+
 void wkv(int B, int T) {
   constexpr int H = 2, C = H*64;
-  const auto input = pattern(std::size_t(B)*T*C);
-  std::vector<half> neg_input(input.size());
-  for (std::size_t i = 0; i < input.size(); ++i) neg_input[i] = __float2half(-__half2float(input[i]));
+  const std::size_t elems = std::size_t(B)*T*C;
+  auto make_distinct = [&](float scale, int shift) {
+    auto v = pattern(elems + shift, scale);
+    return std::vector<half>(v.begin() + shift, v.begin() + shift + elems);
+  };
   const auto initial = pattern(std::size_t(B)*H*64*64, 0.001f);
-  Buffer<half> x(input), neg_x(neg_input), state(initial), reference_state(initial), y(input.size()), reference_y(input.size());
-  Buffer<half> value(pattern(input.size(), 0.035f));
+  Buffer<half> r(make_distinct(0.02f, 0)), w(make_distinct(0.03f, 7)),
+               k(make_distinct(0.02f, 13)), value(make_distinct(0.02f, 19)),
+               a(make_distinct(-0.015f, 23)), b_in(make_distinct(0.015f, 29));
+  Buffer<half> state(initial), reference_state(initial), y(elems), reference_y(elems);
   Buffer<int> elapsed(std::vector<int>(B, 0));
-  rwkv7_wkv_fp16_seq_launch(nullptr,B,T,C,H,state.p,x.p,x.p,x.p,value.p,neg_x.p,x.p,y.p,elapsed.p);
+  rwkv7_wkv_fp16_seq_launch(nullptr,B,T,C,H,state.p,r.p,w.p,k.p,value.p,a.p,b_in.p,y.p,elapsed.p);
   // Independent sequence/decode launches must give the same recurrence.
   for (int b = 0; b < B; ++b) for (int t = 0; t < T; ++t) {
     elapsed.set(std::vector<int>(B, t));
     const auto offset = (std::size_t(b)*T+t)*C;
     rwkv7_wkv_fp16_one_launch(nullptr,1,C,H,reference_state.p+std::size_t(b)*H*64*64,
-        x.p+offset,x.p+offset,x.p+offset,value.p+offset,neg_x.p+offset,x.p+offset,reference_y.p+offset,elapsed.p);
+        r.p+offset,w.p+offset,k.p+offset,value.p+offset,a.p+offset,b_in.p+offset,reference_y.p+offset,elapsed.p);
   }
   near(y.get(), reference_y.get(), 0.002f, "FP16 WKV sequence/decode");
   near(state.get(), reference_state.get(), 0.002f, "FP16 WKV state");
   std::vector<float> initial32(initial.size());
   for (std::size_t i=0; i<initial.size(); ++i) initial32[i]=__half2float(initial[i]);
   Buffer<float> state32(initial32), ref32(initial32);
-  rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,1,ref32.p,x.p,x.p,x.p,value.p,neg_x.p,x.p,reference_y.p);
+  rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,1,ref32.p,r.p,w.p,k.p,value.p,a.p,b_in.p,reference_y.p);
   const auto ref_out = reference_y.get();
   const auto ref_state = ref32.get();
   for (int mode : {0,2,3,4,5,6,7,8,9}) {
     state32.set(initial32);
-    rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,mode,state32.p,x.p,x.p,x.p,value.p,neg_x.p,x.p,y.p);
+    rwkv7_wkv_fp32io16_launch(nullptr,B,T,C,H,mode,state32.p,r.p,w.p,k.p,value.p,a.p,b_in.p,y.p);
     near(y.get(), ref_out, 0.001f, "FP32 WKV modes");
     const auto got=state32.get();
     for (std::size_t i=0;i<got.size();++i) require(std::fabs(got[i]-ref_state[i])<1e-5f,"FP32 WKV state");
   }
 }
 void wkv_albatross_large_fp16() {
+  ScopedEnv dplr_guard("RWKV_WKV_DPLR");
+  dplr_guard.set(nullptr);
   // Default FP16 WKV must keep Albatross dithered recurrence (chunk_dplr is opt-in).
   require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 64, 64), "chunk_dplr must default off");
   require(!rwkv7_wkv_fp16_uses_chunk_dplr(4, 128, 64), "chunk_dplr must default off for batch prefill");
@@ -109,15 +141,19 @@ void wkv_albatross_large_fp16() {
   // and kv_vector (T=1, B*H=20480, including negative inactive slot_indices) against exact B=1 one_w0.
   {
     constexpr int B = 20, T = 4, H = 64, C = H * 64;
-    const auto input = pattern(std::size_t(B) * T * C);
-    const auto value = pattern(std::size_t(B) * T * C, 0.035f);
+    const std::size_t elems = std::size_t(B) * T * C;
+    auto mk = [&](float sc, int sh) {
+      auto v = pattern(elems + sh, sc);
+      return std::vector<half>(v.begin() + sh, v.begin() + sh + elems);
+    };
     const auto w0 = pattern(C, 0.05f);
     const auto initial = pattern(std::size_t(B) * H * 64 * 64, 0.001f);
     std::vector<int> el(B);
     for (int b = 0; b < B; ++b) el[b] = b * 7 + 3;
-    Buffer<half> x(input), v(value), bw0(w0), state(initial), y(input.size());
+    Buffer<half> r(mk(0.04f, 0)), w(mk(0.05f, 5)), k(mk(0.045f, 11)), v(mk(0.035f, 17)),
+                 a(mk(-0.035f, 23)), b_in(mk(0.04f, 31)), bw0(w0), state(initial), y(elems);
     Buffer<int> elapsed(el);
-    rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, state.p, x.p, x.p, bw0.p, x.p, v.p, x.p, x.p, y.p, elapsed.p);
+    rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, state.p, r.p, w.p, bw0.p, k.p, v.p, a.p, b_in.p, y.p, elapsed.p);
     const auto got_y = y.get();
     const auto got_s = state.get();
 
@@ -130,8 +166,8 @@ void wkv_albatross_large_fp16() {
       for (int t = 0; t < T; ++t) {
         ref_el.set({el[b] + t});
         const std::size_t off = (std::size_t(b) * T + t) * C;
-        rwkv7_wkv_fp16_seq_w0_launch(nullptr, 1, 1, C, H, ref_s.p, x.p + off, x.p + off, bw0.p,
-            x.p + off, v.p + off, x.p + off, x.p + off, ref_y.p + std::size_t(t) * C, ref_el.p);
+        rwkv7_wkv_fp16_seq_w0_launch(nullptr, 1, 1, C, H, ref_s.p, r.p + off, w.p + off, bw0.p,
+            k.p + off, v.p + off, a.p + off, b_in.p + off, ref_y.p + std::size_t(t) * C, ref_el.p);
       }
       const auto ry = ref_y.get();
       const auto rs = ref_s.get();
@@ -145,8 +181,11 @@ void wkv_albatross_large_fp16() {
 
   for (int B : {250, 320}) {
     constexpr int H = 64, C = H * 64;
-    const auto input = pattern(std::size_t(B) * C);
-    const auto value = pattern(std::size_t(B) * C, 0.035f);
+    const std::size_t elems = std::size_t(B) * C;
+    auto mk = [&](float sc, int sh) {
+      auto v = pattern(elems + sh, sc);
+      return std::vector<half>(v.begin() + sh, v.begin() + sh + elems);
+    };
     const auto w0 = pattern(C, 0.05f);
     // Use compact physical slot pool of 4 slots mapped via slot_indices, plus -1 inactive rows.
     constexpr int S = 4;
@@ -156,11 +195,14 @@ void wkv_albatross_large_fp16() {
     slots[B / 2] = 0;
     slots[B - 1] = 3;
     std::vector<int> el{11, 22, 33, 44};
-    Buffer<half> x(input), v(value), bw0(w0), state(initial), y(input.size());
+    // Pre-poison output buffer with non-zero sentinels to verify slot < 0 explicitly zeroes y.
+    std::vector<half> poisoned(elems, __float2half(3.25f));
+    Buffer<half> r(mk(0.04f, 0)), w(mk(0.05f, 3)), k(mk(0.045f, 9)), v(mk(0.035f, 15)),
+                 a(mk(-0.035f, 21)), b_in(mk(0.04f, 27)), bw0(w0), state(initial), y(poisoned);
     Buffer<int32_t> d_slots(slots);
     Buffer<int> elapsed(el);
     rwkv7_wkv_fp16_one_w0_indexed_launch(
-        nullptr, B, C, H, state.p, d_slots.p, x.p, x.p, bw0.p, x.p, v.p, x.p, x.p, y.p, elapsed.p);
+        nullptr, B, C, H, state.p, d_slots.p, r.p, w.p, bw0.p, k.p, v.p, a.p, b_in.p, y.p, elapsed.p);
     const auto got_y = y.get();
     const auto got_s = state.get();
     // Inactive row must be zeroed.
@@ -175,13 +217,111 @@ void wkv_albatross_large_fp16() {
       Buffer<half> ref_s(ref_s_init), ref_y(C);
       Buffer<int> ref_el(std::vector<int>{el[sl]});
       const std::size_t off = std::size_t(b) * C;
-      rwkv7_wkv_fp16_seq_w0_launch(nullptr, 1, 1, C, H, ref_s.p, x.p + off, x.p + off, bw0.p,
-          x.p + off, v.p + off, x.p + off, x.p + off, ref_y.p, ref_el.p);
+      rwkv7_wkv_fp16_seq_w0_launch(nullptr, 1, 1, C, H, ref_s.p, r.p + off, w.p + off, bw0.p,
+          k.p + off, v.p + off, a.p + off, b_in.p + off, ref_y.p, ref_el.p);
       std::vector<half> gy(got_y.begin() + off, got_y.begin() + off + C);
       std::vector<half> gs(got_s.begin() + s_off, got_s.begin() + s_off + H * 64 * 64);
       near(gy, ref_y.get(), 0.002f, "large FP16 T=1 indexed output");
       near(gs, ref_s.get(), 0.002f, "large FP16 T=1 indexed state");
     }
+  }
+}
+
+void lowrank_mma_and_vec_accuracy() {
+  // Verify Split-K WARP_K=4/2/1 MMA (including multi-step k_steps > 1 and partial WARP_K tails),
+  // BM=16/32 BK=32/64 rank_out MMA, cooperative SMEM rank_out_vec (Rows=4,8), and misaligned fallback.
+  auto ref_matmul_nt = [](const std::vector<half>& x, const std::vector<half>& wt,
+                          int M, int K, int N, int act) {
+    std::vector<half> out(std::size_t(M) * N);
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+          float xv = __half2float(x[std::size_t(m) * K + k]);
+          if (act == 1) xv = __half2float(__float2half_rn(std::tanh(xv)));
+          else if (act == 2) xv = __half2float(__float2half_rn(1.0f / (1.0f + std::exp(-xv))));
+          acc += xv * __half2float(wt[std::size_t(n) * K + k]);
+        }
+        out[std::size_t(m) * N + n] = __float2half_rn(acc);
+      }
+    }
+    return out;
+  };
+  for (auto cfg : {std::pair<int,int>{320, 64}, {192, 32}, {704, 64}}) {
+    const int K = cfg.first, R = cfg.second;
+    const auto w1_h = pattern(std::size_t(R) * K, 0.015f);
+    const auto a1_h = pattern(std::size_t(R) * K, 0.014f);
+    const auto g1_h = pattern(std::size_t(R) * K, 0.013f);
+    const auto v1_h = pattern(std::size_t(R) * K, 0.016f);
+    const auto w2_h = pattern(std::size_t(K) * R, 0.015f);
+    const auto a2_h = pattern(std::size_t(K) * R, 0.016f);
+    const auto g2_h = pattern(std::size_t(K) * R, 0.018f);
+    const auto v2_h = pattern(std::size_t(K) * R, 0.015f);
+    const auto v0_h = pattern(K, 0.05f);
+    Buffer<half> w1_t(w1_h), a1_t(a1_h), g1_t(g1_h), v1_t(v1_h);
+    Buffer<half> w2_t(w2_h), a2_t(a2_h), g2_t(g2_h), v2_t(v2_h), v0(v0_h);
+    for (int M : {3, 4, 17, 33}) {
+      const auto xw_h = pattern(std::size_t(M) * K, 0.018f);
+      const auto xa_h = pattern(std::size_t(M) * K, 0.017f);
+      const auto xg_h = pattern(std::size_t(M) * K, 0.016f);
+      const auto xv_h = pattern(std::size_t(M) * K, 0.019f);
+      const auto vb_h = pattern(std::size_t(M) * K, 0.05f);
+      const auto vf_h = pattern(std::size_t(M) * K, 0.06f);
+      Buffer<half> xw(xw_h), xa(xa_h), xg(xg_h), xv(xv_h), vb(vb_h), vf(vf_h);
+      Buffer<half> lw(std::size_t(M) * R), la(std::size_t(M) * R),
+                   lg(std::size_t(M) * R), lv(std::size_t(M) * R);
+      rwkv7_v3a_linear_wagv_rank_in_f16_launch(
+          nullptr, M, K, R, R, R, R,
+          xw.p, xa.p, xg.p, xv.p, w1_t.p, a1_t.p, g1_t.p, v1_t.p,
+          lw.p, la.p, lg.p, lv.p);
+      near(lw.get(), ref_matmul_nt(xw_h, w1_h, M, K, R, 0), 0.02f, "lowrank in w1");
+      near(la.get(), ref_matmul_nt(xa_h, a1_h, M, K, R, 0), 0.02f, "lowrank in a1");
+      near(lg.get(), ref_matmul_nt(xg_h, g1_h, M, K, R, 0), 0.02f, "lowrank in g1");
+      near(lv.get(), ref_matmul_nt(xv_h, v1_h, M, K, R, 0), 0.02f, "lowrank in v1");
+
+      Buffer<half> ow(std::size_t(M) * K), oa(std::size_t(M) * K),
+                   og(std::size_t(M) * K), ov(std::size_t(M) * K);
+      rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+          nullptr, M, K, R, R, R, R,
+          lw.p, la.p, lg.p, lv.p, w2_t.p, a2_t.p, g2_t.p, v2_t.p,
+          vb.p, vf.p, v0.p, ow.p, oa.p, og.p, ov.p);
+      const auto lw_h = lw.get(), la_h = la.get(), lg_h = lg.get(), lv_h = lv.get();
+      near(ow.get(), ref_matmul_nt(lw_h, w2_h, M, R, K, 1), 0.02f, "lowrank out w");
+      near(oa.get(), ref_matmul_nt(la_h, a2_h, M, R, K, 0), 0.02f, "lowrank out a");
+      near(og.get(), ref_matmul_nt(lg_h, g2_h, M, R, K, 2), 0.02f, "lowrank out g");
+      const auto v_lin = ref_matmul_nt(lv_h, v2_h, M, R, K, 0);
+      std::vector<half> v_ref(std::size_t(M) * K);
+      for (int m = 0; m < M; ++m) for (int c = 0; c < K; ++c) {
+        const float gate = 1.0f / (1.0f + std::exp(-(__half2float(v0_h[c]) + __half2float(v_lin[std::size_t(m)*K + c]))));
+        const float b0 = __half2float(vb_h[std::size_t(m)*K + c]), f0 = __half2float(vf_h[std::size_t(m)*K + c]);
+        v_ref[std::size_t(m)*K + c] = __float2half_rn(b0 + (f0 - b0) * gate);
+      }
+      near(ov.get(), v_ref, 0.02f, "lowrank out v");
+    }
+  }
+  // Cooperative SMEM rank_out_vec path (C % 64 != 0, C % 32 == 0, M=4,8, K=560 > kChunk)
+  for (int M : {4, 7}) {
+    constexpr int C = 96, K = 560;
+    const auto x_h = pattern(std::size_t(M) * K, 0.02f);
+    const auto wt_h = pattern(std::size_t(C) * K, 0.02f);
+    Buffer<half> x(x_h), wt(wt_h), ow(std::size_t(M) * C), oa(std::size_t(M) * C), og(std::size_t(M) * C);
+    rwkv7_v3a_linear_wag_rank_out_f16_launch(
+        nullptr, M, C, K, K, K, x.p, x.p, x.p, wt.p, wt.p, wt.p, ow.p, oa.p, og.p);
+    near(ow.get(), ref_matmul_nt(x_h, wt_h, M, K, C, 1), 0.02f, "lowrank vec smem w");
+    near(oa.get(), ref_matmul_nt(x_h, wt_h, M, K, C, 0), 0.02f, "lowrank vec smem a");
+    near(og.get(), ref_matmul_nt(x_h, wt_h, M, K, C, 2), 0.02f, "lowrank vec smem g");
+  }
+  // Misaligned pointer fallback at M=3 (must not fault with cudaErrorMisalignedAddress)
+  {
+    constexpr int M = 3, K = 64, R = 16;
+    const auto x_h = pattern(std::size_t(M) * K + 1, 0.03f);
+    const auto wt_h = pattern(std::size_t(R) * K, 0.03f);
+    Buffer<half> x(x_h), wt(wt_h), ow(std::size_t(M) * R), oa(std::size_t(M) * R), og(std::size_t(M) * R);
+    rwkv7_v3a_linear_wag_rank_in_f16_launch(
+        nullptr, M, K, R, R, R, x.p + 1, x.p + 1, x.p + 1, wt.p, wt.p, wt.p, ow.p, oa.p, og.p);
+    check(cudaDeviceSynchronize());
+    std::vector<half> x_slice(x_h.begin() + 1, x_h.end());
+    near(ow.get(), ref_matmul_nt(x_slice, wt_h, M, K, R, 0), 0.02f, "lowrank misaligned fallback");
   }
 }
 void sparse(int C, int F, int rows) {
@@ -720,48 +860,42 @@ void guard_page_tail_safety() {
   const bool sm80_plus = dev_info.compute_major >= 8;
 
   // Exercise guard-page safety on both default Albatross WKV and opt-in chunk DPLR partial tails.
-  auto set_dplr_env = [](const char* val) {
-#ifdef _WIN32
-    _putenv_s("RWKV_WKV_DPLR", val ? val : "");
-#else
-    if (val) setenv("RWKV_WKV_DPLR", val, 1);
-    else unsetenv("RWKV_WKV_DPLR");
-#endif
-  };
-  for (int enable_dplr : {0, 1}) {
-    if (enable_dplr && !sm80_plus) continue;
-    set_dplr_env(enable_dplr ? "1" : "0");
-    if (enable_dplr) {
-      require(rwkv7_wkv_fp16_uses_chunk_dplr(1, 47, 4), "guard page test must exercise chunk DPLR partial tail");
-    } else {
-      require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 47, 4), "default WKV must stay on Albatross dithered path");
-    }
-    for (int T : {1, 7, 17, 31, 41, 47, 55, 63}) {
-      constexpr int B = 1, H = 4, C = H * 64;
-      const auto r_host = pattern(std::size_t(B) * T * C, 0.02f);
-      const auto w_host = pattern(std::size_t(B) * T * C, 0.02f);
-      const auto k_host = pattern(std::size_t(B) * T * C, 0.02f);
-      const auto v_host = pattern(std::size_t(B) * T * C, 0.03f);
-      const auto a_host = pattern(std::size_t(B) * T * C, 0.015f);
-      const auto b_host = pattern(std::size_t(B) * T * C, 0.015f);
-      const auto w0_host = pattern(C, 0.01f);
-      const auto init_state = pattern(std::size_t(B) * H * 64 * 64, 0.001f);
+  {
+    ScopedEnv dplr_guard("RWKV_WKV_DPLR");
+    for (int enable_dplr : {0, 1}) {
+      if (enable_dplr && !sm80_plus) continue;
+      dplr_guard.set(enable_dplr ? "1" : "0");
+      if (enable_dplr) {
+        require(rwkv7_wkv_fp16_uses_chunk_dplr(1, 47, 4), "guard page test must exercise chunk DPLR partial tail");
+      } else {
+        require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 47, 4), "default WKV must stay on Albatross dithered path");
+      }
+      for (int T : {1, 7, 17, 31, 41, 47, 55, 63}) {
+        constexpr int B = 1, H = 4, C = H * 64;
+        const auto r_host = pattern(std::size_t(B) * T * C, 0.02f);
+        const auto w_host = pattern(std::size_t(B) * T * C, 0.02f);
+        const auto k_host = pattern(std::size_t(B) * T * C, 0.02f);
+        const auto v_host = pattern(std::size_t(B) * T * C, 0.03f);
+        const auto a_host = pattern(std::size_t(B) * T * C, 0.015f);
+        const auto b_host = pattern(std::size_t(B) * T * C, 0.015f);
+        const auto w0_host = pattern(C, 0.01f);
+        const auto init_state = pattern(std::size_t(B) * H * 64 * 64, 0.001f);
 
-      GuardPageBuffer<half> r(r_host), w(w_host), k(k_host), v(v_host), a(a_host), b(b_host);
-      GuardPageBuffer<half> w0(w0_host), state(init_state), y(r_host.size());
-      Buffer<int> elapsed(std::vector<int>(B, 0));
+        GuardPageBuffer<half> r(r_host), w(w_host), k(k_host), v(v_host), a(a_host), b(b_host);
+        GuardPageBuffer<half> w0(w0_host), state(init_state), y(r_host.size());
+        Buffer<int> elapsed(std::vector<int>(B, 0));
 
-      rwkv7_wkv_fp16_seq_launch(nullptr, B, T, C, H, state.p, r.p, w.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
-      check(cudaDeviceSynchronize());
+        rwkv7_wkv_fp16_seq_launch(nullptr, B, T, C, H, state.p, r.p, w.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
+        check(cudaDeviceSynchronize());
 
-      state.set(init_state);
-      rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, state.p, r.p, w.p, w0.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
-      check(cudaDeviceSynchronize());
-      const auto y_out = y.get();
-      for (half hv : y_out) require(std::isfinite(__half2float(hv)), "guard page WKV output finite");
+        state.set(init_state);
+        rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, state.p, r.p, w.p, w0.p, k.p, v.p, a.p, b.p, y.p, elapsed.p);
+        check(cudaDeviceSynchronize());
+        const auto y_out = y.get();
+        for (half hv : y_out) require(std::isfinite(__half2float(hv)), "guard page WKV output finite");
+      }
     }
   }
-  set_dplr_env(nullptr);
 
   {
     constexpr int K = 256, N = 128;
@@ -838,6 +972,7 @@ int main() {
     state_slices<std::uint16_t>(); state_slices<float>();
     for (auto bt : {std::pair<int,int>{1,8},{1,5},{1,16},{1,64},{4,4},{3,3},{8,1},{65,1},{129,1}}) wkv(bt.first,bt.second);
     wkv_albatross_large_fp16();
+    lowrank_mma_and_vec_accuracy();
     sparse(256,512,2); sparse(768,384,2); sparse(512,1024,2);
     odd_linear(); sliced_exact_output(); odd_elementwise(); normalization_tiles(); quantized_batch(); concurrent_linear();
     guard_page_tail_safety();
