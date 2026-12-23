@@ -3,6 +3,7 @@
 #include "rwkv_quantized.hpp"
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
+#include "rwkv/hip/runtime_compat.hpp"
 #include "rwkv/runtime/graph_capture_guard.hpp"
 
 namespace rwkv7_server::modeling {
@@ -568,7 +569,7 @@ bool current_device_is_gfx90a() {
   hipDeviceProp_t props{};
   check_hip(hipGetDevice(&device), "query backend device");
   check_hip(hipGetDeviceProperties(&props, device), "query backend architecture");
-  return std::strncmp(props.gcnArchName, "gfx90a", 6) == 0;
+  return rwkv_hip::is_cdna_arch(props.gcnArchName);
 }
 
 void maybe_upload_gpu_emb_ln0_f16(HipWeights& weights) {

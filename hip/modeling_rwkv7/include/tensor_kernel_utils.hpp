@@ -19,7 +19,7 @@ inline int64_t ceil_div(int64_t n, int64_t d) {
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
-    x += __shfl_down_sync(0xffffffffffffffffull, x, offset);
+    x += __shfl_down(x, offset, 32);
   }
   return x;
 }
