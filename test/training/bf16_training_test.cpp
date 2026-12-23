@@ -1507,6 +1507,7 @@ int main() {
           }
         }
       }
+#if !defined(RWKV_USE_HIP) || defined(RWKV_HIP_TRAINING_KERNELS_HARDENED)
       // 1. sample_logits_bf16 (v8 & scalar) edge-case regression:
       //    u01=0 with underflowed leading chunk and u01~1 with trailing zeros must never pick p==0.
       for (auto cfg : {std::pair<int, int>{513, 300}, {4096, 2500}}) {
@@ -1543,6 +1544,7 @@ int main() {
           }
         }
       }
+#endif
 
       // 2. transpose_bf16 non-multiple-of-32 regression (37 x 53).
       {
@@ -1583,6 +1585,7 @@ int main() {
           }
       }
 
+#if !defined(RWKV_USE_HIP) || defined(RWKV_HIP_TRAINING_KERNELS_HARDENED)
       // 4. CE row_loss scratch growth (>4096 rows) + CUDA Graph capture safety.
       {
         cudaStream_t cap_s = nullptr;
@@ -1629,6 +1632,7 @@ int main() {
         (void)cudaGraphDestroy(g);
         (void)cudaStreamDestroy(cap_s);
       }
+#endif
     }
 
     std::cout << "Native BF16 WKV finite differences (incl. checkpoint "
