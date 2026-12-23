@@ -1,4 +1,5 @@
 #include "linear.hpp"
+#include "rwkv/hip/runtime_compat.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "test_common.hpp"
 
@@ -13,7 +14,7 @@ int main(int argc, char**) {
   hipDeviceProp_t props{};
   require_cuda(hipGetDevice(&device), "get device");
   require_cuda(hipGetDeviceProperties(&props, device), "get architecture");
-  if (std::strncmp(props.gcnArchName, "gfx90a", 6) != 0) return 77;
+  if (!rwkv_hip::is_cdna_arch(props.gcnArchName)) return 77;
 
   constexpr int K = 2048, N = 2048, rows = 65;
   GpuTensor w;

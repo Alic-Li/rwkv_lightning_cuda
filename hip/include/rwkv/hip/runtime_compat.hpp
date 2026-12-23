@@ -1,7 +1,39 @@
 #pragma once
 
+#include <cstring>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
+    defined(__gfx942__)
+#define RWKV_HIP_CDNA_MFMA 1
+#else
+#define RWKV_HIP_CDNA_MFMA 0
+#endif
+
+namespace rwkv_hip {
+inline bool is_cdna_arch(const char* arch) {
+  if (!arch) return false;
+  return std::strncmp(arch, "gfx90a", 6) == 0 ||
+         std::strncmp(arch, "gfx940", 6) == 0 ||
+         std::strncmp(arch, "gfx941", 6) == 0 ||
+         std::strncmp(arch, "gfx942", 6) == 0;
+}
+
+inline bool is_cdna_device() {
+  static thread_local int cached_dev = -1;
+  static thread_local bool cached_cdna = false;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  if (dev != cached_dev) {
+    hipDeviceProp_t prop{};
+    cached_cdna = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+                  is_cdna_arch(prop.gcnArchName);
+    cached_dev = dev;
+  }
+  return cached_cdna;
+}
+}  // namespace rwkv_hip
 
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;
