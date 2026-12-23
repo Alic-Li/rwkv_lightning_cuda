@@ -5,9 +5,12 @@
 #include "batch.hpp"
 #include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/executor.hpp"
-#include <cstdint>
-#include <stdexcept>
 #include <chrono>
+#include <cstdint>
+#include <deque>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 #ifdef RWKV_NCCL_DP
 #include "nccl_dp.hpp"
@@ -83,15 +86,33 @@ private:
   rwkv_bf16_training::Executor executor;
   Metrics metrics;
   std::uint64_t global_step = 0;
+  std::uint64_t total_trained_tokens_ = 0;
+  std::uint64_t decay_start_tokens_ = 0;
+  bool decay_start_recorded_ = false;
+  std::deque<double> gnorm_hist_;
+  std::uint64_t consecutive_spikes_ = 0;
+  std::uint64_t spikes_total_ = 0;
+  bool pending_nonfinite_ = false;
+  std::uint64_t last_eval_step_ = ~std::uint64_t(0);
+  std::vector<EvalBucket> eval_buckets_;
   std::size_t skipped = 0;
   int resume_epoch = 1;
   std::uint64_t resume_row = 0;
 
+  bool spike_guard_enabled() const {
+    return options.grad_spike_factor > 0.0f || options.grad_spike_abs_max > 0.0f;
+  }
+  bool reached_target_tokens() const {
+    return options.target_tokens > 0 &&
+           total_trained_tokens_ >= options.target_tokens;
+  }
   void run_epoch(const rwkv7_server::TrieTokenizer &tokenizer, int epoch);
   StepMetrics train_step(PrefetchedBatch &cur);
   float backward(const std::vector<Sample> &batch,
                  const MicroGroups &micro_groups, std::size_t batch_tokens);
-  double update(float lr, std::uint64_t next_step);
+  double update(float lr, std::uint64_t next_step, StepMetrics &step);
+  void run_eval(double &out_macro_nll,
+                std::vector<std::pair<std::string, double>> &out_buckets);
   void resume(std::size_t dataset_rows);
   void save_checkpoint(int epoch, std::uint64_t data_row);
   void export_final();

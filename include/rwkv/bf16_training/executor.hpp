@@ -86,7 +86,8 @@ public:
       RlBackwardStats *rl_stats = nullptr);
   std::vector<float> score(const FrozenModelView &,
                            const std::vector<int> &tokens, const float *initial,
-                           float temperature = 1.0f);
+                           float temperature = 1.0f,
+                           const std::vector<int> *label_ids = nullptr);
 
 private:
   struct Impl;

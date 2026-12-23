@@ -50,8 +50,9 @@ std::vector<float> Executor::last_logits() const {
 }
 std::vector<float> Executor::score(const FrozenModelView &m,
                                    const std::vector<int> &tokens,
-                                   const float *initial, float temperature) {
-  return impl_->score(m, tokens, initial, temperature);
+                                   const float *initial, float temperature,
+                                   const std::vector<int> *label_ids) {
+  return impl_->score(m, tokens, initial, temperature, label_ids);
 }
 
 void Executor::reserve_sequence(int tokens) { impl_->reserve_sequence(tokens); }

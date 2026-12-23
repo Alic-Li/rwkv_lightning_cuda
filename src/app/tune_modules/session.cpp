@@ -97,6 +97,41 @@ TrainingSession::TrainingSession(const Options &options,
     std::filesystem::create_directories(options.output);
 }
 
+void TrainingSession::run_eval(
+    double &out_macro_nll,
+    std::vector<std::pair<std::string, double>> &out_buckets) {
+  out_buckets.clear();
+  out_macro_nll = 0.0;
+  if (!primary || eval_buckets_.empty())
+    return;
+  double macro_sum = 0.0;
+  std::size_t macro_count = 0;
+  for (const auto &bucket : eval_buckets_) {
+    double nll_sum = 0.0;
+    double w_sum = 0.0;
+    for (const auto &sample : bucket.samples) {
+      const auto logp = executor.score(frozen, sample.tokens,
+                                       buffers.time_state.p, 1.0f,
+                                       &sample.labels);
+      for (std::size_t i = 0; i < logp.size(); ++i) {
+        const float w = sample.weights[i + 1];
+        if (w > 0.0f) {
+          nll_sum += static_cast<double>(-logp[i]) * static_cast<double>(w);
+          w_sum += static_cast<double>(w);
+        }
+      }
+    }
+    const double b_nll = w_sum > 0.0 ? (nll_sum / w_sum) : 0.0;
+    out_buckets.push_back({bucket.name, b_nll});
+    if (w_sum > 0.0) {
+      macro_sum += b_nll;
+      ++macro_count;
+    }
+  }
+  out_macro_nll =
+      macro_count > 0 ? macro_sum / static_cast<double>(macro_count) : 0.0;
+}
+
 void TrainingSession::run_epoch(const rwkv7_server::TrieTokenizer &tokenizer,
                                 int epoch) {
   BatchReader reader(options.data, tokenizer, options.batch_size, options.ctx,
@@ -111,15 +146,36 @@ void TrainingSession::run_epoch(const rwkv7_server::TrieTokenizer &tokenizer,
     skipped += cur.skipped_rows;
     if (cur.batch.empty())
       break;
-    if (!cur.exhausted &&
+    const bool will_hit_tok =
+        options.target_tokens > 0 &&
+        (total_trained_tokens_ + cur.batch_tokens) >= options.target_tokens;
+    if (!cur.exhausted && !will_hit_tok &&
         (!options.max_steps || global_step + 1 < options.max_steps))
       pending = prefetch();
-    const auto step = train_step(cur);
+    auto step = train_step(cur);
     ++global_step;
+    if (!step.spike_skipped)
+      total_trained_tokens_ += cur.batch_tokens;
+    step.total_trained_tokens = total_trained_tokens_;
+    const bool stop_steps = options.max_steps && global_step >= options.max_steps;
+    const bool stop_tokens = reached_target_tokens();
+    if (!pending.valid() && !cur.exhausted && !stop_steps && !stop_tokens)
+      pending = prefetch();
+    const bool is_final =
+        stop_steps || stop_tokens || (cur.exhausted && epoch == options.epochs);
+    if (!options.eval_data.empty() && options.eval_every &&
+        (global_step % options.eval_every == 0 || is_final)) {
+      run_eval(step.eval_nll, step.eval_buckets);
+      step.has_eval = primary && !eval_buckets_.empty();
+      last_eval_step_ = global_step;
+#ifdef RWKV_NCCL_DP
+      dp.barrier(stream.value);
+#endif
+    }
     metrics.record(options, primary, step, epoch, global_step, planned);
     if (options.save_every && global_step % options.save_every == 0)
       save_checkpoint(epoch, cur.end_row);
-    if (options.max_steps && global_step >= options.max_steps)
+    if (stop_steps || stop_tokens)
       break;
   }
 }
@@ -130,6 +186,8 @@ void TrainingSession::run(const rwkv7_server::TrieTokenizer &tokenizer,
 #ifdef RWKV_NCCL_DP
   prepare_dp();
 #endif
+  if (!options.eval_data.empty() && primary)
+    eval_buckets_ = load_eval_buckets(options.eval_data, tokenizer, options.ctx);
   std::array<std::uint64_t, 2> session_parts{0, 0};
   if (primary)
     session_parts = make_session_parts();
@@ -142,11 +200,32 @@ void TrainingSession::run(const rwkv7_server::TrieTokenizer &tokenizer,
   const bool resumed = false;
 #endif
   metrics.open(options, primary, session_parts, resumed, global_step);
+  if (options.eval_at_start && !options.eval_data.empty()) {
+    double eval_nll = 0.0;
+    std::vector<std::pair<std::string, double>> buckets;
+    run_eval(eval_nll, buckets);
+    metrics.record_eval_only(primary, global_step, eval_nll, buckets);
+#ifdef RWKV_NCCL_DP
+    dp.barrier(stream.value);
+#endif
+  }
   for (int epoch = resume_epoch;
        epoch <= options.epochs &&
-       (!options.max_steps || global_step < options.max_steps);
+       (!options.max_steps || global_step < options.max_steps) &&
+       !reached_target_tokens();
        ++epoch)
     run_epoch(tokenizer, epoch);
+  if (!options.eval_data.empty() && options.eval_every && global_step > 0 &&
+      last_eval_step_ != global_step) {
+    double eval_nll = 0.0;
+    std::vector<std::pair<std::string, double>> buckets;
+    run_eval(eval_nll, buckets);
+    metrics.record_eval_only(primary, global_step, eval_nll, buckets);
+    last_eval_step_ = global_step;
+#ifdef RWKV_NCCL_DP
+    dp.barrier(stream.value);
+#endif
+  }
   export_final();
 }
 
