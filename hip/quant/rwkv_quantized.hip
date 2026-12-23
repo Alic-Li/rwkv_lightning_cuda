@@ -163,19 +163,7 @@ __global__ void quant_gemv(int M, int K, int N, const half *x,
 #if !defined(RWKV_QUANT_SCALAR_ONLY)
 
 static bool is_gfx90a_device() {
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64)
-    return false;
-  static int cache[64] = {};
-  if (cache[dev] == 0) {
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        rwkv_hip::is_cdna_arch(prop.gcnArchName))
-      cache[dev] = 1;
-    else
-      cache[dev] = -1;
-  }
-  return cache[dev] == 1;
+  return rwkv_hip::is_cdna_device();
 }
 
 static int device_cu_count() {
@@ -222,8 +210,12 @@ __device__ __forceinline__ f16x4 unpack_i8x4_f16x4(std::uint32_t v) {
   hi += bias;
   return f16x4{lo[0], lo[1], hi[0], hi[1]};
 #else
-  (void)v;
-  return f16x4{0, 0, 0, 0};
+  return f16x4{
+      static_cast<_Float16>(static_cast<std::int8_t>(v & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 8) & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 16) & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 24) & 0xffu)),
+  };
 #endif
 }
 
@@ -525,6 +517,7 @@ __global__ __launch_bounds__(256) void quant_gemm_mfma_gfx90a(
 #else
               (void)a_frag;
               (void)b_frag;
+              __builtin_trap();
 #endif
             }
           }
@@ -627,6 +620,7 @@ __global__ __launch_bounds__(256) void quant_gemm_mfma_gfx90a(
 #else
               (void)a_frag;
               (void)b_frag;
+              __builtin_trap();
 #endif
             }
           }

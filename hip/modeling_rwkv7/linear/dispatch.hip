@@ -195,8 +195,17 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
   if (w->is_asym()) {
     if (profile_summary_enabled())
       record_dispatch_profile("sb6_fused_linear", M, K, N);
+    constexpr std::size_t kSb6WorkspaceBytes = std::size_t(32) << 20;
+    if (workspace.n < kSb6WorkspaceBytes) {
+      hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(stream, &status) == hipSuccess &&
+          status == hipStreamCaptureStatusNone) {
+        workspace.resize(kSb6WorkspaceBytes, "alloc SB6 workspace");
+      }
+    }
     rwkv::hip::rwkv7_asym_linear_launch(stream, M, K, N, x, w->planes.p,
-                                        reinterpret_cast<const half2*>(w->scale.p), y, w->quant_bits);
+                                        reinterpret_cast<const half2*>(w->scale.p), y,
+                                        w->quant_bits, workspace.p, workspace.n);
   } else if (w->is_int8()) {
     auto ensure_w8_workspace = [&](std::size_t bytes) {
       if (workspace.n >= bytes) return true;

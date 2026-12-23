@@ -150,8 +150,8 @@ __global__ __launch_bounds__(256) void linear_cdna_mfma(
   const int g_last = static_cast<int>(std::int64_t(groups) * (blockIdx.z + 1) / splits);
   if (g_first >= g_last) return;
 
-  __shared__ half sA[2][BM * S_STRIDE];
-  __shared__ half sB[2][BN * S_STRIDE];
+  __shared__ alignas(16) half sA[2][BM * S_STRIDE];
+  __shared__ alignas(16) half sB[2][BN * S_STRIDE];
 
   const int wm = (wave / WN) * TW_M;
   const int wn = (wave % WN) * TW_N;
@@ -183,10 +183,10 @@ __global__ __launch_bounds__(256) void linear_cdna_mfma(
     }
     float w[8];
     unpack8<Bits>(q, sm, b_grp_base + g, b_part, w);
-    half wh[8];
+    alignas(16) half wh[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) wh[j] = __float2half_rn(w[j]);
-    regB = *reinterpret_cast<const uint4*>(wh);
+    __builtin_memcpy(&regB, wh, sizeof(regB));
   };
 
   auto store_lds = [&](int buf, const uint4& regA, const uint4& regB) {
@@ -252,13 +252,15 @@ __global__ __launch_bounds__(256) void linear_cdna_mfma(
       const int gn = n0 + wn + rn * 16 + col_base;
       const std::size_t idx = std::size_t(gm) * N + gn;
       if (splits == 1) {
-        half out_h[4] = {
+        alignas(8) half out_h[4] = {
             __float2half_rn(acc[rm][rn][0]),
             __float2half_rn(acc[rm][rn][1]),
             __float2half_rn(acc[rm][rn][2]),
             __float2half_rn(acc[rm][rn][3]),
         };
-        *reinterpret_cast<uint2*>(y + idx) = *reinterpret_cast<const uint2*>(out_h);
+        uint2 packed_out;
+        __builtin_memcpy(&packed_out, out_h, sizeof(packed_out));
+        *reinterpret_cast<uint2*>(y + idx) = packed_out;
       } else {
         float* dst = partial + std::size_t(blockIdx.z) * M * N + idx;
         dst[0] = acc[rm][rn][0];
@@ -270,6 +272,7 @@ __global__ __launch_bounds__(256) void linear_cdna_mfma(
   }
 #else
   (void)M; (void)K; (void)N; (void)x; (void)q; (void)sm; (void)y; (void)partial; (void)splits;
+  __builtin_trap();
 #endif
 }
 
@@ -382,8 +385,13 @@ void rwkv7_asym_linear_launch(hipStream_t stream, int M, int K, int N,
     const int bm = (M <= 32) ? 32 : 64;
     const int grid_x = N / 64;
     const int grid_y = (M + bm - 1) / bm;
-    if (splits == 0)
-      splits = choose_auto_splits(M, N, groups, grid_x * grid_y, workspace, bytes);
+    if (splits == 0) {
+      const std::int64_t blocks64 =
+          static_cast<std::int64_t>(grid_x) * static_cast<std::int64_t>(grid_y);
+      const int clamped_blocks =
+          static_cast<int>(std::min<std::int64_t>(blocks64, 208));
+      splits = choose_auto_splits(M, N, groups, clamped_blocks, workspace, bytes);
+    }
     const dim3 grid(grid_x, grid_y, splits);
     dispatch_bits([&](auto b_tag) {
       constexpr int B = decltype(b_tag)::value;

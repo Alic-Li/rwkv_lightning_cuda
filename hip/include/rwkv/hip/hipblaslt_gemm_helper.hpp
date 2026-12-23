@@ -85,12 +85,14 @@ inline bool init_plan_descs(
 template <class RunFn>
 inline float benchmark_5x(hipStream_t stream, hipEvent_t e0, hipEvent_t e1, RunFn&& run_once) {
   if (run_once() != HIPBLAS_STATUS_SUCCESS) return 1e30f;
-  (void)run_once();
-  (void)hipStreamSynchronize(stream);
-  (void)hipEventRecord(e0, stream);
-  for (int it = 0; it < 5; ++it) (void)run_once();
-  (void)hipEventRecord(e1, stream);
-  (void)hipEventSynchronize(e1);
+  if (run_once() != HIPBLAS_STATUS_SUCCESS) return 1e30f;
+  if (hipStreamSynchronize(stream) != hipSuccess) return 1e30f;
+  if (hipEventRecord(e0, stream) != hipSuccess) return 1e30f;
+  for (int it = 0; it < 5; ++it) {
+    if (run_once() != HIPBLAS_STATUS_SUCCESS) return 1e30f;
+  }
+  if (hipEventRecord(e1, stream) != hipSuccess) return 1e30f;
+  if (hipEventSynchronize(e1) != hipSuccess) return 1e30f;
   float ms = 1e30f;
   return hipEventElapsedTime(&ms, e0, e1) == hipSuccess ? ms : 1e30f;
 }
@@ -136,7 +138,15 @@ inline void prepare_plan(Plan& plan, const PrepareConfig& cfg, RocblasFn&& run_r
   }
   if (!desc_ok) return;
 
-  if (cfg.want_tune) {
+  hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+  const bool capturing =
+      (hipStreamIsCapturing(cfg.stream, &cap_status) != hipSuccess ||
+       cap_status != hipStreamCaptureStatusNone);
+  if (capturing) (void)hipGetLastError();
+  if (!cfg.fresh && capturing) return;
+  const bool effective_want_tune = cfg.want_tune && !capturing;
+
+  if (effective_want_tune) {
     bool cached_rb = false;
     if (rwkv_hip_gemm_cache::lookup_and_restore(
             cfg.lt, cfg.cache_key, plan.desc, &cfg.alpha, plan.la, plan.lb, &cfg.beta,
@@ -152,7 +162,7 @@ inline void prepare_plan(Plan& plan, const PrepareConfig& cfg, RocblasFn&& run_r
   hipblasLtMatmulPreference_t pref = nullptr;
   hipblasLtMatmulHeuristicResult_t res[16]{};
   int found = 0;
-  const int req = cfg.want_tune ? 8 : 1;
+  const int req = effective_want_tune ? 8 : 1;
   if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
       hipblasLtMatmulPreferenceSetAttribute(
           pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -161,93 +171,107 @@ inline void prepare_plan(Plan& plan, const PrepareConfig& cfg, RocblasFn&& run_r
           cfg.lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc,
           pref, req, res, &found) == HIPBLAS_STATUS_SUCCESS &&
       found > 0) {
-    int best = 0;
-    bool tuned_ok = true;
-    bool ran_tune = false;
-    bool pick_rocblas = false;
-    float best_ms_saved = 0.0f;
-
-    const bool should_bench = cfg.want_tune && (cfg.allow_rocblas ? (found >= 1) : (found > 1));
-    if (should_bench) {
-      rwkv_bf16_training::DeviceBuffer<std::uint8_t> temp_c;
-      void* c_tune = nullptr;
-      if (!cfg.tune_with_scratch) {
-        c_tune = cfg.c_ptr;
-      } else {
-        std::size_t free_b = 0, total_b = 0;
-        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
-            free_b > cfg.scratch_bytes + (256ULL << 20)) {
-          const auto status = hipMalloc(&temp_c.p, cfg.scratch_bytes);
-          if (status == hipErrorOutOfMemory) {
-            (void)hipGetLastError();
-          } else {
-            rwkv_bf16_training::gpu_check(status, "hipBLASLt auto-tune scratch");
-            temp_c.n = cfg.scratch_bytes;
-            rwkv_bf16_training::gpu_check(
-                hipMemsetAsync(temp_c.p, 0, cfg.scratch_bytes, cfg.stream),
-                "zero hipBLASLt auto-tune scratch");
-            c_tune = temp_c.p;
-          }
-        }
+    int valid_idx[16]{};
+    int valid_found = 0;
+    for (int cand = 0; cand < found && cand < 16; ++cand) {
+      if (res[cand].state == HIPBLAS_STATUS_SUCCESS &&
+          res[cand].workspaceSize <= cfg.ws_bytes &&
+          (res[cand].workspaceSize == 0 || cfg.ws_ptr != nullptr)) {
+        valid_idx[valid_found++] = cand;
       }
-
-      if (c_tune) {
-        const float tune_beta = cfg.tune_with_scratch ? cfg.beta : 0.0f;
-        float best_ms = 1e30f;
-        int best_cand = -1;
-        hipEvent_t e0 = nullptr, e1 = nullptr;
-        if (hipEventCreate(&e0) == hipSuccess && hipEventCreate(&e1) == hipSuccess) {
-          if (cfg.allow_rocblas) {
-            const float rb_ms = benchmark_5x(cfg.stream, e0, e1, [&]() {
-              return run_rocblas(tune_beta, c_tune);
-            });
-            if (rb_ms < best_ms) {
-              best_ms = rb_ms;
-              pick_rocblas = true;
-            }
-          }
-          for (int cand = 0; cand < found; ++cand) {
-            const float ms = benchmark_5x(cfg.stream, e0, e1, [&]() {
-              return hipblasLtMatmul(
-                  cfg.lt, plan.desc, &cfg.alpha, cfg.a_ptr, plan.la, cfg.b_ptr, plan.lb,
-                  &tune_beta, c_tune, plan.lc, c_tune, plan.lc, &res[cand].algo,
-                  cfg.ws_ptr, cfg.ws_bytes, cfg.stream);
-            });
-            if (ms < best_ms) {
-              best_ms = ms;
-              best_cand = cand;
-              pick_rocblas = false;
-            }
-          }
-        }
-        if (e0) (void)hipEventDestroy(e0);
-        if (e1) (void)hipEventDestroy(e1);
-        if (best_cand >= 0) {
-          best = best_cand;
-          best_ms_saved = best_ms / 5.0f;
-          ran_tune = true;
-        } else if (pick_rocblas) {
-          best_ms_saved = best_ms / 5.0f;
-          ran_tune = true;
-        } else {
-          tuned_ok = false;
-        }
-      } else {
-        tuned_ok = true;
-        plan.tune_skipped = true;
-      }
-    } else if (cfg.want_tune && found == 1) {
-      ran_tune = true;
     }
+    if (valid_found > 0) {
+      int best = valid_idx[0];
+      bool tuned_ok = true;
+      bool ran_tune = false;
+      bool pick_rocblas = false;
+      float best_ms_saved = 0.0f;
 
-    if (tuned_ok) {
-      plan.algo = res[best].algo;
-      plan.use_rocblas = pick_rocblas;
-      plan.valid = true;
-      if (ran_tune) {
-        plan.tuned = true;
-        rwkv_hip_gemm_cache::insert(
-            cfg.lt, cfg.cache_key, plan.algo, plan.use_rocblas, best_ms_saved);
+      const bool should_bench =
+          effective_want_tune &&
+          (cfg.allow_rocblas ? (valid_found >= 1) : (valid_found > 1));
+      if (should_bench) {
+        rwkv_bf16_training::DeviceBuffer<std::uint8_t> temp_c;
+        void* c_tune = nullptr;
+        if (!cfg.tune_with_scratch) {
+          c_tune = cfg.c_ptr;
+        } else {
+          std::size_t free_b = 0, total_b = 0;
+          if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+              free_b > cfg.scratch_bytes + (256ULL << 20)) {
+            const auto status = hipMalloc(&temp_c.p, cfg.scratch_bytes);
+            if (status == hipErrorOutOfMemory) {
+              (void)hipGetLastError();
+            } else {
+              rwkv_bf16_training::gpu_check(status, "hipBLASLt auto-tune scratch");
+              temp_c.n = cfg.scratch_bytes;
+              rwkv_bf16_training::gpu_check(
+                  hipMemsetAsync(temp_c.p, 0, cfg.scratch_bytes, cfg.stream),
+                  "zero hipBLASLt auto-tune scratch");
+              c_tune = temp_c.p;
+            }
+          }
+        }
+
+        if (c_tune) {
+          const float tune_beta = cfg.tune_with_scratch ? cfg.beta : 0.0f;
+          float best_ms = 1e30f;
+          int best_cand = -1;
+          hipEvent_t e0 = nullptr, e1 = nullptr;
+          if (hipEventCreate(&e0) == hipSuccess && hipEventCreate(&e1) == hipSuccess) {
+            if (cfg.allow_rocblas) {
+              const float rb_ms = benchmark_5x(cfg.stream, e0, e1, [&]() {
+                return run_rocblas(tune_beta, c_tune);
+              });
+              if (rb_ms < best_ms) {
+                best_ms = rb_ms;
+                pick_rocblas = true;
+              }
+            }
+            for (int vi = 0; vi < valid_found; ++vi) {
+              const int cand = valid_idx[vi];
+              const float ms = benchmark_5x(cfg.stream, e0, e1, [&]() {
+                return hipblasLtMatmul(
+                    cfg.lt, plan.desc, &cfg.alpha, cfg.a_ptr, plan.la, cfg.b_ptr, plan.lb,
+                    &tune_beta, c_tune, plan.lc, c_tune, plan.lc, &res[cand].algo,
+                    cfg.ws_ptr, cfg.ws_bytes, cfg.stream);
+              });
+              if (ms < best_ms) {
+                best_ms = ms;
+                best_cand = cand;
+                pick_rocblas = false;
+              }
+            }
+          }
+          if (e0) (void)hipEventDestroy(e0);
+          if (e1) (void)hipEventDestroy(e1);
+          if (best_cand >= 0) {
+            best = best_cand;
+            best_ms_saved = best_ms / 5.0f;
+            ran_tune = true;
+          } else if (pick_rocblas) {
+            best_ms_saved = best_ms / 5.0f;
+            ran_tune = true;
+          } else {
+            tuned_ok = false;
+          }
+        } else {
+          tuned_ok = true;
+          plan.tune_skipped = true;
+        }
+      } else if (effective_want_tune && valid_found == 1) {
+        ran_tune = true;
+      }
+
+      if (tuned_ok) {
+        plan.algo = res[best].algo;
+        plan.use_rocblas = pick_rocblas;
+        plan.valid = true;
+        if (ran_tune) {
+          plan.tuned = true;
+          rwkv_hip_gemm_cache::insert(
+              cfg.lt, cfg.cache_key, plan.algo, plan.use_rocblas, best_ms_saved);
+        }
       }
     }
   }

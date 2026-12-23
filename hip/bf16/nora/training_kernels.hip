@@ -195,7 +195,10 @@ struct Blas {
   }
 };
 Blas &blas(hipStream_t stream) {
-  static thread_local Blas b;
+  static thread_local std::map<int, Blas> blas_map;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  Blas &b = blas_map.try_emplace(dev).first->second;
   if (b.last_stream != stream) {
     if (hipblasSetStream(b.h, stream) != HIPBLAS_STATUS_SUCCESS)
       throw std::runtime_error("NoRA hipblasSetStream");
@@ -251,10 +254,10 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
     return;
   }
   if constexpr (out_f32) {
-    if (!autotune && !ta && beta == 0.0f && K >= 2048) {
+    if (use_mfma_proj(autotune, out_f32, ta, beta, M, N, K) && M >= 16) {
       // NN ds = alpha * g @ B: transpose tiny B[K, N] -> B^T[N, K] to use TN.
-      if (!tb && N >= 16 && N <= 512 && ldb == N && b != bl.twice.p &&
-          a != bl.twice.p) {
+      if (!tb && ldb == N && (K & 7) == 0 && (N & 3) == 0 && (lda & 7) == 0 &&
+          b != bl.twice.p && a != bl.twice.p) {
         bf16 *b_t = bl.grow(bl.twice, size_t(N) * size_t(K));
         rwkv_hip_mfma::launch_transpose_bf16(stream, K, N, b, b_t);
         product_single(stream, bl, false, true, M, N, K, alpha, a, lda, b_t, K,
@@ -262,9 +265,9 @@ void product_single(hipStream_t stream, Blas &bl, bool ta, bool tb, int M,
         return;
       }
       // TN s / transposed ds: Split-K MFMA saturates all CUs for small M or N.
-      if (tb && (M <= 256 || N <= 64) &&
-          rwkv_hip_mfma::try_bf16_tn_splitk_f32(stream, M, N, K, alpha, a, lda,
-                                                b, ldb, bl.ws.p, bl.ws.n, c)) {
+      if (tb && rwkv_hip_mfma::try_bf16_tn_splitk_f32(
+                    stream, M, N, K, alpha, a, lda, b, ldb, bl.ws.p, bl.ws.n,
+                    c)) {
         return;
       }
     }

@@ -5,7 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
-    defined(__gfx942__)
+    defined(__gfx942__) || defined(__gfx9_4_generic__)
 #define RWKV_HIP_CDNA_MFMA 1
 #else
 #define RWKV_HIP_CDNA_MFMA 0
@@ -14,10 +14,12 @@
 namespace rwkv_hip {
 inline bool is_cdna_arch(const char* arch) {
   if (!arch) return false;
-  return std::strncmp(arch, "gfx90a", 6) == 0 ||
-         std::strncmp(arch, "gfx940", 6) == 0 ||
-         std::strncmp(arch, "gfx941", 6) == 0 ||
-         std::strncmp(arch, "gfx942", 6) == 0;
+  const auto match6 = [&](const char* prefix) {
+    return std::strncmp(arch, prefix, 6) == 0 &&
+           (arch[6] == '\0' || arch[6] == ':');
+  };
+  return match6("gfx90a") || match6("gfx940") || match6("gfx941") ||
+         match6("gfx942");
 }
 
 inline bool is_cdna_device() {
@@ -27,8 +29,8 @@ inline bool is_cdna_device() {
   if (hipGetDevice(&dev) != hipSuccess) return false;
   if (dev != cached_dev) {
     hipDeviceProp_t prop{};
-    cached_cdna = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
-                  is_cdna_arch(prop.gcnArchName);
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+    cached_cdna = is_cdna_arch(prop.gcnArchName);
     cached_dev = dev;
   }
   return cached_cdna;

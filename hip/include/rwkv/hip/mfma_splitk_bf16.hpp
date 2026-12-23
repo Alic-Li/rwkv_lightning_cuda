@@ -15,7 +15,7 @@ namespace rwkv_hip_mfma {
 static __global__ __launch_bounds__(256) void transpose_bf16_32x32_kernel(
     int K, int N, const std::uint16_t* __restrict__ in,
     std::uint16_t* __restrict__ out) {
-  __shared__ std::uint16_t tile[32][33];
+  __shared__ std::uint16_t tile[32][34];
   const int x = blockIdx.x * 32 + threadIdx.x;
   const int y = blockIdx.y * 32 + threadIdx.y;
 #pragma unroll
@@ -37,6 +37,7 @@ static __global__ __launch_bounds__(256) void transpose_bf16_32x32_kernel(
 
 inline void launch_transpose_bf16(hipStream_t stream, int K, int N,
                                   const void* in, void* out) {
+  if (K <= 0 || N <= 0) return;
   const dim3 grid((N + 31) / 32, (K + 31) / 32);
   const dim3 block(32, 8);
   transpose_bf16_32x32_kernel<<<grid, block, 0, stream>>>(
@@ -70,8 +71,8 @@ __global__ __launch_bounds__(256) void mfma_bf16_db_tn_splitk_kernel(
 
   constexpr int SA_STRIDE = BK + 8;
   constexpr int SB_STRIDE = BK + 8;
-  __shared__ std::uint16_t sA[2][BM * SA_STRIDE];
-  __shared__ std::uint16_t sB[2][BN * SB_STRIDE];
+  __shared__ alignas(16) std::uint16_t sA[2][BM * SA_STRIDE];
+  __shared__ alignas(16) std::uint16_t sB[2][BN * SB_STRIDE];
 
   constexpr int TW_M = BM / WM;
   constexpr int TW_N = BN / WN;
@@ -126,10 +127,10 @@ __global__ __launch_bounds__(256) void mfma_bf16_db_tn_splitk_kernel(
           if (full || gc + 7 < k_end) {
             v = *reinterpret_cast<const uint4*>(a_row_ptr[it] + gc);
           } else {
-            std::uint16_t tmp[8] = {};
+            alignas(16) std::uint16_t tmp[8] = {};
             for (int e = 0; e < 8; ++e)
               if (gc + e < k_end) tmp[e] = a_row_ptr[it][gc + e];
-            v = *reinterpret_cast<const uint4*>(tmp);
+            __builtin_memcpy(&v, tmp, sizeof(v));
           }
         }
         regA[it] = v;
@@ -144,10 +145,10 @@ __global__ __launch_bounds__(256) void mfma_bf16_db_tn_splitk_kernel(
           if (full || gc + 7 < k_end) {
             v = *reinterpret_cast<const uint4*>(b_row_ptr[it] + gc);
           } else {
-            std::uint16_t tmp[8] = {};
+            alignas(16) std::uint16_t tmp[8] = {};
             for (int e = 0; e < 8; ++e)
               if (gc + e < k_end) tmp[e] = b_row_ptr[it][gc + e];
-            v = *reinterpret_cast<const uint4*>(tmp);
+            __builtin_memcpy(&v, tmp, sizeof(v));
           }
         }
         regB[it] = v;
@@ -240,17 +241,9 @@ __global__ __launch_bounds__(256) void mfma_bf16_db_tn_splitk_kernel(
     }
   }
 #else
-  (void)M;
-  (void)N;
-  (void)K;
-  (void)k_per_split;
-  (void)alpha;
-  (void)A;
-  (void)lda;
-  (void)B;
-  (void)ldb;
-  (void)out;
-  (void)split_k;
+  (void)M; (void)N; (void)K; (void)k_per_split; (void)alpha;
+  (void)A; (void)lda; (void)B; (void)ldb; (void)out; (void)split_k;
+  __builtin_trap();
 #endif
 }
 
@@ -292,12 +285,16 @@ inline bool try_bf16_tn_splitk_f32(hipStream_t stream, int M, int N, int K,
   constexpr int BM = 32, BN = 64, BK = 64, WM = 2, WN = 2;
   const int tiles_m = (M + BM - 1) / BM;
   const int tiles_n = (N + BN - 1) / BN;
-  const int tiles = tiles_m * tiles_n;
+  if (tiles_n > 65535) return false;
+  const std::int64_t tiles =
+      static_cast<std::int64_t>(tiles_m) * static_cast<std::int64_t>(tiles_n);
   const int k_chunks = (K + BK - 1) / BK;
   const std::size_t out_bytes =
       static_cast<std::size_t>(M) * static_cast<std::size_t>(N) * sizeof(float);
   const int max_ws_splits =
-      out_bytes > 0 ? static_cast<int>(ws_bytes / out_bytes) : 1;
+      out_bytes > 0
+          ? static_cast<int>(std::min<std::size_t>(ws_bytes / out_bytes, 16))
+          : 1;
   int split_k = (tiles <= 8) ? 12 : 8;
   split_k = std::max(1, std::min({split_k, k_chunks, max_ws_splits}));
   const int chunks_per_split = (k_chunks + split_k - 1) / split_k;

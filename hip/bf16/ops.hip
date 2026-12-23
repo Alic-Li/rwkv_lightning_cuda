@@ -551,7 +551,10 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
         hipblasDestroy(blas);
     }
   };
-  static thread_local Handle h;
+  static thread_local std::map<int, Handle> handles;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  Handle &h = handles.try_emplace(dev).first->second;
   const bool autotune = rwkv_hip_lt::autotune_enabled();
   const bool prefer_rocblas = prefer_rocblas_lowrank(autotune, orig, M, K, N);
   // Use cached hipBLASLt with Top-8 heuristic auto-tuning for large
@@ -658,13 +661,23 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
     return;
   }
   constexpr int tile = 32;
-  thread_local DeviceBuffer<bf16> padded_x, padded_y;
+  struct PadPair {
+    DeviceBuffer<bf16> x, y;
+  };
+  static thread_local std::map<int, PadPair> pad_map;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  auto &pad = pad_map[dev];
+  auto &padded_x = pad.x;
+  auto &padded_y = pad.y;
   for (int row = 0; row < M; row += tile) {
     const int count = std::min(tile, M - row);
-    if (count == tile) {
-      // Full 32-row slice is already contiguous: execute directly with zero D2D copies.
-      gemm_raw(st, tile, K, N, x + size_t(row) * K, w, y + size_t(row) * N,
-               orig, accumulate);
+    const bf16 *x_slice = x + size_t(row) * K;
+    bf16 *y_slice = y + size_t(row) * N;
+    if (count == tile && aligned16_ops(x_slice) && aligned16_ops(y_slice) &&
+        x != y) {
+      // Full 32-row slice is already contiguous & aligned: execute directly with zero D2D copies.
+      gemm_raw(st, tile, K, N, x_slice, w, y_slice, orig, accumulate);
       continue;
     }
     // Partial tail slice (< 32 rows): pad once into reusable staging buffers.

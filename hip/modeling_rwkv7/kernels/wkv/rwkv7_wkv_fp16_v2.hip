@@ -245,11 +245,11 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     // Single wave64: ensure LDS writes complete before reading across lanes (no s_barrier!)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
-    const uint4* __restrict__ a4 = reinterpret_cast<const uint4*>(s_a);
-    const uint4* __restrict__ w4 = reinterpret_cast<const uint4*>(s_w);
-    const uint4* __restrict__ k4 = reinterpret_cast<const uint4*>(s_k);
-    const uint4* __restrict__ b4 = reinterpret_cast<const uint4*>(s_b);
-    const uint4* __restrict__ r4 = reinterpret_cast<const uint4*>(s_r);
+    const uint4* a4 = reinterpret_cast<const uint4*>(s_a);
+    const uint4* w4 = reinterpret_cast<const uint4*>(s_w);
+    const uint4* k4 = reinterpret_cast<const uint4*>(s_k);
+    const uint4* b4 = reinterpret_cast<const uint4*>(s_b);
+    const uint4* r4 = reinterpret_cast<const uint4*>(s_r);
 
     half2 sa2 = {0.0f, 0.0f};
 #pragma unroll
@@ -289,6 +289,8 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     }
     y_ptr[token + i] = y2.x + y2.y;
     token += C;
+    // Prevent compiler from hoisting next iteration's half* LDS writes above uint4* reads.
+    asm volatile("" ::: "memory");
 
     if (tt + 1 < T) {
       r_cur = r_nxt;
@@ -338,6 +340,8 @@ __global__ __launch_bounds__(N, 4) void wkv_fp16_seq_v2_kernel(
     }
     y_ptr[token + i] = y2.x + y2.y;
     token += C;
+    // Prevent compiler from hoisting next iteration's half* LDS writes above uint4* reads.
+    asm volatile("" ::: "memory");
   }
 #endif
 
@@ -420,25 +424,11 @@ __global__ __launch_bounds__(N, 1) void wkv_fp16_one_direct_kernel(
   }
 }
 
-bool is_gfx90a_wkv_device() {
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
-  static int cache[64] = {};
-  if (cache[dev] == 0) {
-    hipDeviceProp_t prop{};
-    cache[dev] = (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-                  rwkv_hip::is_cdna_arch(prop.gcnArchName)) ? 1 : -1;
-  }
-  return cache[dev] == 1;
-}
-
 bool use_v2_seq(int B, int T) {
-  if (is_gfx90a_wkv_device() && T >= 8) return true;
+  if (rwkv_hip::is_cdna_device() && T >= 8) return true;
   return (B == 1 && T >= 8) ||
          (B == 4 && T >= 4) ||
-         (B == 8 && T >= 8) ||
-         (B == 64 && T == 1) ||
-         (B == 128 && T == 1);
+         (B == 8 && T >= 8);
 }
 
 void launch_wkv_fp16_one(

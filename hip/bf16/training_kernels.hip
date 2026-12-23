@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace rwkv_bf16_training {
 namespace {
@@ -298,27 +299,30 @@ __global__ void reduce_row_losses_kernel(const float *__restrict__ row_losses,
 float *try_row_loss_scratch(hipStream_t stream, int rows) {
   if (rows <= 1)
     return nullptr;
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+      status != hipStreamCaptureStatusNone) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0)
     return nullptr;
-  static thread_local std::map<int, DeviceBuffer<float>> bufs;
-  auto &buf = bufs[dev];
+  using Key = std::pair<int, std::uintptr_t>;
+  static thread_local std::map<Key, DeviceBuffer<float>> bufs;
+  auto &buf = bufs[{dev, reinterpret_cast<std::uintptr_t>(stream)}];
   const std::size_t need = static_cast<std::size_t>(rows);
   if (buf.n < need) {
-    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
-        status != hipStreamCaptureStatusNone) {
-      (void)hipGetLastError();
-      return nullptr;
-    }
     const std::size_t alloc_n = std::max<std::size_t>(need, 4096);
     float *p = nullptr;
     if (hipMalloc(&p, alloc_n * sizeof(float)) != hipSuccess) {
       (void)hipGetLastError();
       return nullptr;
     }
-    if (buf.p)
+    if (buf.p) {
+      (void)hipStreamSynchronize(stream);
       (void)hipFree(buf.p);
+    }
     buf.p = p;
     buf.n = alloc_n;
   }
@@ -624,14 +628,19 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
   float running_sum = 0.0f;
   __shared__ float wave_sums[kNumWaves];
   __shared__ int found_tok;
-  if (tid == 0)
+  __shared__ int last_pos_tok;
+  if (tid == 0) {
     found_tok = vocab;
+    last_pos_tok = -1;
+  }
   __syncthreads();
+  int local_last_pos = -1;
 
   for (int chunk_base = 0; chunk_base < vocab8; chunk_base += kThreads) {
     const int v = chunk_base + tid;
     float p[8];
     float t_sum = 0.0f;
+    int last_k = -1;
     if (v < vocab8) {
       const Bf16x8Tk pack =
           ld8_tk(logits + base + (static_cast<long long>(v) << 3));
@@ -639,7 +648,11 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
       for (int k = 0; k < 8; ++k) {
         p[k] = expf(to_float(pack.v[k]) * inv_temp - max_logit);
         t_sum += p[k];
+        if (p[k] > 0.0f)
+          last_k = k;
       }
+      if (last_k >= 0)
+        local_last_pos = (v << 3) + last_k;
     }
     float w_inc = t_sum;
 #pragma unroll
@@ -663,25 +676,21 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
     __syncthreads();
     const float wave_excl = (wave > 0) ? wave_sums[wave - 1] : 0.0f;
     const float chunk_total = wave_sums[kNumWaves - 1];
-    if (running_sum + chunk_total >= threshold) {
-      const float t_start = running_sum + wave_excl + lane_excl;
-      const float t_end = t_start + t_sum;
-      if (v < vocab8 && t_start <= threshold && t_end >= threshold &&
-          t_sum > 0.0f) {
-        float acc_p = t_start;
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (wave_excl + w_inc);
+      if (v < vocab8 && last_k >= 0 && t_end >= threshold) {
+        const float prefix = wave_excl + lane_excl;
+        float acc_p = 0.0f;
+        int picked = (v << 3) + last_k;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
           acc_p += p[k];
-          if (acc_p >= threshold) {
-            atomicMin(&found_tok, (v << 3) + k);
+          if (p[k] > 0.0f && running_sum + (prefix + acc_p) >= threshold) {
+            picked = (v << 3) + k;
             break;
           }
         }
-      }
-      __syncthreads();
-      if (tid == 0 && found_tok >= vocab) {
-        const int last_in_chunk = ((chunk_base + kThreads) << 3) - 1;
-        found_tok = (last_in_chunk < vocab) ? last_in_chunk : (vocab - 1);
+        atomicMin(&found_tok, picked);
       }
       __syncthreads();
       break;
@@ -690,8 +699,15 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_v8(
     __syncthreads();
   }
 
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
   if (tid == 0) {
-    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     out_tokens[row] = tok;
     out_logprobs[row] =
         to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
@@ -744,14 +760,20 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_scalar(
   float running_sum = 0.0f;
   __shared__ float wave_sums[kNumWaves];
   __shared__ int found_tok;
-  if (tid == 0)
+  __shared__ int last_pos_tok;
+  if (tid == 0) {
     found_tok = vocab;
+    last_pos_tok = -1;
+  }
   __syncthreads();
+  int local_last_pos = -1;
   for (int chunk_base = 0; chunk_base < vocab; chunk_base += kThreads) {
     const int t = chunk_base + tid;
     const float p =
         (t < vocab) ? expf(to_float(logits[base + t]) * inv_temp - tot.m)
                     : 0.0f;
+    if (t < vocab && p > 0.0f)
+      local_last_pos = t;
     float w_inc = p;
 #pragma unroll
     for (int offset = 1; offset < kWave; offset <<= 1) {
@@ -773,24 +795,25 @@ __global__ __launch_bounds__(kThreads) void sample_logits_bf16_kernel_scalar(
     __syncthreads();
     const float wave_excl = (wave > 0) ? wave_sums[wave - 1] : 0.0f;
     const float chunk_total = wave_sums[kNumWaves - 1];
-    if (running_sum + chunk_total >= threshold) {
-      const float t_end = running_sum + wave_excl + w_inc;
-      const float t_start = t_end - p;
-      if (t < vocab && t_start <= threshold && t_end >= threshold && p > 0.0f)
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (wave_excl + w_inc);
+      if (t < vocab && p > 0.0f && t_end >= threshold)
         atomicMin(&found_tok, t);
-      __syncthreads();
-      if (tid == 0 && found_tok >= vocab) {
-        const int last = chunk_base + kThreads - 1;
-        found_tok = (last < vocab) ? last : (vocab - 1);
-      }
       __syncthreads();
       break;
     }
     running_sum += chunk_total;
     __syncthreads();
   }
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
   if (tid == 0) {
-    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     out_tokens[row] = tok;
     out_logprobs[row] =
         to_float(logits[base + tok]) * inv_temp - tot.m - logf(tot.s);

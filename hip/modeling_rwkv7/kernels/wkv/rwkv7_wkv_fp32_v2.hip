@@ -404,7 +404,8 @@ void rwkv7_wkv_fp32io16_launch(
     const half* a,
     const half* b,
     half* y) {
-  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
+  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535 ||
+      static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
   const auto* r_io = reinterpret_cast<const io_t*>(r);
   const auto* w_io = reinterpret_cast<const io_t*>(w);
@@ -420,7 +421,7 @@ void rwkv7_wkv_fp32io16_launch(
     return;
   }
   if (mode == 0) {
-    const int batch_heads = B * H;
+    const int64_t batch_heads = static_cast<int64_t>(B) * H;
     if (T == 5 && batch_heads <= 80) {
       mode = 7;
     } else if (T >= 6 && T <= 9 && batch_heads <= 80) {
@@ -478,7 +479,8 @@ void rwkv7_wkv_fp32io16_indexed_launch(
     const half* a,
     const half* b,
     half* y) {
-  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535)
+  if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || B > 65535 || H > 65535 ||
+      static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid indexed FP32 WKV dimensions");
   if (B == 1) {
     wkv_fp32_kv_tile_kernel<<<dim3(H, B, N / VALUE_TILE), dim3(WARP_THREADS), 0, stream>>>(
@@ -513,7 +515,8 @@ void rwkv7_wkv_fp32io16_varlen_launch(
     const half* a,
     const half* b,
     half* y) {
-  if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N)
+  if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N ||
+      static_cast<int64_t>(num_seqs) * H > 2147483647)
     throw std::invalid_argument("invalid varlen FP32 WKV dimensions");
   (void)num_decode_seqs;
   wkv_fp32_v2_kernel<N><<<dim3(num_seqs * H), dim3(N), 0, stream>>>(
