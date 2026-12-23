@@ -15,50 +15,11 @@ namespace {
 using rwkv7_fast_v4::check_cuda;
 
 template <typename MemcpyKind>
-void copy_guarded(void* dst, const void* src, std::size_t bytes, MemcpyKind kind,
-                  const char* label) {
-  [[maybe_unused]] HipCaptureGuard capture_guard;
-  check_cuda(cudaMemcpy(dst, src, bytes, kind), label);
-}
-
-std::vector<uint16_t> copy_half_buffer_to_host(const rwkv7_fast_v4::DeviceBuffer<half>& buffer) {
-  std::vector<uint16_t> host(buffer.n);
-  if (buffer.n > 0) {
-    copy_guarded(host.data(), buffer.p, buffer.n * sizeof(uint16_t), cudaMemcpyDeviceToHost,
-                 "copy half buffer to host");
-  }
-  return host;
-}
-
-std::vector<float> copy_float_buffer_to_host(const rwkv7_fast_v4::DeviceBuffer<float>& buffer) {
-  std::vector<float> host(buffer.n);
-  if (buffer.n > 0) {
-    copy_guarded(host.data(), buffer.p, buffer.n * sizeof(float), cudaMemcpyDeviceToHost,
-                 "copy float buffer to host");
-  }
-  return host;
-}
-
-void copy_half_buffer_to_device(
-    const std::vector<uint16_t>& host,
-    rwkv7_fast_v4::DeviceBuffer<half>& buffer,
-    const char* label) {
-  buffer.resize(host.size(), label);
-  if (!host.empty()) {
-    copy_guarded(buffer.p, host.data(), host.size() * sizeof(uint16_t), cudaMemcpyHostToDevice,
-                 label);
-  }
-}
-
-void copy_float_buffer_to_device(
-    const std::vector<float>& host,
-    rwkv7_fast_v4::DeviceBuffer<float>& buffer,
-    const char* label) {
-  buffer.resize(host.size(), label);
-  if (!host.empty()) {
-    copy_guarded(buffer.p, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
-                 label);
-  }
+void enqueue_copy(void* dst, const void* src, std::size_t bytes, MemcpyKind kind,
+                  const char* label, bool& any_copied) {
+  if (bytes == 0) return;
+  check_cuda(cudaMemcpyAsync(dst, src, bytes, kind, nullptr), label);
+  any_copied = true;
 }
 
 }  // namespace
@@ -159,20 +120,29 @@ StateCacheManager::HostState StateCacheManager::copy_to_host(const GenerationSta
   host.advanced = state.advanced;
   host.batch_size = state.batch_size;
   host.wkv32 = state.wkv32;
-  host.shift = copy_half_buffer_to_host(state.shift);
+  host.shift.resize(state.shift.n);
   if (state.wkv32) {
-    host.wkv_state32 = copy_float_buffer_to_host(state.wkv_state32);
+    host.wkv_state32.resize(state.wkv_state32.n);
   } else {
-    host.wkv_state16 = copy_half_buffer_to_host(state.wkv_state);
+    host.wkv_state16.resize(state.wkv_state.n);
   }
   host.elapsed.resize(state.elapsed.n);
-  if (state.elapsed.n > 0) {
-    copy_guarded(
-        host.elapsed.data(),
-        state.elapsed.p,
-        state.elapsed.n * sizeof(int),
-        cudaMemcpyDeviceToHost,
-        "copy elapsed to host");
+
+  [[maybe_unused]] HipCaptureGuard capture_guard;
+  bool any_copied = false;
+  enqueue_copy(host.shift.data(), state.shift.p, state.shift.n * sizeof(uint16_t),
+               cudaMemcpyDeviceToHost, "copy shift to host", any_copied);
+  if (state.wkv32) {
+    enqueue_copy(host.wkv_state32.data(), state.wkv_state32.p, state.wkv_state32.n * sizeof(float),
+                 cudaMemcpyDeviceToHost, "copy wkv32 to host", any_copied);
+  } else {
+    enqueue_copy(host.wkv_state16.data(), state.wkv_state.p, state.wkv_state.n * sizeof(uint16_t),
+                 cudaMemcpyDeviceToHost, "copy wkv to host", any_copied);
+  }
+  enqueue_copy(host.elapsed.data(), state.elapsed.p, state.elapsed.n * sizeof(int),
+               cudaMemcpyDeviceToHost, "copy elapsed to host", any_copied);
+  if (any_copied) {
+    check_cuda(cudaStreamSynchronize(nullptr), "sync host state copy");
   }
   return host;
 }
@@ -186,20 +156,29 @@ GenerationState StateCacheManager::copy_to_device(const HostState& state) const 
   device.advanced = state.advanced;
   device.batch_size = state.batch_size;
   device.wkv32 = state.wkv32;
-  copy_half_buffer_to_device(state.shift, device.shift, "copy shift to device");
+  device.shift.resize(state.shift.size(), "alloc shift from host");
   if (state.wkv32) {
-    copy_float_buffer_to_device(state.wkv_state32, device.wkv_state32, "copy wkv32 state to device");
+    device.wkv_state32.resize(state.wkv_state32.size(), "alloc wkv32 from host");
   } else {
-    copy_half_buffer_to_device(state.wkv_state16, device.wkv_state, "copy wkv state to device");
+    device.wkv_state.resize(state.wkv_state16.size(), "alloc wkv from host");
   }
   device.elapsed.resize(state.elapsed.size(), "alloc elapsed from host");
-  if (!state.elapsed.empty()) {
-    copy_guarded(
-        device.elapsed.p,
-        state.elapsed.data(),
-        state.elapsed.size() * sizeof(int),
-        cudaMemcpyHostToDevice,
-        "copy elapsed to device");
+
+  [[maybe_unused]] HipCaptureGuard capture_guard;
+  bool any_copied = false;
+  enqueue_copy(device.shift.p, state.shift.data(), state.shift.size() * sizeof(uint16_t),
+               cudaMemcpyHostToDevice, "copy shift to device", any_copied);
+  if (state.wkv32) {
+    enqueue_copy(device.wkv_state32.p, state.wkv_state32.data(), state.wkv_state32.size() * sizeof(float),
+                 cudaMemcpyHostToDevice, "copy wkv32 state to device", any_copied);
+  } else {
+    enqueue_copy(device.wkv_state.p, state.wkv_state16.data(), state.wkv_state16.size() * sizeof(uint16_t),
+                 cudaMemcpyHostToDevice, "copy wkv state to device", any_copied);
+  }
+  enqueue_copy(device.elapsed.p, state.elapsed.data(), state.elapsed.size() * sizeof(int),
+               cudaMemcpyHostToDevice, "copy elapsed to device", any_copied);
+  if (any_copied) {
+    check_cuda(cudaStreamSynchronize(nullptr), "sync device state copy");
   }
   return device;
 }
@@ -220,34 +199,22 @@ std::shared_ptr<GenerationState> StateCacheManager::clone_device_state(const Gen
     clone->wkv_state.resize(state.wkv_state.n, "clone wkv");
   }
   clone->elapsed.resize(state.elapsed.n, "clone elapsed");
-  if (state.shift.n > 0) {
-    copy_guarded(clone->shift.p, state.shift.p, state.shift.n * sizeof(half),
-                 cudaMemcpyDeviceToDevice, "clone shift memcpy");
-  }
+
+  [[maybe_unused]] HipCaptureGuard capture_guard;
+  bool any_copied = false;
+  enqueue_copy(clone->shift.p, state.shift.p, state.shift.n * sizeof(half),
+               cudaMemcpyDeviceToDevice, "clone shift memcpy", any_copied);
   if (state.wkv32) {
-    if (state.wkv_state32.n > 0) {
-      copy_guarded(
-          clone->wkv_state32.p,
-          state.wkv_state32.p,
-          state.wkv_state32.n * sizeof(float),
-          cudaMemcpyDeviceToDevice,
-          "clone wkv32 memcpy");
-    }
-  } else if (state.wkv_state.n > 0) {
-    copy_guarded(
-        clone->wkv_state.p,
-        state.wkv_state.p,
-        state.wkv_state.n * sizeof(half),
-        cudaMemcpyDeviceToDevice,
-        "clone wkv memcpy");
+    enqueue_copy(clone->wkv_state32.p, state.wkv_state32.p, state.wkv_state32.n * sizeof(float),
+                 cudaMemcpyDeviceToDevice, "clone wkv32 memcpy", any_copied);
+  } else {
+    enqueue_copy(clone->wkv_state.p, state.wkv_state.p, state.wkv_state.n * sizeof(half),
+                 cudaMemcpyDeviceToDevice, "clone wkv memcpy", any_copied);
   }
-  if (state.elapsed.n > 0) {
-    copy_guarded(
-        clone->elapsed.p,
-        state.elapsed.p,
-        state.elapsed.n * sizeof(int),
-        cudaMemcpyDeviceToDevice,
-        "clone elapsed memcpy");
+  enqueue_copy(clone->elapsed.p, state.elapsed.p, state.elapsed.n * sizeof(int),
+               cudaMemcpyDeviceToDevice, "clone elapsed memcpy", any_copied);
+  if (any_copied) {
+    check_cuda(cudaStreamSynchronize(nullptr), "sync cloned state");
   }
   return clone;
 }
