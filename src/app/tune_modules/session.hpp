@@ -93,6 +93,7 @@ private:
   std::uint64_t consecutive_spikes_ = 0;
   std::uint64_t spikes_total_ = 0;
   bool pending_nonfinite_ = false;
+  std::uint64_t last_eval_step_ = ~std::uint64_t(0);
   std::vector<EvalBucket> eval_buckets_;
   std::size_t skipped = 0;
   int resume_epoch = 1;

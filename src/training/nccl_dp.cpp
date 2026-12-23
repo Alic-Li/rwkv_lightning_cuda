@@ -581,17 +581,34 @@ void Group::broadcast_u64(std::uint64_t *values, size_t count,
   if (!count)
     return;
   using rwkv_bf16_training::gpu_check;
-  rwkv_bf16_training::DeviceBuffer<std::uint64_t> buf;
-  buf.resize(count, "DP broadcast u64");
+  if (u64_buf_.n < count)
+    u64_buf_.resize(count, "DP broadcast u64");
   if (worker_rank == 0)
-    gpu_check(cudaMemcpyAsync(buf.p, values, count * sizeof(std::uint64_t),
+    gpu_check(cudaMemcpyAsync(u64_buf_.p, values, count * sizeof(std::uint64_t),
                               cudaMemcpyHostToDevice, stream),
               "DP upload broadcast u64");
-  check(ncclBroadcast(buf.p, buf.p, count, ncclUint64, 0, comm_, stream));
-  gpu_check(cudaMemcpyAsync(values, buf.p, count * sizeof(std::uint64_t),
+  check(ncclBroadcast(u64_buf_.p, u64_buf_.p, count, ncclUint64, 0, comm_,
+                      stream));
+  gpu_check(cudaMemcpyAsync(values, u64_buf_.p, count * sizeof(std::uint64_t),
                             cudaMemcpyDeviceToHost, stream),
             "DP download broadcast u64");
   gpu_check(cudaStreamSynchronize(stream), "DP broadcast u64");
+}
+std::uint64_t Group::allreduce_max_u64(std::uint64_t value,
+                                       cudaStream_t stream) {
+  using rwkv_bf16_training::gpu_check;
+  if (u64_buf_.n < 1)
+    u64_buf_.resize(1, "DP allreduce u64");
+  gpu_check(cudaMemcpyAsync(u64_buf_.p, &value, sizeof(value),
+                            cudaMemcpyHostToDevice, stream),
+            "DP upload allreduce u64");
+  check(ncclAllReduce(u64_buf_.p, u64_buf_.p, 1, ncclUint64, ncclMax, comm_,
+                      stream));
+  gpu_check(cudaMemcpyAsync(&value, u64_buf_.p, sizeof(value),
+                            cudaMemcpyDeviceToHost, stream),
+            "DP download allreduce u64");
+  gpu_check(cudaStreamSynchronize(stream), "DP allreduce u64");
+  return value;
 }
 void Group::barrier(cudaStream_t stream) { (void)sum_loss(0, stream); }
 std::vector<int> assign(const std::vector<size_t> &lengths, int ranks,

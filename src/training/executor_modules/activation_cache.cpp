@@ -37,6 +37,7 @@ void Executor::Impl::reset_window_pool() {
   win_chunk_cap = 0;
   win_lane_cap = 0;
   win_dout_cap = win_slot_rows = 0;
+  win_pool_capped = false;
   x_window = DeviceBuffer<bf16>{};
   d_out_window = DeviceBuffer<bf16>{};
   win_doc_start = DeviceBuffer<uint8_t>{};
@@ -53,6 +54,7 @@ void Executor::Impl::clear_selective_cache() {
   selective_wkv_elems = 0;
   selective_adapter_sig = 0;
   selective_initialized = false;
+  selective_budget_capped = false;
 }
 
 void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
@@ -65,8 +67,10 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
 
   const size_t slots_s2 = size_t(std::max(1, (L - 1) / 2));
   const size_t cur_max_rows = std::min(win_dout_cap, win_slot_rows / slots_s2);
-  if (needed_chunks <= win_chunk_cap && needed_lanes <= win_lane_cap &&
-      needed_rows <= cur_max_rows)
+  if (win_chunk_cap > 0 &&
+      (win_pool_capped ||
+       (needed_chunks <= win_chunk_cap && needed_lanes <= win_lane_cap &&
+        needed_rows <= cur_max_rows)))
     return;
 
   // Release any cached selective activations before re-querying VRAM so window
@@ -166,7 +170,7 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
     const size_t x_budget =
         rem_after_lanes > dout_bytes ? (rem_after_lanes - dout_bytes) : 0;
     const size_t max_slot_afford = std::max<size_t>(
-        slots_s1 * size_t(capacity), x_budget / (size_t(C) * sizeof(bf16)));
+        slots_s2 * size_t(capacity), x_budget / (size_t(C) * sizeof(bf16)));
     target_slot_rows = std::min(max_slot_afford, slots_s1 * target_dout);
   }
 
@@ -193,6 +197,10 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
   win_lane_cap = target_lanes;
   win_dout_cap = target_dout;
   win_slot_rows = target_slot_rows;
+  const size_t new_max_rows = std::min(win_dout_cap, win_slot_rows / slots_s2);
+  win_pool_capped = (win_chunk_cap < needed_chunks) ||
+                    (win_lane_cap < needed_lanes) ||
+                    (new_max_rows < needed_rows);
 }
 
 void Executor::Impl::assign_tape_activations(BlockTapeView &dst,
@@ -245,22 +253,26 @@ void Executor::Impl::ensure_selective_cache(
       adapter_sig *= 1099511628211ULL;
     }
   }
-  if (selective_initialized && selective_adapter_sig == adapter_sig)
-    return;
-  clear_selective_cache();
-  selective_initialized = true;
-  selective_adapter_sig = adapter_sig;
-
   int req = -1; // -1 = auto
   if (const char *env = std::getenv("RWKV_SELECTIVE_CACHE_LAYERS");
       env && *env) {
     const std::string val(env);
-    if (val == "0" || val == "off" || val == "false")
+    if (val == "0" || val == "off" || val == "false") {
+      clear_selective_cache();
+      selective_initialized = true;
+      selective_budget_capped = true;
+      selective_adapter_sig = adapter_sig;
       return;
+    }
     if (val != "auto")
       req = std::max(0, std::atoi(env));
-    if (req == 0)
+    if (req == 0) {
+      clear_selective_cache();
+      selective_initialized = true;
+      selective_budget_capped = true;
+      selective_adapter_sig = adapter_sig;
       return;
+    }
   }
   bool allow_wkv_cache = true;
   if (const char *env = std::getenv("RWKV_SELECTIVE_WKV_CACHE");
@@ -288,13 +300,30 @@ void Executor::Impl::ensure_selective_cache(
     max_last_rows = std::max(max_last_rows, chunks_vec[w.end - 1].rows);
     max_win_wkv_elems = std::max(max_win_wkv_elems, w_wkv);
   }
-  const int min_single_rows = std::min(capacity, std::max(chunk, max_last_rows));
-  if (min_single_rows <= 0)
+
+  const bool need_grow =
+      selective_initialized && selective_adapter_sig == adapter_sig &&
+      !selective_budget_capped &&
+      (max_win_rows > size_t(selective_row_cap) ||
+       (allow_wkv_cache && max_win_wkv_elems > selective_wkv_elems));
+  if (selective_initialized && selective_adapter_sig == adapter_sig &&
+      !need_grow)
     return;
+  clear_selective_cache();
+  selective_initialized = true;
+  selective_adapter_sig = adapter_sig;
+
+  const int min_single_rows = std::min(capacity, std::max(chunk, max_last_rows));
+  if (min_single_rows <= 0) {
+    selective_budget_capped = true;
+    return;
+  }
 
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    selective_budget_capped = true;
     return;
+  }
   // Keep generous VRAM headroom (>= 6 GiB or 10% total VRAM) for cuBLASLt /
   // hipBLASLt workspaces, NCCL/RCCL buffers, and dynamic peak allocations.
   size_t min_free = std::max<size_t>(6ULL << 30, total_b / 10);
@@ -303,8 +332,10 @@ void Executor::Impl::ensure_selective_cache(
     min_free = std::max<size_t>(
         min_free, static_cast<size_t>(std::stoull(res_env)) << 20);
   }
-  if (free_b <= min_free)
+  if (free_b <= min_free) {
+    selective_budget_capped = true;
     return;
+  }
   const size_t budget_b = free_b - min_free;
 
   auto layer_act_bytes_per_row = [&](int l) -> size_t {
@@ -329,15 +360,19 @@ void Executor::Impl::ensure_selective_cache(
   size_t all_req_bpr = 0;
   for (int l = L - req_layers; l < L; ++l)
     all_req_bpr += layer_act_bytes_per_row(l);
-  if (all_req_bpr == 0)
+  if (all_req_bpr == 0) {
+    selective_budget_capped = true;
     return;
+  }
 
   int target = 0;
   int row_cap = min_single_rows;
   size_t act_total_b = 0;
+  bool capped = false;
 
   if (custom_rows > 0) {
     row_cap = custom_rows;
+    capped = true;
     size_t used = 0;
     for (int k = 0; k < req_layers; ++k) {
       const size_t lb =
@@ -357,10 +392,12 @@ void Executor::Impl::ensure_selective_cache(
         std::max<size_t>(size_t(capacity), max_win_rows);
     const size_t afford_rows = budget_b / all_req_bpr;
     row_cap = int(std::min<size_t>(want_rows, afford_rows));
+    capped = (afford_rows < want_rows);
     act_total_b = size_t(row_cap) * all_req_bpr;
   } else {
     // Tight VRAM: fit as many top layers as possible for a single chunk.
     row_cap = min_single_rows;
+    capped = true;
     size_t used = 0;
     for (int k = 0; k < req_layers; ++k) {
       const size_t lb =
@@ -372,8 +409,10 @@ void Executor::Impl::ensure_selective_cache(
     }
     act_total_b = used;
   }
-  if (target <= 0 || row_cap <= 0)
+  if (target <= 0 || row_cap <= 0) {
+    selective_budget_capped = true;
     return;
+  }
 
   // Priority 3: use leftover VRAM (after multi-chunk activation cache) for
   // per-layer owned WKV checkpoint tapes so cached chunks also skip WKV replay.
@@ -393,11 +432,16 @@ void Executor::Impl::ensure_selective_cache(
         const size_t desired_wkv =
             std::max(one_chunk_wkv, max_win_wkv_elems);
         wkv_elems = std::min(desired_wkv, max_per_layer);
+        if (max_per_layer < desired_wkv)
+          capped = true;
       } else {
         wkv_target = std::min(target, int(rem_b / one_chunk_bytes));
         wkv_elems = one_chunk_wkv;
+        capped = true;
       }
       total_est_b += size_t(wkv_target) * wkv_elems * sizeof(float);
+    } else if (one_chunk_bytes > 0) {
+      capped = true;
     }
   }
 
@@ -415,6 +459,7 @@ void Executor::Impl::ensure_selective_cache(
     selective_wkv_layers = wkv_target;
     selective_row_cap = row_cap;
     selective_wkv_elems = wkv_elems;
+    selective_budget_capped = capped;
     std::fprintf(
         stderr,
         "BF16 executor selective_cache_layers=%d/%d (wkv_cached=%d) "
@@ -424,6 +469,7 @@ void Executor::Impl::ensure_selective_cache(
   } catch (...) {
     clear_selective_cache();
     selective_initialized = true;
+    selective_budget_capped = true;
     selective_adapter_sig = adapter_sig;
   }
 }

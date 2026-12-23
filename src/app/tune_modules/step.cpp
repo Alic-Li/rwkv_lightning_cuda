@@ -1,7 +1,9 @@
 #include "session.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace rwkv_tune {
@@ -63,8 +65,9 @@ StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
     decay_start_tokens_ = total_trained_tokens_;
     decay_start_recorded_ = true;
   }
-  step.lr = compute_scheduled_lr(options, next_step, planned,
-                                 total_trained_tokens_, decay_start_tokens_);
+  step.lr = compute_scheduled_lr(
+      options, next_step, planned, total_trained_tokens_ + cur.batch_tokens,
+      decay_start_tokens_);
 #ifdef RWKV_NCCL_DP
   reduce(rank_step, step);
 #else
@@ -82,6 +85,7 @@ float TrainingSession::backward(const std::vector<Sample> &batch,
   rwkv_bf16_training::BackwardOptions bwd_opts;
   bwd_opts.soft_unlikelihood = true;
   bwd_opts.rkl_clip = options.rkl_clip;
+  bwd_opts.allow_nonfinite_loss = spike_guard_enabled();
 #if defined(RWKV_NCCL_DP) &&                                                   \
     (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
   next_bucket = 0;
@@ -238,6 +242,9 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   bool grad_finite = !pending_nonfinite_ && !step.nonfinite_detected;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   if (!guard) {
+    if (!grad_finite)
+      throw std::runtime_error(
+          "nonfinite/overflow loss or adapter gradient; optimizer not executed");
     step_grad_norm = miss.update(lr, next_step, options.max_grad_norm);
     check(cudaStreamSynchronize(stream.value), "optimizer update");
     return step_grad_norm;
@@ -287,7 +294,13 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   }
 #endif
 
-  // Spike Guard decision (computed on primary and broadcast across DP ranks).
+  // Spike Guard decision: all-reduce nonfinite across all DP ranks first, then
+  // broadcast both decision and rank-0 step_grad_norm so every rank applies the
+  // bit-identical skip/damp decision and gradient clip scale.
+#ifdef RWKV_NCCL_DP
+  if (dp.allreduce_max_u64(grad_finite ? 0ULL : 1ULL, stream.value) != 0ULL)
+    grad_finite = false;
+#endif
   constexpr std::size_t kMinHist = 10;
   constexpr std::size_t kMaxHist = 50;
   const double rolling_med =
@@ -319,7 +332,16 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
     }
   }
 #ifdef RWKV_NCCL_DP
-  dp.broadcast_u64(&decision, 1, stream.value);
+  {
+    std::array<std::uint64_t, 2> pkt{decision, 0ULL};
+    if (primary) {
+      const double safe_norm = grad_finite ? step_grad_norm : 0.0;
+      std::memcpy(&pkt[1], &safe_norm, sizeof(double));
+    }
+    dp.broadcast_u64(pkt.data(), pkt.size(), stream.value);
+    decision = pkt[0];
+    std::memcpy(&step_grad_norm, &pkt[1], sizeof(double));
+  }
 #endif
 
   if (decision == 1) {

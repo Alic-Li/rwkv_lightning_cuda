@@ -58,6 +58,9 @@ struct BackwardOptions {
   float kl_beta = 0.0f;
   // Upper cap on exp(ref_logp - student_logp) inside k3 KL (>= 1.0).
   float kl_exp_cap = 10.0f;
+  // When true, finish_backward returns NaN on non-finite chunk losses instead
+  // of throwing so Spike Guard / DP collectives can skip the step gracefully.
+  bool allow_nonfinite_loss = false;
 };
 
 // Summary of resolved RKL spans for one output-head tile.

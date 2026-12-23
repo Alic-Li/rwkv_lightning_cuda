@@ -42,6 +42,7 @@ struct Executor::Impl {
   size_t selective_wkv_elems = 0;
   uint64_t selective_adapter_sig = 0;
   bool selective_initialized = false;
+  bool selective_budget_capped = false;
   std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;
@@ -60,6 +61,7 @@ struct Executor::Impl {
   size_t win_lane_cap = 0;
   size_t win_slot_rows = 0; // total (layer_slot * row) capacity in x_window
   size_t win_dout_cap = 0; // total row capacity in d_out_window / win_doc_start
+  bool win_pool_capped = false;
   std::vector<float> host_losses;
   struct PinnedSlot {
     uint16_t *input = nullptr;
@@ -190,7 +192,8 @@ struct Executor::Impl {
       float temperature, const BackwardOptions &options,
       float *rl_metrics_ptr);
   float finish_backward(int steps, bool any_doc_start, float *rl_metrics_ptr,
-                        RlBackwardStats *rl_stats);
+                        RlBackwardStats *rl_stats,
+                        bool allow_nonfinite_loss = false);
   float execute_windowed_backward(const FrozenModelView &m,
                                   const std::vector<ChunkSpec> &chunks_vec,
                                   const float *initial, float temperature,

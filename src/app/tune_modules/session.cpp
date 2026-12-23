@@ -105,6 +105,7 @@ void TrainingSession::run_eval(
   if (!primary || eval_buckets_.empty())
     return;
   double macro_sum = 0.0;
+  std::size_t macro_count = 0;
   for (const auto &bucket : eval_buckets_) {
     double nll_sum = 0.0;
     double w_sum = 0.0;
@@ -122,10 +123,13 @@ void TrainingSession::run_eval(
     }
     const double b_nll = w_sum > 0.0 ? (nll_sum / w_sum) : 0.0;
     out_buckets.push_back({bucket.name, b_nll});
-    macro_sum += b_nll;
+    if (w_sum > 0.0) {
+      macro_sum += b_nll;
+      ++macro_count;
+    }
   }
   out_macro_nll =
-      out_buckets.empty() ? 0.0 : macro_sum / static_cast<double>(out_buckets.size());
+      macro_count > 0 ? macro_sum / static_cast<double>(macro_count) : 0.0;
 }
 
 void TrainingSession::run_epoch(const rwkv7_server::TrieTokenizer &tokenizer,
@@ -150,16 +154,20 @@ void TrainingSession::run_epoch(const rwkv7_server::TrieTokenizer &tokenizer,
       pending = prefetch();
     auto step = train_step(cur);
     ++global_step;
-    total_trained_tokens_ += cur.batch_tokens;
+    if (!step.spike_skipped)
+      total_trained_tokens_ += cur.batch_tokens;
     step.total_trained_tokens = total_trained_tokens_;
     const bool stop_steps = options.max_steps && global_step >= options.max_steps;
     const bool stop_tokens = reached_target_tokens();
+    if (!pending.valid() && !cur.exhausted && !stop_steps && !stop_tokens)
+      pending = prefetch();
     const bool is_final =
         stop_steps || stop_tokens || (cur.exhausted && epoch == options.epochs);
     if (!options.eval_data.empty() && options.eval_every &&
         (global_step % options.eval_every == 0 || is_final)) {
       run_eval(step.eval_nll, step.eval_buckets);
       step.has_eval = primary && !eval_buckets_.empty();
+      last_eval_step_ = global_step;
 #ifdef RWKV_NCCL_DP
       dp.barrier(stream.value);
 #endif
@@ -207,6 +215,17 @@ void TrainingSession::run(const rwkv7_server::TrieTokenizer &tokenizer,
        !reached_target_tokens();
        ++epoch)
     run_epoch(tokenizer, epoch);
+  if (!options.eval_data.empty() && options.eval_every && global_step > 0 &&
+      last_eval_step_ != global_step) {
+    double eval_nll = 0.0;
+    std::vector<std::pair<std::string, double>> buckets;
+    run_eval(eval_nll, buckets);
+    metrics.record_eval_only(primary, global_step, eval_nll, buckets);
+    last_eval_step_ = global_step;
+#ifdef RWKV_NCCL_DP
+    dp.barrier(stream.value);
+#endif
+  }
   export_final();
 }
 

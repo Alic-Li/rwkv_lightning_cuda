@@ -54,9 +54,11 @@ public:
   rwkv_bf16_training::DeviceBuffer<bf16>
   snapshot(rwkv_bf16_training::FrozenModelView &) const;
   void checkpoint(const std::string &, std::uint64_t step, int epoch,
-                  std::uint64_t row, const float *initial, std::size_t states);
+                  std::uint64_t row, const float *initial, std::size_t states,
+                  const Json::Value *extra_meta = nullptr);
   void resume(const std::string &, std::uint64_t &step, int &epoch,
-              std::uint64_t &row, float *initial, std::size_t states);
+              std::uint64_t &row, float *initial, std::size_t states,
+              Json::Value *out_extra_meta = nullptr);
   void export_adapter(const std::string &);
   void print_adapter_health(const std::string &tag);
 

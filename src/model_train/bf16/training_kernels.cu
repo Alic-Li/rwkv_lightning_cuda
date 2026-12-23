@@ -497,14 +497,19 @@ __global__ void sample_logits_bf16_kernel_v8(
   float running_sum = 0.0f;
   __shared__ float warp_sums[8];
   __shared__ int found_tok;
-  if (tid == 0)
+  __shared__ int last_pos_tok;
+  if (tid == 0) {
     found_tok = vocab;
+    last_pos_tok = -1;
+  }
   __syncthreads();
+  int local_last_pos = -1;
 
   for (int chunk_base = 0; chunk_base < vocab8; chunk_base += kThreads) {
     const int v = chunk_base + tid;
     float p[8];
     float t_sum = 0.0f;
+    int last_k = -1;
     if (v < vocab8) {
       const uint4 pack = l4[v];
       __nv_bfloat162 h[4];
@@ -517,8 +522,15 @@ __global__ void sample_logits_bf16_kernel_v8(
         const float2 f = __bfloat1622float2(h[k]);
         p[2 * k] = expf(f.x * inv_temp - max_logit);
         p[2 * k + 1] = expf(f.y * inv_temp - max_logit);
-        t_sum += p[2 * k] + p[2 * k + 1];
       }
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        t_sum += p[k];
+        if (p[k] > 0.0f)
+          last_k = k;
+      }
+      if (last_k >= 0)
+        local_last_pos = (v << 3) + last_k;
     }
     float w_inc = t_sum;
 #pragma unroll
@@ -531,39 +543,32 @@ __global__ void sample_logits_bf16_kernel_v8(
     if (lane == 31)
       warp_sums[warp] = w_inc;
     __syncthreads();
-    if (warp == 0) {
-      float ws = (lane < 8) ? warp_sums[lane] : 0.0f;
+    if (tid == 0) {
+      float run = 0.0f;
 #pragma unroll
-      for (int offset = 1; offset < 8; offset <<= 1) {
-        const float prev = __shfl_up_sync(0xffffffffu, ws, offset);
-        if (lane >= offset)
-          ws += prev;
+      for (int w = 0; w < 8; ++w) {
+        run += warp_sums[w];
+        warp_sums[w] = run;
       }
-      if (lane < 8)
-        warp_sums[lane] = ws;
     }
     __syncthreads();
     const float warp_excl = (warp > 0) ? warp_sums[warp - 1] : 0.0f;
     const float chunk_total = warp_sums[7];
-    if (running_sum + chunk_total >= threshold) {
-      const float t_start = running_sum + warp_excl + lane_excl;
-      const float t_end = t_start + t_sum;
-      if (v < vocab8 && t_start <= threshold && t_end >= threshold &&
-          t_sum > 0.0f) {
-        float acc = t_start;
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (warp_excl + w_inc);
+      if (v < vocab8 && last_k >= 0 && t_end >= threshold) {
+        const float prefix = warp_excl + lane_excl;
+        float acc = 0.0f;
+        int picked = (v << 3) + last_k;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
           acc += p[k];
-          if (acc >= threshold) {
-            atomicMin(&found_tok, (v << 3) + k);
+          if (p[k] > 0.0f && running_sum + (prefix + acc) >= threshold) {
+            picked = (v << 3) + k;
             break;
           }
         }
-      }
-      __syncthreads();
-      if (tid == 0 && found_tok >= vocab) {
-        const int last_in_chunk = ((chunk_base + kThreads) << 3) - 1;
-        found_tok = (last_in_chunk < vocab) ? last_in_chunk : (vocab - 1);
+        atomicMin(&found_tok, picked);
       }
       __syncthreads();
       break;
@@ -572,8 +577,15 @@ __global__ void sample_logits_bf16_kernel_v8(
     __syncthreads();
   }
 
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
   if (tid == 0) {
-    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     const long long base = static_cast<long long>(row) * vocab;
     out_tokens[row] = tok;
     out_logprobs[row] =
@@ -626,14 +638,20 @@ __global__ void sample_logits_bf16_kernel_scalar(
   float running_sum = 0.0f;
   __shared__ float warp_sums[8];
   __shared__ int found_tok;
-  if (tid == 0)
+  __shared__ int last_pos_tok;
+  if (tid == 0) {
     found_tok = vocab;
+    last_pos_tok = -1;
+  }
   __syncthreads();
+  int local_last_pos = -1;
   for (int chunk_base = 0; chunk_base < vocab; chunk_base += kThreads) {
     const int t = chunk_base + tid;
     const float p =
         (t < vocab) ? expf(to_float(logits[base + t]) * inv_temp - max_logit)
                     : 0.0f;
+    if (t < vocab && p > 0.0f)
+      local_last_pos = t;
     float w_inc = p;
 #pragma unroll
     for (int offset = 1; offset < 32; offset <<= 1) {
@@ -644,38 +662,38 @@ __global__ void sample_logits_bf16_kernel_scalar(
     if (lane == 31)
       warp_sums[warp] = w_inc;
     __syncthreads();
-    if (warp == 0) {
-      float ws = (lane < 8) ? warp_sums[lane] : 0.0f;
+    if (tid == 0) {
+      float run = 0.0f;
 #pragma unroll
-      for (int offset = 1; offset < 8; offset <<= 1) {
-        const float prev = __shfl_up_sync(0xffffffffu, ws, offset);
-        if (lane >= offset)
-          ws += prev;
+      for (int w = 0; w < 8; ++w) {
+        run += warp_sums[w];
+        warp_sums[w] = run;
       }
-      if (lane < 8)
-        warp_sums[lane] = ws;
     }
     __syncthreads();
     const float warp_excl = (warp > 0) ? warp_sums[warp - 1] : 0.0f;
     const float chunk_total = warp_sums[7];
-    if (running_sum + chunk_total >= threshold) {
-      const float t_end = running_sum + warp_excl + w_inc;
-      const float t_start = t_end - p;
-      if (t < vocab && t_start <= threshold && t_end >= threshold && p > 0.0f)
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (warp_excl + w_inc);
+      const unsigned hit_mask =
+          __ballot_sync(0xffffffffu, t < vocab && p > 0.0f && t_end >= threshold);
+      if (hit_mask != 0u && lane == __ffs(hit_mask) - 1)
         atomicMin(&found_tok, t);
-      __syncthreads();
-      if (tid == 0 && found_tok >= vocab) {
-        const int last = chunk_base + kThreads - 1;
-        found_tok = (last < vocab) ? last : (vocab - 1);
-      }
       __syncthreads();
       break;
     }
     running_sum += chunk_total;
     __syncthreads();
   }
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
   if (tid == 0) {
-    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     out_tokens[row] = tok;
     out_logprobs[row] =
         to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
@@ -801,27 +819,30 @@ __global__ void reduce_row_losses_kernel(const float *__restrict__ row_losses,
 float *try_row_loss_scratch(cudaStream_t stream, int rows) {
   if (rows <= 1)
     return nullptr;
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &status) != cudaSuccess ||
+      status != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
     return nullptr;
-  static thread_local std::map<int, DeviceBuffer<float>> bufs;
-  auto &buf = bufs[dev];
+  using Key = std::pair<int, std::uintptr_t>;
+  static thread_local std::map<Key, DeviceBuffer<float>> bufs;
+  auto &buf = bufs[{dev, reinterpret_cast<std::uintptr_t>(stream)}];
   const std::size_t need = static_cast<std::size_t>(rows);
   if (buf.n < need) {
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess ||
-        status != cudaStreamCaptureStatusNone) {
-      (void)cudaGetLastError();
-      return nullptr;
-    }
     const std::size_t alloc_n = std::max<std::size_t>(need, 4096);
     float *p = nullptr;
     if (cudaMalloc(&p, alloc_n * sizeof(float)) != cudaSuccess) {
       (void)cudaGetLastError();
       return nullptr;
     }
-    if (buf.p)
+    if (buf.p) {
+      (void)cudaStreamSynchronize(stream);
       (void)cudaFree(buf.p);
+    }
     buf.p = p;
     buf.n = alloc_n;
   }

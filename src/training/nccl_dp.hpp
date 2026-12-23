@@ -34,6 +34,7 @@ public:
                            std::vector<float> &rank_compute_s,
                            cudaStream_t stream);
   void broadcast_u64(std::uint64_t *values, size_t count, cudaStream_t stream);
+  std::uint64_t allreduce_max_u64(std::uint64_t value, cudaStream_t stream);
   void barrier(cudaStream_t stream);
 
 private:
@@ -44,6 +45,7 @@ private:
   bool bf16_allreduce_ = false;
   bool async_allreduce_ = false;
   rwkv_bf16_training::DeviceBuffer<float> scalar_;
+  rwkv_bf16_training::DeviceBuffer<std::uint64_t> u64_buf_;
   rwkv_bf16_training::DeviceBuffer<bf16> bf16_buf_;
 };
 // Deterministic longest-first assignment balancing tokens, chunk sweeps, and

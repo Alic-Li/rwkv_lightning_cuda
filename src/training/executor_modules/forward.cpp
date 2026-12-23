@@ -66,19 +66,27 @@ std::vector<float> Executor::Impl::score(const FrozenModelView &m,
                                          const std::vector<int> *label_ids) {
   if (tokens.size() < 2)
     throw std::invalid_argument("score needs at least two tokens");
-  if (label_ids && label_ids->size() != tokens.size())
-    throw std::invalid_argument("score label_ids length must match tokens");
+  if (label_ids) {
+    if (label_ids->size() != tokens.size())
+      throw std::invalid_argument("score label_ids length must match tokens");
+    for (std::size_t i = 1; i < label_ids->size(); ++i) {
+      const int id = (*label_ids)[i];
+      if (id < 0 || id >= V)
+        throw std::out_of_range("score label_ids entry out of vocab range");
+    }
+  }
   const int *target_src = label_ids ? label_ids->data() : tokens.data();
   const int length = int(tokens.size()) - 1;
+  const int step_chunk = std::min(chunk, Executor::kOutputTileRows);
   std::vector<float> result(length);
   DeviceBuffer<float> out;
-  out.resize(chunk, "teacher-forced log probabilities");
+  out.resize(step_chunk, "teacher-forced log probabilities");
   reset(initial);
   std::vector<int> lane_offsets;
   if (B > 1)
     lane_offsets.resize(static_cast<std::size_t>(B) + 1, 0);
-  for (int off = 0; off < length; off += chunk) {
-    const int T = std::min(chunk, length - off);
+  for (int off = 0; off < length; off += step_chunk) {
+    const int T = std::min(step_chunk, length - off);
     const int *lo_ptr = nullptr;
     if (B > 1) {
       lane_offsets[0] = 0;

@@ -130,10 +130,69 @@ void test_gpu_score_and_spike_guard() {
   require(std::abs(lp1.back() - lp_no_eos.back()) > 1e-6,
           "custom label_ids EOS target must affect final logp");
 
+  // Out-of-range label_ids must be rejected before GPU indexing.
+  {
+    std::vector<int> bad_labels = tokens;
+    bad_labels.back() = view.vocab;
+    bool threw = false;
+    try {
+      (void)exec1.score(view, tokens, state.p, 1.0f, &bad_labels);
+    } catch (const std::out_of_range &) {
+      threw = true;
+    }
+    require(threw, "score must reject out-of-range label_ids");
+  }
+
+  // allow_nonfinite_loss returns NaN cleanly instead of throwing (Spike Guard).
+  {
+    rwkv_bf16_training::DeviceBuffer<float> nan_state;
+    nan_state.resize(state.n, "nan state");
+    std::vector<float> h_nan(state.n, std::numeric_limits<float>::quiet_NaN());
+    require(cudaMemcpyAsync(nan_state.p, h_nan.data(),
+                            h_nan.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "upload nan state");
+    const std::vector<float> wts(tokens.size(), 1.0f);
+    rwkv_bf16_training::BackwardOptions strict_opts;
+    bool threw = false;
+    try {
+      (void)exec1.backward(view, tokens, wts, nan_state.p, tokens.size() - 1,
+                           1.0f, nullptr, nullptr, strict_opts);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    require(threw, "default backward must throw on non-finite loss");
+    rwkv_bf16_training::BackwardOptions guard_opts;
+    guard_opts.allow_nonfinite_loss = true;
+    const float guarded_loss =
+        exec1.backward(view, tokens, wts, nan_state.p, tokens.size() - 1, 1.0f,
+                       nullptr, nullptr, guard_opts);
+    require(std::isnan(guarded_loss),
+            "allow_nonfinite_loss must return NaN instead of throwing");
+  }
+
   // 2. Trainer::check_gradient catches injected NaN cleanly without crashing
   Json::Value cfg(Json::objectValue);
   cfg["method"] = "nora";
   cfg["initialization"] = "nora_init";
+  cfg["training_dtype"] = "bfloat16";
+  cfg["base_fingerprint"] = "unit-test-base";
+  cfg["data_fingerprint"] = "unit-test-data";
+  cfg["vocab_fingerprint"] = "unit-test-vocab";
+  cfg["state_fingerprint"] = "zero";
+  cfg["rank"] = 4;
+  cfg["alpha"] = 4.0f;
+  cfg["targets"] = "all";
+  cfg["ctx"] = 16;
+  cfg["chunk"] = 8;
+  cfg["batch_size"] = 1;
+  cfg["epochs"] = 1;
+  cfg["lr"] = 1e-3f;
+  cfg["lr_final"] = 1e-4f;
+  cfg["warmup_steps"] = Json::UInt64(1);
+  cfg["planned_steps"] = Json::UInt64(10);
+  cfg["seed"] = Json::UInt64(1234);
+  cfg["max_grad_norm"] = 1.0f;
   rwkv_bf16_miss::Trainer trainer(view, /*rank=*/4, /*alpha=*/4.0f, "all",
                                   /*time=*/8, cfg, stream);
   trainer.zero_gradient();
@@ -147,6 +206,16 @@ void test_gpu_score_and_spike_guard() {
           "inject nan");
   require(!trainer.check_gradient(gnorm),
           "check_gradient must return false on NaN without throwing");
+  {
+    bool rejected = false;
+    try {
+      trainer.apply_update(1e-3f, 1, 1.0f,
+                           std::numeric_limits<double>::quiet_NaN(), 1.0f);
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    require(rejected, "apply_update must reject non-finite grad_norm");
+  }
   // Clear and apply damped update cleanly
   trainer.zero_gradient();
   const float one = 1.0f;
@@ -157,6 +226,39 @@ void test_gpu_score_and_spike_guard() {
           "finite grad check");
   trainer.apply_update(1e-3f, 1, 1.0f, gnorm, 0.25f);
   require(cudaStreamSynchronize(stream) == cudaSuccess, "sync");
+
+  // 3. Checkpoint extra_meta round-trip (WSD token budget & Spike Guard state)
+  {
+    namespace fs = std::filesystem;
+    const fs::path ckpt_dir =
+        fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_test";
+    fs::remove_all(ckpt_dir);
+    try {
+      Json::Value extra(Json::objectValue);
+      extra["total_trained_tokens"] = Json::UInt64(750000);
+      extra["decay_start_tokens"] = Json::UInt64(500000);
+      extra["decay_start_recorded"] = true;
+      extra["spikes_total"] = Json::UInt64(3);
+      trainer.checkpoint(ckpt_dir.string(), 75, 2, 150, state.p, state.n,
+                         &extra);
+      std::uint64_t r_step = 0, r_row = 0;
+      int r_epoch = 0;
+      Json::Value loaded_extra;
+      trainer.resume(ckpt_dir.string(), r_step, r_epoch, r_row, state.p,
+                     state.n, &loaded_extra);
+      require(r_step == 75 && r_epoch == 2 && r_row == 150,
+              "resume core progress mismatch");
+      require(loaded_extra["total_trained_tokens"].asUInt64() == 750000 &&
+                  loaded_extra["decay_start_tokens"].asUInt64() == 500000 &&
+                  loaded_extra["decay_start_recorded"].asBool() &&
+                  loaded_extra["spikes_total"].asUInt64() == 3,
+              "resume session extra_meta mismatch");
+    } catch (...) {
+      fs::remove_all(ckpt_dir);
+      throw;
+    }
+    fs::remove_all(ckpt_dir);
+  }
   (void)cudaStreamDestroy(stream);
 }
 } // namespace

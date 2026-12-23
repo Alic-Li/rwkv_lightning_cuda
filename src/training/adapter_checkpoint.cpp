@@ -13,7 +13,8 @@
 namespace rwkv_bf16_miss {
 using detail::check;
 void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
-                         uint64_t row, const float *initial, size_t states) {
+                         uint64_t row, const float *initial, size_t states,
+                         const Json::Value *extra_meta) {
   if (std::filesystem::exists(dir) || std::filesystem::exists(dir + ".tmp"))
     throw std::runtime_error("checkpoint destination exists");
   std::filesystem::create_directories(dir + ".tmp");
@@ -70,6 +71,8 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   rng_state << rng;
   m["rng"] = rng_state.str();
   m["scheduler"] = config_["planned_steps"];
+  if (extra_meta && !extra_meta->isNull())
+    m["session"] = *extra_meta;
   {
     std::ofstream f(dir + ".tmp/checkpoint.json");
     f << m;
@@ -79,7 +82,8 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   std::filesystem::rename(dir + ".tmp", dir);
 }
 void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
-                     uint64_t &row, float *initial, size_t states) {
+                     uint64_t &row, float *initial, size_t states,
+                     Json::Value *out_extra_meta) {
   Json::Value m;
   std::ifstream f(dir + "/checkpoint.json");
   if (!f)
@@ -154,6 +158,8 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
   step = m["step"].asUInt64();
   epoch = m["epoch"].asInt();
   row = m["row"].asUInt64();
+  if (out_extra_meta)
+    *out_extra_meta = m.isMember("session") ? m["session"] : Json::Value();
 }
 void Trainer::export_adapter(const std::string &dir) {
   std::vector<uint16_t> data(forward_.n);

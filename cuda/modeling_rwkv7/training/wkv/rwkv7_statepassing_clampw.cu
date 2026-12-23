@@ -53,11 +53,11 @@ __global__ __launch_bounds__(256, 2) void exact_forward_kernel_w4(
     int T, int H, const int *__restrict__ offsets,
     const std::uint8_t *__restrict__ doc_start,
     const float *__restrict__ doc_initial_state,
-    const float *__restrict__ initial_state,
+    const float *initial_state,
     const IO *__restrict__ r_ptr, const IO *__restrict__ w_ptr,
     const IO *__restrict__ k_ptr, const IO *__restrict__ v_ptr,
     const IO *__restrict__ a_ptr, const IO *__restrict__ b_ptr,
-    IO *__restrict__ y_ptr, float *__restrict__ final_state,
+    IO *__restrict__ y_ptr, float *final_state,
     float *__restrict__ checkpoints) {
   static_assert(kCheckpointInterval == 4,
                 "exact_forward_kernel_w4 requires kCheckpointInterval == 4");

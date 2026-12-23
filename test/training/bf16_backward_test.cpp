@@ -432,17 +432,23 @@ void check_selective_cache_parity(cudaStream_t stream) {
       };
 
       const Result ref = run_mode("0", "0");
+      const Result partial = run_mode("2", "1");
       const Result act_only = run_mode("4", "0");
       const Result act_wkv = run_mode("4", "1");
       const float loss_tol = 1e-6f * std::max(1.0f, std::abs(ref.loss));
       require(std::isfinite(ref.loss) &&
+                  std::abs(ref.loss - partial.loss) <= loss_tol &&
                   std::abs(ref.loss - act_only.loss) <= loss_tol &&
                   std::abs(ref.loss - act_wkv.loss) <= loss_tol,
               "selective/WKV cache changed packed backward loss");
+      equal(ref.state_grad, partial.state_grad,
+            "partial selective cache changed state gradient");
       equal(ref.state_grad, act_only.state_grad,
             "selective cache changed state gradient");
       equal(ref.state_grad, act_wkv.state_grad,
             "owned WKV tape cache changed state gradient");
+      equal(ref.adapter_grad, partial.adapter_grad,
+            "partial selective cache changed adapter gradient");
       equal(ref.adapter_grad, act_only.adapter_grad,
             "selective cache changed adapter gradient");
       equal(ref.adapter_grad, act_wkv.adapter_grad,

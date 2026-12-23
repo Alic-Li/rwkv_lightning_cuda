@@ -3,6 +3,7 @@
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace rwkv_bf16_training {
@@ -50,7 +51,6 @@ Executor::Impl::plan_windows(const FrozenModelView &m,
     reset_window_pool();
     ensure_aux_tape();
     ensure_window_pool(steps, total_rows, total_lanes);
-    cap_s1 = stride1_row_capacity();
   }
   const size_t cap_s2 =
       (L <= 2) ? win_dout_cap
@@ -232,6 +232,20 @@ void Executor::Impl::replay_window(
         replay_shifts.p + (use_aux ? size_t(3) * B * C : size_t(B) * C);
   };
 
+  bool tapes_need_shared_restore = (first_cached < L);
+  struct RestoreGuard {
+    bool &active;
+    int layers;
+    decltype(restore_shared_layer) &restore;
+    ~RestoreGuard() {
+      if (active) {
+        for (int l = 0; l < layers; ++l)
+          restore(l);
+        active = false;
+      }
+    }
+  } restore_guard{tapes_need_shared_restore, L, restore_shared_layer};
+
   if (first_cached < L) {
     bind_window_tapes(x_stride);
     for (int l = 0; l < L; ++l)
@@ -298,7 +312,6 @@ void Executor::Impl::replay_window(
   }
 
   // Reverse chunk & layer backward over window g (stride=1 or stride=2):
-  bool tapes_need_shared_restore = (first_cached < L);
   for (int j = c_end - 1; j >= c_begin; --j) {
     const int slot = j - c_begin;
     const auto &ch = chunks_vec[j];
@@ -433,15 +446,12 @@ void Executor::Impl::replay_window(
     if (j > 0)
       carry_shift_gradient();
   }
-  if (tapes_need_shared_restore) {
-    for (int l = 0; l < L; ++l)
-      restore_shared_layer(l);
-  }
 }
 
 float Executor::Impl::finish_backward(int steps, bool any_doc_start,
                                       float *rl_metrics_ptr,
-                                      RlBackwardStats *rl_stats) {
+                                      RlBackwardStats *rl_stats,
+                                      bool allow_nonfinite_loss) {
   gpu_check(cudaMemcpyAsync(host_losses.data(), chunk_losses.p,
                             steps * sizeof(float), cudaMemcpyDeviceToHost,
                             stream),
@@ -484,8 +494,11 @@ float Executor::Impl::finish_backward(int steps, bool any_doc_start,
   float total = 0;
   for (int j = steps - 1; j >= 0; --j) {
     const float lval = host_losses[j];
-    if (!std::isfinite(lval))
+    if (!std::isfinite(lval)) {
+      if (allow_nonfinite_loss)
+        return std::numeric_limits<float>::quiet_NaN();
       throw std::runtime_error("nonfinite loss; optimizer not executed");
+    }
     total += lval;
   }
   return total;
@@ -543,7 +556,7 @@ float Executor::Impl::execute_windowed_backward(
     replay_window(m, chunks_vec, plan, g, slot_row_off, base_miss_reduced,
                   temperature, options, rl_metrics_ptr);
   return finish_backward(int(chunks_vec.size()), any_doc_start, rl_metrics_ptr,
-                         rl_stats);
+                         rl_stats, options.allow_nonfinite_loss);
 }
 
 } // namespace rwkv_bf16_training

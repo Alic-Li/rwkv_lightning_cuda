@@ -1,3 +1,4 @@
+#include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/training.hpp"
 #include <algorithm>
@@ -1505,6 +1506,128 @@ int main() {
             }
           }
         }
+      }
+      // 1. sample_logits_bf16 (v8 & scalar) edge-case regression:
+      //    u01=0 with underflowed leading chunk and u01~1 with trailing zeros must never pick p==0.
+      for (auto cfg : {std::pair<int, int>{513, 300}, {4096, 2500}}) {
+        const int V = cfg.first, peak = cfg.second;
+        constexpr int R = 4;
+        std::vector<bf16> h_logits(size_t(R) * V, to_bf16(-120.0f));
+        for (int r = 0; r < R; ++r) {
+          h_logits[size_t(r) * V + peak] = to_bf16(0.0f);
+          h_logits[size_t(r) * V + peak + 1] = to_bf16(-1.0f);
+        }
+        const std::vector<float> h_u = {0.0f, 0.5f, 0.99999994f, 0.0f};
+        const std::vector<float> h_invt = {1.0f};
+        DeviceBuffer<bf16> d_logits;
+        DeviceBuffer<float> d_u, d_invt, d_lp;
+        DeviceBuffer<int> d_tok, d_bad;
+        upload(d_logits, h_logits);
+        upload(d_u, h_u);
+        upload(d_invt, h_invt);
+        d_lp.resize(R, "sample lp");
+        d_tok.resize(R, "sample tok");
+        d_bad.resize(1, "sample bad");
+        d_bad.zero("zero sample bad");
+        sample_logits_bf16(nullptr, R, V, d_logits.p, d_invt.p, d_u.p, d_tok.p,
+                           d_lp.p, d_bad.p);
+        const auto got_tok = download(d_tok);
+        const auto got_lp = download(d_lp);
+        const auto got_bad = download(d_bad);
+        if (got_bad[0] != 0)
+          throw std::runtime_error("sample_logits_bf16 flagged valid logits as bad");
+        for (int r = 0; r < R; ++r) {
+          if ((got_tok[r] != peak && got_tok[r] != peak + 1) ||
+              !std::isfinite(got_lp[r]) || got_lp[r] < -5.0f) {
+            throw std::runtime_error("sample_logits_bf16 picked zero-prob token");
+          }
+        }
+      }
+
+      // 2. transpose_bf16 non-multiple-of-32 regression (37 x 53).
+      {
+        constexpr int R = 37, C = 53;
+        const auto hx = rand_bf16(R * C);
+        DeviceBuffer<bf16> dx, dy;
+        upload(dx, hx);
+        dy.resize(R * C, "transpose out");
+        transpose_bf16(R, C, dx.p, dy.p);
+        const auto gy = download(dy);
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < C; ++c)
+            if (to_float(gy[c * R + r]) != to_float(hx[r * C + c]))
+              throw std::runtime_error("transpose_bf16 mismatch");
+      }
+
+      // 3. T==1 dense cmix_mix & tmix_mix6 fused shift-update regression.
+      {
+        constexpr int B = 3, C = 128;
+        const auto hx = rand_bf16(B * C), hsh = rand_bf16(B * C),
+                   hw = rand_bf16(C);
+        DeviceBuffer<bf16> dx, dsh, dw, dy;
+        upload(dx, hx);
+        upload(dsh, hsh);
+        upload(dw, hw);
+        dy.resize(B * C, "cmix t1 out");
+        rwkv7_cmix_mix_launch(nullptr, B, 1, C, dx.p, dsh.p, dw.p, dy.p);
+        const auto gy = download(dy), gsh = download(dsh);
+        for (int b = 0; b < B; ++b)
+          for (int c = 0; c < C; ++c) {
+            const float x0 = to_float(hx[b * C + c]);
+            const float s0 = to_float(hsh[b * C + c]);
+            const float m = to_float(hw[c]);
+            const float ref = x0 + (s0 - x0) * m;
+            near(to_float(gy[b * C + c]), ref, bf16_tol(ref), "cmix T=1 y");
+            if (to_float(gsh[b * C + c]) != x0)
+              throw std::runtime_error("cmix T=1 shift update mismatch");
+          }
+      }
+
+      // 4. CE row_loss scratch growth (>4096 rows) + CUDA Graph capture safety.
+      {
+        cudaStream_t cap_s = nullptr;
+        gpu_check(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking),
+                  "ce cap stream");
+        constexpr int R0 = 8, R_BIG = 4104, V = 16;
+        const auto hl0 = rand_bf16(R0 * V);
+        std::vector<int> ht0(R0, 3);
+        DeviceBuffer<bf16> dl0, dg0, dl_big, dg_big;
+        DeviceBuffer<int> dt0, dt_big;
+        DeviceBuffer<float> dloss;
+        upload(dl0, hl0);
+        upload(dt0, ht0);
+        dg0.resize(R0 * V, "ce dg0");
+        dloss.resize(1, "ce loss");
+        // Warm up thread_local scratch at 4096 elements.
+        cross_entropy_forward_backward_bf16(cap_s, R0, V, dl0.p, dt0.p, -100,
+                                            dloss.p, dg0.p);
+        gpu_check(cudaStreamSynchronize(cap_s), "ce warmup sync");
+        const float ref_loss = download(dloss)[0];
+        // Capture CE into a CUDA Graph (must not bake mutable scratch pointer).
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        gpu_check(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal),
+                  "ce begin capture");
+        cross_entropy_forward_backward_bf16(cap_s, R0, V, dl0.p, dt0.p, -100,
+                                            dloss.p, dg0.p);
+        gpu_check(cudaStreamEndCapture(cap_s, &g), "ce end capture");
+        gpu_check(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0),
+                  "ce instantiate graph");
+        // Trigger scratch reallocation (>4096 rows) on same stream/thread.
+        upload(dl_big, rand_bf16(R_BIG * V));
+        upload(dt_big, std::vector<int>(R_BIG, 2));
+        dg_big.resize(R_BIG * V, "ce dg_big");
+        cross_entropy_forward_backward_bf16(cap_s, R_BIG, V, dl_big.p, dt_big.p,
+                                            -100, dloss.p, dg_big.p);
+        gpu_check(cudaStreamSynchronize(cap_s), "ce big sync");
+        // Replay captured graph after old scratch was freed (would UAF before fix).
+        gpu_check(cudaGraphLaunch(ge, cap_s), "ce replay graph");
+        gpu_check(cudaStreamSynchronize(cap_s), "ce replay sync");
+        const float got_loss = download(dloss)[0];
+        near(got_loss, ref_loss, 1e-4, "CE graph replay after scratch grow");
+        (void)cudaGraphExecDestroy(ge);
+        (void)cudaGraphDestroy(g);
+        (void)cudaStreamDestroy(cap_s);
       }
     }
 

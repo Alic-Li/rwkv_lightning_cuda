@@ -296,6 +296,8 @@ void Trainer::apply_update(float lr, uint64_t step, float max_grad_norm,
                            double grad_norm, float extra_scale) {
   if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
     throw std::invalid_argument("max_grad_norm must be finite and >= 0");
+  if (!std::isfinite(grad_norm) || grad_norm < 0.0)
+    throw std::invalid_argument("grad_norm must be finite and >= 0");
   if (!std::isfinite(extra_scale) || extra_scale <= 0.0f)
     throw std::invalid_argument("extra_scale must be finite and > 0");
   rwkv_bf16_training::AdamConfig adam;

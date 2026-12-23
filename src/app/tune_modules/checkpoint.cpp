@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "rwkv/bf16_training/opt_in.hpp"
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -83,8 +84,29 @@ std::string checkpoint_name(const std::filesystem::path &directory,
 void TrainingSession::resume(std::size_t dataset_rows) {
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   if (!options.resume.empty()) {
+    Json::Value extra;
     miss.resume(options.resume, global_step, resume_epoch, resume_row,
-                buffers.time_state.p, state_count);
+                buffers.time_state.p, state_count, &extra);
+    if (extra.isObject()) {
+      if (extra.isMember("total_trained_tokens"))
+        total_trained_tokens_ = extra["total_trained_tokens"].asUInt64();
+      if (extra.isMember("decay_start_tokens"))
+        decay_start_tokens_ = extra["decay_start_tokens"].asUInt64();
+      if (extra.isMember("decay_start_recorded"))
+        decay_start_recorded_ = extra["decay_start_recorded"].asBool();
+      if (extra.isMember("consecutive_spikes"))
+        consecutive_spikes_ = extra["consecutive_spikes"].asUInt64();
+      if (extra.isMember("spikes_total"))
+        spikes_total_ = extra["spikes_total"].asUInt64();
+      if (extra.isMember("gnorm_hist") && extra["gnorm_hist"].isArray()) {
+        gnorm_hist_.clear();
+        for (const auto &v : extra["gnorm_hist"]) {
+          const double d = v.asDouble();
+          if (std::isfinite(d) && d >= 0.0)
+            gnorm_hist_.push_back(d);
+        }
+      }
+    }
     if (dataset_rows >= resume_row) {
       const std::uint64_t rem_cur =
           (dataset_rows - resume_row + options.batch_size - 1) /
@@ -105,8 +127,18 @@ void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
     const auto path = (std::filesystem::path(options.output) /
                        ("checkpoint-" + std::to_string(global_step)))
                           .string();
+    Json::Value extra(Json::objectValue);
+    extra["total_trained_tokens"] = Json::UInt64(total_trained_tokens_);
+    extra["decay_start_tokens"] = Json::UInt64(decay_start_tokens_);
+    extra["decay_start_recorded"] = decay_start_recorded_;
+    extra["consecutive_spikes"] = Json::UInt64(consecutive_spikes_);
+    extra["spikes_total"] = Json::UInt64(spikes_total_);
+    Json::Value hist(Json::arrayValue);
+    for (double d : gnorm_hist_)
+      hist.append(d);
+    extra["gnorm_hist"] = hist;
     miss.checkpoint(path, global_step, epoch, data_row, buffers.time_state.p,
-                    state_count);
+                    state_count, &extra);
 #else
     const auto path = checkpoint_name(options.output, global_step);
     rwkv_bf16_training::save_state_checkpoint_pth(path, stream.value, L, H, N,
