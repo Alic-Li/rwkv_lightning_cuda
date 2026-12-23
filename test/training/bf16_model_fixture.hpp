@@ -22,6 +22,8 @@ struct Bf16ModelFixture {
     rwkv_bf16_training::gpu_check(
         cudaMemcpy(buffer.p, host.data(), n * sizeof(bf16), cudaMemcpyHostToDevice),
         "upload fixture weight");
+    rwkv_bf16_training::gpu_check(
+        cudaStreamSynchronize(0), "sync fixture weight stream 0");
     return buffer.p;
   }
 

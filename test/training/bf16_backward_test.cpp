@@ -32,6 +32,7 @@ template <class T> void fill(DeviceBuffer<T> &buffer, float value) {
   std::vector<T> host(buffer.n, converted);
   gpu_check(cudaMemcpy(buffer.p, host.data(), host.size() * sizeof(T),
                        cudaMemcpyHostToDevice), "fill regression buffer");
+  gpu_check(cudaStreamSynchronize(0), "sync fill stream 0");
 }
 float scalar(float x) { return x; }
 float scalar(bf16 x) { return to_float(x); }
