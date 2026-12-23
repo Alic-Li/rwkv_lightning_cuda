@@ -40,6 +40,8 @@ Send JSON with `Content-Type: application/json`. With a server password, use `Au
 | DELETE / POST | `/v1/state/delete` | Delete an uploaded initial state. |
 | GET / POST / DELETE | `/v1/adapters` | List, register or remove MiSS and NoRA packages and versions. |
 | POST | `/v1/chat/completions` | Single chat completion with optional SSE. |
+| POST | `/v1/completions` | Raw text completion for a string or string array, with optional SSE. |
+| POST | `/v1/responses` | Stateless text generation with optional named SSE events. |
 | POST | `/v1/batch/completions` | Batch of prompts with optional SSE. |
 | POST | `/v1/score` | Score a continuation given a prompt. |
 | POST | `/translate/v1/batch-translate` | Translate a list of strings. |
@@ -57,7 +59,7 @@ These defaults apply to chat, batch and stateful generation unless noted.
 
 | Field | Default | Behavior |
 |---|---|---|
-| `model` | Loaded model name | Compatibility field. Use the load endpoint to switch models. |
+| `model` | Loaded model name | Chat Completions, Completions and Responses return HTTP 404 (`model_not_found`) before streaming if an explicit ID differs from the loaded model. Use the load endpoint to switch models. |
 | `max_tokens` | `8192` | Maximum number of generated tokens. |
 | `temperature` | `1.0` | Nonpositive values select greedy decoding. Positive values have a floor of `0.2`. |
 | `top_k`, `top_p` | `500`, `0.5` | Apply softmax over the top K tokens and keep the shortest prefix reaching P. Nonpositive K uses the full vocabulary. Nonpositive P selects greedy decoding. |
@@ -97,6 +99,24 @@ Send at most one stop field. Sending both gives HTTP 400 even when either is emp
 | `none` | Omit the thinking prefix. |
 
 A valid `think_type` takes precedence over `think` or `enable_think`. The booleans map true to `free` and false to `fast`. Requests with an uploaded initial state default to the classic User/Assistant prompt without a thinking prefix unless overridden.
+
+### Text completions and Responses
+
+`POST /v1/completions` accepts `prompt` as a nonempty string or an array of nonempty strings. Each prompt gets one raw continuation without a chat template. Read `choices[].text` by `index` for both JSON and SSE. Usage covers the entire batch. Token ID arrays, multiple candidates, echo, suffixes and logprobs are unsupported.
+
+`POST /v1/responses` accepts `instructions`, `input` and `max_output_tokens`. Send a string or an array of user, assistant, system or developer messages with string content or arrays of `input_text` or `output_text` parts. The thinking prefix defaults to off. This endpoint supports stateless text only. Tools, storage, background mode and `previous_response_id` are unsupported.
+
+Read `output[0].content[0].text` or the Python SDK's `output_text`. For SSE, accumulate `response.output_text.delta` events and check `response.completed` or `response.incomplete` for the final `response.usage` with `input_tokens`, `output_tokens` and `total_tokens`. Named events replace the completions stream's `[DONE]` marker.
+
+### Constrained decoding
+
+```json
+{"messages":[{"role":"user","content":"Only output London."}],"temperature":0,"max_tokens":32,"response_format":{"type":"json_schema","json_schema":{"name":"place","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string","enum":["Paris"]}},"required":["city"],"additionalProperties":false}}}}
+```
+
+The result on normal completion is `{"city":"Paris"}`. For Responses, put the inner `json_schema` fields and `"type":"json_schema"` together in `text.format`. Both routes compile a byte automaton and mask invalid tokens before sampling. The schema disables the thinking prefix and excludes custom stops. Zero temperature selects the highest permitted score after penalties, breaking ties by smaller token ID.
+
+The root must be an object with `properties`. All declared fields are emitted in key order, including optional fields, without extra keys. The supported subset includes nested objects, arrays with `items`, strings, integers, numbers, booleans, null, and scalar `enum` and `const`. The limits are 32 levels below the root and 4096 states. Unsupported constraints such as `$ref`, `anyOf`, `pattern` and numeric bounds return HTTP 400 before streaming. Check for interruption and token limits (`length` or `incomplete`) before parsing partial JSON.
 
 ### Batch, translation and sessions
 
@@ -153,6 +173,6 @@ Requests wait for prefill capacity. The server estimates free memory and reports
 
 ## SSE and errors
 
-A text event carries a `choices[].delta`. A terminal choice carries an empty delta and a `finish_reason`. Configured stops and management stops report `stop`; reaching the budget reports `length`. A match at the last allowed token still reports `stop`. String matches also include `matched_stop`. The stream ends with `data: [DONE]`. Streamed responses currently omit usage, including when `stream_options.include_usage` is requested.
+A text event carries a `choices[].delta`. A terminal choice carries an empty delta and a `finish_reason`. Configured stops and management stops report `stop`; reaching the budget reports `length`. A match at the last allowed token still reports `stop`. String matches also include `matched_stop`. The stream ends with `data: [DONE]`. On chat, text completions, batch, stateful and resume routes, set `"stream_options":{"include_usage":true}` to receive an extra chunk with `choices: []` and token usage before `[DONE]`. Earlier chunks carry `usage: null`. Counts use actual generated tokens independently of chunk boundaries. Resume counts only the new segment with zero prompt tokens.
 
 Errors generally return `{"error":"message"}`. Common status codes are 400 for invalid input or batch size, 401 for invalid credentials, 404 for a missing resource, 409 for cancellation, 500 for an internal failure, and 503 for a missing or unavailable model. An error after SSE has started is delivered in a data event.

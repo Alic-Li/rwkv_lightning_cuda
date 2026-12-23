@@ -278,6 +278,12 @@ func (s *scheduler) acquireWithAdapter(bsz int64, session, stateID, adapterID, a
 	})
 }
 
+func (s *scheduler) resolveAlias(poolName, model string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolveAliasLocked(poolName, model)
+}
+
 func (s *scheduler) resolveAliasLocked(poolName, model string) string {
 	if model == "" {
 		return ""

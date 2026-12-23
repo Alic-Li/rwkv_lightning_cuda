@@ -81,7 +81,9 @@ void register_session_routes(
         auto finish_guard = RequestRegistry::instance().scoped_finish(active);
         if ((*json).get("stream", false).asBool()) {
           cb(make_sse_response([lease, admission, session_id, state_id, prompts, prompt_tokens, options,
-                                active, finish_guard, model, chunk_size = parse_chunk_size(*json, 8)](
+                                active, finish_guard, model,
+                                stream_opts = completion_stream_options(req, *json, prompt_tokens),
+                                chunk_size = parse_chunk_size(*json, 8)](
                                    ResponseStreamPtr stream) {
             start_streaming_task(
                 std::move(stream),
@@ -128,7 +130,7 @@ void register_session_routes(
                 [active, finish_guard]() {
                   (void)finish_guard;
                   RequestRegistry::instance().finish(active);
-                });
+                }, {}, stream_opts);
           }));
           return;
         }

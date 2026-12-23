@@ -21,6 +21,7 @@ struct RowSamplingOptions {
   // Non-zero when presence == 0 && frequency == 0 and penalties are clean (skips HBM read/write).
   int skip_penalties;
   int score_target = -2;  // -2 disabled, -1 sampled, >=0 specified token
+  const std::uint32_t* allowed = nullptr;  // optional bitset over vocabulary IDs
 };
 
 inline void validate_temperature(double temperature) {

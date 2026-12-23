@@ -30,6 +30,7 @@
 | [prefill](inference/engine_modules/prefill.cpp) · [slots](inference/engine_modules/slots.cpp) | Prefill batching, workspace reclamation, slot growth and state migration |
 | [hybrid](inference/engine_modules/hybrid.cpp) · [decode](inference/engine_modules/decode.cpp) | Mixed prefill/decode, MTP verification, sampling, stop conditions and legacy decode |
 | [Sampler](inference/rwkv_sampler.cpp) · [CUDA](utils/sampling.cu) · [HIP](../hip/sampling.hip) | Per-row sampling, FP16 presence and count histories, and RNG state. See the [long-decode check](../docs/sampling.md). |
+| [json_schema_constraint](inference/json_schema_constraint.cpp) | JSON Schema constrained decoding byte DFA (implements `TokenConstraint`, independent of HTTP routing) |
 
 ## Training CLI
 

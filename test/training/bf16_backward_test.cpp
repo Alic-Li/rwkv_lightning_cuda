@@ -3,9 +3,12 @@
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <type_traits>
 
 using namespace rwkv_bf16_training;
@@ -327,6 +330,134 @@ void check_device_grad_norm(cudaStream_t stream) {
   require(read(d_bad.p, 1)[0] != 0, "NaN gradient was not flagged on device");
   std::cout << "device grad norm verified\n";
 }
+
+struct ScopedEnv {
+  std::string key;
+  std::optional<std::string> prev;
+  static void set_env(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v)
+      setenv(k, v, 1);
+    else
+      unsetenv(k);
+#endif
+  }
+  ScopedEnv(const char *k, const char *v) : key(k) {
+    if (const char *old = std::getenv(k))
+      prev = std::string(old);
+    set_env(k, v);
+  }
+  ~ScopedEnv() {
+    set_env(key.c_str(), prev ? prev->c_str() : nullptr);
+  }
+};
+
+void check_selective_cache_parity(cudaStream_t stream) {
+  set_consistent_forward(true, true);
+  constexpr int layers = 4, chunk = 16, lanes = 3;
+  Bf16ModelFixture fixture(layers, false);
+  const size_t states = size_t(layers) * fixture.view.heads * 4096;
+  DeviceBuffer<float> initial;
+  initial.resize(states, "cache parity init");
+  fill(initial, 0.015f);
+
+  // Single-chunk (steps=1) and multi-chunk packed (steps=3 with uneven lanes
+  // and doc_start boundaries) exercise both single-chunk and trailing-chunk
+  // selective cache + per-layer owned_wkv_tape paths.
+  struct Case {
+    const char *label;
+    std::vector<int> lengths;
+  };
+  const Case cases[] = {
+      {"single_chunk", {16, 12, 16}},
+      {"multi_chunk", {48, 22, 37}},
+  };
+
+  for (const char *method : {"state", "miss", "nora"}) {
+    for (const auto &c : cases) {
+      auto view = fixture.view;
+      std::unique_ptr<rwkv_bf16_miss::Trainer> trainer;
+      if (std::string(method) != "state") {
+        Json::Value config;
+        if (std::string(method) == "nora") {
+          config["method"] = "nora";
+          config["initialization"] = "nora_init";
+        }
+        trainer = std::make_unique<rwkv_bf16_miss::Trainer>(
+            view, 16, 16, "all", chunk * lanes, config, stream);
+      }
+
+      std::vector<std::vector<int>> batch_tokens(lanes);
+      std::vector<std::vector<float>> batch_weights(lanes);
+      size_t normalizer = 0;
+      for (int b = 0; b < lanes; ++b) {
+        const int len = c.lengths[b];
+        batch_tokens[b].resize(len);
+        batch_weights[b].assign(len, 1.f);
+        batch_weights[b][0] = 0.f;
+        for (int t = 0; t < len; ++t) {
+          batch_tokens[b][t] = 33 + ((b * 37 + t * 11) % (view.vocab - 33));
+          if (t == 19) {
+            batch_tokens[b][t] = 0; // EOD boundary resets doc_start
+            batch_weights[b][t] = 0.f;
+          }
+          if (batch_weights[b][t] > 0.f)
+            ++normalizer;
+        }
+      }
+
+      struct Result {
+        float loss = 0.f;
+        std::vector<float> state_grad;
+        std::vector<float> adapter_grad;
+      };
+      auto run_mode = [&](const char *cache_layers,
+                          const char *wkv_cache) -> Result {
+        ScopedEnv e1("RWKV_SELECTIVE_CACHE_LAYERS", cache_layers);
+        ScopedEnv e2("RWKV_SELECTIVE_WKV_CACHE", wkv_cache);
+        Executor exec(view, chunk, stream, lanes);
+        exec.reserve_sequence(48);
+        if (trainer) {
+          trainer->bind_tapes(exec.tapes());
+          trainer->zero_gradient();
+        }
+        Result r;
+        r.loss = exec.backward_packed(view, batch_tokens, batch_weights,
+                                      initial.p, normalizer);
+        r.state_grad = read(exec.state_gradient(), states);
+        r.adapter_grad = adapter_gradients(view);
+        return r;
+      };
+
+      const Result ref = run_mode("0", "0");
+      const Result partial = run_mode("2", "1");
+      const Result act_only = run_mode("4", "0");
+      const Result act_wkv = run_mode("4", "1");
+      const float loss_tol = 1e-6f * std::max(1.0f, std::abs(ref.loss));
+      require(std::isfinite(ref.loss) &&
+                  std::abs(ref.loss - partial.loss) <= loss_tol &&
+                  std::abs(ref.loss - act_only.loss) <= loss_tol &&
+                  std::abs(ref.loss - act_wkv.loss) <= loss_tol,
+              "selective/WKV cache changed packed backward loss");
+      equal(ref.state_grad, partial.state_grad,
+            "partial selective cache changed state gradient");
+      equal(ref.state_grad, act_only.state_grad,
+            "selective cache changed state gradient");
+      equal(ref.state_grad, act_wkv.state_grad,
+            "owned WKV tape cache changed state gradient");
+      equal(ref.adapter_grad, partial.adapter_grad,
+            "partial selective cache changed adapter gradient");
+      equal(ref.adapter_grad, act_only.adapter_grad,
+            "selective cache changed adapter gradient");
+      equal(ref.adapter_grad, act_wkv.adapter_grad,
+            "owned WKV tape cache changed adapter gradient");
+    }
+  }
+  std::cout << "selective & WKV cache parity (single/multi-chunk, "
+               "state/miss/nora) verified\n";
+}
 } // namespace
 int main() {
   int devices = 0;
@@ -347,6 +478,7 @@ int main() {
     // One masked token per lane. Force a partial second output tile.
     check_packed_head(stream, Executor::kOutputTileRows / kHeadLanes + 2);
     check_device_grad_norm(stream);
+    check_selective_cache_parity(stream);
     gpu_check(cudaStreamDestroy(stream), "destroy regression stream");
   } catch (const std::exception &e) {
     if (stream)

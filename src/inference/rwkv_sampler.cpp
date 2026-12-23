@@ -82,6 +82,10 @@ std::vector<int> sample_batch_repetition_temperature_topk_topp(
     throw std::runtime_error("sampler batch size does not match logits rows");
   }
 
+  if (options.constraint) {
+    if (logits.rows != 1) throw std::invalid_argument("token constraint requires a single output row");
+    return sample_rows(logits, penalties, {options}, {0});
+  }
   const bool use_repetition_penalty =
       options.alpha_presence != 0.0 || options.alpha_frequency != 0.0;
   if (use_repetition_penalty) {
@@ -179,6 +183,26 @@ std::vector<int> sample_rows_indexed(
     if (o.scores) {
       scoring = true;
       rows.back().score_target = o.scores->targets.empty() ? -1 : o.scores->targets.at(steps[i]);
+    }
+  }
+  // Keep masks independent of physical slots, including MTP subset passes.
+  const std::size_t words = (logits.vocab_size + 31) / 32;
+  std::vector<std::uint32_t> masks;
+  for (const auto& o : options) {
+    if (!o.constraint) continue;
+    const auto& mask = o.constraint->allowed_tokens();
+    if (mask.size() != words) throw std::invalid_argument("invalid token mask size");
+    masks.insert(masks.end(), mask.begin(), mask.end());
+  }
+  if (!masks.empty()) {
+    penalties.token_masks.resize(masks.size(), "allocate token masks");
+    auto* mask = penalties.token_masks.p;
+    rwkv7_fast_v4::check_cuda(cudaMemcpyAsync(mask, masks.data(), masks.size() * sizeof(*mask),
+        cudaMemcpyHostToDevice, stream), "upload token masks");
+    for (size_t i = 0; i < options.size(); ++i) {
+      if (!options[i].constraint) continue;
+      rows[i].allowed = mask;
+      mask += words;
     }
   }
   const std::size_t opt_bytes = rows.size() * sizeof(rows[0]);

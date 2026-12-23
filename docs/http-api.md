@@ -89,7 +89,6 @@ storage ranges return HTTP 400. Use the **returned** ID in generation requests:
 curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Continue from the supplied state."}],
     "state_id":"state01-01a1086e-6d3a-744f-b79d-7e67754de680",
     "stream":false,
@@ -217,7 +216,6 @@ numeric-token stopping mechanism. All generation endpoints additionally support 
 curl -sS "${AUTH_HEADER[@]}" -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Say hello in one short sentence."}],
     "think_type":"fast",
     "stream":false,
@@ -247,10 +245,10 @@ Use `stream:true` for SSE chunks. The stream ends with `data: [DONE]`.
 curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/chat/completions" \
   -H "Content-Type: application/json" \
   --data '{
-    "model":"api-test",
     "messages":[{"role":"user","content":"Say hello in one short sentence."}],
     "think_type":"fast",
     "stream":true,
+    "stream_options":{"include_usage":true},
     "max_tokens":8,
     "temperature":1.0,
     "top_k":5,
@@ -262,6 +260,8 @@ curl -sS "${AUTH_HEADER[@]}" -N -X POST "http://127.0.0.1:8000/v1/chat/completio
     "chunk_size":1
   }'
 ```
+
+The final JSON chunk has empty `choices` and the request's `usage`. If you send `model`, use the loaded ID from `/v1/models`. See [text completions, Responses and JSON Schema](../rwkv_lightning_api_doc.en.md#text-completions-and-responses).
 
 ## Request stop conditions: token IDs and strings
 

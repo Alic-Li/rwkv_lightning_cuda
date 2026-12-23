@@ -11,6 +11,9 @@ void InferenceEngine::Scheduler::postprocess_decoded_row(Row& row) {
   const auto decoded = tokenizer->decode(row.token);
   row.pending += decoded;
   ++row.buffered_tokens;
+  if (o.constraint && o.constraint->advance(decoded)) {
+    req.stats.finish_reasons[row.index] = "stop";
+  }
   if (o.stop) {
     auto matched = req.text_stops->append(row.stop_tail, decoded);
     if (!matched.empty()) {
@@ -133,25 +136,7 @@ void InferenceEngine::Scheduler::step(Group& group) {
   decode_workspace = group.logits.backend_workspace;
 
   // CPU post-processing runs concurrently while GPU executes decode!
-  for (auto& row_ptr : group.rows) {
-    auto& row = *row_ptr;
-    auto& req = *row.request;
-    const auto& o = req.options;
-    const auto decoded = tokenizer->decode(row.token);
-    row.pending += decoded;
-    ++row.buffered_tokens;
-    if (o.stop) {
-      auto matched = req.text_stops->append(row.stop_tail, decoded);
-      if (!matched.empty()) {
-        req.stats.matched_stops[row.index] = std::move(matched);
-        req.stats.finish_reasons[row.index] = "stop";
-        row.stop_tail.clear();
-      }
-    }
-    if (req.chunk_size > 0 && (row.step == 1 || row.buffered_tokens >= req.chunk_size)) flush(row, false);
-    if (row.step >= req.options.max_tokens || req.stats.finish_reasons[row.index] == "stop")
-      row.finished = true;
-  }
+  postprocess_decoded_rows(group);
   model->sync_decode(group.logits);
   rebuild(group);
 }

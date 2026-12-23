@@ -88,7 +88,12 @@ bool force_reasoning_for_think_type(ThinkType think_type);
 
 bool has_explicit_think_type(const Json::Value& body);
 
-GenerateOptions parse_options(const Json::Value& body, GenerateOptions options = {});
+GenerateOptions parse_options(
+    const Json::Value& body,
+    GenerateOptions options = {},
+    bool allow_openai_stop = false);
+
+bool parse_stream_flag(const Json::Value& body);
 
 int parse_chunk_size(const Json::Value& body, int fallback);
 
@@ -115,26 +120,53 @@ HttpResponsePtr make_sse_response(const std::function<void(ResponseStreamPtr)>& 
 
 InferenceEngine::GenerationStats cancelled_generation(int choices);
 
+using GenerationTask = std::function<InferenceEngine::GenerationStats(const InferenceEngine::StreamCallback&)>;
+
+struct StreamTransportOptions {
+  std::weak_ptr<trantor::TcpConnection> close_after_stream;
+};
+
+struct CompletionStreamOptions {
+  StreamTransportOptions transport;
+  bool include_usage = false;
+  int prompt_tokens = 0;
+  bool text_completion = false;
+};
+
+void register_sse_close_advice(HttpAppFramework& app);
+StreamTransportOptions stream_transport_options(const HttpRequestPtr& req);
+CompletionStreamOptions completion_stream_options(
+    const HttpRequestPtr& req,
+    const Json::Value& body,
+    int prompt_tokens,
+    bool text_completion = false);
+std::string format_sse_json(const Json::Value& payload, const std::string& event = {});
+void run_sse_stream(
+    ResponseStreamPtr stream,
+    StreamTransportOptions transport,
+    std::function<void(const std::function<bool(std::string)>& send_frame)> runner,
+    std::function<void()> on_done = {},
+    std::function<void(const std::function<bool(std::string)>& send_frame,
+                       const std::exception& error)> on_error = {});
+
+HttpResponsePtr validate_openai_model(const Json::Value& body, const std::string& model);
+Json::Value completion_usage(int prompt, int generated);
+
 void start_streaming_task(
     ResponseStreamPtr stream,
     std::string id,
     std::string model,
     int choice_count,
-    const std::function<InferenceEngine::GenerationStats(const InferenceEngine::StreamCallback&)>& task,
+    const GenerationTask& task,
     const std::function<void()>& on_done = {},
-    std::shared_ptr<std::vector<std::string>> matched_stops = {});
+    std::shared_ptr<std::vector<std::string>> matched_stops = {},
+    CompletionStreamOptions options = {});
 
 std::string format_openai_prompt(
     const Json::Value& body,
     const InferenceEngine& engine,
-    bool uploaded_state = false);
-
-Json::Value build_openai_response(
-    const InferenceEngine& engine,
-    const Json::Value& body,
-    const std::string& prompt,
-    const std::string& completion,
-    const InferenceEngine::GenerationStats& stats);
+    bool uploaded_state = false,
+    std::optional<ThinkType> think_override = std::nullopt);
 
 Json::Value build_options_debug(const InferenceEngine& engine, const GenerateOptions& options);
 

@@ -169,6 +169,7 @@ __global__ void sample_kernel(const float* logits, TokenHistory* history,
     }
     x = fmaxf(-FLT_MAX, fminf(x, FLT_MAX));
     if (opt.force_reasoning_mask && (i == 111 || i == 754)) x = -FLT_MAX;
+    if (opt.allowed && !(opt.allowed[i / 32] & (1u << (i % 32)))) x = -INFINITY;
     if (opt.top_k > 1) values[i] = x;
     const Key key = sort_key(x, i);
     if (key > best) best = key;

@@ -3,9 +3,11 @@
 
 #include "rwkv/bf16_training/runtime.hpp"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 
 namespace rwkv_bf16_training {
@@ -224,6 +226,8 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
                                const int *__restrict__ targets,
                                int ignore_index, float base_scale,
                                float *__restrict__ loss,
+                               float *__restrict__ row_losses,
+                               bool accumulate_loss,
                                bf16 *__restrict__ d_logits,
                                const float *row_weights, float temperature,
                                bool soft_unlikelihood,
@@ -247,6 +251,13 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     for (int v = threadIdx.x; v < vocab8; v += blockDim.x)
       d4[v] = zero;
+    if (threadIdx.x == 0) {
+      if (row_losses) {
+        row_losses[row] = 0.0f;
+      } else if (gridDim.x == 1 && !accumulate_loss) {
+        *loss = 0.0f;
+      }
+    }
     return;
   }
   const uint4 *__restrict__ l4 =
@@ -357,8 +368,15 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
     out_pack.w = *reinterpret_cast<const unsigned int *>(&out_h[3]);
     d4[v] = out_pack;
   }
-  if (threadIdx.x == 0)
-    atomicAdd(loss, row_loss);
+  if (threadIdx.x == 0) {
+    if (row_losses) {
+      row_losses[row] = row_loss;
+    } else if (gridDim.x == 1) {
+      *loss = accumulate_loss ? (*loss + row_loss) : row_loss;
+    } else {
+      atomicAdd(loss, row_loss);
+    }
+  }
 }
 
 __global__ void target_logprob_kernel_v8(int vocab,
@@ -479,14 +497,19 @@ __global__ void sample_logits_bf16_kernel_v8(
   float running_sum = 0.0f;
   __shared__ float warp_sums[8];
   __shared__ int found_tok;
-  if (tid == 0)
+  __shared__ int last_pos_tok;
+  if (tid == 0) {
     found_tok = vocab;
+    last_pos_tok = -1;
+  }
   __syncthreads();
+  int local_last_pos = -1;
 
   for (int chunk_base = 0; chunk_base < vocab8; chunk_base += kThreads) {
     const int v = chunk_base + tid;
     float p[8];
     float t_sum = 0.0f;
+    int last_k = -1;
     if (v < vocab8) {
       const uint4 pack = l4[v];
       __nv_bfloat162 h[4];
@@ -499,8 +522,15 @@ __global__ void sample_logits_bf16_kernel_v8(
         const float2 f = __bfloat1622float2(h[k]);
         p[2 * k] = expf(f.x * inv_temp - max_logit);
         p[2 * k + 1] = expf(f.y * inv_temp - max_logit);
-        t_sum += p[2 * k] + p[2 * k + 1];
       }
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        t_sum += p[k];
+        if (p[k] > 0.0f)
+          last_k = k;
+      }
+      if (last_k >= 0)
+        local_last_pos = (v << 3) + last_k;
     }
     float w_inc = t_sum;
 #pragma unroll
@@ -513,39 +543,32 @@ __global__ void sample_logits_bf16_kernel_v8(
     if (lane == 31)
       warp_sums[warp] = w_inc;
     __syncthreads();
-    if (warp == 0) {
-      float ws = (lane < 8) ? warp_sums[lane] : 0.0f;
+    if (tid == 0) {
+      float run = 0.0f;
 #pragma unroll
-      for (int offset = 1; offset < 8; offset <<= 1) {
-        const float prev = __shfl_up_sync(0xffffffffu, ws, offset);
-        if (lane >= offset)
-          ws += prev;
+      for (int w = 0; w < 8; ++w) {
+        run += warp_sums[w];
+        warp_sums[w] = run;
       }
-      if (lane < 8)
-        warp_sums[lane] = ws;
     }
     __syncthreads();
     const float warp_excl = (warp > 0) ? warp_sums[warp - 1] : 0.0f;
     const float chunk_total = warp_sums[7];
-    if (running_sum + chunk_total >= threshold) {
-      const float t_start = running_sum + warp_excl + lane_excl;
-      const float t_end = t_start + t_sum;
-      if (v < vocab8 && t_start <= threshold && t_end >= threshold &&
-          t_sum > 0.0f) {
-        float acc = t_start;
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (warp_excl + w_inc);
+      if (v < vocab8 && last_k >= 0 && t_end >= threshold) {
+        const float prefix = warp_excl + lane_excl;
+        float acc = 0.0f;
+        int picked = (v << 3) + last_k;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
           acc += p[k];
-          if (acc >= threshold) {
-            atomicMin(&found_tok, (v << 3) + k);
+          if (p[k] > 0.0f && running_sum + (prefix + acc) >= threshold) {
+            picked = (v << 3) + k;
             break;
           }
         }
-      }
-      __syncthreads();
-      if (tid == 0 && found_tok >= vocab) {
-        const int last_in_chunk = ((chunk_base + kThreads) << 3) - 1;
-        found_tok = (last_in_chunk < vocab) ? last_in_chunk : (vocab - 1);
+        atomicMin(&found_tok, picked);
       }
       __syncthreads();
       break;
@@ -554,8 +577,15 @@ __global__ void sample_logits_bf16_kernel_v8(
     __syncthreads();
   }
 
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
   if (tid == 0) {
-    const int tok = (found_tok < vocab) ? found_tok : (vocab - 1);
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     const long long base = static_cast<long long>(row) * vocab;
     out_tokens[row] = tok;
     out_logprobs[row] =
@@ -599,27 +629,82 @@ __global__ void sample_logits_bf16_kernel_scalar(
     }
     return;
   }
+  const float max_logit = local_m;
+  const float sum_exp = local_s;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
+  const float threshold = u * sum_exp;
+  float running_sum = 0.0f;
+  __shared__ float warp_sums[8];
+  __shared__ int found_tok;
+  __shared__ int last_pos_tok;
   if (tid == 0) {
-    const float u = fminf(fmaxf(u01_ptr[row], 0.0f), 0.99999994f);
-    const float threshold = u * local_s;
-    float acc = 0.0f;
-    int tok = vocab - 1;
-    for (int t = 0; t < vocab; ++t) {
-      acc += expf(to_float(logits[base + t]) * inv_temp - local_m);
-      if (acc >= threshold) {
-        tok = t;
-        break;
+    found_tok = vocab;
+    last_pos_tok = -1;
+  }
+  __syncthreads();
+  int local_last_pos = -1;
+  for (int chunk_base = 0; chunk_base < vocab; chunk_base += kThreads) {
+    const int t = chunk_base + tid;
+    const float p =
+        (t < vocab) ? expf(to_float(logits[base + t]) * inv_temp - max_logit)
+                    : 0.0f;
+    if (t < vocab && p > 0.0f)
+      local_last_pos = t;
+    float w_inc = p;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const float prev = __shfl_up_sync(0xffffffffu, w_inc, offset);
+      if (lane >= offset)
+        w_inc += prev;
+    }
+    if (lane == 31)
+      warp_sums[warp] = w_inc;
+    __syncthreads();
+    if (tid == 0) {
+      float run = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        run += warp_sums[w];
+        warp_sums[w] = run;
       }
     }
+    __syncthreads();
+    const float warp_excl = (warp > 0) ? warp_sums[warp - 1] : 0.0f;
+    const float chunk_total = warp_sums[7];
+    if (chunk_total > 0.0f && running_sum + chunk_total >= threshold) {
+      const float t_end = running_sum + (warp_excl + w_inc);
+      const unsigned hit_mask =
+          __ballot_sync(0xffffffffu, t < vocab && p > 0.0f && t_end >= threshold);
+      if (hit_mask != 0u && lane == __ffs(hit_mask) - 1)
+        atomicMin(&found_tok, t);
+      __syncthreads();
+      break;
+    }
+    running_sum += chunk_total;
+    __syncthreads();
+  }
+  if (found_tok >= vocab) {
+    if (local_last_pos >= 0)
+      atomicMax(&last_pos_tok, local_last_pos);
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const int tok = (found_tok < vocab)
+                        ? found_tok
+                        : (last_pos_tok >= 0 ? last_pos_tok : 0);
     out_tokens[row] = tok;
     out_logprobs[row] =
-        to_float(logits[base + tok]) * inv_temp - local_m - logf(local_s);
+        to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
   }
 }
 
 __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                             const int *__restrict__ targets, int ignore_index,
                             float base_scale, float *__restrict__ loss,
+                            float *__restrict__ row_losses,
+                            bool accumulate_loss,
                             bf16 *__restrict__ d_logits,
                             const float *row_weights, float temperature,
                             bool soft_unlikelihood,
@@ -699,9 +784,69 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                       temperature;
     d_logits[base + token] = to_bf16(gradient);
   }
-  if (threadIdx.x == 0 && !ignored) {
-    atomicAdd(loss, row_loss);
+  if (threadIdx.x == 0) {
+    const float v = ignored ? 0.0f : row_loss;
+    if (row_losses) {
+      row_losses[row] = v;
+    } else if (gridDim.x == 1) {
+      *loss = accumulate_loss ? (*loss + v) : v;
+    } else if (!ignored) {
+      atomicAdd(loss, row_loss);
+    }
   }
+}
+
+__global__ void reduce_row_losses_kernel(const float *__restrict__ row_losses,
+                                         int rows, float *__restrict__ loss,
+                                         bool accumulate_loss) {
+  double local = 0.0;
+  for (int r = threadIdx.x; r < rows; r += kThreads)
+    local += static_cast<double>(row_losses[r]);
+  __shared__ double partial[kThreads];
+  partial[threadIdx.x] = local;
+  __syncthreads();
+  for (int stride = kThreads >> 1; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride)
+      partial[threadIdx.x] += partial[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float total = static_cast<float>(partial[0]);
+    *loss = accumulate_loss ? (*loss + total) : total;
+  }
+}
+
+float *try_row_loss_scratch(cudaStream_t stream, int rows) {
+  if (rows <= 1)
+    return nullptr;
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &status) != cudaSuccess ||
+      status != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
+    return nullptr;
+  using Key = std::pair<int, std::uintptr_t>;
+  static thread_local std::map<Key, DeviceBuffer<float>> bufs;
+  auto &buf = bufs[{dev, reinterpret_cast<std::uintptr_t>(stream)}];
+  const std::size_t need = static_cast<std::size_t>(rows);
+  if (buf.n < need) {
+    const std::size_t alloc_n = std::max<std::size_t>(need, 4096);
+    float *p = nullptr;
+    if (cudaMalloc(&p, alloc_n * sizeof(float)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
+    }
+    if (buf.p) {
+      (void)cudaStreamSynchronize(stream);
+      (void)cudaFree(buf.p);
+    }
+    buf.p = p;
+    buf.n = alloc_n;
+  }
+  return buf.p;
 }
 
 __global__ void gradient_norm_check_kernel(const float *__restrict__ grad,
@@ -954,7 +1099,8 @@ void cross_entropy_forward_backward_bf16(
         "multi-token RKL spans require teacher_logprobs, span_start, span_len, "
         "and student_logprobs_scratch");
   }
-  if (!accumulate_loss) {
+  float *row_losses = try_row_loss_scratch(stream, rows);
+  if (!accumulate_loss && rows > 1 && row_losses == nullptr) {
     const cudaError_t error = cudaMemsetAsync(loss, 0, sizeof(float), stream);
     if (error != cudaSuccess)
       throw std::runtime_error(cudaGetErrorString(error));
@@ -972,19 +1118,25 @@ void cross_entropy_forward_backward_bf16(
   if (aligned8) {
     xent_kernel_v8<<<rows, kThreads, 0, stream>>>(
         vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-        d_logits, row_weights, temperature, options.soft_unlikelihood,
-        options.teacher_logprobs, options.span_start, options.span_len,
+        row_losses, accumulate_loss, d_logits, row_weights, temperature,
+        options.soft_unlikelihood, options.teacher_logprobs, options.span_start,
+        options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
         options.rkl_clip, rl_cfg);
   } else {
     xent_kernel<<<rows, kThreads, 0, stream>>>(
         vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
-        d_logits, row_weights, temperature, options.soft_unlikelihood,
-        options.teacher_logprobs, options.span_start, options.span_len,
+        row_losses, accumulate_loss, d_logits, row_weights, temperature,
+        options.soft_unlikelihood, options.teacher_logprobs, options.span_start,
+        options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
         options.rkl_clip, rl_cfg);
+  }
+  if (row_losses != nullptr) {
+    reduce_row_losses_kernel<<<1, kThreads, 0, stream>>>(
+        row_losses, rows, loss, accumulate_loss);
   }
 }
 

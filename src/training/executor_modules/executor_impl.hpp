@@ -37,8 +37,12 @@ struct Executor::Impl {
   std::vector<OwnedTape> full_owned;
   std::vector<OwnedTape> selective_tapes;
   int selective_layers = 0;
+  int selective_wkv_layers = 0;
   int selective_row_cap = 0;
+  size_t selective_wkv_elems = 0;
+  uint64_t selective_adapter_sig = 0;
   bool selective_initialized = false;
+  bool selective_budget_capped = false;
   std::function<void(int)> layer_bwd_hook;
   std::vector<FrozenMissLayerScratch> frozen_miss_scratch;
   std::vector<BlockTapeView> tapes;
@@ -47,12 +51,17 @@ struct Executor::Impl {
   std::vector<DeviceBuffer<bf16>> shift_checkpoints;
   // Windowed 1-pass layer-input cache: stores layers 1..L-1 (layer 0 uses
   // uploaded embeddings directly) and skips dead ffn_value GEMMs on recompute.
+  // win_wkv_init and win_shift_init are compactly indexed by active lane-chunks
+  // (sum of per-chunk active_lanes), avoiding wasted slots on partial-lane
+  // packed chunks and eliminating unnecessary multi-window double-forward.
   DeviceBuffer<bf16> x_window, d_out_window, win_shift_init;
   DeviceBuffer<float> win_wkv_init;
   DeviceBuffer<int> win_offsets;
   int win_chunk_cap = 0;
+  size_t win_lane_cap = 0;
   size_t win_slot_rows = 0; // total (layer_slot * row) capacity in x_window
   size_t win_dout_cap = 0; // total row capacity in d_out_window / win_doc_start
+  bool win_pool_capped = false;
   std::vector<float> host_losses;
   struct PinnedSlot {
     uint16_t *input = nullptr;
@@ -92,12 +101,14 @@ struct Executor::Impl {
   void reserve_sequence(int tokens);
   size_t stride1_row_capacity() const;
   void reserve_coarse_checkpoints(int count);
-  void ensure_window_pool(int needed_chunks, size_t needed_rows);
+  void reset_window_pool();
+  void ensure_window_pool(int needed_chunks, size_t needed_rows,
+                          size_t needed_lanes = 0);
+  void clear_selective_cache();
   static void assign_tape_activations(BlockTapeView &dst,
                                       const BlockTapeView &src);
   void ensure_aux_tape();
   void bind_window_tapes(int x_stride);
-  void ensure_selective_cache(int rows);
   void ensure_full_tapes(const FrozenModelView &m);
 
   bf16 *win_x_ptr(int stride, size_t eff_cap, int l, size_t row_off) {
@@ -106,11 +117,18 @@ struct Executor::Impl {
   }
   bf16 *win_dout_ptr(size_t row_off) { return d_out_window.p + row_off * C; }
   uint8_t *win_doc_ptr(size_t row_off) { return win_doc_start.p + row_off; }
-  float *win_wkv_ptr(int slot, int l) {
-    return win_wkv_init.p + (size_t(slot) * L + l) * B * lane;
+  float *win_wkv_ptr(size_t lane_off, int active_lanes, int l) {
+    return win_wkv_init.p +
+           (lane_off * size_t(L) + size_t(l) * size_t(active_lanes)) * lane;
   }
-  bf16 *win_shift_ptr(int slot, int l) {
-    return win_shift_init.p + (size_t(slot) * L + l) * 2 * B * C;
+  bf16 *win_att_shift_ptr(size_t lane_off, int active_lanes, int l) {
+    return win_shift_init.p +
+           (lane_off * size_t(L) + size_t(l) * size_t(active_lanes)) *
+               size_t(2) * C;
+  }
+  bf16 *win_ffn_shift_ptr(size_t lane_off, int active_lanes, int l) {
+    return win_att_shift_ptr(lane_off, active_lanes, l) +
+           size_t(active_lanes) * C;
   }
   int *win_offsets_ptr(int slot) {
     return win_offsets.p + size_t(slot) * (B + 1);
@@ -125,7 +143,8 @@ struct Executor::Impl {
   std::vector<float> last_logits();
   std::vector<float> score(const FrozenModelView &m,
                            const std::vector<int> &tokens, const float *initial,
-                           float temperature);
+                           float temperature,
+                           const std::vector<int> *label_ids = nullptr);
 
   // Tiled output projection, loss and gradient.
   void ensure_rkl_buffers();
@@ -157,17 +176,24 @@ struct Executor::Impl {
     size_t row_capacity;
     int first_cached;
   };
-  WindowPlan plan_windows(const std::vector<ChunkSpec> &chunks_vec);
+  void ensure_selective_cache(const FrozenModelView &m,
+                              const std::vector<ChunkSpec> &chunks_vec,
+                              const std::vector<Window> &windows);
+  WindowPlan plan_windows(const FrozenModelView &m,
+                          const std::vector<ChunkSpec> &chunks_vec);
   void checkpoint_windows(const FrozenModelView &m,
                           const std::vector<ChunkSpec> &chunks_vec,
                           const std::vector<Window> &windows);
-  void replay_window(const FrozenModelView &m,
-                     const std::vector<ChunkSpec> &chunks_vec,
-                     const WindowPlan &plan, int g,
-                     std::vector<size_t> &slot_row_off, float temperature,
-                     const BackwardOptions &options, float *rl_metrics_ptr);
+  void replay_window(
+      const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
+      const WindowPlan &plan, int g, std::vector<size_t> &slot_row_off,
+      const std::vector<std::array<float *, rwkv_bf16_miss::TargetCount>>
+          &base_miss_reduced,
+      float temperature, const BackwardOptions &options,
+      float *rl_metrics_ptr);
   float finish_backward(int steps, bool any_doc_start, float *rl_metrics_ptr,
-                        RlBackwardStats *rl_stats);
+                        RlBackwardStats *rl_stats,
+                        bool allow_nonfinite_loss = false);
   float execute_windowed_backward(const FrozenModelView &m,
                                   const std::vector<ChunkSpec> &chunks_vec,
                                   const float *initial, float temperature,

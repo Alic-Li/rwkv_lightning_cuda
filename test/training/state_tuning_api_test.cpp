@@ -16,17 +16,15 @@ int main() {
   using namespace rwkv7_state_tuning;
   try {
     const WkvShape shape{2, 7, 3, 64};
-    // 14 rows over 2 lanes: ceil(14/interval) + (B - 1) checkpoint slots,
-    // plus [B,H,interval] replay scratch.
+    // 14 rows over 2 lanes: ceil(14/interval) + (B - 1) checkpoint slots
+    // (K=4 replay states stay in registers with zero HBM scratch).
     const std::size_t dense_slots =
         static_cast<std::size_t>((2 * 7 + kWkvCheckpointInterval - 1) /
                                  kWkvCheckpointInterval) +
         1;
-    const std::size_t expected =
-        (dense_slots * 3 +
-         static_cast<std::size_t>(2 * 3 * kWkvCheckpointInterval)) *
-        64 * 64;
-    if (wkv_tape_elements(shape) != expected) {
+    const std::size_t expected = dense_slots * 3 * 64 * 64;
+    if (wkv_checkpoint_elements(shape) != expected ||
+        wkv_tape_elements(shape) != expected) {
       throw std::runtime_error("unexpected exact WKV tape size");
     }
     const int fake_offsets[1] = {};
@@ -36,11 +34,9 @@ int main() {
         static_cast<std::size_t>((40 + kWkvCheckpointInterval - 1) /
                                  kWkvCheckpointInterval) +
         2;
-    if (wkv_checkpoint_elements(packed) != packed_slots * 2 * 64 * 64 ||
-        wkv_tape_elements(packed) !=
-            (packed_slots * 2 +
-             static_cast<std::size_t>(3 * 2 * kWkvCheckpointInterval)) *
-                64 * 64) {
+    const std::size_t expected_packed = packed_slots * 2 * 64 * 64;
+    if (wkv_checkpoint_elements(packed) != expected_packed ||
+        wkv_tape_elements(packed) != expected_packed) {
       throw std::runtime_error("unexpected packed WKV tape size");
     }
     bool rejected = false;

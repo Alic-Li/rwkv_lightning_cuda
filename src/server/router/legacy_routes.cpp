@@ -8,6 +8,8 @@ using namespace drogon;
 void register_legacy_routes(
     HttpAppFramework& app, ModelRouter& models,
     const std::optional<std::string>& password) {
+  register_sse_close_advice(app);
+
   app.registerPostHandlingAdvice([](const HttpRequestPtr&, const HttpResponsePtr& resp) {
     resp->addHeader("Access-Control-Allow-Origin", "*");
     resp->addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
@@ -33,6 +35,8 @@ void register_legacy_routes(
            "/v1/server/resume",
            "/v1/tokens/count",
            "/v1/chat/completions",
+           "/v1/completions",
+           "/v1/responses",
            "/v1/models",
            "/v1/model/load"}) {
     app.registerHandler(path, handle_options, {Options});

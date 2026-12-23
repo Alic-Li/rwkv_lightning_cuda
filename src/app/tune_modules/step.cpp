@@ -1,30 +1,31 @@
 #include "session.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace rwkv_tune {
 
 namespace {
-float learning_rate(const Options &o, std::uint64_t next_step,
-                    std::uint64_t planned_steps) {
-  if (o.warmup_steps && next_step <= o.warmup_steps)
-    return o.lr * static_cast<float>(next_step) /
-           static_cast<float>(o.warmup_steps);
-  const std::uint64_t after_warmup =
-      planned_steps > o.warmup_steps ? planned_steps - o.warmup_steps : 1;
-  const std::uint64_t position =
-      next_step > o.warmup_steps ? next_step - o.warmup_steps : 0;
-  const float progress = std::min(1.0f, static_cast<float>(position) /
-                                            static_cast<float>(after_warmup));
-  return std::exp(std::log(o.lr) +
-                  (std::log(o.lr_final) - std::log(o.lr)) * progress);
+double compute_median(const std::deque<double> &hist) {
+  std::vector<double> vals(hist.begin(), hist.end());
+  const std::size_t n = vals.size();
+  const std::size_t mid = n / 2;
+  std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+  double med = vals[mid];
+  if (n % 2 == 0) {
+    const double lo = *std::max_element(vals.begin(), vals.begin() + mid);
+    med = 0.5 * (lo + med);
+  }
+  return med;
 }
 } // namespace
 
 StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
   StepMetrics step;
+  pending_nonfinite_ = false;
   auto &batch = cur.batch;
   step.global_batch_size = batch.size();
   step.batch_tokens = cur.batch_tokens;
@@ -57,11 +58,23 @@ StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
         "copy batch gradient");
 #endif
   const auto next_step = global_step + 1;
-  step.lr = learning_rate(options, next_step, planned);
+  const std::uint64_t decay_start_step =
+      options.warmup_steps +
+      (options.lr_schedule == "wsd" ? options.stable_steps : 0);
+  if (!decay_start_recorded_ && next_step > decay_start_step) {
+    decay_start_tokens_ = total_trained_tokens_;
+    decay_start_recorded_ = true;
+  }
+  step.lr = compute_scheduled_lr(
+      options, next_step, planned, total_trained_tokens_ + cur.batch_tokens,
+      decay_start_tokens_);
 #ifdef RWKV_NCCL_DP
   reduce(rank_step, step);
+#else
+  if (!std::isfinite(step.batch_loss))
+    step.nonfinite_detected = true;
 #endif
-  step.step_grad_norm = update(step.lr, next_step);
+  step.step_grad_norm = update(step.lr, next_step, step);
   return step;
 }
 
@@ -72,6 +85,7 @@ float TrainingSession::backward(const std::vector<Sample> &batch,
   rwkv_bf16_training::BackwardOptions bwd_opts;
   bwd_opts.soft_unlikelihood = true;
   bwd_opts.rkl_clip = options.rkl_clip;
+  bwd_opts.allow_nonfinite_loss = spike_guard_enabled();
 #if defined(RWKV_NCCL_DP) &&                                                   \
     (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
   next_bucket = 0;
@@ -157,17 +171,28 @@ void TrainingSession::accumulate_state(std::size_t samples) {
                           cudaMemcpyDeviceToHost, stream.value),
           "validate initial state gradient");
     check(cudaStreamSynchronize(stream.value), "read state gradient");
+    const bool guard = spike_guard_enabled();
     for (std::size_t i = 0; i < state_count; ++i) {
       const float g = host_gradient[i];
-      if (!std::isfinite(g))
+      if (!std::isfinite(g)) {
+        if (guard) {
+          pending_nonfinite_ = true;
+          return;
+        }
         throw std::runtime_error("nonfinite dState at layer " +
                                  std::to_string(i / state_lane) +
                                  "; optimizer not executed");
+      }
       accumulated[i] += g;
       if (!std::isfinite(accumulated[i]) ||
           std::abs(accumulated[i]) >
-              std::sqrt(std::numeric_limits<float>::max()))
+              std::sqrt(std::numeric_limits<float>::max())) {
+        if (guard) {
+          pending_nonfinite_ = true;
+          return;
+        }
         throw std::runtime_error("batch gradient overflow before optimizer");
+      }
     }
   } else {
     // Per-sample gradients [L,lanes,H,K,V] are added in sample order,
@@ -179,42 +204,179 @@ void TrainingSession::accumulate_state(std::size_t samples) {
                           cudaMemcpyDeviceToHost, stream.value),
           "validate initial state gradient");
     check(cudaStreamSynchronize(stream.value), "read state gradient");
+    const bool guard = spike_guard_enabled();
     for (std::size_t b = 0; b < samples; ++b)
       for (std::size_t i = 0; i < state_count; ++i) {
         const float g =
             host_gradient[(i / state_lane * lanes + b) * state_lane +
                           i % state_lane];
-        if (!std::isfinite(g))
+        if (!std::isfinite(g)) {
+          if (guard) {
+            pending_nonfinite_ = true;
+            return;
+          }
           throw std::runtime_error("nonfinite dState at layer " +
                                    std::to_string(i / state_lane) +
                                    "; optimizer not executed");
+        }
         accumulated[i] += g;
         if (!std::isfinite(accumulated[i]) ||
             std::abs(accumulated[i]) >
-                std::sqrt(std::numeric_limits<float>::max()))
+                std::sqrt(std::numeric_limits<float>::max())) {
+          if (guard) {
+            pending_nonfinite_ = true;
+            return;
+          }
           throw std::runtime_error("batch gradient overflow before optimizer");
+        }
       }
   }
 #endif
 }
 #endif
 
-double TrainingSession::update(float lr, std::uint64_t next_step) {
+double TrainingSession::update(float lr, std::uint64_t next_step,
+                               StepMetrics &step) {
+  const bool guard = spike_guard_enabled();
   double step_grad_norm = 0.0;
+  bool grad_finite = !pending_nonfinite_ && !step.nonfinite_detected;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-  step_grad_norm = miss.update(lr, next_step, options.max_grad_norm);
+  if (!guard) {
+    if (!grad_finite)
+      throw std::runtime_error(
+          "nonfinite/overflow loss or adapter gradient; optimizer not executed");
+    step_grad_norm = miss.update(lr, next_step, options.max_grad_norm);
+    check(cudaStreamSynchronize(stream.value), "optimizer update");
+    return step_grad_norm;
+  }
+  double checked_norm = 0.0;
+  if (!miss.check_gradient(checked_norm))
+    grad_finite = false;
+  else
+    step_grad_norm = checked_norm;
 #else
-  double state_grad_norm_sq = 0.0;
-  for (float g : accumulated)
-    state_grad_norm_sq += static_cast<double>(g) * g;
-  const double state_grad_norm = std::sqrt(state_grad_norm_sq);
-  step_grad_norm = state_grad_norm;
-  const float state_grad_scale =
+  if (grad_finite) {
+    double state_grad_norm_sq = 0.0;
+    for (float g : accumulated)
+      state_grad_norm_sq += static_cast<double>(g) * g;
+    step_grad_norm = std::sqrt(state_grad_norm_sq);
+    if (!std::isfinite(step_grad_norm))
+      grad_finite = false;
+  }
+  if (!guard) {
+    if (!grad_finite)
+      throw std::runtime_error(
+          "nonfinite/overflow state gradient; optimizer not executed");
+    const float state_grad_scale =
+        (options.max_grad_norm > 0.0f &&
+         step_grad_norm > static_cast<double>(options.max_grad_norm))
+            ? static_cast<float>(static_cast<double>(options.max_grad_norm) /
+                                 step_grad_norm)
+            : 1.0f;
+    if (options.optimizer == "muon") {
+      rwkv_bf16_training::MuonConfig muon;
+      muon.learning_rate = lr;
+      muon.grad_scale = state_grad_scale;
+      rwkv_bf16_training::muon_update_state_f32(
+          stream.value, buffers.time_state.p, buffers.state_gradient.p,
+          buffers.adam_m.p, state_count, muon, true);
+    } else {
+      rwkv_bf16_training::AdamConfig adam;
+      adam.learning_rate = lr;
+      adam.grad_scale = state_grad_scale;
+      rwkv_bf16_training::adam_update_state_f32(
+          stream.value, buffers.time_state.p, buffers.state_gradient.p,
+          buffers.adam_m.p, buffers.adam_v.p, state_count, next_step, adam,
+          true);
+    }
+    check(cudaStreamSynchronize(stream.value), "optimizer update");
+    return step_grad_norm;
+  }
+#endif
+
+  // Spike Guard decision: all-reduce nonfinite across all DP ranks first, then
+  // broadcast both decision and rank-0 step_grad_norm so every rank applies the
+  // bit-identical skip/damp decision and gradient clip scale.
+#ifdef RWKV_NCCL_DP
+  if (dp.allreduce_max_u64(grad_finite ? 0ULL : 1ULL, stream.value) != 0ULL)
+    grad_finite = false;
+#endif
+  constexpr std::size_t kMinHist = 10;
+  constexpr std::size_t kMaxHist = 50;
+  const double rolling_med =
+      gnorm_hist_.size() >= kMinHist ? compute_median(gnorm_hist_) : 0.0;
+  step.gnorm_median = rolling_med;
+
+  std::uint64_t decision = 0; // 0 = normal, 1 = skip, 2 = damp
+  if (primary) {
+    double thresh = 0.0;
+    if (options.grad_spike_factor > 0.0f && gnorm_hist_.size() >= kMinHist) {
+      thresh = std::max(static_cast<double>(options.grad_spike_abs_max),
+                        static_cast<double>(options.grad_spike_factor) *
+                            rolling_med);
+    } else if (options.grad_spike_factor <= 0.0f &&
+               options.grad_spike_abs_max > 0.0f) {
+      thresh = static_cast<double>(options.grad_spike_abs_max);
+    }
+    const bool is_spike =
+        grad_finite && thresh > 0.0 && step_grad_norm > thresh;
+    if (!grad_finite) {
+      decision = 1;
+    } else if (is_spike) {
+      if (options.grad_spike_mode == "skip" &&
+          consecutive_spikes_ < options.grad_spike_max_consecutive) {
+        decision = 1;
+      } else {
+        decision = 2;
+      }
+    }
+  }
+#ifdef RWKV_NCCL_DP
+  {
+    std::array<std::uint64_t, 2> pkt{decision, 0ULL};
+    if (primary) {
+      const double safe_norm = grad_finite ? step_grad_norm : 0.0;
+      std::memcpy(&pkt[1], &safe_norm, sizeof(double));
+    }
+    dp.broadcast_u64(pkt.data(), pkt.size(), stream.value);
+    decision = pkt[0];
+    std::memcpy(&step_grad_norm, &pkt[1], sizeof(double));
+  }
+#endif
+
+  if (decision == 1) {
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+    miss.zero_gradient();
+#else
+    check(cudaMemsetAsync(buffers.state_gradient.p, 0,
+                          state_count * sizeof(float), stream.value),
+          "zero skipped state gradient");
+#endif
+    check(cudaStreamSynchronize(stream.value), "skip optimizer update");
+    ++consecutive_spikes_;
+    ++spikes_total_;
+    step.spike_skipped = true;
+    step.spikes_total = spikes_total_;
+    return grad_finite ? step_grad_norm : std::numeric_limits<double>::quiet_NaN();
+  }
+
+  const float extra_scale = (decision == 2) ? 0.25f : 1.0f;
+  if (decision == 2) {
+    ++spikes_total_;
+    step.spike_damped = true;
+    step.spikes_total = spikes_total_;
+  }
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+  miss.apply_update(lr, next_step, options.max_grad_norm, step_grad_norm,
+                    extra_scale);
+#else
+  float state_grad_scale =
       (options.max_grad_norm > 0.0f &&
-       state_grad_norm > static_cast<double>(options.max_grad_norm))
+       step_grad_norm > static_cast<double>(options.max_grad_norm))
           ? static_cast<float>(static_cast<double>(options.max_grad_norm) /
-                               state_grad_norm)
+                               step_grad_norm)
           : 1.0f;
+  state_grad_scale *= extra_scale;
   if (options.optimizer == "muon") {
     rwkv_bf16_training::MuonConfig muon;
     muon.learning_rate = lr;
@@ -232,6 +394,13 @@ double TrainingSession::update(float lr, std::uint64_t next_step) {
   }
 #endif
   check(cudaStreamSynchronize(stream.value), "optimizer update");
+  consecutive_spikes_ = 0;
+  if (decision == 0 && grad_finite &&
+      (options.warmup_steps == 0 || next_step > options.warmup_steps)) {
+    gnorm_hist_.push_back(step_grad_norm);
+    if (gnorm_hist_.size() > kMaxHist)
+      gnorm_hist_.pop_front();
+  }
   return step_grad_norm;
 }
 

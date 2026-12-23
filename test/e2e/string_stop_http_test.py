@@ -257,7 +257,7 @@ class StringStopSuite(Suite):
     def legacy_hit(self, kind, stream):
         first = self.unpack(self.request(kind, {'max_tokens': 1}), translation=kind == 'translation')[0][0]
         vocab = {}
-        for line in (Path(__file__).resolve().parents[1] / 'assets/rwkv_vocab_v20230424.txt').read_text().splitlines():
+        for line in (Path(__file__).resolve().parents[2] / 'assets/rwkv_vocab_v20230424.txt').read_text().splitlines():
             token_id, literal = line.split(' ', 1)
             literal, size = literal.rsplit(' ', 1)
             value = ast.literal_eval(literal)

@@ -81,6 +81,7 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
   const auto reduce_started = std::chrono::steady_clock::now();
   // Backward already divides by GLOBAL trained tokens. Sum, never
   // average again by world size (also correct for unequal/empty ranks).
+  const bool guard = spike_guard_enabled();
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   if (use_async_ar)
     dp.wait_async_grads(stream.value);
@@ -94,8 +95,13 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
         "DP validate reduced state gradient");
   check(cudaStreamSynchronize(stream.value), "DP state reduction");
   for (float g : accumulated)
-    if (!std::isfinite(g) || std::abs(g) > 1e18f)
+    if (!std::isfinite(g) || std::abs(g) > 1e18f) {
+      if (guard) {
+        step.nonfinite_detected = true;
+        break;
+      }
       throw std::runtime_error("nonfinite/overflow global state gradient");
+    }
 #endif
   step.local_compute_s =
       std::chrono::duration<double>(reduce_started - rank_step.compute_started)
@@ -104,8 +110,12 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
   step.batch_loss = dp.sum_loss_and_times(
       step.batch_loss, static_cast<float>(step.local_compute_s), rank_compute_s,
       stream.value);
-  if (!std::isfinite(step.batch_loss))
-    throw std::runtime_error("nonfinite global loss; optimizer not executed");
+  if (!std::isfinite(step.batch_loss)) {
+    if (guard)
+      step.nonfinite_detected = true;
+    else
+      throw std::runtime_error("nonfinite global loss; optimizer not executed");
+  }
   if (options.dp_partition == "packed_cost_v1")
     rwkv_dp::update_speed_model(rank_step.loads, rank_compute_s, dp_inv_speeds,
                                 dp_ema_ready);

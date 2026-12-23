@@ -7,6 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <json/json.h>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace rwkv_tune {
 
@@ -30,6 +33,15 @@ struct StepMetrics {
   float lr = 0, batch_loss = 0;
   double step_grad_norm = 0;
   std::size_t batch_tokens = 0, batch_positions = 0, global_batch_size = 0;
+  std::uint64_t total_trained_tokens = 0;
+  bool nonfinite_detected = false;
+  bool spike_skipped = false;
+  bool spike_damped = false;
+  double gnorm_median = 0.0;
+  std::uint64_t spikes_total = 0;
+  bool has_eval = false;
+  double eval_nll = 0.0;
+  std::vector<std::pair<std::string, double>> eval_buckets;
 #ifdef RWKV_NCCL_DP
   std::size_t local_samples = 0, local_positions = 0,
               local_supervised_tokens = 0;
@@ -45,6 +57,9 @@ public:
             std::uint64_t initial_step);
   void record(const Options &options, bool primary, const StepMetrics &step,
               int epoch, std::uint64_t global_step, std::uint64_t planned);
+  void record_eval_only(
+      bool primary, std::uint64_t global_step, double eval_nll,
+      const std::vector<std::pair<std::string, double>> &eval_buckets);
 #ifdef RWKV_NCCL_DP
   bool profile_rank() const { return rank_metrics_writer.is_open(); }
 #endif

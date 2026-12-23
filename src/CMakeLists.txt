@@ -15,6 +15,7 @@ set(RWKV_CORE_HOST_SOURCES
   miss/adapter.cpp
   ${PROJECT_SOURCE_DIR}/quant/modeling/rwkv_quantized.cpp
   inference/rwkv_tokenizer.cpp
+  inference/json_schema_constraint.cpp
   utils/tokenizer.cpp
   inference/rwkv_sampler.cpp
   inference/rwkv_inference_engine.cpp
@@ -101,6 +102,7 @@ if(Drogon_FOUND)
     server/router/chat_routes.cpp
     server/router/dynamic_routes.cpp
     server/router/generation_helpers.cpp
+    server/router/responses.cpp
     server/router/http_helpers.cpp
     server/router/legacy_routes.cpp
     server/router/model_routes.cpp

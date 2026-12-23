@@ -27,15 +27,9 @@ struct WkvShape {
 // Exact checkpoint tape, FP32. The forward records the state before every
 // kWkvCheckpointInterval-th row of each lane, [slots,H,K,V]; the backward
 // replays the rows in between with the forward's arithmetic, so gradients
-// match a full per-row tape bitwise. A trailing [B,H,interval,K,V] region is
-// the backward's replay scratch.
-#ifdef RWKV_USE_HIP
-// CDNA2/3 L2 (8 MB/GCD on MI250) holds 104 CUs x 2 active replay states x 16 KB
-// = 3.3 MB at interval=4, keeping replay history L2-resident with exact FP32.
+// match a full per-row tape bitwise. Both CUDA and HIP 4-wave kernels keep
+// K=4 replay states in registers (zero HBM replay history traffic).
 constexpr int kWkvCheckpointInterval = 4;
-#else
-constexpr int kWkvCheckpointInterval = 16;
-#endif
 
 struct WkvTapeView {
   float *data = nullptr;

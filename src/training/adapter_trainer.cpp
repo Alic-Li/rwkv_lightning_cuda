@@ -10,6 +10,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <set>
 #include <sstream>
@@ -287,11 +288,8 @@ void Trainer::bind_tapes(
   for (const auto &t : targets_)
     tapes[t.layer].miss_reduced[t.target] = reduced_[t.layer][t.target].p;
 }
-double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
-  if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
-    throw std::invalid_argument("max_grad_norm must be finite and >= 0");
+bool Trainer::check_gradient(double &out_grad_norm) {
   // Check the whole accumulated gradient on-device before touching optimizer state.
-  double grad_norm = 0.0;
   int bad = 0;
   if (nora_) {
     const int num_groups = native_.empty() ? 2 : 3;
@@ -306,34 +304,59 @@ double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
                           cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
     if (bad || !std::isfinite(norm_sq[0]) || !std::isfinite(norm_sq[1]) ||
-        !std::isfinite(norm_sq[2]))
-      throw std::runtime_error(
-          "nonfinite/overflow adapter gradient; optimizer not executed");
-    last_grad_norm_b_ = std::sqrt(norm_sq[0]);
-    last_grad_norm_a_ = std::sqrt(norm_sq[1]);
-    grad_norm = std::sqrt(norm_sq[0] + norm_sq[1] + norm_sq[2]);
-  } else {
-    rwkv_bf16_training::gradient_norm_and_check_f32(
-        stream_, gradient_.p, gradient_.n, norm_sq_.p, bad_flag_.p);
-    double norm_sq = 0.0;
-    check(cudaMemcpyAsync(&norm_sq, norm_sq_.p, sizeof(double),
-                          cudaMemcpyDeviceToHost, stream_));
-    check(cudaMemcpyAsync(&bad, bad_flag_.p, sizeof(int),
-                          cudaMemcpyDeviceToHost, stream_));
-    check(cudaStreamSynchronize(stream_));
-    if (bad || !std::isfinite(norm_sq))
-      throw std::runtime_error(
-          "nonfinite/overflow adapter gradient; optimizer not executed");
-    grad_norm = std::sqrt(norm_sq);
-    last_grad_norm_b_ = grad_norm;
-    last_grad_norm_a_ = 0.0;
+        !std::isfinite(norm_sq[2])) {
+      out_grad_norm = std::numeric_limits<double>::quiet_NaN();
+      return false;
+    }
+    const double norm_b = std::sqrt(norm_sq[0]);
+    const double norm_a = std::sqrt(norm_sq[1]);
+    const double total = std::sqrt(norm_sq[0] + norm_sq[1] + norm_sq[2]);
+    if (!std::isfinite(norm_b) || !std::isfinite(norm_a) || !std::isfinite(total)) {
+      out_grad_norm = std::numeric_limits<double>::quiet_NaN();
+      return false;
+    }
+    last_grad_norm_b_ = norm_b;
+    last_grad_norm_a_ = norm_a;
+    out_grad_norm = total;
+    return true;
   }
+  rwkv_bf16_training::gradient_norm_and_check_f32(
+      stream_, gradient_.p, gradient_.n, norm_sq_.p, bad_flag_.p);
+  double norm_sq = 0.0;
+  check(cudaMemcpyAsync(&norm_sq, norm_sq_.p, sizeof(double),
+                        cudaMemcpyDeviceToHost, stream_));
+  check(cudaMemcpyAsync(&bad, bad_flag_.p, sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_));
+  check(cudaStreamSynchronize(stream_));
+  if (bad || !std::isfinite(norm_sq)) {
+    out_grad_norm = std::numeric_limits<double>::quiet_NaN();
+    return false;
+  }
+  const double total = std::sqrt(norm_sq);
+  if (!std::isfinite(total)) {
+    out_grad_norm = std::numeric_limits<double>::quiet_NaN();
+    return false;
+  }
+  last_grad_norm_b_ = total;
+  last_grad_norm_a_ = 0.0;
+  out_grad_norm = total;
+  return true;
+}
+void Trainer::apply_update(float lr, uint64_t step, float max_grad_norm,
+                           double grad_norm, float extra_scale) {
+  if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
+    throw std::invalid_argument("max_grad_norm must be finite and >= 0");
+  if (!std::isfinite(grad_norm) || grad_norm < 0.0)
+    throw std::invalid_argument("grad_norm must be finite and >= 0");
+  if (!std::isfinite(extra_scale) || extra_scale <= 0.0f)
+    throw std::invalid_argument("extra_scale must be finite and > 0");
   rwkv_bf16_training::AdamConfig adam;
   adam.learning_rate = lr;
   adam.epsilon = adam_eps_;
   if (max_grad_norm > 0.0f && grad_norm > static_cast<double>(max_grad_norm))
     adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
                                          grad_norm);
+  adam.grad_scale *= extra_scale;
   auto apply = [&](size_t off, size_t n, float mult) {
     if (mult <= 0.0f || n == 0)
       return;
@@ -356,6 +379,15 @@ double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
   if (end < master_.n)
     apply(end, master_.n - end, mult_gate_);
   sync_forward_weights();
+}
+double Trainer::update(float lr, uint64_t step, float max_grad_norm) {
+  if (!std::isfinite(max_grad_norm) || max_grad_norm < 0.0f)
+    throw std::invalid_argument("max_grad_norm must be finite and >= 0");
+  double grad_norm = 0.0;
+  if (!check_gradient(grad_norm))
+    throw std::runtime_error(
+        "nonfinite/overflow adapter gradient; optimizer not executed");
+  apply_update(lr, step, max_grad_norm, grad_norm, 1.0f);
   return grad_norm;
 }
 void Trainer::zero_gradient() {

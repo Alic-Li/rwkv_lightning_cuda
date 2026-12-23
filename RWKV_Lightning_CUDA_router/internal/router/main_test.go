@@ -26,6 +26,8 @@ func TestBatchSize(t *testing.T) {
 		{"/translate/v1/batch-translate", `{"text_list":["a","b"]}`, 2},
 		{"/big_batch/completions", `{"bsz":12}`, 12},
 		{"/v1/chat/completions", `{"messages":[]}`, 1},
+		{"/v1/completions", `{"prompt":["a","b"]}`, 2},
+		{"/v1/responses", `{"input":[{},{}]}`, 1},
 		{"/v1/models", `{"contents":["a","b"]}`, 1},
 	}
 	for _, tt := range tests {
@@ -390,6 +392,19 @@ func TestVersionLine(t *testing.T) {
 		version = stamped
 		if got := versionLine(); got != want {
 			t.Fatalf("version %q: got %q, want %q", stamped, got, want)
+		}
+	}
+}
+
+func TestForwardModelAlias(t *testing.T) {
+	p := proxy{scheduler: &scheduler{pools: map[string]*poolState{
+		"local": {modelAliases: map[string]string{"small": "g1n"}},
+	}}}
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		pool, name, body := p.extractRoutingHints(req, []byte(`{"model":"local/small"}`))
+		if pool != "local" || name != "small" || string(body) != `{"model":"g1n"}` {
+			t.Fatalf("unexpected routing for %s: %q %q %s", path, pool, name, body)
 		}
 	}
 }

@@ -1,7 +1,9 @@
 #include "rwkv/server/router/route_helpers.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <stdexcept>
 #include <future>
 #include <mutex>
@@ -178,18 +180,71 @@ Json::Value token_scores_json(const TokenScores& scores) {
   return out;
 }
 
-GenerateOptions parse_options(const Json::Value& body, GenerateOptions options) {
-  if (body.isMember("stop") && body.isMember("stop_tokens"))
+namespace {
+
+int optional_int(const Json::Value& body, const char* key, int fallback) {
+  if (!body.isMember(key) || body[key].isNull()) return fallback;
+  const auto& value = body[key];
+  if (value.isBool() || !value.isInt()) {
+    throw std::invalid_argument(std::string(key) + " must be an integer");
+  }
+  return value.asInt();
+}
+
+double optional_number(const Json::Value& body, const char* key, double fallback) {
+  if (!body.isMember(key) || body[key].isNull()) return fallback;
+  const auto& value = body[key];
+  if (value.isBool() || !value.isNumeric()) {
+    throw std::invalid_argument(std::string(key) + " must be numeric");
+  }
+  const double num = value.asDouble();
+  if (!std::isfinite(num)) {
+    throw std::invalid_argument(std::string(key) + " must be finite");
+  }
+  return num;
+}
+
+bool optional_bool(const Json::Value& body, const char* key, bool fallback) {
+  if (!body.isMember(key) || body[key].isNull()) return fallback;
+  const auto& value = body[key];
+  if (!value.isBool()) {
+    throw std::invalid_argument(std::string(key) + " must be a boolean");
+  }
+  return value.asBool();
+}
+
+}  // namespace
+
+bool parse_stream_flag(const Json::Value& body) {
+  return optional_bool(body, "stream", false);
+}
+
+GenerateOptions parse_options(
+    const Json::Value& body,
+    GenerateOptions options,
+    bool allow_openai_stop) {
+  if (options.constraint && (body.isMember("stop") || body.isMember("stop_tokens") ||
+                             optional_bool(body, "force_reasoning", false)))
+    throw std::invalid_argument("cannot override constrained decoding on resume");
+  const bool has_stop = body.isMember("stop") && (!allow_openai_stop || !body["stop"].isNull());
+  if (has_stop && body.isMember("stop_tokens"))
     throw std::invalid_argument("stop and stop_tokens are mutually exclusive");
-  if (body.isMember("stop")) {
-    if (!body["stop"].isArray())
+  if (has_stop) {
+    if (allow_openai_stop && body["stop"].isString()) {
+      if (body["stop"].asString().empty())
+        throw std::invalid_argument("stop must be a non-empty string or array of non-empty strings");
+      options.stop = std::vector<std::string>{body["stop"].asString()};
+      options.stop_tokens.clear();
+    } else if (!body["stop"].isArray()) {
       throw std::invalid_argument("stop must be an array of non-empty strings");
-    options.stop.emplace();
-    options.stop_tokens.clear();
-    for (const auto& item : body["stop"]) {
-      if (!item.isString() || item.asString().empty())
-        throw std::invalid_argument("stop must be an array of non-empty strings");
-      options.stop->push_back(item.asString());
+    } else {
+      options.stop.emplace();
+      options.stop_tokens.clear();
+      for (const auto& item : body["stop"]) {
+        if (!item.isString() || item.asString().empty())
+          throw std::invalid_argument("stop must be an array of non-empty strings");
+        options.stop->push_back(item.asString());
+      }
     }
   }
   if (body.isMember("adapter_scale") && !body["adapter_scale"].isNumeric())
@@ -210,14 +265,18 @@ GenerateOptions parse_options(const Json::Value& body, GenerateOptions options) 
     throw std::invalid_argument(
         "adapter_id is required with adapter_version/adapter_scale");
   }
-  options.max_tokens = body.get("max_tokens", options.max_tokens).asInt();
-  options.temperature = body.get("temperature", options.temperature).asDouble();
-  options.top_k = body.get("top_k", options.top_k).asInt();
-  options.top_p = body.get("top_p", options.top_p).asDouble();
-  options.alpha_presence = body.get("alpha_presence", options.alpha_presence).asDouble();
-  options.alpha_frequency = body.get("alpha_frequency", options.alpha_frequency).asDouble();
-  options.alpha_decay = body.get("alpha_decay", options.alpha_decay).asDouble();
-  options.force_reasoning = body.get("force_reasoning", options.force_reasoning).asBool();
+  options.max_tokens = optional_int(body, "max_tokens", options.max_tokens);
+  if (options.max_tokens < 0)
+    throw std::invalid_argument("max_tokens must be a nonnegative integer");
+  options.temperature = optional_number(body, "temperature", options.temperature);
+  if (options.temperature > 1000)
+    throw std::invalid_argument("temperature must be finite and at most 1000");
+  options.top_k = optional_int(body, "top_k", options.top_k);
+  options.top_p = optional_number(body, "top_p", options.top_p);
+  options.alpha_presence = optional_number(body, "alpha_presence", options.alpha_presence);
+  options.alpha_frequency = optional_number(body, "alpha_frequency", options.alpha_frequency);
+  options.alpha_decay = optional_number(body, "alpha_decay", options.alpha_decay);
+  options.force_reasoning = optional_bool(body, "force_reasoning", options.force_reasoning);
 
   const auto& stop_tokens = body["stop_tokens"];
   if (stop_tokens.isArray()) {
@@ -358,7 +417,8 @@ class StreamLoop {
 
 class GenerationStream {
  public:
-  explicit GenerationStream(ResponseStreamPtr response) : owner_(StreamLoop::current()) {
+  GenerationStream(ResponseStreamPtr response, std::weak_ptr<trantor::TcpConnection> close_after)
+      : owner_(StreamLoop::current()), close_after_(std::move(close_after)) {
     stream_ = *owner_->streams.emplace(std::move(response)).first;
   }
 
@@ -372,52 +432,138 @@ class GenerationStream {
   }
 
   ~GenerationStream() {
-    owner_->post([owner = owner_, weak = stream_] {
+    owner_->post([owner = owner_, weak = stream_, close_after = close_after_] {
       if (auto stream = weak.lock()) owner->streams.erase(stream);
+      // ResponseStream destruction queues the final zero-length HTTP chunk.
+      if (auto conn = close_after.lock()) conn->shutdown();
     });
   }
 
  private:
   std::shared_ptr<StreamLoop> owner_;
   std::weak_ptr<ResponseStream> stream_;
+  std::weak_ptr<trantor::TcpConnection> close_after_;
 };
 
-bool send_finish_chunk(
-    const GenerationStream& stream,
-    const std::string& id,
-    const std::string& model,
-    const InferenceEngine::GenerationStats& stats,
-    const std::vector<bool>& finished) {
-  Json::Value payload;
-  if (!id.empty()) {
-    payload["id"] = id;
-  }
-  payload["object"] = "chat.completion.chunk";
-  payload["created"] =
-      static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-  if (!model.empty()) {
-    payload["model"] = model;
-  }
-  payload["choices"] = Json::arrayValue;
-  for (size_t i = 0; i < stats.finish_reasons.size(); ++i) {
-    if (finished[i]) continue;
-    Json::Value choice;
-    choice["index"] = static_cast<int>(i);
-    choice["delta"] = Json::objectValue;
-    choice["finish_reason"] = stats.finish_reasons[i];
-    if (stats.scores) choice["logprobs"] = token_scores_json(*stats.scores);
-    if (i < stats.matched_stops.size() && !stats.matched_stops[i].empty())
-      choice["matched_stop"] = stats.matched_stops[i];
-    payload["choices"].append(choice);
-  }
-  if (payload["choices"].empty()) return true;
-  Json::StreamWriterBuilder builder;
-  builder["emitUTF8"] = true;
-  builder["indentation"] = "";
-  return stream.send("data: " + Json::writeString(builder, payload) + "\n\n");
+}  // namespace
+
+void register_sse_close_advice(HttpAppFramework& app) {
+  // Drogon skips the async stream producer entirely when ifCloseConnection()
+  // is set. Keep HTTP/1.1 chunking active and defer shutdown to GenerationStream.
+  app.registerPreSendingAdvice([](const HttpRequestPtr& req, const HttpResponsePtr& resp) {
+    if (req->version() == Version::kHttp11 && resp->ifCloseConnection() && resp->asyncStreamCallback()) {
+      resp->setCloseConnection(false);
+      resp->addHeader("Connection", "close");
+    }
+  });
 }
 
-}  // namespace
+std::string format_sse_json(const Json::Value& payload, const std::string& event) {
+  Json::StreamWriterBuilder writer;
+  writer["emitUTF8"] = true;
+  writer["indentation"] = "";
+  const std::string prefix = event.empty() ? "" : "event: " + event + "\n";
+  return prefix + "data: " + Json::writeString(writer, payload) + "\n\n";
+}
+
+HttpResponsePtr validate_openai_model(const Json::Value& body, const std::string& model) {
+  if (!body.isMember("model") || body["model"] == model) return {};
+  if (!body["model"].isString())
+    return json_response(make_error("model must be a string"), k400BadRequest);
+  Json::Value out;
+  out["error"]["message"] = "Requested model is not loaded. Check /v1/models.";
+  out["error"]["type"] = "invalid_request_error";
+  out["error"]["param"] = "model";
+  out["error"]["code"] = "model_not_found";
+  return json_response(out, k404NotFound);
+}
+
+StreamTransportOptions stream_transport_options(const HttpRequestPtr& req) {
+  StreamTransportOptions options;
+  const std::string header = request_header_value(req, "Connection");
+  std::size_t pos = 0;
+  while (pos <= header.size()) {
+    const std::size_t comma = header.find(',', pos);
+    std::string token = trim(header.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+    for (auto& c : token) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (token == "close") {
+      options.close_after_stream = req->getConnectionPtr();
+      break;
+    }
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return options;
+}
+
+CompletionStreamOptions completion_stream_options(
+    const HttpRequestPtr& req,
+    const Json::Value& body,
+    int prompt_tokens,
+    bool text_completion) {
+  CompletionStreamOptions options;
+  options.transport = stream_transport_options(req);
+  options.prompt_tokens = prompt_tokens;
+  options.text_completion = text_completion;
+  if (!body.isMember("stream_options") || body["stream_options"].isNull()) return options;
+  const auto& stream = body["stream_options"];
+  if (!stream.isObject() ||
+      (stream.isMember("include_usage") && !stream["include_usage"].isNull() &&
+       !stream["include_usage"].isBool())) {
+    throw std::invalid_argument("expected stream_options with boolean include_usage");
+  }
+  options.include_usage =
+      stream.isMember("include_usage") && !stream["include_usage"].isNull() &&
+      stream["include_usage"].asBool();
+  return options;
+}
+
+void run_sse_stream(
+    ResponseStreamPtr stream,
+    StreamTransportOptions transport,
+    std::function<void(const std::function<bool(std::string)>& send_frame)> runner,
+    std::function<void()> on_done,
+    std::function<void(const std::function<bool(std::string)>& send_frame,
+                       const std::exception& error)> on_error) {
+  auto output = std::make_shared<GenerationStream>(
+      std::move(stream), std::move(transport.close_after_stream));
+  auto job = std::make_shared<std::packaged_task<void()>>(
+      [stream = std::move(output),
+       runner = std::move(runner),
+       on_done = std::move(on_done),
+       on_error = std::move(on_error)]() mutable {
+        auto send_frame = [&stream](std::string frame) {
+          return stream->send(std::move(frame));
+        };
+        auto cleanup = std::shared_ptr<void>(nullptr, [&](void*) {
+          stream.reset();
+          if (on_done) {
+            on_done();
+          }
+        });
+        try {
+          rwkv7_fast_v4::check_cuda(cudaSetDevice(generation_device), "select stream worker device");
+          runner(send_frame);
+        } catch (const std::exception& e) {
+          if (on_error) {
+            on_error(send_frame, e);
+          }
+        } catch (...) {
+          if (on_error) {
+            on_error(send_frame, std::runtime_error("unexpected streaming error"));
+          }
+        }
+      });
+  generation_workers->runTaskInQueue([job] { (*job)(); });
+}
+
+Json::Value completion_usage(int prompt, int generated) {
+  Json::Value usage;
+  usage["prompt_tokens"] = prompt;
+  usage["completion_tokens"] = generated;
+  usage["total_tokens"] = Json::Int64(prompt) + generated;
+  return usage;
+}
 
 InferenceEngine::GenerationStats cancelled_generation(int choices) {
   InferenceEngine::GenerationStats stats;
@@ -431,83 +577,102 @@ void start_streaming_task(
     std::string id,
     std::string model,
     int choice_count,
-    const std::function<InferenceEngine::GenerationStats(const InferenceEngine::StreamCallback&)>& task,
+    const GenerationTask& task,
     const std::function<void()>& on_done,
-    std::shared_ptr<std::vector<std::string>> matched_stops) {
-  auto job = std::make_shared<std::packaged_task<void()>>([stream = std::make_shared<GenerationStream>(std::move(stream)),
-               id = std::move(id),
-               model = std::move(model),
-               choice_count,
-               task,
-               on_done, matched_stops]() mutable {
-    std::vector<bool> finished(static_cast<size_t>(choice_count), false);
-    auto emit = [&stream, &id, &model, &finished, &matched_stops](int index, const std::string& chunk) -> bool {
-      if (index < 0 || static_cast<size_t>(index) >= finished.size()) {
-        throw std::runtime_error("generation returned invalid choice index");
-      }
-      if (finished[index]) return true;
-      Json::Value payload;
-      if (!id.empty()) {
-        payload["id"] = id;
-      }
-      payload["object"] = "chat.completion.chunk";
-      payload["created"] =
-          static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-      if (!model.empty()) {
-        payload["model"] = model;
-      }
-      payload["choices"] = Json::arrayValue;
-      Json::Value choice;
-      choice["index"] = index;
-      // The engine reserves empty chunks for per-row stop events.
-      choice["delta"] = Json::objectValue;
-      if (chunk.empty()) {
-        choice["finish_reason"] = "stop";
-        if (matched_stops && !matched_stops->at(index).empty())
-          choice["matched_stop"] = matched_stops->at(index);
-      } else {
-        choice["delta"]["content"] = chunk;
-        choice["finish_reason"] = Json::nullValue;
-      }
-      payload["choices"].append(choice);
-      Json::StreamWriterBuilder builder;
-      builder["emitUTF8"] = true;
-      builder["indentation"] = "";
-      const bool sent = stream->send("data: " + Json::writeString(builder, payload) + "\n\n");
-      if (sent && chunk.empty()) finished[index] = true;
-      return sent;
-    };
-    try {
-      rwkv7_fast_v4::check_cuda(cudaSetDevice(generation_device), "select stream worker device");
-      const auto stats = task(emit);
-      if (stats.finish_reasons.size() != static_cast<size_t>(choice_count)) {
-        throw std::runtime_error("generation returned incomplete finish reasons");
-      }
-      send_finish_chunk(*stream, id, model, stats, finished);
-    } catch (const PrefillBatchLimitExceeded& e) {
-      Json::StreamWriterBuilder builder;
-      builder["indentation"] = "";
-      stream->send("data: " + Json::writeString(builder, prefill_limit_error(e)) + "\n\n");
-    } catch (const std::exception& e) {
-      Json::Value err;
-      err["error"] = e.what();
-      Json::StreamWriterBuilder builder;
-      builder["indentation"] = "";
-      stream->send("data: " + Json::writeString(builder, err) + "\n\n");
-    }
-    stream->send("data: [DONE]\n\n");
-    stream.reset();
-    if (on_done) {
-      on_done();
-    }
-  });
-  generation_workers->runTaskInQueue([job] { (*job)(); });
+    std::shared_ptr<std::vector<std::string>> matched_stops,
+    CompletionStreamOptions options) {
+  run_sse_stream(
+      std::move(stream),
+      std::move(options.transport),
+      [id = std::move(id),
+       model = std::move(model),
+       choice_count,
+       task,
+       matched_stops = std::move(matched_stops),
+       include_usage = options.include_usage,
+       prompt_tokens = options.prompt_tokens,
+       text_completion = options.text_completion](
+          const std::function<bool(std::string)>& send_frame) {
+        auto send_json = [&send_frame](const Json::Value& payload) {
+          return send_frame(format_sse_json(payload));
+        };
+        try {
+          Json::Value base;
+          base["id"] = id;
+          base["model"] = model;
+          base["created"] = Json::Int64(std::time(nullptr));
+          base["object"] = text_completion ? "text_completion" : "chat.completion.chunk";
+          base["choices"] = Json::arrayValue;
+          if (include_usage) base["usage"] = Json::nullValue;
+          std::vector<bool> finished(static_cast<size_t>(choice_count), false);
+          auto choice_for = [&](int index, const std::string& text) {
+            Json::Value choice;
+            choice["index"] = index;
+            choice["finish_reason"] = Json::nullValue;
+            if (text_completion) {
+              choice["text"] = text;
+              choice["logprobs"] = Json::nullValue;
+            } else {
+              choice["delta"] = Json::objectValue;
+              if (!text.empty()) choice["delta"]["content"] = text;
+            }
+            return choice;
+          };
+          const auto stats = task([&](int index, const std::string& chunk) {
+            if (index < 0 || index >= choice_count)
+              throw std::runtime_error("generation returned invalid choice index");
+            if (finished[static_cast<size_t>(index)]) return true;
+            auto payload = base;
+            auto choice = choice_for(index, chunk);
+            if (chunk.empty()) {
+              finished[static_cast<size_t>(index)] = true;
+              choice["finish_reason"] = "stop";
+              if (matched_stops && !matched_stops->at(static_cast<size_t>(index)).empty())
+                choice["matched_stop"] = matched_stops->at(static_cast<size_t>(index));
+            }
+            payload["choices"].append(choice);
+            return send_json(payload);
+          });
+          if (stats.finish_reasons.size() != finished.size())
+            throw std::runtime_error("generation returned incomplete finish reasons");
+          auto terminal = base;
+          for (size_t i = 0; i < finished.size(); ++i) {
+            if (finished[i]) continue;
+            auto choice = choice_for(static_cast<int>(i), "");
+            choice["finish_reason"] = stats.finish_reasons[i];
+            if (stats.scores) choice["logprobs"] = token_scores_json(*stats.scores);
+            if (i < stats.matched_stops.size() && !stats.matched_stops[i].empty())
+              choice["matched_stop"] = stats.matched_stops[i];
+            terminal["choices"].append(choice);
+          }
+          if (!terminal["choices"].empty()) send_json(terminal);
+          if (include_usage) {
+            base["usage"] = completion_usage(prompt_tokens, stats.generated_tokens);
+            send_json(base);
+          }
+        } catch (const PrefillBatchLimitExceeded& e) {
+          send_json(prefill_limit_error(e));
+        } catch (const std::exception& e) {
+          send_json(make_error(e.what()));
+        }
+        send_frame("data: [DONE]\n\n");
+      },
+      on_done,
+      [](const std::function<bool(std::string)>& send_frame, const std::exception& e) {
+        if (const auto* limit = dynamic_cast<const PrefillBatchLimitExceeded*>(&e)) {
+          send_frame(format_sse_json(prefill_limit_error(*limit)));
+        } else {
+          send_frame(format_sse_json(make_error(e.what())));
+        }
+        send_frame("data: [DONE]\n\n");
+      });
 }
 
 std::string format_openai_prompt(
     const Json::Value& body,
     const InferenceEngine& engine,
-    bool uploaded_state) {
+    bool uploaded_state,
+    std::optional<ThinkType> think_override) {
   std::vector<std::pair<std::string, std::string>> dialogue_messages;
   std::vector<std::string> system_parts;
   const auto system_field = body.get("system", "").asString();
@@ -557,38 +722,12 @@ std::string format_openai_prompt(
       system += part;
     }
   }
-  const auto think_type = uploaded_state && !has_explicit_think_type(body)
-      ? ThinkType::None
-      : parse_think_type(body);
+  const auto think_type = think_override.has_value()
+      ? *think_override
+      : (uploaded_state && !has_explicit_think_type(body)
+             ? ThinkType::None
+             : parse_think_type(body));
   return engine.format_openai_prompt(system, dialogue_messages, think_type);
-}
-
-Json::Value build_openai_response(
-    const InferenceEngine& engine,
-    const Json::Value& body,
-    const std::string& prompt,
-    const std::string& completion,
-    const InferenceEngine::GenerationStats& stats) {
-  Json::Value resp;
-  resp["id"] = "chatcmpl-rwkv-fast";
-  resp["object"] = "chat.completion";
-  resp["created"] =
-      static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-  resp["model"] = body.get("model", engine.model_name()).asString();
-  resp["choices"] = Json::arrayValue;
-  Json::Value choice;
-  choice["index"] = 0;
-  choice["message"]["role"] = "assistant";
-  choice["message"]["content"] = completion;
-  choice["finish_reason"] = stats.finish_reasons.at(0);
-  if (!stats.matched_stops.empty() && !stats.matched_stops[0].empty())
-    choice["matched_stop"] = stats.matched_stops[0];
-  resp["choices"].append(choice);
-  resp["usage"]["prompt_tokens"] = engine.count_tokens(prompt);
-  resp["usage"]["completion_tokens"] = engine.count_tokens(completion);
-  resp["usage"]["total_tokens"] =
-      resp["usage"]["prompt_tokens"].asInt() + resp["usage"]["completion_tokens"].asInt();
-  return resp;
 }
 
 Json::Value build_options_debug(const InferenceEngine& engine, const GenerateOptions& options) {

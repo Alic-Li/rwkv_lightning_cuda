@@ -92,6 +92,9 @@ namespace {
          "                        auto: cuBLAS picks per call (previous "
          "default)\n"
       << "  --warmup-steps N      linear warmup updates (default 10)\n"
+      << "  --stable-steps N      constant peak-LR plateau steps for WSD (default 0)\n"
+      << "  --lr-schedule MODE    exp (default), cosine, or wsd (warmup->stable->cosine)\n"
+      << "  --target-tokens N     stop once cumulative supervised tokens reach N (0=off)\n"
       << "  --save-every N        periodic checkpoint interval (default 0)\n"
       << "  --seed N              deterministic run seed (default 1234)\n"
       << "  --rkl-clip FLOAT      Reverse-KL advantage clip bound in "
@@ -100,6 +103,14 @@ namespace {
       << "  --max-grad-norm FLOAT global FP32 L2 gradient clip norm (default "
          "1.0;\n"
          "                        0 disables; or RWKV_MAX_GRAD_NORM)\n"
+      << "  --grad-spike-factor F skip/damp step when gnorm > max(abs-max, F * rolling_median)\n"
+         "                        (default 0=off; also enables graceful non-finite skip)\n"
+      << "  --grad-spike-abs-max M absolute grad_norm floor for Spike Guard (default 0)\n"
+      << "  --grad-spike-mode MODE skip (default) or damp (0.25x post-clip damping)\n"
+      << "  --grad-spike-max-consecutive K max consecutive spike skips before damping (default 8)\n"
+      << "  --eval-data PATH      held-out JSONL file or directory of <bucket>.jsonl probes\n"
+      << "  --eval-every N        evaluate decoupled held-out NLL buckets every N steps (default 0)\n"
+      << "  --eval-at-start       also run step-0 baseline eval before step 1\n"
       << "  --version, -v         print the version and exit\n"
       << "JSONL rows: {\"text\": ...} trains every token; "
          "{\"segments\": [{\"text\": ..., \"train\": bool, ...}, ...]}\n"
@@ -236,6 +247,14 @@ Options parse(int argc, char **argv) {
     else if (arg == "--warmup-steps")
       out.warmup_steps =
           integer<std::uint64_t>(value(i, argc, argv), "warmup-steps");
+    else if (arg == "--stable-steps")
+      out.stable_steps =
+          integer<std::uint64_t>(value(i, argc, argv), "stable-steps");
+    else if (arg == "--lr-schedule")
+      out.lr_schedule = value(i, argc, argv);
+    else if (arg == "--target-tokens")
+      out.target_tokens =
+          integer<std::uint64_t>(value(i, argc, argv), "target-tokens");
     else if (arg == "--save-every")
       out.save_every =
           integer<std::uint64_t>(value(i, argc, argv), "save-every");
@@ -245,6 +264,22 @@ Options parse(int argc, char **argv) {
       out.rkl_clip = real(value(i, argc, argv), "rkl-clip");
     else if (arg == "--max-grad-norm")
       out.max_grad_norm = real(value(i, argc, argv), "max-grad-norm");
+    else if (arg == "--grad-spike-factor")
+      out.grad_spike_factor = real(value(i, argc, argv), "grad-spike-factor");
+    else if (arg == "--grad-spike-abs-max")
+      out.grad_spike_abs_max = real(value(i, argc, argv), "grad-spike-abs-max");
+    else if (arg == "--grad-spike-mode")
+      out.grad_spike_mode = value(i, argc, argv);
+    else if (arg == "--grad-spike-max-consecutive")
+      out.grad_spike_max_consecutive = integer<std::uint64_t>(
+          value(i, argc, argv), "grad-spike-max-consecutive");
+    else if (arg == "--eval-data")
+      out.eval_data = value(i, argc, argv);
+    else if (arg == "--eval-every")
+      out.eval_every =
+          integer<std::uint64_t>(value(i, argc, argv), "eval-every");
+    else if (arg == "--eval-at-start")
+      out.eval_at_start = true;
     else
       usage(argv[0], "unknown option: " + arg);
   }
@@ -253,6 +288,17 @@ Options parse(int argc, char **argv) {
   if (out.gemm_mode != "bf16" && out.gemm_mode != "strict" &&
       out.gemm_mode != "auto")
     usage(argv[0], "gemm-mode must be bf16, strict or auto");
+  if (out.lr_schedule != "exp" && out.lr_schedule != "cosine" &&
+      out.lr_schedule != "wsd")
+    usage(argv[0], "lr-schedule must be exp, cosine or wsd");
+  if (out.grad_spike_mode != "skip" && out.grad_spike_mode != "damp")
+    usage(argv[0], "grad-spike-mode must be skip or damp");
+  if (out.grad_spike_factor < 0.0f || out.grad_spike_abs_max < 0.0f ||
+      out.grad_spike_max_consecutive == 0)
+    usage(argv[0], "grad-spike-factor/abs-max must be >= 0 and "
+                   "grad-spike-max-consecutive >= 1");
+  if ((out.eval_every > 0 || out.eval_at_start) && out.eval_data.empty())
+    usage(argv[0], "--eval-every/--eval-at-start requires --eval-data");
   if (out.model.empty() || out.data.empty() || out.output.empty())
     usage(argv[0], "--model, --data and --output are required");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||

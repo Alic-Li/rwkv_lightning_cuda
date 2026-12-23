@@ -1,4 +1,5 @@
 #include "rwkv/runtime/quantized_workspace.hpp"
+#include "rwkv/hip/runtime_compat.hpp"
 #include "rwkv/hip/w8a16.hpp"
 
 #include <algorithm>
@@ -162,19 +163,7 @@ __global__ void quant_gemv(int M, int K, int N, const half *x,
 #if !defined(RWKV_QUANT_SCALAR_ONLY)
 
 static bool is_gfx90a_device() {
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64)
-    return false;
-  static int cache[64] = {};
-  if (cache[dev] == 0) {
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        std::string(prop.gcnArchName).rfind("gfx90a", 0) == 0)
-      cache[dev] = 1;
-    else
-      cache[dev] = -1;
-  }
-  return cache[dev] == 1;
+  return rwkv_hip::is_cdna_device();
 }
 
 static int device_cu_count() {
@@ -199,7 +188,7 @@ using f32x4 = float __attribute__((ext_vector_type(4)));
 using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint4 load_nt_u4(const void *ptr) {
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
   const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(ptr));
   return uint4{v[0], v[1], v[2], v[3]};
 #else
@@ -208,7 +197,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *ptr) {
 }
 
 __device__ __forceinline__ f16x4 unpack_i8x4_f16x4(std::uint32_t v) {
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
   const std::uint32_t x = v ^ 0x80808080u;
   const std::uint32_t lo_bits = __builtin_amdgcn_perm(0x64006400u, x, 0x05010500u);
   const std::uint32_t hi_bits = __builtin_amdgcn_perm(0x64006400u, x, 0x05030502u);
@@ -221,13 +210,17 @@ __device__ __forceinline__ f16x4 unpack_i8x4_f16x4(std::uint32_t v) {
   hi += bias;
   return f16x4{lo[0], lo[1], hi[0], hi[1]};
 #else
-  (void)v;
-  return f16x4{0, 0, 0, 0};
+  return f16x4{
+      static_cast<_Float16>(static_cast<std::int8_t>(v & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 8) & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 16) & 0xffu)),
+      static_cast<_Float16>(static_cast<std::int8_t>((v >> 24) & 0xffu)),
+  };
 #endif
 }
 
 __device__ __forceinline__ float dot4_f16_f32(f16x4 a, f16x4 b, float acc) {
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
   const f16x2 a0{a[0], a[1]}, a1{a[2], a[3]};
   const f16x2 b0{b[0], b[1]}, b1{b[2], b[3]};
   acc = __builtin_amdgcn_fdot2(a0, b0, acc, false);
@@ -518,12 +511,13 @@ __global__ __launch_bounds__(256) void quant_gemm_mfma_gfx90a(
           for (int tm = 0; tm < TM; ++tm) {
 #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
               acc[tm][tn] = __builtin_amdgcn_mfma_f32_16x16x16f16(
                   a_frag[tm], b_frag[tn], acc[tm][tn], 0, 0, 0);
 #else
               (void)a_frag;
               (void)b_frag;
+              __builtin_trap();
 #endif
             }
           }
@@ -620,12 +614,13 @@ __global__ __launch_bounds__(256) void quant_gemm_mfma_gfx90a(
           for (int tm = 0; tm < TM; ++tm) {
 #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
-#if defined(__gfx90a__)
+#if RWKV_HIP_CDNA_MFMA
               acc[tm][tn] = __builtin_amdgcn_mfma_f32_16x16x16f16(
                   a_frag[tm], b_frag[tn], acc[tm][tn], 0, 0, 0);
 #else
               (void)a_frag;
               (void)b_frag;
+              __builtin_trap();
 #endif
             }
           }
@@ -988,7 +983,7 @@ __global__ __launch_bounds__(256) void dequant_i8_nk_to_f16_kernel(
   const std::size_t k = (idx - static_cast<std::size_t>(n) * vec_k) << 4;
   const std::size_t off = static_cast<std::size_t>(n) * K + k;
   const float scale = __half2float(scales[n]);
-#if defined(__gfx90a__) && !defined(RWKV_QUANT_SCALAR_ONLY)
+#if RWKV_HIP_CDNA_MFMA && !defined(RWKV_QUANT_SCALAR_ONLY)
   const uint4 qv = load_nt_u4(q + off);
   const f16x4 w0 = unpack_i8x4_f16x4(qv.x);
   const f16x4 w1 = unpack_i8x4_f16x4(qv.y);
@@ -1037,7 +1032,7 @@ __global__ __launch_bounds__(256) void unpack_i8_nk_to_f16_kernel(
   if (idx >= total_vecs)
     return;
   const std::size_t off = idx << 4;
-#if defined(__gfx90a__) && !defined(RWKV_QUANT_SCALAR_ONLY)
+#if RWKV_HIP_CDNA_MFMA && !defined(RWKV_QUANT_SCALAR_ONLY)
   const uint4 qv = load_nt_u4(q + off);
   const f16x4 w0 = unpack_i8x4_f16x4(qv.x);
   const f16x4 w1 = unpack_i8x4_f16x4(qv.y);

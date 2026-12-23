@@ -129,10 +129,12 @@ client = OpenAI(
     api_key="example-agent-token",  # Agent token，不是 runtime password
     timeout=300.0,
 )
+models = client.models.list()
 for chunk in client.chat.completions.create(
-    model="rwkv",
+    model=getattr(models, "loaded", None) or models.data[0].id,
     messages=[{"role": "user", "content": "你好"}],
     stream=True,
+    stream_options={"include_usage": True},
     max_tokens=128,
     extra_body={"think_type": "fast"},
 ):
@@ -142,7 +144,7 @@ for chunk in client.chat.completions.create(
 
 经本机 Client 时，SDK `base_url` 为 `http://127.0.0.1:10721/api/v1/backends/{id}/v1`。未配置本机 token 时 SDK 可填非空占位 key；转发层会替换为注册表里的远端凭证。直接访问 C++ server 时 key 才是 runtime password。
 
-OpenAI 兼容主要面向 Chat Completions；不要假设 Responses、工具调用或所有 OpenAI 字段都受支持。完整原生请求字段以原生 API 文档为准。
+当前原生服务支持 Chat Completions、文本 Completions 和无状态文本 Responses。带 `model` 的请求需使用已加载的模型 ID。结构化输出和流式统计见[原生 API 文档](../../rwkv_lightning_api_doc.md#json-schema-约束解码)。
 
 ## 3. 浏览器接入规则
 

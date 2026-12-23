@@ -1,6 +1,6 @@
 // Training-only BF16 copies of the inference linear/norm/mix semantics.
 #include "rwkv/bf16_training/ops.hpp"
-#include "rwkv/hip/gemm_tune_cache.hpp"
+#include "rwkv/hip/hipblaslt_gemm_helper.hpp"
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 #include <algorithm>
@@ -518,22 +518,23 @@ __global__ void post(int H, const bf16 *x, const bf16 *r, const bf16 *k,
 thread_local bool consistent_forward = false;
 thread_local bool tensor_forward = false;
 thread_local int pin_rows = 64;
+// Deterministic MI250 fast-path for low-rank backbone GEMMs (w1/w2, a1/a2,
+// g1/g2, v1/v2) where rocBLAS beats hipBLASLt #0 (MT32x32x64) by 1.2x-1.7x.
+inline bool prefer_rocblas_lowrank(bool autotune, bool orig, int M, int K,
+                                   int N) {
+  return !autotune &&
+         ((!orig && N <= 256 && K >= 2048 && M >= 128 && M <= 384) ||
+          (N >= 2048 && ((K <= 256 && M >= 256) || (K <= 512 && M >= 384))));
+}
 void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
                      const bf16 *w, bf16 *y, bool orig,
                      bool accumulate = false) {
   float a = 1, b = accumulate ? 1.0f : 0.0f;
-  struct HipLtPlan {
-    hipblasLtMatmulDesc_t desc = nullptr;
-    hipblasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
-    hipblasLtMatmulAlgo_t algo{};
-    bool valid = false;
-    bool tuned = false;
-  };
   struct Handle {
     hipblasHandle_t blas = nullptr;
     hipblasLtHandle_t lt = nullptr;
     DeviceBuffer<uint8_t> ws;
-    std::map<std::tuple<int, int, int, bool, bool>, HipLtPlan> cache;
+    std::map<std::tuple<int, int, int, bool, bool>, rwkv_hip_lt::Plan> cache;
     hipStream_t last_stream = reinterpret_cast<hipStream_t>(~uintptr_t(0));
     Handle() {
       if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
@@ -543,173 +544,68 @@ void gemm_raw_single(hipStream_t st, int M, int K, int N, const bf16 *x,
       ws.resize(64 * 1024 * 1024, "BF16 hipBLASLt workspace");
     }
     ~Handle() {
-      for (auto &kv : cache) {
-        if (kv.second.lc)
-          hipblasLtMatrixLayoutDestroy(kv.second.lc);
-        if (kv.second.lb)
-          hipblasLtMatrixLayoutDestroy(kv.second.lb);
-        if (kv.second.la)
-          hipblasLtMatrixLayoutDestroy(kv.second.la);
-        if (kv.second.desc)
-          hipblasLtMatmulDescDestroy(kv.second.desc);
-      }
+      cache.clear();
       if (lt)
         hipblasLtDestroy(lt);
       if (blas)
         hipblasDestroy(blas);
     }
   };
-  static thread_local Handle h;
+  static thread_local std::map<int, Handle> handles;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  Handle &h = handles.try_emplace(dev).first->second;
+  const bool autotune = rwkv_hip_lt::autotune_enabled();
+  const bool prefer_rocblas = prefer_rocblas_lowrank(autotune, orig, M, K, N);
   // Use cached hipBLASLt with Top-8 heuristic auto-tuning for large
   // MFMA-friendly shapes (covers backbone projections and FFN GEMMs on MI250).
   // Require M % 8 == 0 so unaligned packed tail chunks fall back to rocBLAS
   // instead of hitting vectorized Tensile GRVWB8 aperture faults on gfx90a.
-  if (M >= 64 && (M % 8 == 0) && (K % 8 == 0) && (N % 8 == 0) &&
+  if (!prefer_rocblas && M >= 64 && (M % 8 == 0) && (K % 8 == 0) &&
+      (N % 8 == 0) &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
-    if (h.cache.size() >= 8192) {
-      for (auto it_c = h.cache.begin(); it_c != h.cache.end();) {
-        if (!it_c->second.tuned) {
-          if (it_c->second.lc)
-            hipblasLtMatrixLayoutDestroy(it_c->second.lc);
-          if (it_c->second.lb)
-            hipblasLtMatrixLayoutDestroy(it_c->second.lb);
-          if (it_c->second.la)
-            hipblasLtMatrixLayoutDestroy(it_c->second.la);
-          if (it_c->second.desc)
-            hipblasLtMatmulDescDestroy(it_c->second.desc);
-          it_c = h.cache.erase(it_c);
-        } else {
-          ++it_c;
-        }
-      }
-    }
+    rwkv_hip_lt::evict_untuned_if_full(h.cache);
     auto key = std::make_tuple(M, K, N, orig, accumulate);
     auto [it, fresh] = h.cache.try_emplace(key);
-    HipLtPlan &plan = it->second;
-    // Training-only BF16 GEMM (rwkv_bf16_training; inference backend is separate).
-    // Avoid timing-dependent hipBLASLt kernel selection unless RWKV_HIP_AUTOTUNE=1
-    // is set at process startup.
-    static const bool allow_autotune = []() {
-      const char *v = std::getenv("RWKV_HIP_AUTOTUNE");
-      return v && v[0] == '1' && v[1] == '\0';
-    }();
-    const bool want_tune = allow_autotune && !accumulate &&
+    rwkv_hip_lt::Plan &plan = it->second;
+    const bool want_tune = autotune && !accumulate &&
                            (K >= 2048 || N >= 2048) && M >= 512 &&
                            (M % 256 == 0);
     if (fresh || (plan.valid && !plan.tuned && want_tune)) {
-      hipblasLtMatmulPreference_t pref = nullptr;
-      const hipblasOperation_t ta = orig ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-      const hipblasOperation_t tb = HIPBLAS_OP_N;
-      const size_t ws_bytes = h.ws.n;
-      hipblasLtMatmulHeuristicResult_t res[16]{};
-      int found = 0;
-      const bool do_tune = want_tune;
-      const int req = do_tune ? 8 : 1;
-      bool desc_ok = !fresh;
-      if (fresh) {
-        desc_ok =
-            hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32F,
-                                      HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
-            hipblasLtMatmulDescSetAttribute(
-                plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ==
-                HIPBLAS_STATUS_SUCCESS &&
-            hipblasLtMatmulDescSetAttribute(
-                plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) ==
-                HIPBLAS_STATUS_SUCCESS &&
-            hipblasLtMatrixLayoutCreate(&plan.la, HIP_R_16BF, orig ? K : N,
-                                        orig ? N : K, orig ? K : N) ==
-                HIPBLAS_STATUS_SUCCESS &&
-            hipblasLtMatrixLayoutCreate(&plan.lb, HIP_R_16BF, K, M, K) ==
-                HIPBLAS_STATUS_SUCCESS &&
-            hipblasLtMatrixLayoutCreate(&plan.lc, HIP_R_16BF, N, M, N) ==
-                HIPBLAS_STATUS_SUCCESS;
-      }
-      bool loaded_from_cache = false;
-      const rwkv_hip_gemm_cache::Key cache_key{
-          0u, M, N, K, K, orig ? K : N,
-          (orig ? 1u : 0u) | (accumulate ? 8u : 0u)};
-      if (desc_ok && do_tune) {
-        bool cached_rb = false;
-        if (rwkv_hip_gemm_cache::lookup_and_restore(
-                h.lt, cache_key, plan.desc, &a, plan.la, plan.lb, &b, plan.lc,
-                ws_bytes, plan.algo, cached_rb) &&
-            !cached_rb) {
-          plan.valid = true;
-          plan.tuned = true;
-          loaded_from_cache = true;
-        }
-      }
-      if (!loaded_from_cache && desc_ok &&
-          hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
-          hipblasLtMatmulPreferenceSetAttribute(
-              pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
-              sizeof(ws_bytes)) == HIPBLAS_STATUS_SUCCESS &&
-          hipblasLtMatmulAlgoGetHeuristic(h.lt, plan.desc, plan.la, plan.lb,
-                                          plan.lc, plan.lc, pref, req, res,
-                                          &found) == HIPBLAS_STATUS_SUCCESS &&
-          found > 0) {
-        int best = 0;
-        bool tuned_ok = true;
-        bool ran_tune = false;
-        float best_ms_saved = 0.0f;
-        if (do_tune && found > 1) {
-          float best_ms = 1e30f;
-          int best_cand = -1;
-          hipEvent_t e0 = nullptr, e1 = nullptr;
-          if (hipEventCreate(&e0) == hipSuccess &&
-              hipEventCreate(&e1) == hipSuccess) {
-            for (int cand = 0; cand < found; ++cand) {
-              if (hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb,
-                                  &b, y, plan.lc, y, plan.lc, &res[cand].algo,
-                                  h.ws.p, h.ws.n, st) != HIPBLAS_STATUS_SUCCESS)
-                continue;
-              (void)hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb,
-                                    &b, y, plan.lc, y, plan.lc, &res[cand].algo,
-                                    h.ws.p, h.ws.n, st);
-              (void)hipStreamSynchronize(st);
-              (void)hipEventRecord(e0, st);
-              for (int it_t = 0; it_t < 5; ++it_t)
-                (void)hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x,
-                                      plan.lb, &b, y, plan.lc, y, plan.lc,
-                                      &res[cand].algo, h.ws.p, h.ws.n, st);
-              (void)hipEventRecord(e1, st);
-              (void)hipEventSynchronize(e1);
-              float ms = 1e30f;
-              if (hipEventElapsedTime(&ms, e0, e1) == hipSuccess &&
-                  ms < best_ms) {
-                best_ms = ms;
-                best_cand = cand;
-              }
-            }
-          }
-          if (e0)
-            (void)hipEventDestroy(e0);
-          if (e1)
-            (void)hipEventDestroy(e1);
-          if (best_cand >= 0) {
-            best = best_cand;
-            best_ms_saved = best_ms / 5.0f;
-            ran_tune = true;
-          } else {
-            tuned_ok = false;
-          }
-        } else if (do_tune && found == 1) {
-          ran_tune = true;
-        }
-        if (tuned_ok) {
-          plan.algo = res[best].algo;
-          plan.valid = true;
-          if (ran_tune) {
-            plan.tuned = true;
-            rwkv_hip_gemm_cache::insert(h.lt, cache_key, plan.algo, false,
-                                        best_ms_saved);
-          }
-        }
-      }
-      if (pref)
-        hipblasLtMatmulPreferenceDestroy(pref);
+      rwkv_hip_lt::PrepareConfig cfg;
+      cfg.lt = h.lt;
+      cfg.stream = st;
+      cfg.cache_key = {0u, M, N, K, K, orig ? K : N,
+                       (orig ? 1u : 0u) | (accumulate ? 8u : 0u)};
+      cfg.op_a = orig ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+      cfg.op_b = HIPBLAS_OP_N;
+      cfg.a_type = HIP_R_16BF;
+      cfg.a_rows = orig ? K : N;
+      cfg.a_cols = orig ? N : K;
+      cfg.lda = orig ? K : N;
+      cfg.b_type = HIP_R_16BF;
+      cfg.b_rows = K;
+      cfg.b_cols = M;
+      cfg.ldb = K;
+      cfg.c_type = HIP_R_16BF;
+      cfg.c_rows = N;
+      cfg.c_cols = M;
+      cfg.ldc = N;
+      cfg.alpha = a;
+      cfg.beta = b;
+      cfg.a_ptr = w;
+      cfg.b_ptr = x;
+      cfg.c_ptr = y;
+      cfg.ws_ptr = h.ws.p;
+      cfg.ws_bytes = h.ws.n;
+      cfg.fresh = fresh;
+      cfg.want_tune = want_tune;
+      cfg.allow_rocblas = false;
+      rwkv_hip_lt::prepare_plan(plan, cfg, [](float, void *) {
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+      });
     }
     if (plan.valid) {
       auto e = hipblasLtMatmul(h.lt, plan.desc, &a, w, plan.la, x, plan.lb, &b,
@@ -738,8 +634,11 @@ void gemm_raw(hipStream_t st, int M, int K, int N, const bf16 *x,
   // LM-head active_rows (M > 64, M % 8 != 0), split zero-copy into an
   // 8-row-aligned hipBLASLt prefix and a 1..7-row rocBLAS tail. Output rows
   // are completely disjoint, preserving exact accumulation and rounding.
+  const bool prefer_rocblas = prefer_rocblas_lowrank(
+      rwkv_hip_lt::autotune_enabled(), orig, M, K, N);
   const int m_tail = M & 7;
-  if (M > 64 && m_tail != 0 && (K & 7) == 0 && (N & 7) == 0 &&
+  if (!prefer_rocblas && M > 64 && m_tail != 0 && (K & 7) == 0 &&
+      (N & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
         reinterpret_cast<uintptr_t>(y)) &
        15u) == 0) {
@@ -762,10 +661,26 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
     return;
   }
   constexpr int tile = 32;
-  thread_local DeviceBuffer<bf16> padded_x, padded_y;
+  struct PadPair {
+    DeviceBuffer<bf16> x, y;
+  };
+  static thread_local std::map<int, PadPair> pad_map;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  auto &pad = pad_map[dev];
+  auto &padded_x = pad.x;
+  auto &padded_y = pad.y;
   for (int row = 0; row < M; row += tile) {
-    int count = std::min(tile, M - row);
-    // Reuse staging buffers sized for the largest linear width.
+    const int count = std::min(tile, M - row);
+    const bf16 *x_slice = x + size_t(row) * K;
+    bf16 *y_slice = y + size_t(row) * N;
+    if (count == tile && aligned16_ops(x_slice) && aligned16_ops(y_slice) &&
+        x != y) {
+      // Full 32-row slice is already contiguous & aligned: execute directly with zero D2D copies.
+      gemm_raw(st, tile, K, N, x_slice, w, y_slice, orig, accumulate);
+      continue;
+    }
+    // Partial tail slice (< 32 rows): pad once into reusable staging buffers.
     if (padded_x.n < size_t(tile) * K)
       padded_x.resize(size_t(tile) * K, "BF16 fixed-tile input");
     if (padded_y.n < size_t(tile) * N)
@@ -774,19 +689,17 @@ void gemm(hipStream_t st, int M, int K, int N, const bf16 *x, const bf16 *w,
                               size_t(count) * K * 2, hipMemcpyDeviceToDevice,
                               st),
               "pad GEMM input");
-    if (count < tile)
-      gpu_check(hipMemsetAsync(padded_x.p + size_t(count) * K, 0,
-                                size_t(tile - count) * K * 2, st),
-                "zero GEMM padding");
+    gpu_check(hipMemsetAsync(padded_x.p + size_t(count) * K, 0,
+                              size_t(tile - count) * K * 2, st),
+              "zero GEMM padding");
     if (accumulate) {
       gpu_check(hipMemcpyAsync(padded_y.p, y + size_t(row) * N,
                                 size_t(count) * N * 2, hipMemcpyDeviceToDevice,
                                 st),
                 "load GEMM accum");
-      if (count < tile)
-        gpu_check(hipMemsetAsync(padded_y.p + size_t(count) * N, 0,
-                                 size_t(tile - count) * N * 2, st),
-                  "zero GEMM accum padding");
+      gpu_check(hipMemsetAsync(padded_y.p + size_t(count) * N, 0,
+                               size_t(tile - count) * N * 2, st),
+                "zero GEMM accum padding");
     }
     gemm_raw(st, tile, K, N, padded_x.p, w, padded_y.p, orig, accumulate);
     gpu_check(hipMemcpyAsync(y + size_t(row) * N, padded_y.p,

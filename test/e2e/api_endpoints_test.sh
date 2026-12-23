@@ -244,6 +244,8 @@ paths=(
   "/v1/server/resume"
   "/v1/tokens/count"
   "/v1/chat/completions"
+  "/v1/completions"
+  "/v1/responses"
   "/v1/models"
 )
 
@@ -278,7 +280,6 @@ assert_contains "$TMPDIR/pause-idle.json" '"ok":true'
 
 log "POST /v1/chat/completions non-stream"
 request POST "/v1/chat/completions" '{
-  "model":"api-test",
   "messages":[{"role":"user","content":"Say hello in one short sentence."}],
   "think_type":"en_short",
   "stream":false,
@@ -296,7 +297,6 @@ assert_contains "$TMPDIR/chat.json" '"choices":'
 
 log "POST /v1/chat/completions stream"
 stream_request "/v1/chat/completions" '{
-  "model":"api-test",
   "messages":[{"role":"user","content":"Say hello in one short sentence."}],
   "think_type":"fast",
   "stream":true,
@@ -434,7 +434,6 @@ assert_contains "$TMPDIR/state-delete-header.json" '"status":"success"'
 
 log "POST /v1/chat/completions rejects conflicting state_id values"
 request_with_header POST "/v1/chat/completions" "X-RWKV-State-Id: api-test-missing-state-other.pth" '{
-  "model":"api-test",
   "messages":[{"role":"user","content":"Say hi."}],
   "state_id":"api-test-missing-state.pth",
   "stream":false,
@@ -444,7 +443,6 @@ assert_contains "$TMPDIR/chat-state-conflict.json" 'conflicting values'
 
 log "POST /v1/chat/completions resolves state_id from X-RWKV-State-Id header"
 request_with_header POST "/v1/chat/completions" "X-RWKV-State-Id: api-test-missing-state.pth" '{
-  "model":"api-test",
   "messages":[{"role":"user","content":"Say hi."}],
   "stream":false,
   "max_tokens":8
@@ -464,7 +462,6 @@ assert_contains "$TMPDIR/state-delete-conflict.json" 'conflicting values'
 
 log "POST /v1/server/stop during active stream"
 stream_request "/v1/chat/completions" "{
-  \"model\":\"api-test\",
   \"messages\":[{\"role\":\"user\",\"content\":\"Write a long numbered list.\"}],
   \"stream\":true,
   \"max_tokens\":$LONG_MAX_TOKENS,
@@ -486,7 +483,6 @@ assert_sse_done "$TMPDIR/stop-stream.sse"
 
 log "POST /v1/server/pause and /v1/server/resume"
 stream_request "/v1/chat/completions" "{
-  \"model\":\"api-test\",
   \"messages\":[{\"role\":\"user\",\"content\":\"Write a long paragraph about RWKV.\"}],
   \"stream\":true,
   \"max_tokens\":$LONG_MAX_TOKENS,

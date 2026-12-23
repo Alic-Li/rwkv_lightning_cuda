@@ -57,6 +57,8 @@ InferenceEngine::GenerationStats InferenceEngine::Scheduler::generate(
     throw std::invalid_argument("continuous decode state/logits shape mismatch");
   // Validate before admitting the request so one bad request cannot fail its peers.
   rwkv_sampling::validate_temperature(options.temperature);
+  if (options.constraint && logits.rows != 1)
+    throw std::invalid_argument("token constraint requires a single output row");
   auto req = std::make_shared<Request>();
   req->state = &state;
   req->logits = &logits;

@@ -57,6 +57,7 @@ struct TunedFp16Plan : LtDescriptors {
 struct ThreadBlasHandles {
   hipblasHandle_t blas = nullptr;
   hipblasLtHandle_t lt = nullptr;
+  hipStream_t last_stream = reinterpret_cast<hipStream_t>(~std::uintptr_t(0));
   using PlanKey = std::tuple<int, int, int, std::size_t, int, bool>;
   std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
   using F32OutPlanKey = std::tuple<int, int, int, std::size_t>;
@@ -83,9 +84,13 @@ inline ThreadBlasHandles& thread_blas_handles() {
   return handles.try_emplace(device).first->second;
 }
 
-inline hipblasHandle_t blas_handle() {
+inline hipblasHandle_t blas_handle(hipStream_t stream, const char* what) {
   auto& handles = thread_blas_handles();
   if (!handles.blas) check_hipblas(hipblasCreate(&handles.blas), "hipblasCreate");
+  if (handles.last_stream != stream) {
+    check_hipblas(hipblasSetStream(handles.blas, stream), what);
+    handles.last_stream = stream;
+  }
   return handles.blas;
 }
 
@@ -1319,8 +1324,7 @@ void rwkv7_v3a_linear_f16_launch(
   }
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  hipblasHandle_t handle = blas_handle();
-  check_hipblas(hipblasSetStream(handle, stream), "linear_f16 hipblasSetStream");
+  hipblasHandle_t handle = blas_handle(stream, "linear_f16 hipblasSetStream");
   // Row-major y[M,N] = x[M,K] @ weight[K,N] is column-major
   // y^T[N,M] = weight^T[N,K] @ x^T[K,M].
   check_hipblas(hipblasGemmEx(
@@ -1354,8 +1358,7 @@ void rwkv7_v3a_linear_f16_orig_launch(
   }
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  hipblasHandle_t handle = blas_handle();
-  check_hipblas(hipblasSetStream(handle, stream), "linear_f16_orig hipblasSetStream");
+  hipblasHandle_t handle = blas_handle(stream, "linear_f16_orig hipblasSetStream");
   // weight_orig is row-major [N,K], i.e. column-major [K,N].
   // y[M,N] = x[M,K] @ weight_orig[N,K]^T.
   check_hipblas(hipblasGemmEx(
@@ -1445,8 +1448,7 @@ void rwkv7_v3a_linear_f16_orig_f32out_launch(
       return;
     }
   }
-  hipblasHandle_t handle = blas_handle();
-  check_hipblas(hipblasSetStream(handle, stream), "linear_f16_orig_f32out hipblasSetStream");
+  hipblasHandle_t handle = blas_handle(stream, "linear_f16_orig_f32out hipblasSetStream");
   check_hipblas(hipblasGemmEx(
       handle,
       HIPBLAS_OP_T,
@@ -1667,8 +1669,15 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
               pick_rocblas = index < 0;
             }
           };
-          hipblasHandle_t bh = blas_handle();
-          if (hipblasSetStream(bh, stream) == HIPBLAS_STATUS_SUCCESS) {
+          auto& th = thread_blas_handles();
+          if (!th.blas) check_hipblas(hipblasCreate(&th.blas), "hipblasCreate");
+          hipblasHandle_t bh = th.blas;
+          bool stream_ok = (th.last_stream == stream);
+          if (!stream_ok && hipblasSetStream(bh, stream) == HIPBLAS_STATUS_SUCCESS) {
+            th.last_stream = stream;
+            stream_ok = true;
+          }
+          if (stream_ok) {
             measure([&] {
               return hipblasGemmEx(bh, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha,
                                    weight_orig, HIP_R_16F, K, x, HIP_R_16F, K, &beta,
@@ -1911,8 +1920,7 @@ void rwkv7_v3a_linear_t_vres_f16_launch(
 void rwkv7_batched_linear_f16_launch(hipStream_t stream, int batches, int M, int K, int N,
                                     const half* x, const half* weight, bool transpose, half* y) {
   const float alpha = 1.f, beta = 0.f;
-  auto handle = blas_handle();
-  check_hipblas(hipblasSetStream(handle, stream), "batched linear stream");
+  auto handle = blas_handle(stream, "batched linear stream");
   check_hipblas(hipblasGemmStridedBatchedEx(
       handle, transpose ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N, N, M, K,
       &alpha, weight, HIP_R_16F, transpose ? K : N, int64_t(K) * N,
@@ -1928,8 +1936,7 @@ void rwkv7_mtp_linear4_launch(hipStream_t stream, int N, const half* x, const ha
   const int groups = N == 16384 ? 8 : 16;
   const int width = N / groups;
   const float alpha = 1.f, beta = 0.f;
-  auto handle = blas_handle();
-  check_hipblas(hipblasSetStream(handle, stream), "MTP linear stream");
+  auto handle = blas_handle(stream, "MTP linear stream");
   check_hipblas(hipblasGemmStridedBatchedEx(
       handle, HIPBLAS_OP_T, HIPBLAS_OP_N, width, 4, K,
       &alpha, weight, HIP_R_16F, K, int64_t(K) * width,

@@ -130,7 +130,7 @@ func batchSize(r *http.Request, body []byte) (int64, string) {
 	if session == "" {
 		session = strings.TrimSpace(r.Header.Get("X-RWKV-Session-Id"))
 	}
-	for _, key := range []string{"contents", "text_list", "prompts", "inputs"} {
+	for _, key := range []string{"contents", "text_list", "prompts", "inputs", "prompt"} {
 		var values []json.RawMessage
 		if raw := payload[key]; raw != nil && json.Unmarshal(raw, &values) == nil && len(values) > 0 {
 			return int64(len(values)), session
@@ -143,6 +143,10 @@ func batchSize(r *http.Request, body []byte) (int64, string) {
 		}
 	}
 	return 1, session
+}
+
+func isOpenAIModelValidatedPath(p string) bool {
+	return p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/responses"
 }
 
 // extractRoutingHints reads explicit pool selection (X-RWKV-Pool header, JSON "pool", or "<pool>/<model>")
@@ -191,6 +195,13 @@ func (p *proxy) extractRoutingHints(r *http.Request, body []byte) (poolName, mod
 			} else {
 				modelName = m
 			}
+		}
+	}
+	// OpenAI endpoints check the loaded ID, so forward the model behind an alias.
+	if modelName != "" && isOpenAIModelValidatedPath(r.URL.Path) {
+		if resolved := p.scheduler.resolveAlias(poolName, modelName); resolved != modelName {
+			payload["model"], _ = json.Marshal(resolved)
+			modified = true
 		}
 	}
 	if modified {

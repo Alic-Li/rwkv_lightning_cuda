@@ -435,9 +435,14 @@ class Suite:
         assert status['status']=='running' and status['prefill_queue']['reserved_bsz']==0,status
 
     def connection_close(self,path,body):
-        events=self.call(path,body|{'stream':True},headers={'Connection':'close'})
+        events = self.call(path, body | {'stream': True, 'stream_options': {'include_usage': True}},
+                           headers={'Connection': 'close'})
         assert events and events[-1]=='[DONE]', 'HTTP 200 but empty/incomplete SSE body with Connection: close'
         assert not any(isinstance(e,dict) and 'error' in e for e in events),events
+        assert events[-2]['choices'] == [] and all(e['usage'] is None for e in events[:-2]), events
+        usage = events[-2]['usage']
+        assert usage['prompt_tokens'] > 0 and usage['completion_tokens'] > 0, usage
+        assert usage['total_tokens'] == usage['prompt_tokens'] + usage['completion_tokens'], usage
 
     def final_status(self):
         status=self.call('/v1/server/status')
