@@ -91,7 +91,7 @@ an environment opt-in. Omitted alpha follows the final rank. Initialization
 defaults below are derived after overrides.
 
 See the [multi-GPU example](../../configs/training/nora-mi250.toml) and
-[CPU-only checks and offline dependency setup](../../test/nora_config/README.md).
+[CPU-only checks](../../test/nora_config/README.md).
 DP-only options, including `devices`, require the DP binary.
 
 ### Initialization and optimizer options

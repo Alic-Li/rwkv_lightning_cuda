@@ -275,6 +275,8 @@ void validate_tune_options(Options &out, const char *program) {
     usage(program, "--eval-every/--eval-at-start requires --eval-data");
   if (out.model.empty() || out.data.empty() || out.output.empty())
     usage(program, "--model, --data and --output are required");
+  if (out.vocab.empty())
+    usage(program, "--vocab must not be empty");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||
       out.batch_size <= 0 || out.micro_bsz <= 0 || out.lr <= 0 ||
       out.lr_final <= 0 || out.rkl_clip <= 0 || out.max_grad_norm < 0)
@@ -287,8 +289,13 @@ void validate_tune_options(Options &out, const char *program) {
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   if (out.rank < 1 || out.rank > 1024 || out.optimizer != "adam")
     usage(program, "adapter tuning requires rank 1..1024 and Adam");
+#ifdef RWKV_NORA_TUNE
+  if (!out.alpha_set)
+    out.alpha = out.rank;
+#else
   if (out.alpha == -1)
     out.alpha = out.rank;
+#endif
 #ifdef RWKV_NORA_TUNE
   if (out.alpha != out.rank)
     usage(program, "NoRA requires alpha/rank = 1");

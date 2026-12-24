@@ -99,7 +99,14 @@ template <typename T> T decode(const toml::node &node, const std::string &key) {
 }
 
 void load_toml(Options &out, Json::Value &sources, const std::string &file) {
-  auto root = toml::parse_file(file);
+  toml::table root;
+  try {
+    root = toml::parse_file(file);
+  } catch (const toml::parse_error &error) {
+    std::ostringstream message;
+    message << error;
+    throw std::invalid_argument(message.str());
+  }
   auto *values = root["nora"].as_table();
   if (!values || root.size() != 2 || !root["schema_version"].is_integer() ||
       root["schema_version"].as_integer()->get() != 1)
@@ -141,6 +148,8 @@ void check_adapter(const Options &o) {
   if (o.targets.empty())
     throw std::invalid_argument("empty adapter targets");
   if (o.targets != "all") {
+    if (o.targets.back() == ',')
+      throw std::invalid_argument("invalid trailing comma in adapter targets");
     const auto &names = rwkv_bf16_miss::target_names;
     std::istringstream list(o.targets);
     std::set<std::string> selected;
@@ -154,8 +163,9 @@ void check_adapter(const Options &o) {
   const auto &gates = o.native_gates;
   if (gates.find_first_not_of("wagv") != std::string::npos ||
       std::set<char>(gates.begin(), gates.end()).size() != gates.size() ||
-      (!gates.empty() && (o.targets != "all" || o.lr_gate_mult <= 0)) ||
-      o.lr_b_mult < 0 || (o.lr_b_mult == 0 && gates.empty()))
+      (!gates.empty() && o.targets != "all") ||
+      o.lr_gate_mult <= 0 || o.lr_b_mult < 0 ||
+      (o.lr_b_mult == 0 && gates.empty()))
     throw std::invalid_argument("invalid native gates or LR multipliers");
 #ifdef RWKV_NCCL_DP
   if (!gates.empty() && rwkv_training_opt_in("RWKV_DP_ASYNC_ALLREDUCE"))
@@ -271,7 +281,11 @@ Options parse(int argc, char **argv) {
   if (sources["max_grad_norm"] == "default") {
     if (const char *env = std::getenv("RWKV_MAX_GRAD_NORM"); env && *env) {
       std::size_t used = 0;
-      o.max_grad_norm = std::stof(env, &used);
+      try {
+        o.max_grad_norm = std::stof(env, &used);
+      } catch (const std::exception &) {
+        throw std::invalid_argument("invalid RWKV_MAX_GRAD_NORM");
+      }
       if (used != std::string(env).size())
         throw std::invalid_argument("invalid RWKV_MAX_GRAD_NORM");
       sources["max_grad_norm"] = "env";
@@ -293,7 +307,8 @@ Options parse(int argc, char **argv) {
     sources["lr_a_mult"] = "derived";
   if (!o.adam_eps_set)
     sources["adam_eps"] = "derived";
-  if (o.alpha == -1)
+  o.alpha_set = sources["alpha"] != "default";
+  if (!o.alpha_set)
     sources["alpha"] = "derived";
   if (o.micro_bsz > o.batch_size)
     sources["micro_bsz"] = "derived";

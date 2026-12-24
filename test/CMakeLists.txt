@@ -184,6 +184,19 @@ if(RWKV7_STATE_TUNING)
   target_include_directories(rwkv_nora_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME rwkv_nora_test COMMAND rwkv_nora_test)
   set_tests_properties(rwkv_nora_test PROPERTIES SKIP_RETURN_CODE 77)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    if(TARGET rwkv_nora_tune)
+      add_test(NAME rwkv_nora_config_test
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nora_config/verify.py"
+          "$<TARGET_FILE:rwkv_nora_tune>")
+    endif()
+    if(TARGET rwkv_nora_tune_dp)
+      add_test(NAME rwkv_nora_config_dp_test
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nora_config/verify.py"
+          "$<TARGET_FILE:rwkv_nora_tune_dp>")
+    endif()
+  endif()
 endif()
 
 if(RWKV7_STATE_TUNING)

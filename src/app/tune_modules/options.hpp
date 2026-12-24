@@ -43,6 +43,7 @@ struct Options {
   bool nora_fast_bf16 = false;
 #ifdef RWKV_NORA_TUNE
   bool config_only = false;
+  bool alpha_set = false;
   std::string lora_init = "paper";
   float lr_a_mult = 1.0f;
   bool lr_a_mult_set = false;

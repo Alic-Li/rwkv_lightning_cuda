@@ -12,12 +12,12 @@ base = ["--model", "base", "--data", "pack", "--output", "out"]
 env = {k: v for k, v in os.environ.items() if not k.startswith("RWKV_")}
 
 
-def run(*args, ok=True, overrides=None):
+def run(*args, ok=True, overrides=None, return_stderr=False):
     proc = subprocess.run([str(binary), *args], text=True, capture_output=True,
                           env={**env, **(overrides or {})})
     if (proc.returncode == 0) != ok:
         raise AssertionError((args, proc.returncode, proc.stdout, proc.stderr))
-    return proc.stdout
+    return (proc.stdout, proc.stderr) if return_stderr else proc.stdout
 
 
 def effective(*args, **kwargs):
@@ -51,16 +51,19 @@ check_replay(effective(*base, "--chunk-load", "--native-gates", "wagv",
                        "--target-tokens", "4294967297", "--grad-spike-mode", "damp"))
 for rejected in [
     ["--seed", "0xff"], ["--ctx", "1_024"], ["--lr", "nan"], ["--lr", "inf"], ["--lr", "0"], ["--seed", "-1"],
-    ["--lr", "1", "--lr", "2"], ["--rank", "32", "--alpha", "16"],
+    ["--lr", "1", "--lr", "2"], ["--rank", "32", "--alpha", "16"], ["--alpha", "-1"],
+    ["--vocab", ""], ["--lr-gate-mult", "0"], ["--lr-gate-mult", "-1"],
     ["--optimizer", "muon"], ["--eval-at-start"], ["--grad-spike-mode", "invalid"],
     ["--lr-schedule", "bad"], ["--native-gates", "ww"], ["--native-gates", "x"],
     ["--lr-b-mult", "0"], ["--native-gates", "w", "--lr-gate-mult", "0"],
     ["--native-gates", "w", "--targets", "att.key.weight"],
     ["--targets", "att.key"], ["--targets", "att.key.weight,att.key.weight"],
+    ["--targets", "att.key.weight,"],
     ["--print-effective-config=toml"],
     ["--devices", "0,0"] if dp else ["--devices", "0"],
 ]:
     run(*base, *rejected, "--check-config", ok=False)
+run(*base, "--check-config", ok=False, overrides={"RWKV_MAX_GRAD_NORM": "abc"})
 run("--check-config", ok=False)
 if dp:
     example = Path(__file__).resolve().parents[2] / "configs/training/nora-mi250.toml"
@@ -107,9 +110,14 @@ max_grad_norm = 2
     check_replay(updated)
     assert effective(*from_file, "--model", "new.pth")["nora"]["model"] == str(Path.cwd() / "new.pth")
     for bad in ["nora_fast_bf16 = 1", "unknown = 1", "ctx = -1", 'lr = "0.1"', "lr = nan",
-                "rank = 16\nrank = 32", "dp_profile = 1", "seed = -1", "ctx = 1.5"]:
+                "rank = 16\nrank = 32", "dp_profile = 1", "seed = -1", "ctx = 1.5",
+                "alpha = -1", 'vocab = ""', "lr_gate_mult = 0", "lr_gate_mult = -1",
+                'targets = "att.key.weight,"']:
         config.write_text("schema_version = 1\n[nora]\n" + bad + "\n")
         run(*base, *from_file, "--check-config", ok=False)
     for bad in ["[nora]", "schema_version = 2\n[nora]", "schema_version = 1\n[typo]"]:
         config.write_text(bad)
         run(*base, *from_file, "--check-config", ok=False)
+    config.write_text("schema_version = [\n")
+    _, err = run(*base, *from_file, "--check-config", ok=False, return_stderr=True)
+    assert "line 1" in err and "column" in err, err

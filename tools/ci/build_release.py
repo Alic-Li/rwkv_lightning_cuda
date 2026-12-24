@@ -20,8 +20,8 @@ ARCHS = os.environ.get("CUDA_ARCHITECTURES", "75;80;86;87;89;90;100;120")
 CPU_TESTS = (
     "tokenizer", "pth_archive", "quantized_archive", "prefill_admission",
     "state_tuning_api", "uploaded_state_store", "prefix_cache_index",
-    "checkpoint_config", "mtp_windows",
-)
+    "checkpoint_config", "mtp_windows", "nora_config",
+) + (() if WINDOWS else ("nora_config_dp",))
 BINARIES = (
     "rwkv_lighting_cuda", "rwkv_quantize", "rwkv_state_tune", "rwkv_miss_tune",
     "rwkv_miss_tune_server", "rwkv_state_tune_server",

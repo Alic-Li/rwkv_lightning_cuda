@@ -8,9 +8,9 @@ cmake --build build-nora-config --parallel
 ctest --test-dir build-nora-config --output-on-failure
 ```
 
-CMake prefers installed CLI11 and toml++ packages. For offline builds, point
-`FETCHCONTENT_SOURCE_DIR_RWKV_CLI11` and `FETCHCONTENT_SOURCE_DIR_RWKV_TOMLPLUSPLUS`
-at extracted source directories. Otherwise CMake fetches SHA-256 pinned headers.
+Pinned header-only `CLI11` (v2.7.2) and `toml++` (v3.4.0) are vendored under
+`third_party/cli11` and `third_party/tomlplusplus`, so builds work offline
+with no configure-time downloads.
 
 ```sh
 build-nora-config/nora_config_dp --config configs/training/nora-mi250.toml \
