@@ -184,6 +184,12 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
   bool has_end_target = false;
   bool has_weight = false;
   bool has_teacher_logp = false;
+  bool has_teacher_pmi = false;
+  bool has_priv_logp = false;
+  bool has_blind_logp = false;
+  bool has_token_class = false;
+  float priv_logp = 0.0f;
+  float blind_logp = 0.0f;
   TextSegment segment;
   while (true) {
     const std::string key = json_string(line, at);
@@ -209,6 +215,29 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
       segment.teacher_logp = lp > 0.0f ? 0.0f : lp;
       segment.has_teacher_logp = true;
       has_teacher_logp = true;
+    } else if (key == "teacher_pmi" && !has_teacher_pmi) {
+      segment.teacher_pmi = json_number(line, at);
+      segment.has_teacher_pmi = true;
+      has_teacher_pmi = true;
+    } else if (key == "teacher_priv_logp" && !has_priv_logp) {
+      const float lp = json_number(line, at);
+      if (lp > 1.0e-4f)
+        throw std::runtime_error("teacher_priv_logp must be <= 0");
+      priv_logp = lp > 0.0f ? 0.0f : lp;
+      has_priv_logp = true;
+    } else if (key == "teacher_blind_logp" && !has_blind_logp) {
+      const float lp = json_number(line, at);
+      if (lp > 1.0e-4f)
+        throw std::runtime_error("teacher_blind_logp must be <= 0");
+      blind_logp = lp > 0.0f ? 0.0f : lp;
+      has_blind_logp = true;
+    } else if (key == "token_class" && !has_token_class) {
+      const float cls = json_number(line, at);
+      const int icls = static_cast<int>(cls);
+      if (cls < 0.0f || static_cast<float>(icls) != cls)
+        throw std::runtime_error("token_class must be a non-negative integer");
+      segment.token_class = icls;
+      has_token_class = true;
     } else {
       throw std::runtime_error("unknown or duplicate segment field");
     }
@@ -224,6 +253,19 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
     throw std::runtime_error("segment requires both text and train");
   if (has_end_target && (!segment.train || segment.text.empty()))
     throw std::runtime_error("end_target requires a nonempty trained segment");
+  if (has_priv_logp != has_blind_logp)
+    throw std::runtime_error(
+        "teacher_priv_logp and teacher_blind_logp must be provided together");
+  if (has_teacher_pmi && has_priv_logp)
+    throw std::runtime_error(
+        "use either teacher_pmi or teacher_priv_logp+teacher_blind_logp");
+  if (has_priv_logp) {
+    segment.has_teacher_pmi = true;
+    segment.teacher_pmi = priv_logp - blind_logp;
+  }
+  if (has_teacher_logp && segment.has_teacher_pmi)
+    throw std::runtime_error(
+        "teacher_logp (RKL) cannot be combined with teacher_pmi (Anchor-OPD)");
   if (has_teacher_logp && has_weight && segment.weight < 0.0f)
     throw std::runtime_error(
         "teacher_logp cannot be combined with a negative weight");

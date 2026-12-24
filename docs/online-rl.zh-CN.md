@@ -336,6 +336,24 @@ turn = {"tokens": out["tokens"], "loss_mask": [1] * len(out["tokens"]),
 样本级 `temperature` 可覆盖请求值，应与 Rollout 一致。第一颗 Token 没有前驱，始终不计算 Loss；后续轮次的首 Token 正常由上一轮末尾预测。
 完整 Tokens 先拼接，再按 Chunk 前向与反向；Masked Prompt/工具观察仍参与梯度传播。
 
+### 原生 RWKV-AnchorOPD（结果锚定 + 轨内零均值保号特权 PMI）
+
+在线 RL Server（`rwkv_*_tune_server`）与离线训练器（`rwkv_*_tune`）均原生内置 **RWKV-AnchorOPD**：在真实沙箱外层结果优势 `advantages` 之上，按轨迹内部对强教师特权 PMI（$\log P_Q(x_t \mid h_t, z) - \log P_Q(x_t \mid h_t)$）执行 FP64 精确零均值标准化（可选按语义类别 `token_classes` 分桶）与保号限幅调制：
+
+$$
+A_{i,t} = \text{clip}\!\left(A^{\text{out}}_{i,t} + \lambda_{\text{opd}}\cdot |A^{\text{out}}_{i,t}|\cdot \tilde{\delta}_{i,t},\; \text{lo},\; \text{hi}\right)
+$$
+
+其中正优势截断在 $[\alpha_{\min}, \alpha_{\max}]\cdot|A^{\text{out}}|$，负优势截断在 $[-\alpha_{\max}, -\alpha_{\min}]\cdot|A^{\text{out}}|$，保证通过轨迹永不出现负更新、失败轨迹永不出现正强化，且 `null` / `token_class=0`（桥接符、XML 工具壳、未对齐位置）保持原始外层结果锚点不变；`lambda = 0` 时逐位退化为纯 Dr.GRPO。
+
+- **CLI 默认参数**：`--opd-lambda 0.35`（默认 `0` 关闭）、`--opd-z-clip 2.0`、`--opd-min-std 0.15`、`--opd-min-factor 0.15`、`--opd-max-factor 1.85`、`--opd-pmi-clip 6.0`、`--opd-min-class-tokens 16`、`--opd-no-class-wise`。
+- **`POST /v1/train` 扩展字段**：
+  - 顶层可选 `"anchor_opd": {"lambda": 0.35, "z_clip": 2.0, "min_std": 0.15, "min_factor": 0.15, "max_factor": 1.85, "pmi_clip": 6.0, "min_class_tokens": 16, "class_wise": true}`（单步覆盖 CLI 默认值）；
+  - 样本级可选 `"episode_id"`（字符串或整数）：将 `auto-fold` 折叠拆出的多段样本按同一轨迹合并执行轨内零均值标准化；
+  - 样本或 turn 级可选等长数组 `"teacher_pmi"`（`float | null`）或成对传入 `"teacher_priv_logprobs"` + `"teacher_blind_logprobs"`（`float <= 0 | null`），以及可选 `"token_classes"`（`0/null` 表示中性桥接/工具壳，正整数表示语义类）；
+  - 响应自动附带 `"anchor_opd"` 诊断字段：`enabled`、`active_tokens`、`neutral_tokens`、`max_zero_mean_residual`（$< 10^{-12}$）、`sign_violations`（恒为 `0`）、`mean_pmi_pos`、`mean_pmi_neg`、`pass_minus_fail_pmi`、`mean_factor`、`clamp_low_fraction`、`clamp_high_fraction`。
+- **离线 `rwkv_*_tune` JSONL 扩展**：每个 segment 支持可选 `"teacher_pmi"` 或成对 `"teacher_priv_logp"` + `"teacher_blind_logp"` 及 `"token_class"`（允许与负 `"advantage"` 组合）。
+
 目标为（**全 batch 有效生成 Token 均值归约，非 sum**）：
 
 ```text

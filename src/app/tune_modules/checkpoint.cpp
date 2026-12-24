@@ -44,6 +44,18 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
   config["max_grad_norm"] = options.max_grad_norm;
   if (options.rkl_clip != 2.0f)
     config["rkl_clip"] = options.rkl_clip;
+  if (options.opd.lambda > 0.0f) {
+    Json::Value ao;
+    ao["lambda"] = options.opd.lambda;
+    ao["z_clip"] = options.opd.z_clip;
+    ao["min_std"] = options.opd.min_std;
+    ao["min_factor"] = options.opd.min_factor;
+    ao["max_factor"] = options.opd.max_factor;
+    ao["pmi_clip"] = options.opd.pmi_clip;
+    ao["min_class_tokens"] = options.opd.min_class_tokens;
+    ao["class_wise"] = options.opd.class_wise;
+    config["anchor_opd"] = ao;
+  }
 #ifdef RWKV_NCCL_DP
   config["dp_world_size"] = rwkv_dp::size();
   config["dp_micro_bsz"] = micro_bsz;

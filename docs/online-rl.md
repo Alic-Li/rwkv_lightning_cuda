@@ -337,6 +337,27 @@ Group normalization (GRPO or Dr. GRPO) is done by the client; see `--algorithm`.
 Masked observations still carry gradients across chunks and turns. Training never
 uses inference prefix snapshots. Collect rollouts, judge, train once, publish,
 then collect fresh rollouts. A second update before publication is rejected (409).
+
+### Native RWKV-AnchorOPD (`anchor_opd`)
+
+Both the online RL servers (`rwkv_*_tune_server`) and offline trainers (`rwkv_*_tune`)
+natively support **RWKV-AnchorOPD** (outcome-anchored Dr.GRPO + within-trajectory
+zero-mean sign-preserving privileged PMI modulation):
+
+- **CLI defaults**: `--opd-lambda FLOAT` (default `0`, e.g. `0.35`), `--opd-z-clip 2.0`,
+  `--opd-min-std 0.15`, `--opd-min-factor 0.15`, `--opd-max-factor 1.85`,
+  `--opd-pmi-clip 6.0`, `--opd-min-class-tokens 16`, `[--opd-no-class-wise]`.
+- **`POST /v1/train` fields**: optional top-level `"anchor_opd": {...}` override,
+  optional per-sample `"episode_id"` (groups folded multi-epoch slices into one episode
+  for exact episode-wide zero-mean standardization), and token-aligned `"teacher_pmi"`
+  (or paired `"teacher_priv_logprobs"` + `"teacher_blind_logprobs"`) plus optional
+  `"token_classes"` (`0`/`null` = neutral bridge/tool wrapper, `>0` = semantic class).
+- **Telemetry**: `/health` advertises `"anchor_opd": {"supported": true, ...}` and
+  `/v1/train` returns `"anchor_opd"` stats (`active_tokens`, `neutral_tokens`,
+  `max_zero_mean_residual`, `sign_violations`, `pass_minus_fail_pmi`, `mean_factor`,
+  `clamp_low_fraction`, `clamp_high_fraction`). Setting `lambda = 0` reduces
+  bit-identically to the unmodulated outer advantages.
+
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
 
 ## Save and recover
