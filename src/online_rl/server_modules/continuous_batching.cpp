@@ -66,6 +66,9 @@ bool Runtime::matches_active(const ContinuousReq &req) const {
 void Runtime::continuous_admit_and_step(std::vector<ActiveSlot> &active_slots,
                                         std::deque<ActiveSlot> &pending_slots,
                                         float &active_temp) {
+  if (weights_inconsistent_)
+    throw HttpError(503, "actor weights inconsistent after failed sync; "
+                         "retry /v1/weights/sync");
   auto &p = *policies_.back();
   const FrozenModelView &view = active_view_;
   const float *init_ptr = active_initial_.p;

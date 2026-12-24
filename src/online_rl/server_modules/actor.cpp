@@ -207,6 +207,9 @@ Json::Value Runtime::completions(const Json::Value &r) {
     throw HttpError(400, "actor decode requires continuous completions");
   if (is_learner_only())
     throw HttpError(400, "completions disabled in learner role");
+  if (weights_inconsistent_)
+    throw HttpError(503, "actor weights inconsistent after failed sync; "
+                         "retry /v1/weights/sync");
   auto p = policy(r);
   const auto &prompts = r["prompts"];
   require(prompts.isArray() && !prompts.empty() &&
@@ -377,6 +380,9 @@ Json::Value Runtime::logprobs(const Json::Value &r) {
   out["logprobs"] = Json::Value(Json::arrayValue);
   const bool use_active_mirror =
       (p == policies_.back() && active_initial_.n > 0 && !is_learner_only());
+  if (weights_inconsistent_ && (is_actor_only() || use_active_mirror))
+    throw HttpError(503, "actor weights inconsistent after failed sync; "
+                         "retry /v1/weights/sync");
   const FrozenModelView &score_view =
       use_active_mirror ? active_view_ : p->view;
   const float *score_init =

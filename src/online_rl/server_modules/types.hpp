@@ -38,7 +38,7 @@ struct Policy {
   bool cache_enabled = true;
 };
 struct WeightBlobHeader {
-  static constexpr uint64_t kMagic = 0x52574B56524C5731ULL; // "RWKVRLW1"
+  static constexpr uint64_t kMagic = 0x52574B56524C5732ULL; // "RWKVRLW2"
   uint64_t magic = kMagic;
   uint64_t version_seq = 0;
   uint64_t step = 0;

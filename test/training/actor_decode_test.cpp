@@ -214,6 +214,43 @@ void check(const std::string &path, const std::string &decode_path) {
       }
     }
   }
+  // Verify failed adapter replacement leaves the previous adapter recoverable.
+  {
+    auto bad = data;
+    bad[0] = to_bf16(100000.0f); // overflows FP16 dynamic range (>65504)
+    bool threw = false;
+    try {
+      actor.install(training.base_fingerprint(), trainer.targets(), bad.data(),
+                    bad.size());
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    if (!threw)
+      throw std::runtime_error("overflowing adapter replacement did not throw");
+    if (!actor.ready())
+      throw std::runtime_error("actor decode not ready after failed replace");
+    actor.resize({}, 1, nullptr);
+    actor.load(0, prefill.state().p, prefill.shifts().p, 5, nullptr);
+    gpu_check(cudaDeviceSynchronize(), "finish recovery import");
+    float draws[] = {.22f}, lp[1]{};
+    int ids[1]{};
+    actor.sample({103}, .6f, draws, ids, lp);
+    const float *x = previous_logits.data();
+    double max = *std::max_element(x, x + view.vocab) / .6f, sum = 0, cdf = 0;
+    for (int v = 0; v < view.vocab; ++v)
+      sum += std::exp(double(x[v]) / .6f - max);
+    int token = view.vocab - 1;
+    for (int v = 0; v < view.vocab; ++v) {
+      cdf += std::exp(double(x[v]) / .6f - max);
+      if (cdf >= draws[0] * sum) {
+        token = v;
+        break;
+      }
+    }
+    if (ids[0] != token ||
+        std::abs(lp[0] - (double(x[token]) / .6f - max - std::log(sum))) > 2e-5)
+      throw std::runtime_error("recovered actor output mismatch");
+  }
   std::cout << "actor continuation, compaction/refill and policy replacement "
                "passed\n";
 }

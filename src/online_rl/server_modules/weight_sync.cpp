@@ -47,7 +47,11 @@ void Runtime::identify_layout() {
       spec << ':' << t.layer << ',' << t.target << ',' << t.in << ',' << t.out
            << ',' << t.rank << ',' << t.offset << ',' << t.a_offset;
   } else if (!o_.adapter.empty()) {
-    spec << ':' << rwkv_bf16_miss::fingerprint_file(o_.adapter);
+    const auto package_file =
+        std::filesystem::is_regular_file(o_.adapter)
+            ? o_.adapter
+            : (std::filesystem::path(o_.adapter) / "adapter.pth").string();
+    spec << ':' << rwkv_bf16_miss::fingerprint_file(package_file);
   }
   const auto text = spec.str();
   layout_hash_ = digest(text.data(), text.size());
@@ -129,7 +133,9 @@ size_t Runtime::read_weights_shm_file(const std::string &path) {
   WeightBlobHeader hdr{};
   std::memcpy(&hdr, pinned_weights_, sizeof(hdr));
   if (hdr.magic != WeightBlobHeader::kMagic)
-    throw HttpError(400, "invalid weight shm magic");
+    throw HttpError(400, "invalid or incompatible weight shm header "
+                         "(expected RWKVRLW2; re-export from a matching "
+                         "learner)");
   if (hdr.layout_tag != layout_tag_)
     throw HttpError(
         400, "weight snapshot model, vocabulary or adapter layout mismatch");
@@ -143,18 +149,29 @@ size_t Runtime::read_weights_shm_file(const std::string &path) {
   if (fast_)
     fast_->install(model_.base_fingerprint(), actor_adapter_targets_,
                    pinned_weights_ + sizeof(hdr) + init_bytes, adapter_elems_);
-  // In-place H2D copy into fixed GPU addresses: CUDA Graphs stay 100% valid!
-  gpu_check(cudaMemcpyAsync(active_initial_.p, pinned_weights_ + sizeof(hdr),
-                            init_bytes, cudaMemcpyHostToDevice, stream_.value),
-            "H2D initial state from shm sync");
-  if (adap_bytes > 0) {
-    gpu_check(cudaMemcpyAsync(
-                  active_adapter_.p, pinned_weights_ + sizeof(hdr) + init_bytes,
-                  adap_bytes, cudaMemcpyHostToDevice, stream_.value),
-              "H2D adapter weights from shm sync");
-    refresh_repeated_b(active_view_);
+  weights_inconsistent_ = true;
+  try {
+    // In-place H2D copy into fixed GPU addresses: CUDA Graphs stay 100% valid!
+    gpu_check(cudaMemcpyAsync(active_initial_.p, pinned_weights_ + sizeof(hdr),
+                              init_bytes, cudaMemcpyHostToDevice,
+                              stream_.value),
+              "H2D initial state from shm sync");
+    if (adap_bytes > 0) {
+      gpu_check(cudaMemcpyAsync(active_adapter_.p,
+                                pinned_weights_ + sizeof(hdr) + init_bytes,
+                                adap_bytes, cudaMemcpyHostToDevice,
+                                stream_.value),
+                "H2D adapter weights from shm sync");
+      refresh_repeated_b(active_view_);
+    }
+    sync();
+  } catch (...) {
+    if (fast_)
+      fast_->invalidate();
+    if (!policies_.empty() && !policies_.back()->version.empty())
+      cache_->erase_identity(policies_.back()->version);
+    throw;
   }
-  sync();
   ++active_weight_epoch_;
   std::string new_ver(hdr.version_str,
                       strnlen(hdr.version_str, sizeof(hdr.version_str)));
@@ -176,6 +193,7 @@ size_t Runtime::read_weights_shm_file(const std::string &path) {
       reference_->version = new_ver;
     }
   }
+  weights_inconsistent_ = false;
   return total_bytes;
 }
 

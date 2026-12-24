@@ -444,7 +444,8 @@ Learner 复用训练执行器的选择性缓存。可设置 `RWKV_SELECTIVE_CACH
 开启 `--cache-aligned-prefixes` 并只用显存缓存。BF16 负责预填、首个预测和全部缓存块。
 解码器导入 FP32 WKV，并将每层两个 shift 向量转为 FP16。解码状态不会回写前缀缓存。
 
-先同步 Learner 快照，逐个核对健康接口的 `decode_ready`、`decode_model` 和 `policy_version`。
+先同步 Learner 快照；Learner 和 Actor 须使用匹配版本并重新导出 `--weights-shm`
+（`RWKVRLW2` 会强制校验布局，旧版 `RWKVRLW1` 快照会被拒绝）。逐个核对健康接口的 `decode_ready`、`decode_model` 和 `policy_version`。
 所有 Actor 使用同一解码配置。该模式只支持连续组批生成，指定策略版本、`continuous: true`
 及正数生成上限。保留实际采样的 token ID 和行为 logprob。BF16 评分对应另一分布，
 需要在目标温度和并发下检查偏差。

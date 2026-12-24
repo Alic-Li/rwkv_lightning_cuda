@@ -7,6 +7,7 @@ import concurrent.futures
 import copy
 import math
 from pathlib import Path
+import struct
 
 from online_rl_http_test import server
 
@@ -59,6 +60,29 @@ def check(args, suffix):
                 if previous:
                     actor.call("/v1/completions", {**request, "policy_version": previous}, status=409)
                 if step == 0:
+                    raw = bytearray(blob.read_bytes())
+                    # Legacy RWKVRLW1 header must be rejected fail-fast.
+                    legacy_blob = args.work / (label + "-weights-v1.bin")
+                    legacy_raw = bytearray(raw)
+                    struct.pack_into("<Q", legacy_raw, 0, 0x52574B56524C5731)
+                    legacy_blob.write_bytes(legacy_raw)
+                    actor.call("/v1/weights/sync", {"shm_path": str(legacy_blob)}, status=400)
+                    # Corrupt one adapter element to overflow FP16 during prepare_adapter.
+                    _, _, _, init_elems, adap_elems, _ = struct.unpack_from("<6Q", raw, 0)
+                    assert adap_elems > 0
+                    adap_off = struct.calcsize("<6Q64s") + init_elems * 4
+                    overflow_bf16 = struct.unpack("<I", struct.pack("<f", 100000.0))[0] >> 16
+                    struct.pack_into("<H", raw, adap_off, overflow_bf16)
+                    bad_blob = args.work / (label + "-weights-bad.bin")
+                    bad_blob.write_bytes(raw)
+                    actor.call("/v1/weights/sync", {"shm_path": str(bad_blob)}, status=500)
+                    recovered_health = actor.call("/health")
+                    assert recovered_health["decode_ready"], recovered_health
+                    assert recovered_health["weights_consistent"], recovered_health
+                    assert recovered_health["policy_version"] == version, recovered_health
+                    after_fail = actor.call("/v1/completions", {**request, "use_cache": False})
+                    assert after_fail["completions"][0]["tokens"] == cold["completions"][0]["tokens"]
+                    assert after_fail["completions"][0]["logprobs"] == cold["completions"][0]["logprobs"]
                     row = cold["completions"][0]
                     sample = dict(tokens=prompt + row["tokens"],
                                   loss_mask=[0] * len(prompt) + [1] * len(row["tokens"]),

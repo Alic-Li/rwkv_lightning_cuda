@@ -398,7 +398,8 @@ Json::Value Runtime::health() const {
   r["wkv_state_dtype"] = "float32";
   r["gemm_mode"] = o_.gemm_mode;
   r["decode_model"] = o_.decode_model;
-  r["decode_ready"] = !fast_ || fast_->ready();
+  r["decode_ready"] = !weights_inconsistent_ && (!fast_ || fast_->ready());
+  r["weights_consistent"] = !weights_inconsistent_;
   r["max_grad_norm"] = o_.max_grad_norm;
   r["ppo_dual_clip"] = o_.ppo_dual_clip;
   if (nora_) {
@@ -469,7 +470,12 @@ Json::Value Runtime::health() const {
   r["pre_update_gate"] = true;
   r["nora_b_cache_bytes"] = Json::UInt64(repeated_b_.n * sizeof(bf16));
   r["pinned_continuous"] = o_.continuous_batching && is_actor_only();
-  r["gradient_accumulation"] = is_learner_only() && bool(trainer_);
+#ifdef RWKV_NCCL_DP
+  const bool dp_active = dp_ != nullptr;
+#else
+  const bool dp_active = false;
+#endif
+  r["gradient_accumulation"] = dp_active && is_learner_only() && bool(trainer_);
   r["prefix_tree"] = trainer_ && o_.micro_bsz == 1;
   r["micro_bsz"] = o_.micro_bsz;
   r["default_max_tokens"] = o_.max_tokens;

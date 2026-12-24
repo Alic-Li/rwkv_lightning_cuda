@@ -64,6 +64,12 @@ Worker::Worker(const std::string &gemm_mode, Runtime *runtime,
         new_reqs.pop_front();
         // Only the decoder thread can validate against the active snapshot.
         // Control jobs drain all admitted rows before any subsequent swap.
+        if (!runtime_->actor_weights_consistent()) {
+          req->reject(std::make_exception_ptr(HttpError(
+              503, "actor weights inconsistent after failed sync; "
+                   "retry /v1/weights/sync")));
+          continue;
+        }
         if (!runtime_->matches_active(*req)) {
           req->reject(
               std::make_exception_ptr(HttpError(409, "actor version changed")));

@@ -33,12 +33,14 @@ std::shared_ptr<Policy> Runtime::snapshot() {
 void Runtime::sync_active_policy_inplace() {
   if (is_learner_only())
     return;
+  weights_inconsistent_ = true;
   if (active_initial_.n == initial_.n)
     copy(active_initial_.p, initial_.p, initial_.n * sizeof(float));
   if (trainer_ && adapter_elems_ > 0 && active_adapter_.n == adapter_elems_)
     copy(active_adapter_.p, trainer_->forward_data(),
          adapter_elems_ * sizeof(bf16));
   sync();
+  weights_inconsistent_ = false;
   ++active_weight_epoch_;
 }
 

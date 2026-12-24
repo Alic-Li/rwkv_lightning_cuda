@@ -42,7 +42,9 @@ def coverage(args, mode, suffix="", micro=1, tree=False):
     results = []
     for gate in (False, True):
         with server(local, mode, label + f"-gate{int(gate)}") as api:
-            v = api.call("/health")["policy_version"]
+            health = api.call("/health")
+            assert not health["gradient_accumulation"], health
+            v = health["policy_version"]
             row = sample(api, v)
             rows = [row, copy.deepcopy(row)] if tree or micro > 1 else [row]
             if gate:
@@ -109,6 +111,7 @@ def accumulation(args, pattern, abandon=False):
     for split in (False, True):
         with server(local, "nora", label + f"-split{int(split)}") as api:
             health = api.call("/health")
+            assert health["gradient_accumulation"], health
             row = sample(api, health["policy_version"])
             rows = []
             for active in pattern:
@@ -154,10 +157,10 @@ def main():
     args.extra_args = ["--role", "learner", "--rank", "16"]
     for mode in ("nora", "miss", "state"):
         coverage(args, mode)
-    coverage(args, "nora", suffix="_dp")
     coverage(args, "nora", micro=2)
     coverage(args, "nora", tree=True)
     if not args.skip_dp:
+        coverage(args, "nora", suffix="_dp")
         for pattern in ([1, 0], [0, 1], [1, 0, 1], [0, 0]):
             accumulation(args, pattern)
         accumulation(args, [0, 1], abandon=True)

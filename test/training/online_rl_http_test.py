@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.parse
+import zipfile
 
 
 class API:
@@ -506,6 +508,20 @@ def main():
             with server(args, mode, mode + "-actor-adapter", adapter, exported / "state.pth", role="actor") as api:
                 actor_scores = api.call("/v1/logprobs", {"sequences": [[98, 99, 100, 101]]})["logprobs"]
             assert actor_scores == reload_scores, (actor_scores, reload_scores)
+            # Regression: state mode with --adapter DIR must resolve DIR/adapter.pth for layout fingerprinting.
+            adapter_dir = args.work / f"{mode}-adapter-dir"
+            if adapter_dir.exists():
+                shutil.rmtree(adapter_dir)
+            adapter_dir.mkdir(parents=True)
+            shutil.copy2(adapter, adapter_dir / "adapter.pth")
+            manifest_entry = "archive/nora.json" if mode == "nora" else "archive/miss.json"
+            with zipfile.ZipFile(adapter, "r") as zf:
+                (adapter_dir / "adapter.json").write_bytes(zf.read(manifest_entry))
+            with server(args, "state", f"state-{mode}-adapter-file", adapter=adapter_dir / "adapter.pth") as api:
+                file_layout = api.call("/health")["policy_layout_sha256"]
+            with server(args, "state", f"state-{mode}-adapter-dir", adapter=adapter_dir) as api:
+                dir_layout = api.call("/health")["policy_layout_sha256"]
+            assert dir_layout == file_layout, (dir_layout, file_layout)
         # --resume restores the optimizer state and step of the checkpoint.
         resume_args = copy.copy(args)
         resume_args.default_stop = [stop_fixture[2]]

@@ -64,22 +64,61 @@ public:
     // Release the previous GpuLease and trim unreferenced cache entries BEFORE
     // admitting the new adapter so large rank-64 7.2B NoRA snapshots (>256 MiB
     // each) never exceed RWKV_ADAPTER_GPU_MIB while the old lease is still held.
+    auto prev_adapter = state_.adapter;
     logits_ = {};
     state_.advanced = false;
     state_.effective_key.clear();
     state_.adapter_gpu.reset();
     state_.adapter.reset();
     rwkv7_miss::adapter_cache().trim();
-    rwkv7_server::GenerationState next;
-    rwkv7_server::bind_adapter(
-        next, std::make_shared<rwkv7_miss::AdapterHandle>(p, 1.f));
-    model_.prepare_adapter(next);
-    rwkv7_server::bind_adapter(state_, next.adapter);
-    state_.adapter_gpu = std::move(next.adapter_gpu);
+    try {
+      rwkv7_server::GenerationState next;
+      rwkv7_server::bind_adapter(
+          next, std::make_shared<rwkv7_miss::AdapterHandle>(p, 1.f));
+      model_.prepare_adapter(next);
+      rwkv7_server::bind_adapter(state_, next.adapter);
+      state_.adapter_gpu = std::move(next.adapter_gpu);
+    } catch (...) {
+      rwkv7_miss::adapter_cache().trim();
+      if (prev_adapter) {
+        try {
+          rwkv7_server::GenerationState restore;
+          rwkv7_server::bind_adapter(restore, prev_adapter);
+          model_.prepare_adapter(restore);
+          rwkv7_server::bind_adapter(state_, restore.adapter);
+          state_.adapter_gpu = std::move(restore.adapter_gpu);
+        } catch (...) {
+          state_.adapter_gpu.reset();
+          state_.adapter = std::move(prev_adapter);
+          state_.effective_key.clear();
+        }
+      }
+      throw;
+    }
+  }
+
+  void invalidate() {
+    logits_ = {};
+    state_.advanced = false;
+    state_.effective_key.clear();
+    state_.adapter_gpu.reset();
+    state_.adapter.reset();
+    rwkv7_miss::adapter_cache().trim();
+  }
+
+  void ensure_ready() {
+    if (!ready() && state_.adapter) {
+      rwkv7_server::GenerationState next;
+      rwkv7_server::bind_adapter(next, state_.adapter);
+      model_.prepare_adapter(next);
+      rwkv7_server::bind_adapter(state_, next.adapter);
+      state_.adapter_gpu = std::move(next.adapter_gpu);
+    }
   }
 
   void resize(const std::vector<int> &keep, int rows, cudaStream_t stream) {
     using rwkv_bf16_training::gpu_check;
+    ensure_ready();
     if (!ready() || rows <= 0 || rows > cap_ || keep.size() > size_t(rows))
       throw std::runtime_error("invalid or unsynchronized actor decode batch");
     // Survivors remain sorted. Leftward copies cannot overwrite unread rows.

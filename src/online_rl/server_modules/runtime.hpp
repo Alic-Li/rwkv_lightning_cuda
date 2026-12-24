@@ -48,6 +48,7 @@ class Runtime {
   std::shared_ptr<Policy> reference_;
   std::string run_id_ = rwkv7_miss::new_runtime_identity();
   uint64_t step_ = 0, version_ = 0, active_weight_epoch_ = 0;
+  bool weights_inconsistent_ = false;
 
   bool is_actor_only() const { return o_.role == "actor"; }
   bool is_learner_only() const { return o_.role == "learner"; }
@@ -168,6 +169,7 @@ public:
     int row_idx = 0;
   };
   bool matches_active(const ContinuousReq &req) const;
+  bool actor_weights_consistent() const { return !weights_inconsistent_; }
   int max_batch() const { return o_.batch; }
   void continuous_admit_and_step(std::vector<ActiveSlot> &active_slots,
                                  std::deque<ActiveSlot> &pending_slots,

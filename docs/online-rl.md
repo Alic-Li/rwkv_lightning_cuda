@@ -418,7 +418,9 @@ and every cached block. The decoder imports FP32 WKV and converts the two
 shift vectors per layer to FP16. It never writes continuation state back
 to the prefix cache.
 
-Sync the learner snapshot before sampling. Check `decode_ready`, `decode_model`
+Sync the learner snapshot before sampling. Learner and actor must run matching
+binaries with a fresh `--weights-shm` export (`RWKVRLW2` enforces layout
+verification; old `RWKVRLW1` snapshots are rejected). Check `decode_ready`, `decode_model`
 and `policy_version` in health on each actor. Use the same decode configuration
 across actors. Send pinned continuous requests with positive generation limits.
 This path only serves continuous generation. Keep the returned token IDs
