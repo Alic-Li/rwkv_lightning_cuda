@@ -175,7 +175,7 @@ __device__ __forceinline__ void compute_rl_row_terms(
         const bool dual_clipped =
             (rl.ppo_dual_clip > 1.0f && rw < 0.0f &&
              eff_ratio > rl.ppo_dual_clip);
-        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && ratio < lo) ||
+        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && eff_ratio < lo) ||
                   dual_clipped;
         const float clamped_r = fminf(fmaxf(eff_ratio, lo), hi);
         float surr = fminf(eff_ratio * rw, clamped_r * rw);
