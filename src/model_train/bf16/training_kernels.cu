@@ -4,6 +4,7 @@
 #include "rwkv/bf16_training/runtime.hpp"
 
 #include <algorithm>
+#include <cuda_fp16.h>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -425,8 +426,42 @@ __global__ void target_logprob_kernel_v8(int vocab,
   }
 }
 
-__global__ void sample_logits_bf16_kernel_v8(
-    int vocab, const bf16 *__restrict__ logits,
+__device__ __forceinline__ float sample_value(bf16 x) { return to_float(x); }
+__device__ __forceinline__ float sample_value(float x) { return x; }
+__device__ __forceinline__ void load_sample8(const bf16 *p, float *out) {
+  const uint4 pack = *reinterpret_cast<const uint4 *>(p);
+  __nv_bfloat162 h[4];
+  h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
+  h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
+  h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
+  h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __bfloat1622float2(h[k]);
+    out[2 * k] = f.x;
+    out[2 * k + 1] = f.y;
+  }
+}
+__device__ __forceinline__ void load_sample8(const float *p, float *out) {
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+    out[k] = p[k];
+}
+
+__global__ void import_shift(int channels, int stride, int row,
+                             const bf16 *src, half *dst, int elapsed, int *time) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  int l = blockIdx.y;
+  if (c < channels)
+    dst[(size_t(l) * stride + row) * channels + c] =
+        __float2half(to_float(src[l * channels + c]));
+  if (!c && !l)
+    time[row] = elapsed;
+}
+
+template <typename T>
+__global__ void sample_logits_kernel_v8(
+    int vocab, const T *__restrict__ logits,
     const float *__restrict__ inv_temperature_ptr,
     const float *__restrict__ u01_ptr, int *__restrict__ out_tokens,
     float *__restrict__ out_logprobs, int *__restrict__ bad_flag) {
@@ -435,9 +470,7 @@ __global__ void sample_logits_bf16_kernel_v8(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int vocab8 = vocab >> 3;
-  const uint4 *__restrict__ l4 =
-      reinterpret_cast<const uint4 *>(logits) +
-      static_cast<long long>(row) * vocab8;
+  const T *row_logits = logits + static_cast<long long>(row) * vocab;
   const float inv_temp = inv_temperature_ptr[0];
 
   __shared__ float sm[8], ss[8];
@@ -451,22 +484,13 @@ __global__ void sample_logits_bf16_kernel_v8(
   float local_s = 0.0f;
   int local_bad = 0;
   for (int v = tid; v < vocab8; v += kThreads) {
-    const uint4 pack = l4[v];
-    __nv_bfloat162 h[4];
-    h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
-    h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
-    h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
-    h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
     float vals[8];
+    load_sample8(row_logits + 8 * v, vals);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const float2 f = __bfloat1622float2(h[k]);
-      const float x0 = f.x * inv_temp;
-      const float x1 = f.y * inv_temp;
-      if (!isfinite(x0) || !isfinite(x1))
+    for (int k = 0; k < 8; ++k) {
+      vals[k] *= inv_temp;
+      if (!isfinite(vals[k]))
         local_bad = 1;
-      vals[2 * k] = x0;
-      vals[2 * k + 1] = x1;
     }
     const float bm =
         fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
@@ -512,17 +536,12 @@ __global__ void sample_logits_bf16_kernel_v8(
     float t_sum = 0.0f;
     int last_k = -1;
     if (v < vocab8) {
-      const uint4 pack = l4[v];
-      __nv_bfloat162 h[4];
-      h[0] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.x);
-      h[1] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.y);
-      h[2] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.z);
-      h[3] = *reinterpret_cast<const __nv_bfloat162 *>(&pack.w);
+      float vals[8];
+      load_sample8(row_logits + 8 * v, vals);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const float2 f = __bfloat1622float2(h[k]);
-        p[2 * k] = expf(f.x * inv_temp - max_logit);
-        p[2 * k + 1] = expf(f.y * inv_temp - max_logit);
+        p[2 * k] = expf(vals[2 * k] * inv_temp - max_logit);
+        p[2 * k + 1] = expf(vals[2 * k + 1] * inv_temp - max_logit);
       }
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
@@ -590,7 +609,7 @@ __global__ void sample_logits_bf16_kernel_v8(
     const long long base = static_cast<long long>(row) * vocab;
     out_tokens[row] = tok;
     out_logprobs[row] =
-        to_float(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
+        sample_value(logits[base + tok]) * inv_temp - max_logit - logf(sum_exp);
   }
 }
 
@@ -1193,6 +1212,25 @@ void target_logprobs_bf16(cudaStream_t stream, int rows, int vocab,
   }
 }
 
+void import_decode_shift(cudaStream_t stream, int layers, int channels, int stride,
+                         int row, const bf16 *src, void *dst, int elapsed, int *time) {
+  import_shift<<<dim3((channels + 255) / 256, 2 * layers), 256, 0, stream>>>(
+      channels, stride, row, src, static_cast<half *>(dst), elapsed, time);
+  gpu_check(cudaGetLastError(), "import decode shifts");
+}
+
+void sample_logits_f32(cudaStream_t stream, int rows, int vocab,
+                       const float *logits, const float *inv_temperature,
+                       const float *u01, int *tokens, float *lp, int *bad) {
+  if (rows <= 0 || vocab <= 0 || vocab % 8 || !logits || !inv_temperature ||
+      !u01 || !tokens || !lp || !bad)
+    throw std::invalid_argument("invalid FP32 sampling arguments");
+  gpu_check(cudaMemsetAsync(bad, 0, sizeof(int), stream), "clear bad logits");
+  sample_logits_kernel_v8<float><<<rows, kThreads, 0, stream>>>(
+      vocab, logits, inv_temperature, u01, tokens, lp, bad);
+  gpu_check(cudaGetLastError(), "sample FP32 decode logits");
+}
+
 void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
                         const bf16 *logits, const float *inv_temperature,
                         const float *u01, int *out_tokens, float *out_logprobs,
@@ -1207,7 +1245,7 @@ void sample_logits_bf16(cudaStream_t stream, int rows, int vocab,
       ((vocab & 7) == 0) &&
       ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u);
   if (aligned8) {
-    sample_logits_bf16_kernel_v8<<<rows, kThreads, 0, stream>>>(
+    sample_logits_kernel_v8<bf16><<<rows, kThreads, 0, stream>>>(
         vocab, logits, inv_temperature, u01, out_tokens, out_logprobs,
         bad_flag);
   } else {

@@ -3,8 +3,23 @@
 #include "rwkv/bf16_training/training.hpp"
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace rwkv_bf16_training {
+struct RlSample {
+  std::vector<int> tokens;
+  std::vector<float> weights;
+  std::vector<TokenRlMeta> rl_meta;
+  bool has_rl_meta = false;
+  float temperature = 1;
+};
+
+// Callbacks use the executor stream and exact, policy-scoped token prefixes.
+struct ScoreCheckpoints {
+  std::function<size_t(const std::vector<int> &, size_t, size_t)> restore;
+  std::function<void(const std::vector<int> &, size_t)> save;
+};
+
 enum class LogitsMode { All, Last, None };
 // Shared CLI/server execution workspace. Only recurrent boundary checkpoints
 // survive a forward sweep; backward replays each chunk and propagates BOTH WKV
@@ -84,6 +99,19 @@ public:
       const BackwardOptions &options = {},
       const std::vector<std::vector<TokenRlMeta>> *rl_meta = nullptr,
       RlBackwardStats *rl_stats = nullptr);
+  // Returns suffix scores in original request order. first[i] is a target
+  // index in tokens[i], so the first prediction consumes tokens[i][first-1].
+  std::vector<std::vector<float>> score_tree(
+      const FrozenModelView &, const std::vector<std::vector<int>> &tokens,
+      const std::vector<size_t> &first, const float *initial, float temperature,
+      size_t &saved, const ScoreCheckpoints *cache = nullptr,
+      bool suffix_head = false);
+  // Adapter-only: accumulate into the model's parameter gradients. Returns
+  // false without touching gradients when ordinary packed execution is better.
+  bool backward_tree(const FrozenModelView &, const std::vector<RlSample> &,
+                     const float *initial, size_t normalizer,
+                     const BackwardOptions &, RlBackwardStats *, float &loss,
+                     size_t &saved);
   std::vector<float> score(const FrozenModelView &,
                            const std::vector<int> &tokens, const float *initial,
                            float temperature = 1.0f,
