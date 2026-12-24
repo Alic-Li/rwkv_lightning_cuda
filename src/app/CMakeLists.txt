@@ -1,3 +1,5 @@
+include("${PROJECT_SOURCE_DIR}/cmake/RwkvNoraConfig.cmake")
+
 # Data preparation is identical for all methods and both launch modes.
 add_library(rwkv_tune_data STATIC
   tune_modules/batch.cpp
@@ -26,7 +28,7 @@ function(rwkv_add_tune_cli target_name mode)
   if(mode STREQUAL "miss")
     target_compile_definitions(${target_name} PRIVATE RWKV_MISS_TUNE)
   elseif(mode STREQUAL "nora")
-    target_compile_definitions(${target_name} PRIVATE RWKV_NORA_TUNE)
+    rwkv_configure_nora_cli(${target_name})
   endif()
   rwkv_optimize_target(${target_name})
   rwkv_configure_runtime_bundle(${target_name}

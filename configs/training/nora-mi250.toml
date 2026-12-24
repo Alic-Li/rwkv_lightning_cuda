@@ -1,0 +1,25 @@
+# Example for rwkv_nora_tune_dp. Paths here are relative to this file.
+# Supply --model, --data and --output on the CLI or set them below.
+schema_version = 1
+
+[nora]
+# model = "base.pth"
+# data = "train.jsonl"
+# output = "new-run"
+devices = "0,1,2,3,4,5,6,7"
+dp_partition = "balanced_count_v1"
+gemm_mode = "auto"
+nora_fast_bf16 = true
+ctx = 32768
+chunk = 8192
+batch_size = 32
+micro_bsz = 2
+rank = 64
+lora_init = "ortho"
+targets = "all"
+optimizer = "adam"
+lr = 3e-6
+lr_final = 1e-6
+warmup_steps = 30
+epochs = 1
+seed = 20261223

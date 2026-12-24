@@ -20,7 +20,9 @@ tmp/
 artifacts/quantization/
 
 # Local dependencies and large model files
-third_party/
+third_party/*
+!third_party/cli11/
+!third_party/tomlplusplus/
 *.pth
 *.safetensors
 *.gguf
