@@ -95,6 +95,29 @@ void parse_master_addr(const std::string &spec, std::string &host, int &port) {
     throw std::invalid_argument("invalid RWKV_DP_MASTER_ADDR port");
 }
 
+// Returns parsed MemTotal in kB from `/sys/devices/system/node/node<N>/meminfo`,
+// or -1 if unavailable. Used to detect memoryless NUMA sockets (e.g. hosts with
+// kernel `memmap=` masking faulty DIMMs) before pinning CPU affinity.
+long long query_numa_node_memtotal_kb(int numa_node) {
+  if (numa_node < 0)
+    return -1;
+  std::ifstream mf("/sys/devices/system/node/node" + std::to_string(numa_node) +
+                   "/meminfo");
+  if (!mf)
+    return -1;
+  std::string line;
+  while (std::getline(mf, line)) {
+    const auto pos = line.find("MemTotal:");
+    if (pos == std::string::npos)
+      continue;
+    std::istringstream iss(line.substr(pos + 9));
+    long long kb = -1;
+    if (iss >> kb)
+      return kb;
+  }
+  return -1;
+}
+
 // Pin each DP worker to the NUMA-local CPU cores of its PCIe root complex
 // BEFORE model weights or cudaHostAlloc staging buffers are first-touched.
 void bind_numa_cpu_affinity(int cuda_dev) {
@@ -103,7 +126,28 @@ void bind_numa_cpu_affinity(int cuda_dev) {
     return;
   for (char &ch : bdf)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  std::ifstream f(std::string("/sys/bus/pci/devices/") + bdf + "/local_cpulist");
+  const std::string sys_dev = std::string("/sys/bus/pci/devices/") + bdf;
+  {
+    std::ifstream nf(sys_dev + "/numa_node");
+    int numa_node = -1;
+    if (nf && (nf >> numa_node) && numa_node >= 0) {
+      const long long mem_kb = query_numa_node_memtotal_kb(numa_node);
+      if (mem_kb == 0) {
+        const char *shm_dis = std::getenv("NCCL_SHM_DISABLE");
+        std::fprintf(
+            stderr,
+            "DP rank=%d device=%d: PCIe NUMA node %d has 0 kB online RAM; "
+            "skipping local CPU affinity binding%s\n",
+            worker_rank, cuda_dev, numa_node,
+            (shm_dis && std::strcmp(shm_dis, "1") == 0)
+                ? ""
+                : " (if NCCL SHM fails on a memoryless NUMA node, set "
+                  "NCCL_SHM_DISABLE=1 NCCL_P2P_LEVEL=SYS)");
+        return;
+      }
+    }
+  }
+  std::ifstream f(sys_dev + "/local_cpulist");
   std::string spec;
   if (!f || !std::getline(f, spec) || spec.empty())
     return;
@@ -498,6 +542,18 @@ void Group::sum(float *values, size_t count, cudaStream_t stream) {
   check(
       ncclAllReduce(values, values, count, ncclFloat, ncclSum, comm_, stream));
 }
+void Group::reserve_bf16_allreduce(size_t max_elems) {
+  if (!bf16_allreduce_ || max_elems < 1024)
+    return;
+  constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch
+  const size_t buf_elems = std::min(max_elems, kChunk);
+  if (bf16_buf_.n < buf_elems) {
+    if (comm_stream_)
+      rwkv_bf16_training::gpu_check(cudaStreamSynchronize(comm_stream_),
+                                    "DP sync comm stream before bf16 reserve");
+    bf16_buf_.resize(buf_elems, "DP BF16 allreduce scratch");
+  }
+}
 void Group::sum_grads(float *values, size_t count, cudaStream_t stream) {
   if (!bf16_allreduce_ || count < 1024) {
     sum(values, count, stream);
@@ -505,8 +561,13 @@ void Group::sum_grads(float *values, size_t count, cudaStream_t stream) {
   }
   constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch
   const size_t buf_elems = std::min(count, kChunk);
-  if (bf16_buf_.n < buf_elems)
+  if (bf16_buf_.n < buf_elems) {
+    // Never free an older BF16 scratch buffer while prior async buckets are
+    // still reading/writing it on `stream` (e.g. `comm_stream_`).
+    rwkv_bf16_training::gpu_check(cudaStreamSynchronize(stream),
+                                  "DP sync stream before bf16 scratch grow");
     bf16_buf_.resize(buf_elems, "DP BF16 allreduce scratch");
+  }
   for (size_t off = 0; off < count; off += buf_elems) {
     const size_t n = std::min(buf_elems, count - off);
     rwkv_bf16_training::cast_f32_to_bf16(stream, values + off, bf16_buf_.p, n);
@@ -576,6 +637,22 @@ float Group::sum_loss_and_times(float local_loss, float local_compute_s,
   rank_compute_s.assign(buf.begin() + 1, buf.end());
   return buf[0];
 }
+void Group::sum_doubles(double *values, size_t count, cudaStream_t stream) {
+  if (!count)
+    return;
+  using rwkv_bf16_training::gpu_check;
+  if (d64_buf_.n < count)
+    d64_buf_.resize(count, "DP allreduce f64");
+  gpu_check(cudaMemcpyAsync(d64_buf_.p, values, count * sizeof(double),
+                            cudaMemcpyHostToDevice, stream),
+            "DP upload allreduce f64");
+  check(ncclAllReduce(d64_buf_.p, d64_buf_.p, count, ncclDouble, ncclSum, comm_,
+                      stream));
+  gpu_check(cudaMemcpyAsync(values, d64_buf_.p, count * sizeof(double),
+                            cudaMemcpyDeviceToHost, stream),
+            "DP download allreduce f64");
+  gpu_check(cudaStreamSynchronize(stream), "DP allreduce f64");
+}
 void Group::broadcast_u64(std::uint64_t *values, size_t count,
                           cudaStream_t stream) {
   if (!count)
@@ -624,7 +701,8 @@ std::vector<int> assign(const std::vector<size_t> &lengths, int ranks,
       if (std::isfinite((*inv_speeds)[r]) && (*inv_speeds)[r] > 0.0)
         scale[r] = std::clamp((*inv_speeds)[r], 0.35, 3.0);
   }
-  std::vector<size_t> order(lengths.size()), load(ranks, 0), count(ranks, 0);
+  std::vector<size_t> order(lengths.size()), load(ranks, 0), count(ranks, 0),
+      raw_tokens(ranks, 0);
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(),
                    [&](size_t a, size_t b) { return lengths[a] > lengths[b]; });
@@ -632,7 +710,8 @@ std::vector<int> assign(const std::vector<size_t> &lengths, int ranks,
   for (auto i : order) {
     // Cost = actual processed tokens + small initial sweep setup on first
     // sample; spilling past 1.5x micro_bsz (virtual-stream capacity) pays a
-    // full extra weight sweep penalty.
+    // full extra weight sweep penalty. Keep actual token counts separate from
+    // synthetic scheduling penalties so update_speed_model() measures true work.
     const size_t single_pass_cap =
         micro_bsz > 2 ? size_t(micro_bsz + micro_bsz / 2) : size_t(micro_bsz);
     auto next_raw = [&](int r) -> size_t {
@@ -660,10 +739,11 @@ std::vector<int> assign(const std::vector<size_t> &lengths, int ranks,
     }
     owners[i] = best;
     load[best] = next_raw(best);
+    raw_tokens[best] += lengths[i];
     ++count[best];
   }
   if (out_raw_loads)
-    *out_raw_loads = std::move(load);
+    *out_raw_loads = std::move(raw_tokens);
   return owners;
 }
 void update_speed_model(const std::vector<size_t> &raw_loads,

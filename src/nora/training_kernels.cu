@@ -378,8 +378,16 @@ void gate_backward(cudaStream_t stream, const rwkv_bf16_training::BlockTapeView 
     rwkv7_v3a_linear_bf16_launch(stream, rows, C, r, x, first, scratch);
     hidden = scratch;
   }
-  product(blas(stream).h, true,false,C,r,rows,1.f,x,C,dh,r,1.f,grad);
-  product(blas(stream).h, true,false,r,C,rows,1.f,hidden,r,dy,C,1.f,grad+size_t(C)*r);
+  if (rwkv_bf16_training::consistent_forward_enabled()) {
+    detail::grad_weight(stream, C, r, rows, x, dh, grad);
+    detail::grad_weight(stream, r, C, rows, hidden, dy, grad + size_t(C) * r);
+    checked();
+  } else {
+    product(blas(stream).h, true, false, C, r, rows, 1.f, x, C, dh, r, 1.f,
+            grad);
+    product(blas(stream).h, true, false, r, C, rows, 1.f, hidden, r, dy, C, 1.f,
+            grad + size_t(C) * r);
+  }
 }
 
 void backward_target(cudaStream_t stream,

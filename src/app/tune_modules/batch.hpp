@@ -6,6 +6,8 @@
 #include "rwkv/inference/rwkv_tokenizer.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,18 +36,33 @@ struct PrefetchedBatch {
   bool exhausted = false;
 };
 
+// Cross-platform deterministic Fisher-Yates permutation of [0, count) keyed by
+// (seed, epoch). Guarantees identical epoch order across compilers and exact
+// zero-duplication resume cursors.
+std::vector<std::size_t>
+deterministic_epoch_permutation(std::size_t count, std::uint64_t seed,
+                                int epoch);
+
 // One reader per epoch. Only the prefetch task advances reader_row.
 // Checkpoints always use the consumed batch's end_row.
 class BatchReader {
 public:
   BatchReader(const std::string &path,
               const rwkv7_server::TrieTokenizer &tokenizer, int batch_size,
-              int ctx, std::uint64_t resume_row,
+              int ctx, std::uint64_t resume_row, bool shuffle = false,
+              std::uint64_t seed = 0, int epoch = 1,
               const rwkv_bf16_training::AnchorOpdConfig &opd = {});
   PrefetchedBatch next();
 
 private:
-  rwkv7_state_tuning::JsonlTextReader dataset;
+  bool read_next_row(std::vector<rwkv7_state_tuning::TextSegment> &segments);
+
+  std::unique_ptr<rwkv7_state_tuning::JsonlTextReader> dataset;
+  std::string path_;
+  std::ifstream shuffle_input_;
+  std::vector<rwkv7_state_tuning::JsonlRowOffset> row_offsets_;
+  std::vector<std::size_t> row_order_;
+  bool shuffle_ = false;
   const rwkv7_server::TrieTokenizer &tokenizer;
   int batch_size, ctx;
   rwkv_bf16_training::AnchorOpdConfig opd;
@@ -67,11 +84,17 @@ bool encode_segments_sample(
     const rwkv_bf16_training::AnchorOpdConfig *opd_cfg = nullptr,
     rwkv_bf16_training::AnchorOpdStats *opd_stats = nullptr);
 
-// Loads held-out validation buckets from either a single JSONL file (bucket
-// name "eval") or a directory of sorted *.jsonl files (each stem = one bucket).
+// Loads held-out validation buckets from either a single JSONL file (optionally
+// split by per-row `"bucket"` tags, defaulting untagged rows to `"eval"`) or a
+// directory of sorted *.jsonl files (each stem = one bucket).
 std::vector<EvalBucket>
 load_eval_buckets(const std::string &path,
                   const rwkv7_server::TrieTokenizer &tokenizer, int ctx);
+
+// Deterministic 64-bit fingerprint over eval bucket names and sample
+// tokens/labels/weights so DP ranks can verify they loaded identical snapshots
+// before sharded scoring and reduction.
+std::uint64_t eval_buckets_fingerprint(const std::vector<EvalBucket> &buckets);
 
 using MicroGroups = std::vector<std::vector<std::size_t>>;
 MicroGroups state_groups(const std::vector<Sample> &batch, int micro_bsz);

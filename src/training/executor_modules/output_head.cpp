@@ -56,6 +56,7 @@ void Executor::Impl::compute_output_head_grad(
     const FrozenModelView &m, int rows, const bf16 *final_act,
     const int *chunk_targets, const float *row_weights,
     const TokenRklMeta *chunk_rkl_meta, const TokenRlMeta *chunk_rl_meta,
+    const int *chunk_offsets, int active_lanes, const uint8_t *chunk_doc_start,
     float inv_normalizer, float temperature, const BackwardOptions &options,
     float *chunk_loss_out, bf16 *d_out_dst, float *rl_metrics_ptr) {
   PinnedSlot &slot = acquire_slot();
@@ -63,8 +64,25 @@ void Executor::Impl::compute_output_head_grad(
   bool has_beh = false;
   bool has_ref = false;
   std::vector<TokenRklMeta> active_rkl;
-  if (chunk_rkl_meta)
+  std::vector<uint8_t> row_is_boundary;
+  std::vector<uint8_t> active_boundary;
+  if (chunk_rkl_meta) {
     active_rkl.reserve(rows);
+    row_is_boundary.assign(rows, 0);
+    if (chunk_offsets && active_lanes > 0) {
+      for (int b = 0; b < active_lanes; ++b) {
+        const int start = chunk_offsets[b];
+        const int end = chunk_offsets[b + 1];
+        if (end > start && start >= 0 && start < rows)
+          row_is_boundary[start] = 1;
+      }
+    }
+    if (chunk_doc_start) {
+      for (int r = 0; r < rows; ++r)
+        row_is_boundary[r] |= chunk_doc_start[r];
+    }
+    active_boundary.reserve(rows);
+  }
   if (chunk_rl_meta)
     ensure_rl_buffers();
   for (int r = 0; r < rows; ++r) {
@@ -74,8 +92,10 @@ void Executor::Impl::compute_output_head_grad(
       slot.active_rows[active] = r;
       slot.targets[active] = chunk_targets[r];
       slot.weights[active] = row_weights[r];
-      if (chunk_rkl_meta)
+      if (chunk_rkl_meta) {
         active_rkl.push_back(chunk_rkl_meta[r]);
+        active_boundary.push_back(row_is_boundary[r]);
+      }
       if (chunk_rl_meta) {
         const float b = chunk_rl_meta[r].behavior_logp;
         const float rf = chunk_rl_meta[r].ref_logp;
@@ -115,7 +135,8 @@ void Executor::Impl::compute_output_head_grad(
       const int cnt = std::min(kOutputTileRows, active - off);
       tile_summaries[t] = resolve_rkl_tile_spans(
           active_rkl.data() + off, cnt, slot.teacher_lp + off,
-          slot.span_start + off, slot.span_len + off);
+          slot.span_start + off, slot.span_len + off, slot.active_rows + off,
+          active_boundary.data() + off);
       any_tile_rkl |= tile_summaries[t].has_rkl;
       any_tile_multi_rkl |= tile_summaries[t].has_multi_token_spans;
       executor_detail::profile_rkl_tile(tile_summaries[t]);

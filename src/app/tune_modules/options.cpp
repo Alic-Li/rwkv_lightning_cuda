@@ -72,10 +72,15 @@ namespace {
          "default)\n"
       << "  --warmup-steps N      linear warmup updates (default 10)\n"
       << "  --stable-steps N      constant peak-LR plateau steps for WSD (default 0)\n"
-      << "  --lr-schedule MODE    exp (default), cosine, or wsd (warmup->stable->cosine)\n"
+      << "  --lr-steps N          explicit step horizon for LR decay (0=dataset planned)\n"
+      << "  --lr-schedule MODE    exp (default), cosine, wsd (cosine), or wsd_1sqrt (1-sqrt)\n"
       << "  --target-tokens N     stop once cumulative supervised tokens reach N (0=off)\n"
+      << "  --weight-decay FLOAT  decoupled AdamW/Muon weight decay (default 0.0;\n"
+         "                        applied to adapters/state, 0 on pretrained native gates)\n"
       << "  --save-every N        periodic checkpoint interval (default 0)\n"
       << "  --seed N              deterministic run seed (default 1234)\n"
+      << "  --shuffle             deterministic per-epoch shuffle keyed by (seed, epoch)\n"
+         "                        with exact zero-duplication resume cursor\n"
       << "  --rkl-clip FLOAT      Reverse-KL advantage clip bound in "
          "nats/token "
          "(default 2.0)\n"
@@ -96,7 +101,8 @@ namespace {
       << "  --grad-spike-abs-max M absolute grad_norm floor for Spike Guard (default 0)\n"
       << "  --grad-spike-mode MODE skip (default) or damp (0.25x post-clip damping)\n"
       << "  --grad-spike-max-consecutive K max consecutive spike skips before damping (default 8)\n"
-      << "  --eval-data PATH      held-out JSONL file or directory of <bucket>.jsonl probes\n"
+      << "  --eval-data PATH      held-out JSONL file (optional per-row \"bucket\" tag) or\n"
+         "                        directory of <bucket>.jsonl probes\n"
       << "  --eval-every N        evaluate decoupled held-out NLL buckets every N steps (default 0)\n"
       << "  --eval-at-start       also run step-0 baseline eval before step 1\n"
       << "  --version, -v         print the version and exit\n"
@@ -116,17 +122,17 @@ std::string value(int &i, int argc, char **argv) {
 
 template <typename T> T integer(const std::string &text, const char *name) {
   if (text.empty() || text.front() == '-')
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   std::size_t used = 0;
   unsigned long long parsed = 0;
   try {
     parsed = std::stoull(text, &used);
   } catch (...) {
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   }
   if (used != text.size() ||
       parsed > static_cast<unsigned long long>(std::numeric_limits<T>::max()))
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   return static_cast<T>(parsed);
 }
 
@@ -136,10 +142,10 @@ float real(const std::string &text, const char *name) {
   try {
     parsed = std::stof(text, &used);
   } catch (...) {
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   }
   if (used != text.size() || !std::isfinite(parsed))
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   return parsed;
 }
 } // namespace
@@ -221,16 +227,22 @@ Options parse(int argc, char **argv) {
     else if (arg == "--stable-steps")
       out.stable_steps =
           integer<std::uint64_t>(value(i, argc, argv), "stable-steps");
+    else if (arg == "--lr-steps")
+      out.lr_steps = integer<std::uint64_t>(value(i, argc, argv), "lr-steps");
     else if (arg == "--lr-schedule")
       out.lr_schedule = value(i, argc, argv);
     else if (arg == "--target-tokens")
       out.target_tokens =
           integer<std::uint64_t>(value(i, argc, argv), "target-tokens");
+    else if (arg == "--weight-decay")
+      out.weight_decay = real(value(i, argc, argv), "weight-decay");
     else if (arg == "--save-every")
       out.save_every =
           integer<std::uint64_t>(value(i, argc, argv), "save-every");
     else if (arg == "--seed")
       out.seed = integer<std::uint64_t>(value(i, argc, argv), "seed");
+    else if (arg == "--shuffle")
+      out.shuffle = true;
     else if (arg == "--rkl-clip")
       out.rkl_clip = real(value(i, argc, argv), "rkl-clip");
     else if (arg == "--opd-lambda")
@@ -289,8 +301,11 @@ void validate_tune_options(Options &out, const char *program) {
       out.gemm_mode != "auto")
     usage(program, "gemm-mode must be bf16, strict or auto");
   if (out.lr_schedule != "exp" && out.lr_schedule != "cosine" &&
-      out.lr_schedule != "wsd")
-    usage(program, "lr-schedule must be exp, cosine or wsd");
+      out.lr_schedule != "wsd" && out.lr_schedule != "wsd_1sqrt")
+    usage(program, "lr-schedule must be exp, cosine, wsd or wsd_1sqrt");
+  if (out.stable_steps > 0 && out.lr_schedule != "wsd" &&
+      out.lr_schedule != "wsd_1sqrt")
+    usage(program, "--stable-steps requires --lr-schedule wsd or wsd_1sqrt");
   if (out.grad_spike_mode != "skip" && out.grad_spike_mode != "damp")
     usage(program, "grad-spike-mode must be skip or damp");
   if (out.grad_spike_factor < 0.0f || out.grad_spike_abs_max < 0.0f ||
@@ -305,9 +320,12 @@ void validate_tune_options(Options &out, const char *program) {
     usage(program, "--vocab must not be empty");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||
       out.batch_size <= 0 || out.micro_bsz <= 0 || out.lr <= 0 ||
-      out.lr_final <= 0 || out.rkl_clip <= 0 || out.max_grad_norm < 0)
+      out.lr_final <= 0 || out.rkl_clip <= 0 || out.max_grad_norm < 0 ||
+      out.weight_decay < 0)
     usage(program, "ctx/chunk/epochs/batch/lr/rkl-clip must be positive and "
-                   "max-grad-norm >= 0");
+                   "max-grad-norm/weight-decay >= 0");
+  if (std::max(out.lr, out.lr_final) * out.weight_decay >= 1.0f)
+    usage(program, "lr * weight-decay must be < 1.0");
   try {
     out.opd.validate();
   } catch (const std::exception &e) {
@@ -341,6 +359,8 @@ void validate_tune_options(Options &out, const char *program) {
     usage(program, "lr-a-mult must be non-negative");
   if (out.adam_eps <= 0.0f)
     usage(program, "adam-eps must be positive");
+  if (out.nora_fast_bf16 && out.gemm_mode != "auto")
+    usage(program, "--nora-fast-bf16 requires --gemm-mode auto");
 #endif
 #endif
 }

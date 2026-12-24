@@ -111,9 +111,11 @@ __global__ void norm_backward_kernel(int group_size, int group_count,
                                      const bf16 *__restrict__ dy,
                                      bf16 *__restrict__ dx, float eps,
                                      const bf16 *__restrict__ residual_grad) {
-  const int group = blockIdx.x;
-  const int offset = group * group_size;
-  const int weight_offset = (group % group_count) * group_size;
+  const std::size_t group = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t offset = group * static_cast<std::size_t>(group_size);
+  const std::size_t weight_offset =
+      static_cast<std::size_t>(blockIdx.x % group_count) *
+      static_cast<std::size_t>(group_size);
   float local_x = 0.0f;
   for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
     const float value = to_float(x[offset + i]);

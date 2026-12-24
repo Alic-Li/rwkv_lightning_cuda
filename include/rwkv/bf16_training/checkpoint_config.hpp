@@ -35,21 +35,28 @@ inline bool checkpoint_config_matches(Json::Value saved,
   const bool allow_batch_reshape =
       reshape_env && std::strcmp(reshape_env, "1") == 0;
   // Allow a NCCL data-parallel run to resume on a different GPU count, micro-batch,
-  // or chunk size when global batch_size, data order, and training config match
-  // (or when RWKV_ALLOW_BATCH_RESHAPE=1 explicitly authorizes elastic batch scaling).
+  // or chunk size when global batch_size, data order, and training config match,
+  // and allow RWKV_ALLOW_BATCH_RESHAPE=1 to authorize elastic batch/schedule
+  // reshaping on both single-GPU and DP runs.
   Json::Value want = expected;
-  if (saved.isObject() && want.isObject() &&
-      (allow_batch_reshape || saved["batch_size"] == want["batch_size"]) &&
-      (saved.isMember("dp_world_size") || want.isMember("dp_world_size"))) {
-    for (const char *key :
-         {"dp_world_size", "dp_micro_bsz", "dp_partition", "chunk", "gemm_mode"}) {
-      saved.removeMember(key);
-      want.removeMember(key);
+  if (saved.isObject() && want.isObject()) {
+    const bool has_dp =
+        saved.isMember("dp_world_size") || want.isMember("dp_world_size");
+    const bool same_batch = saved.isMember("batch_size") &&
+                            want.isMember("batch_size") &&
+                            saved["batch_size"] == want["batch_size"];
+    if (has_dp && (allow_batch_reshape || same_batch)) {
+      for (const char *key : {"dp_world_size", "dp_micro_bsz", "dp_partition",
+                              "chunk", "gemm_mode"}) {
+        saved.removeMember(key);
+        want.removeMember(key);
+      }
     }
     if (allow_batch_reshape) {
       for (const char *key :
-           {"batch_size", "planned_steps", "lr", "lr_final", "warmup_steps",
-            "lr_schedule", "stable_steps", "target_tokens"}) {
+           {"batch_size", "epochs", "planned_steps", "chunk", "gemm_mode",
+            "lr", "lr_final", "warmup_steps", "lr_schedule", "stable_steps",
+            "lr_steps", "target_tokens", "weight_decay", "dp_bf16_allreduce"}) {
         saved.removeMember(key);
         want.removeMember(key);
       }

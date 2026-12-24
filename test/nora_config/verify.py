@@ -47,7 +47,8 @@ check_replay(effective(*base, "--targets", "att.key.weight,ffn.value.weight",
                        "--lr-a-mult", "0", "--lora-init", "scaled"))
 check_replay(effective(*base, "--native-gates", "wa", "--lr-b-mult", "0"))
 check_replay(effective(*base, "--chunk-load", "--native-gates", "wagv",
-                       "--eval-data", "valid.jsonl", "--eval-at-start", "--lr-schedule", "wsd",
+                       "--eval-data", "valid.jsonl", "--eval-at-start", "--lr-schedule", "wsd_1sqrt",
+                       "--stable-steps", "4", "--lr-steps", "20", "--weight-decay", "0.01", "--shuffle",
                        "--target-tokens", "4294967297", "--grad-spike-mode", "damp"))
 for rejected in [
     ["--seed", "0xff"], ["--ctx", "1_024"], ["--lr", "nan"], ["--lr", "inf"], ["--lr", "0"], ["--seed", "-1"],
@@ -56,7 +57,11 @@ for rejected in [
     ["--max-grad-norm", "1e-50"], ["--lr-a-mult", "1e-50"], ["--max-grad-norm", "1e50"],
     ["--vocab", ""], ["--lr-gate-mult", "0"], ["--lr-gate-mult", "-1"],
     ["--optimizer", "muon"], ["--eval-at-start"], ["--grad-spike-mode", "invalid"],
-    ["--lr-schedule", "bad"], ["--native-gates", "ww"], ["--native-gates", "x"],
+    ["--lr-schedule", "bad"], ["--lr-schedule", "exp", "--stable-steps", "5"],
+    ["--lr-schedule", "cosine", "--stable-steps", "5"],
+    ["--lr", "1", "--weight-decay", "1"], ["--weight-decay", "-0.01"],
+    ["--nora-fast-bf16"],
+    ["--native-gates", "ww"], ["--native-gates", "x"],
     ["--lr-b-mult", "0"], ["--native-gates", "w", "--lr-gate-mult", "0"],
     ["--native-gates", "w", "--targets", "att.key.weight"],
     ["--targets", "att.key"], ["--targets", "att.key.weight,att.key.weight"],
@@ -95,6 +100,7 @@ output = "new run"
 rank = 32
 batch_size = 16
 micro_bsz = 2
+gemm_mode = "auto"
 native_gates = "wagv"
 nora_fast_bf16 = true
 lora_init = "ortho"
@@ -123,7 +129,8 @@ opd_class_wise = false
     assert updated["sources"]["lr"] == "cli"
     assert updated["sources"]["max_grad_norm"] == "toml"
     assert updated["sources"]["alpha"] == "derived"
-    assert effective(*base, overrides=overrides)["sources"]["max_grad_norm"] == "env"
+    run(*base, "--check-config", ok=False, overrides={"RWKV_NORA_FAST_BF16": "1"})
+    assert effective(*base, "--gemm-mode", "auto", overrides=overrides)["sources"]["max_grad_norm"] == "env"
     check_replay(updated)
     assert effective(*from_file, "--model", "new.pth")["nora"]["model"] == str(Path.cwd() / "new.pth")
     for bad in ["nora_fast_bf16 = 1", "unknown = 1", "ctx = -1", 'lr = "0.1"', "lr = nan",

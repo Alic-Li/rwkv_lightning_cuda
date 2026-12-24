@@ -18,6 +18,7 @@ struct TokenRklMeta {
   float teacher_logp = std::numeric_limits<float>::quiet_NaN();
   int span_len = 0;
   int span_offset = 0;
+  std::uint64_t span_id = 0;
 };
 
 // Per-token off-policy RL / KL metadata aligned 1:1 with sample tokens (index 0
@@ -81,10 +82,11 @@ struct RklTileSummary {
 //   back gracefully to per-token teacher_logp / m with span_len = 1.
 // - Single-token spans (m == 1) and non-RKL rows stay on the zero-overhead
 //   single-pass path.
-inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
-                                             float *out_teacher_lp,
-                                             int *out_span_start,
-                                             int *out_span_len) {
+inline RklTileSummary resolve_rkl_tile_spans(
+    const TokenRklMeta *in, int cnt, float *out_teacher_lp,
+    int *out_span_start, int *out_span_len,
+    const int *active_rows = nullptr,
+    const std::uint8_t *row_boundary = nullptr) {
   RklTileSummary summary;
   const float nan_val = std::numeric_limits<float>::quiet_NaN();
   int r = 0;
@@ -110,7 +112,11 @@ inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
     if (complete) {
       for (int j = 1; j < m; ++j) {
         if (in[r + j].span_len != m || in[r + j].span_offset != j ||
-            !std::isfinite(in[r + j].teacher_logp)) {
+            !std::isfinite(in[r + j].teacher_logp) ||
+            in[r + j].teacher_logp != meta.teacher_logp ||
+            in[r + j].span_id != meta.span_id ||
+            (active_rows && active_rows[r + j] != active_rows[r] + j) ||
+            (row_boundary && row_boundary[r + j] != 0)) {
           complete = false;
           break;
         }
@@ -131,8 +137,14 @@ inline RklTileSummary resolve_rkl_tile_spans(const TokenRklMeta *in, int cnt,
     } else {
       summary.multi_token_positions += 1;
       summary.fallback_positions += 1;
-      if (meta.span_offset == 0 || r == 0 ||
-          in[r - 1].span_len != m || in[r - 1].span_offset + 1 != meta.span_offset) {
+      const bool cont_prev =
+          (r > 0 && meta.span_offset > 0 && in[r - 1].span_len == m &&
+           in[r - 1].span_offset + 1 == meta.span_offset &&
+           in[r - 1].span_id == meta.span_id &&
+           in[r - 1].teacher_logp == meta.teacher_logp &&
+           (!active_rows || active_rows[r] == active_rows[r - 1] + 1) &&
+           (!row_boundary || row_boundary[r] == 0));
+      if (!cont_prev) {
         summary.fallback_spans += 1;
       }
       const float per_tok =

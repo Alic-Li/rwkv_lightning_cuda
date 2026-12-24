@@ -308,8 +308,11 @@ void Executor::Impl::replay_window(
     compute_output_head_grad(
         m, ch.rows, cur_act, ch.targets.data(), ch.weights.data(),
         ch.rkl.empty() ? nullptr : ch.rkl.data(),
-        ch.rl.empty() ? nullptr : ch.rl.data(), ch.inv_normalizer, temperature,
-        options, chunk_losses.p + j, win_dout_ptr(cur_off), rl_metrics_ptr);
+        ch.rl.empty() ? nullptr : ch.rl.data(),
+        ch.packed ? ch.offsets.data() : nullptr, ch.packed ? B_arg : 1,
+        ch.has_doc_start ? ch.doc_start.data() : nullptr, ch.inv_normalizer,
+        temperature, options, chunk_losses.p + j, win_dout_ptr(cur_off),
+        rl_metrics_ptr);
   }
 
   // Reverse chunk & layer backward over window g (stride=1 or stride=2):

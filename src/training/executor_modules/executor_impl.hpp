@@ -154,8 +154,10 @@ struct Executor::Impl {
       const FrozenModelView &m, int rows, const bf16 *final_act,
       const int *chunk_targets, const float *row_weights,
       const TokenRklMeta *chunk_rkl_meta, const TokenRlMeta *chunk_rl_meta,
-      float inv_normalizer, float temperature, const BackwardOptions &options,
-      float *chunk_loss_out, bf16 *d_out_dst, float *rl_metrics_ptr);
+      const int *chunk_offsets, int active_lanes,
+      const uint8_t *chunk_doc_start, float inv_normalizer, float temperature,
+      const BackwardOptions &options, float *chunk_loss_out, bf16 *d_out_dst,
+      float *rl_metrics_ptr);
 
   // Windowed backward and replay.
   void carry_shift_gradient();

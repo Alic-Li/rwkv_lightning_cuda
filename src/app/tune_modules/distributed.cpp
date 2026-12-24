@@ -31,6 +31,12 @@ void TrainingSession::prepare_dp() {
     }
   }
   use_async_ar = dp.async_allreduce() && !grad_buckets.empty();
+  if (use_async_ar) {
+    std::size_t max_bucket_elems = 0;
+    for (const auto &b : grad_buckets)
+      max_bucket_elems = std::max(max_bucket_elems, b.count);
+    dp.reserve_bf16_allreduce(max_bucket_elems);
+  }
 #endif
 }
 
@@ -116,7 +122,7 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
     else
       throw std::runtime_error("nonfinite global loss; optimizer not executed");
   }
-  if (options.dp_partition == "packed_cost_v1")
+  if (options.dp_partition == "packed_cost_v1" && !step.nonfinite_detected)
     rwkv_dp::update_speed_model(rank_step.loads, rank_compute_s, dp_inv_speeds,
                                 dp_ema_ready);
   if (metrics.profile_rank()) {

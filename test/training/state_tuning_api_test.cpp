@@ -280,6 +280,65 @@ int main() {
           single_tile.data(), 3, s_lp.data(), s_start.data(), s_len.data());
       if (!s_summary.has_rkl || s_summary.has_multi_token_spans)
         throw std::runtime_error("single-token tile set multi-token flag");
+
+      // Regression: cross-lane / cross-doc / cross-gap / cross-span_id
+      // fragments must NEVER be spliced into one multi-token span.
+      {
+        // 1. Cross-lane/doc boundary (even with identical teacher_logp & span_id=0)
+        std::vector<TokenRklMeta> cross = {{-2.0f, 2, 0, 0}, {-2.0f, 2, 1, 0}};
+        std::vector<int> rows_adj = {63, 64};
+        std::vector<std::uint8_t> bnd = {0, 1};
+        std::vector<float> lp(2);
+        std::vector<int> st(2), ln(2);
+        const auto res = resolve_rkl_tile_spans(
+            cross.data(), 2, lp.data(), st.data(), ln.data(),
+            rows_adj.data(), bnd.data());
+        if (res.has_multi_token_spans || res.complete_spans != 0 ||
+            res.fallback_spans != 2 || ln[0] != 1 || ln[1] != 1 ||
+            std::abs(lp[0] + 1.0f) > 1e-6f || std::abs(lp[1] + 1.0f) > 1e-6f)
+          throw std::runtime_error("cross-boundary RKL fragments were spliced");
+
+        // 2. Distinct span_id (even with no boundary array & same teacher_logp)
+        std::vector<TokenRklMeta> diff_id = {{-2.0f, 2, 0, 101},
+                                             {-2.0f, 2, 1, 102}};
+        const auto res_id = resolve_rkl_tile_spans(
+            diff_id.data(), 2, lp.data(), st.data(), ln.data());
+        if (res_id.has_multi_token_spans || res_id.fallback_spans != 2 ||
+            ln[0] != 1 || ln[1] != 1)
+          throw std::runtime_error("distinct span_id RKL fragments were spliced");
+
+        // 3. Different teacher_logp with span_id=0
+        std::vector<TokenRklMeta> diff_lp = {{-2.0f, 2, 0, 0},
+                                             {-6.0f, 2, 1, 0}};
+        const auto res_lp = resolve_rkl_tile_spans(
+            diff_lp.data(), 2, lp.data(), st.data(), ln.data());
+        if (res_lp.has_multi_token_spans || ln[0] != 1 || ln[1] != 1 ||
+            std::abs(lp[0] + 1.0f) > 1e-6f || std::abs(lp[1] + 3.0f) > 1e-6f)
+          throw std::runtime_error("mismatched teacher_logp fragments were spliced");
+
+        // 4. Non-contiguous active_rows (masked zero-weight gap between rows)
+        std::vector<int> rows_gap = {10, 12};
+        std::vector<std::uint8_t> no_bnd = {0, 0};
+        const auto res_gap = resolve_rkl_tile_spans(
+            cross.data(), 2, lp.data(), st.data(), ln.data(),
+            rows_gap.data(), no_bnd.data());
+        if (res_gap.has_multi_token_spans || res_gap.fallback_spans != 2 ||
+            ln[0] != 1 || ln[1] != 1)
+          throw std::runtime_error("masked-gap RKL fragments were spliced");
+
+        // 5. Valid span starting ON a lane/doc boundary (bnd = {1, 0}) must succeed
+        std::vector<TokenRklMeta> valid_bnd = {{-3.0f, 2, 0, 77},
+                                               {-3.0f, 2, 1, 77}};
+        std::vector<int> rows_ok = {64, 65};
+        std::vector<std::uint8_t> start_bnd = {1, 0};
+        const auto res_ok = resolve_rkl_tile_spans(
+            valid_bnd.data(), 2, lp.data(), st.data(), ln.data(),
+            rows_ok.data(), start_bnd.data());
+        if (!res_ok.has_multi_token_spans || res_ok.complete_spans != 1 ||
+            ln[0] != 2 || ln[1] != 2 || st[0] != 0 || st[1] != 0 ||
+            std::abs(lp[0] + 3.0f) > 1e-6f)
+          throw std::runtime_error("valid boundary-start RKL span failed");
+      }
     }
   } catch (const std::exception &error) {
     std::cerr << "state_tuning_api_test failed: " << error.what() << '\n';

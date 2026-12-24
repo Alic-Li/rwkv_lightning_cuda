@@ -306,36 +306,63 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
 }
 
 // A row is either {"text": "..."} (every token trained) or
-// {"segments": [{"text": "...", "train": bool}, ...]}.
-std::vector<TextSegment> parse_row(const std::string &line) {
+// {"segments": [{"text": "...", "train": bool}, ...]}. When `out_bucket` is
+// non-null, an optional non-empty string `"bucket"` field is also accepted.
+std::vector<TextSegment> parse_row(const std::string &line,
+                                   std::string *out_bucket) {
+  if (out_bucket)
+    out_bucket->clear();
   std::size_t at = 0;
   expect(line, at, '{', "JSONL row must be an object");
-  const std::string key = json_string(line, at);
-  expect(line, at, ':', "missing ':' after row field");
   std::vector<TextSegment> segments;
-  if (key == "text") {
-    segments.push_back({json_string(line, at), true});
-  } else if (key == "segments") {
-    expect(line, at, '[', "segments must be an array");
-    if (at < line.size() && line[at] == ']')
-      throw std::runtime_error("segments must not be empty");
-    while (true) {
-      segments.push_back(parse_segment(line, at));
-      whitespace(line, at);
-      if (at < line.size() && line[at] == ',') {
-        expect(line, at, ',', "missing ','");
-        continue;
+  bool has_payload = false;
+  bool has_bucket = false;
+  while (true) {
+    const std::string key = json_string(line, at);
+    expect(line, at, ':', "missing ':' after row field");
+    if (key == "text" && !has_payload) {
+      segments.push_back({json_string(line, at), true});
+      has_payload = true;
+    } else if (key == "segments" && !has_payload) {
+      expect(line, at, '[', "segments must be an array");
+      if (at < line.size() && line[at] == ']')
+        throw std::runtime_error("segments must not be empty");
+      while (true) {
+        segments.push_back(parse_segment(line, at));
+        whitespace(line, at);
+        if (at < line.size() && line[at] == ',') {
+          expect(line, at, ',', "missing ','");
+          continue;
+        }
+        expect(line, at, ']', "missing closing segments bracket");
+        break;
       }
-      expect(line, at, ']', "missing closing segments bracket");
-      break;
+      has_payload = true;
+    } else if (out_bucket && key == "bucket" && !has_bucket) {
+      *out_bucket = json_string(line, at);
+      if (out_bucket->empty())
+        throw std::runtime_error("bucket must not be empty");
+      has_bucket = true;
+    } else if (!out_bucket && !has_payload) {
+      throw std::runtime_error(
+          "JSONL row must contain a text or segments field");
+    } else if (!out_bucket) {
+      throw std::runtime_error("JSONL row must contain exactly one field");
+    } else {
+      throw std::runtime_error("unknown or duplicate JSONL row field");
     }
-  } else {
-    throw std::runtime_error("JSONL row must contain a text or segments field");
+    whitespace(line, at);
+    if (at < line.size() && line[at] == ',') {
+      if (!out_bucket)
+        throw std::runtime_error("JSONL row must contain exactly one field");
+      expect(line, at, ',', "missing ','");
+      continue;
+    }
+    expect(line, at, '}', "missing closing object brace");
+    break;
   }
-  whitespace(line, at);
-  if (at < line.size() && line[at] == ',')
-    throw std::runtime_error("JSONL row must contain exactly one field");
-  expect(line, at, '}', "missing closing object brace");
+  if (!has_payload)
+    throw std::runtime_error("JSONL row must contain a text or segments field");
   if (at != line.size())
     throw std::runtime_error("trailing JSON data");
   return segments;
@@ -343,25 +370,62 @@ std::vector<TextSegment> parse_row(const std::string &line) {
 
 } // namespace
 
+std::vector<TextSegment> parse_jsonl_row(const std::string &line,
+                                         const std::string &path,
+                                         std::size_t line_number,
+                                         std::string *out_bucket) {
+  try {
+    return parse_row(line, out_bucket);
+  } catch (const std::exception &error) {
+    if (!path.empty()) {
+      throw std::runtime_error(path + ":" + std::to_string(line_number) +
+                               ": " + error.what());
+    }
+    throw;
+  }
+}
+
+std::vector<JsonlRowOffset> index_jsonl_rows(const std::string &path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    throw std::runtime_error("failed to open dataset: " + path);
+  std::vector<JsonlRowOffset> rows;
+  std::string line;
+  std::size_t line_no = 0;
+  while (true) {
+    const std::streampos pos = input.tellg();
+    if (!std::getline(input, line))
+      break;
+    ++line_no;
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line.empty())
+      continue;
+    if (static_cast<std::streamoff>(pos) < 0)
+      throw std::runtime_error("failed to tell offset in dataset: " + path);
+    rows.push_back(
+        {static_cast<std::uint64_t>(static_cast<std::streamoff>(pos)), line_no});
+  }
+  return rows;
+}
+
 JsonlTextReader::JsonlTextReader(const std::string &path)
     : input_(path), path_(path) {
   if (!input_)
     throw std::runtime_error("failed to open dataset: " + path);
 }
 
-bool JsonlTextReader::next(std::vector<TextSegment> &segments) {
+bool JsonlTextReader::next(std::vector<TextSegment> &segments,
+                           std::string *out_bucket) {
   std::string line;
   while (std::getline(input_, line)) {
     ++line_number_;
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
     if (line.empty())
       continue;
-    try {
-      segments = parse_row(line);
-      return true;
-    } catch (const std::exception &error) {
-      throw std::runtime_error(path_ + ":" + std::to_string(line_number_) +
-                               ": " + error.what());
-    }
+    segments = parse_jsonl_row(line, path_, line_number_, out_bucket);
+    return true;
   }
   return false;
 }

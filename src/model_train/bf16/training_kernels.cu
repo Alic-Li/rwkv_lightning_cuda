@@ -173,11 +173,12 @@ __device__ __forceinline__ void compute_rl_row_terms(
             1.0f + (rl.ppo_clip_high > 0.0f ? rl.ppo_clip_high
                                             : rl.ppo_clip_low);
         const bool dual_clipped =
-            (rl.ppo_dual_clip > 1.0f && rw < 0.0f && ratio > rl.ppo_dual_clip);
-        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && ratio < lo) ||
+            (rl.ppo_dual_clip > 1.0f && rw < 0.0f &&
+             eff_ratio > rl.ppo_dual_clip);
+        clipped = (rw > 0.0f && ratio > hi) || (rw < 0.0f && eff_ratio < lo) ||
                   dual_clipped;
-        const float clamped_r = fminf(fmaxf(ratio, lo), hi);
-        float surr = fminf(ratio * rw, clamped_r * rw);
+        const float clamped_r = fminf(fmaxf(eff_ratio, lo), hi);
+        float surr = fminf(eff_ratio * rw, clamped_r * rw);
         if (rl.ppo_dual_clip > 1.0f && rw < 0.0f)
           surr = fmaxf(surr, rl.ppo_dual_clip * rw);
         pg_loss = -base_scale * surr;
@@ -1277,6 +1278,7 @@ void muon_update_state_f32(cudaStream_t stream, float *time_state,
       !std::isfinite(config.momentum) || config.momentum < 0.0f ||
       config.momentum >= 1.0f || config.ns_steps <= 0 ||
       !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f ||
+      config.learning_rate * config.weight_decay >= 1.0f ||
       !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f)
     throw std::invalid_argument("invalid state Muon arguments");
   muon_kernel<<<static_cast<int>(elements / 4096), kThreads, 0, stream>>>(
@@ -1296,13 +1298,17 @@ void adam_update_state_f32(cudaStream_t stream, float *time_state,
       config.beta1 >= 1.0f || config.beta2 < 0.0f || config.beta2 >= 1.0f ||
       !std::isfinite(config.epsilon) || config.epsilon <= 0.0f ||
       !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f ||
+      config.learning_rate * config.weight_decay >= 1.0f ||
       !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f) {
     throw std::invalid_argument("invalid state Adam arguments");
   }
+  const double b1 = static_cast<double>(config.beta1);
+  const double b2 = static_cast<double>(config.beta2);
+  const double s = static_cast<double>(step);
   const float inv_bias1 =
-      1.0f / (1.0f - std::pow(config.beta1, static_cast<float>(step)));
+      static_cast<float>(1.0 / (1.0 - std::pow(b1, s)));
   const float inv_bias2 =
-      1.0f / (1.0f - std::pow(config.beta2, static_cast<float>(step)));
+      static_cast<float>(1.0 / (1.0 - std::pow(b2, s)));
   adam_kernel<<<blocks(elements), kThreads, 0, stream>>>(
       time_state, gradient, moment1, moment2, elements, config.learning_rate,
       config.beta1, config.beta2, inv_bias1, inv_bias2, config.epsilon,
