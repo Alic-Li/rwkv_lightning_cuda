@@ -39,7 +39,7 @@ def server(args, mode, label, adapter=None, state=None, resume=None, role=None,
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
     log_path = args.work / (label + ".log")
-    command = [str(args.build / f"rwkv_{mode}_tune_server"), "--model", str(args.model),
+    command = [str(args.build / (f"rwkv_{mode}_tune_server" + getattr(args, "binary_suffix", ""))), "--model", str(args.model),
                "--vocab", str(args.vocab), "--port", str(port), "--chunk", str(args.chunk),
                "--ctx", str(getattr(args, "ctx", 512)),
                "--output", str(args.work / label),
@@ -55,6 +55,7 @@ def server(args, mode, label, adapter=None, state=None, resume=None, role=None,
         command += ["--stop", json.dumps(args.default_stop)]
     if getattr(args, "default_max_tokens", None) is not None:
         command += ["--max-tokens", str(args.default_max_tokens)]
+    command += getattr(args, "extra_args", [])
     if adapter: command += ["--adapter", str(adapter)]
     if state: command += ["--state", str(state)]
     if resume: command += ["--resume", str(resume)]
@@ -234,8 +235,19 @@ def acceptance(api):
     if len(first) > 1 and "\ufffd" not in first and first[0] != first[-1]:
         inside = rollout(base, max_tokens=1, use_cache=False, stop=[first[0]])["completions"][0]
         assert inside["finish_reason"] == "length" and inside["tokens"] == reference[:1], inside
-    api.call("/v1/completions", dict(prompts=[base], stop=[], stop_token_ids=[]), 400)
-    api.call("/v1/completions", dict(prompts=[base], stop=[], stop_token_sequences=[]), 400)
+    # String stops and token stop rules may be combined in the same request.
+    combined_empty = api.call("/v1/completions", dict(prompts=[base], max_tokens=2, seed=42,
+                                                      stop=[], stop_token_ids=[], stop_token_sequences=[]))
+    assert combined_empty["completions"][0]["tokens"] == reference
+    combined_hit = api.call("/v1/completions", dict(prompts=[base], max_tokens=2, seed=42,
+                                                    stop=["\x00__never_match__"],
+                                                    stop_token_ids=[reference[0]]))["completions"][0]
+    assert combined_hit["tokens"] == reference[:1] and combined_hit["finish_reason"] == "stop"
+    assert combined_hit["matched_stop"] == reference[0]
+    many_stops = [f"__stop_{i}__" for i in range(64)]
+    assert len(api.call("/v1/completions", dict(prompts=[base], max_tokens=1, seed=42,
+                                                stop=many_stops, stop_token_ids=[]))["completions"][0]["tokens"]) == 1
+    api.call("/v1/completions", dict(prompts=[base], stop=many_stops + ["__overflow__"]), 400)
     api.call("/v1/completions", dict(prompts=[base], stop=[""]), 400)
     # Per-row context capacity is a cap, not a reason to reject the batch.
     bounded = rollout(base, use_cache=False, prompts=[[98] * (h["ctx"] - 1), base], max_tokens=2)

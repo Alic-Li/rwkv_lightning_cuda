@@ -37,6 +37,7 @@ add_library(rwkv_bf16_training STATIC
   executor_modules/chunk_plan.cpp
   executor_modules/forward.cpp
   executor_modules/output_head.cpp
+  executor_modules/prefix_tree.cpp
   executor_modules/profile.cpp
   executor_modules/tape.cpp
   executor_modules/window_backward.cpp

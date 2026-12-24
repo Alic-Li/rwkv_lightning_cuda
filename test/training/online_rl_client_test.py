@@ -317,6 +317,10 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual(online_rl.parse_stops(r'["</tool_call>", "\n\nUser:"]'),
                          ["</tool_call>", "\n\nUser:"])
         self.assertEqual(online_rl.parse_stops("[]"), [])
+        stops = [f"stop-{i}" for i in range(64)]
+        self.assertEqual(online_rl.parse_stops(json.dumps(stops)), stops)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            online_rl.parse_stops(json.dumps(stops + ["extra"]))
         self.assertEqual(online_rl.parse_stops('["结束"]'), ["结束"])
         for value in ('[""]', 'null', '"END"', '[1]', '[', '["' + 'x' * 257 + '"]',
                       '["' + '中' * 86 + '"]', r'["\ud800"]'):
