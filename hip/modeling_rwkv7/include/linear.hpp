@@ -18,6 +18,12 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
                           DeviceBuffer<unsigned char>& workspace, half* y,
                           const ProjectionAdapter* adapter = nullptr);
 
+void linear_ffn_value_dense_launch(hipStream_t stream, bool gfx90a,
+                                   int M, int K, int N, const half* x,
+                                   const half* weight_kn,
+                                   DeviceBuffer<unsigned char>& workspace,
+                                   half* y);
+
 void linear_rank_in_launch(
     hipStream_t stream,
     bool gfx90a,

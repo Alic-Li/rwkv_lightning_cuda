@@ -146,14 +146,11 @@ __global__ void tmix_lnx_rkvres_xg_kernel(
     const dtype* __restrict__ g,
     dtype* __restrict__ out,
     int64_t bth_size) {
-  __shared__ float partial[2];
   const int bth = blockIdx.x;
   if (bth >= bth_size) {
     return;
   }
   const int lane = threadIdx.x;
-  const int warp = lane >> 5;
-  const int warp_lane = lane & 31;
   const int h = bth % H;
   const int64_t base = static_cast<int64_t>(bth) * HEAD_SIZE;
   const int64_t cbase = static_cast<int64_t>(h) * HEAD_SIZE;
@@ -161,6 +158,27 @@ __global__ void tmix_lnx_rkvres_xg_kernel(
   const int64_t c = cbase + lane;
 
   const float xv = load_h1(x + idx);
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+  auto wave64_allsum = [](float val) {
+#pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+      val += __shfl_xor(val, offset, 64);
+    }
+    return val;
+  };
+  const float mean = wave64_allsum(xv) * (1.0f / 64.0f);
+  const float d = xv - mean;
+  const float var = wave64_allsum(d * d) * (1.0f / 64.0f);
+  const float rstd = rsqrtf(var + TMIX_LN_X_EPS);
+
+  const float rv = load_h1(r + idx);
+  const float kv = load_h1(k + idx);
+  const float vv = load_h1(v + idx);
+  const float rkv = wave64_allsum(rv * kv * load_h1(r_k + c));
+#else
+  __shared__ float partial[2];
+  const int warp = lane >> 5;
+  const int warp_lane = lane & 31;
   float sum = xv;
   sum = warp_sum(sum);
   if (warp_lane == 0) {
@@ -192,6 +210,7 @@ __global__ void tmix_lnx_rkvres_xg_kernel(
   __syncthreads();
   const float rkv = partial[0] + partial[1];
   __syncthreads();
+#endif
 
   const float y = (d * rstd * load_h1(weight + c) + load_h1(bias + c) + rkv * vv)
                   * load_h1(g + idx);

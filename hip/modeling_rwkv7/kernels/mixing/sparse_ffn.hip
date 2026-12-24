@@ -714,6 +714,65 @@ __global__ void sum_sparse_tiles(const half* partial, half* out) {
     reinterpret_cast<half2*>(out)[blockIdx.y * 2048 + pair] = __floats2half2_rn(sum.x, sum.y);
 }
 
+// Generalized wave64 multi-row sparse FFN for any C % 512 == 0 and F % 256 == 0.
+// One wave64 (64 threads) computes 512 output channels (8 channels / 16B per lane)
+// for a 256-feature tile, writing ordered partials for deterministic FP32 reduction.
+__global__ void cmix_sparse_multi_wave64_kernel(
+    int C, int F, const half* __restrict__ preact,
+    const half* __restrict__ weight, half* __restrict__ partials) {
+  struct alignas(16) Pack { half2 v[4]; };
+  const int num_tiles = F / kWaveFfnTile;
+  const int lane = threadIdx.x & 63;
+  const int channel = 8 * (static_cast<int>(blockIdx.y) * 64 + lane);
+  const int first = static_cast<int>(blockIdx.x) * kWaveFfnTile;
+  preact += static_cast<std::size_t>(blockIdx.z) * F;
+  partials += static_cast<std::size_t>(blockIdx.z) * num_tiles * C;
+
+  Pack sum{};
+#pragma unroll
+  for (int offset = 0; offset < kWaveFfnTile; offset += 64) {
+    const float value = fmaxf(0.0f, __half2float(preact[first + offset + lane]));
+    const int bits = __half_as_ushort(__float2half_rn(value * value));
+    unsigned long long active = __ballot(bits != 0);
+    while (active) {
+      const int source = __builtin_ctzll(active);
+      const half activation = __ushort_as_half(__shfl(bits, source, 64));
+      const int row = first + offset + source;
+      const Pack values = *reinterpret_cast<const Pack*>(
+          weight + static_cast<std::size_t>(row) * C + channel);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        sum.v[i] = __hfma2(__half2half2(activation), values.v[i], sum.v[i]);
+      active &= active - 1;
+    }
+  }
+  *reinterpret_cast<Pack*>(partials + static_cast<std::size_t>(blockIdx.x) * C + channel) = sum;
+}
+
+// Deterministic FP32 reduction across num_tiles partial tiles per row for any C % 64 == 0.
+__global__ void sum_sparse_tiles_generic(int C, int num_tiles, const half* __restrict__ partial,
+                                         half* __restrict__ out) {
+  const int half2_c = C >> 1;
+  const int lane = threadIdx.x & 63;
+  const int pair = ((static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) >> 6) * 8 + (lane & 7);
+  const auto* tiles = reinterpret_cast<const half2*>(partial) +
+                      static_cast<std::size_t>(blockIdx.y) * num_tiles * half2_c + pair;
+  float2 sum = {0.0f, 0.0f};
+  for (int tile = (lane >> 3); tile < num_tiles; tile += 8) {
+    const float2 v = __half22float2(tiles[static_cast<std::size_t>(tile) * half2_c]);
+    sum.x += v.x;
+    sum.y += v.y;
+  }
+#pragma unroll
+  for (int delta = 32; delta >= 8; delta >>= 1) {
+    sum.x += __shfl_down(sum.x, delta, 64);
+    sum.y += __shfl_down(sum.y, delta, 64);
+  }
+  if (lane < 8)
+    reinterpret_cast<half2*>(out)[static_cast<std::size_t>(blockIdx.y) * half2_c + pair] =
+        __floats2half2_rn(sum.x, sum.y);
+}
+
 void rwkv7_cmix_sparse_multi_launch(hipStream_t stream, int rows, int C, int F,
                                     const half* preact, const half* weight, half* out, half* partials) {
   if (!partials) {
@@ -722,11 +781,18 @@ void rwkv7_cmix_sparse_multi_launch(hipStream_t stream, int rows, int C, int F,
     launch(stream, rows, 1, C, F, preact, weight, out);
     return;
   }
-  if (C != 4096 || F != 16384 || rows <= 0 || rows > 65535)
+  if (C <= 0 || F <= 0 || (C % 512) != 0 || (F % 256) != 0 || rows <= 0 || rows > 65535)
     throw std::invalid_argument("invalid wave64 sparse FFN shape");
-  cmix_sparse_adapter_kernel<false, true, true>
-      <<<dim3(64, 4, rows), 128, 0, stream>>>(C, preact, weight, partials);
-  sum_sparse_tiles<<<dim3(64, rows), 256, 0, stream>>>(partials, out);
+  if (C == 4096 && F == 16384) {
+    cmix_sparse_adapter_kernel<false, true, true>
+        <<<dim3(64, 4, rows), 128, 0, stream>>>(C, preact, weight, partials);
+    sum_sparse_tiles<<<dim3(64, rows), 256, 0, stream>>>(partials, out);
+    return;
+  }
+  const int num_tiles = F / kWaveFfnTile;
+  cmix_sparse_multi_wave64_kernel<<<dim3(num_tiles, C / 512, rows), 64, 0, stream>>>(
+      C, F, preact, weight, partials);
+  sum_sparse_tiles_generic<<<dim3(C / 64, rows), 256, 0, stream>>>(C, num_tiles, partials, out);
 }
 
 void rwkv7_cmix_sparse_down_relu_one_launch(
@@ -739,17 +805,25 @@ void rwkv7_cmix_sparse_down_relu_one_launch(
   if (C <= 0 || F <= 0 || C % 256 || F % 128)
     throw std::invalid_argument("sparse CMix requires C multiple of 256 and F multiple of 128");
   if (partials) {
-    if (producer)
+    if (producer) {
       cmix_sparse_adapter_kernel<true, true>
           <<<dim3(64, 9), 256, 0, stream>>>(C, preact, value_fc, partials, *producer);
-    else
-      cmix_sparse_adapter_kernel<false, true>
-          <<<dim3(64, 8), 256, 0, stream>>>(C, preact, value_fc, partials);
-    if (producer)
       ordered_sparse_correct<<<64, 256, 0, stream>>>(partials, out, *producer);
-    else
-      ordered_sparse_sum<<<32, 64, 0, stream>>>(partials, out);
-    return;
+      return;
+    }
+    if (C == 4096 && F == 16384) {
+      cmix_sparse_adapter_kernel<false, true, true>
+          <<<dim3(64, 4, 1), 128, 0, stream>>>(C, preact, value_fc, partials);
+      sum_sparse_tiles<<<dim3(64, 1), 256, 0, stream>>>(partials, out);
+      return;
+    }
+    if ((C % 512) == 0 && (F % 256) == 0) {
+      const int num_tiles = F / kWaveFfnTile;
+      cmix_sparse_multi_wave64_kernel<<<dim3(num_tiles, C / 512, 1), 64, 0, stream>>>(
+          C, F, preact, value_fc, partials);
+      sum_sparse_tiles_generic<<<dim3(C / 64, 1), 256, 0, stream>>>(C, num_tiles, partials, out);
+      return;
+    }
   }
   zero_vec4_kernel<<<(C / 8 + 127) / 128, 128, 0, stream>>>(out, C / 8);
   if (producer && gfx90a && C == 4096 && F == 16384) {
@@ -758,7 +832,7 @@ void rwkv7_cmix_sparse_down_relu_one_launch(
             C, preact, value_fc, out, *producer);
     return;
   }
-  if (gfx90a && C == 4096 && F == 16384) {
+  if (gfx90a && (C % (2 * kWaveFfnThreads)) == 0 && (F % kWaveFfnTile) == 0) {
     cmix_sparse_wave64_kernel<<<dim3(F / kWaveFfnTile, C / (2 * kWaveFfnThreads)),
                                 kWaveFfnThreads, 0, stream>>>(C, preact, value_fc, out);
     return;

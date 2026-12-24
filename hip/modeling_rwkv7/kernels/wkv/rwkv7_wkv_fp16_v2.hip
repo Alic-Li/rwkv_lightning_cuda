@@ -431,6 +431,111 @@ bool use_v2_seq(int B, int T) {
          (B == 8 && T >= 8);
 }
 
+// Single-wave64 T==1 WKV recurrence for CDNA (gfx90a): coalesced 128B token loads,
+// zero s_barrier (single wavefront), and 128-bit uint4 LDS broadcasts matching seq_v2.
+template <int MinBlocks>
+__global__ __launch_bounds__(N, MinBlocks) void wkv_fp16_one_cdna_kernel(
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ a_ptr,
+    const half* __restrict__ b_ptr,
+    half* __restrict__ y_ptr,
+    const int* __restrict__ elapsed_t,
+    const int32_t* __restrict__ slot_indices = nullptr) {
+  const int bh = blockIdx.x;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+  const int i = threadIdx.x;
+  const int64_t token = static_cast<int64_t>(b_id) * C + h * N;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (slot < 0) {
+    y_ptr[token + i] = __float2half_rn(0.0f);
+    return;
+  }
+
+  half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
+
+  __shared__ __align__(128) half s_r[N], s_w[N], s_k[N], s_a[N], s_b[N];
+  const half r_cur = r_ptr[token + i];
+  const half w_cur = w_ptr[token + i];
+  const half k_cur = k_ptr[token + i];
+  const half v_cur = v_ptr[token + i];
+  const half a_cur = a_ptr[token + i];
+  const half b_cur = b_ptr[token + i];
+
+  half2 state[HALF2_N];
+#pragma unroll
+  for (int j = 0; j < HALF2_N; ++j) {
+    state[j] = load_state_kv(state_base, i, j);
+  }
+
+  s_a[i] = a_cur;
+  s_w[i] = w_delta(w_cur, w0_ptr, h * N + i, elapsed_t[slot] + h * N + i);
+  s_k[i] = k_cur;
+  s_b[i] = b_cur;
+  s_r[i] = r_cur;
+#if RWKV_HIP_CDNA_MFMA
+  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+  __syncthreads();
+#endif
+
+  const uint4* a4 = reinterpret_cast<const uint4*>(s_a);
+  const uint4* w4 = reinterpret_cast<const uint4*>(s_w);
+  const uint4* k4 = reinterpret_cast<const uint4*>(s_k);
+  const uint4* b4 = reinterpret_cast<const uint4*>(s_b);
+  const uint4* r4 = reinterpret_cast<const uint4*>(s_r);
+
+  half2 sa2 = {0.0f, 0.0f};
+#pragma unroll
+  for (int g = 0; g < 8; ++g) {
+    const uint4 av = a4[g];
+    half2 ah[4];
+    __builtin_memcpy(ah, &av, 16);
+    sa2 = __hfma2(ah[0], state[g * 4 + 0], sa2);
+    sa2 = __hfma2(ah[1], state[g * 4 + 1], sa2);
+    sa2 = __hfma2(ah[2], state[g * 4 + 2], sa2);
+    sa2 = __hfma2(ah[3], state[g * 4 + 3], sa2);
+  }
+  const half sa = sa2.x + sa2.y;
+  sa2 = __halves2half2(sa, sa);
+
+  const half2 vv2 = {v_cur, v_cur};
+  half2 y2 = {0.0f, 0.0f};
+#pragma unroll
+  for (int g = 0; g < 8; ++g) {
+    const uint4 wv = w4[g];
+    const uint4 kv = k4[g];
+    const uint4 bv = b4[g];
+    const uint4 rv = r4[g];
+    half2 wh[4], kh[4], bh[4], rh[4];
+    __builtin_memcpy(wh, &wv, 16);
+    __builtin_memcpy(kh, &kv, 16);
+    __builtin_memcpy(bh, &bv, 16);
+    __builtin_memcpy(rh, &rv, 16);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int j = g * 4 + q;
+      half2 s = state[j];
+      s = __hfma2(s, wh[q], __hfma2(kh[q], vv2, __hfma2(sa2, bh[q], s)));
+      state[j] = s;
+      y2 = __hfma2(s, rh[q], y2);
+    }
+  }
+  y_ptr[token + i] = y2.x + y2.y;
+
+#pragma unroll
+  for (int j = 0; j < HALF2_N; ++j) {
+    store_state_kv(state_base, i, j, state[j]);
+  }
+}
+
 void launch_wkv_fp16_one(
     hipStream_t stream,
     int B,
@@ -450,6 +555,11 @@ void launch_wkv_fp16_one(
     const char* err_msg) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument(err_msg);
+  if (rwkv_hip::is_cdna_device()) {
+    wkv_fp16_one_cdna_kernel<4><<<dim3(B * H), dim3(N), 0, stream>>>(
+        C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);
+    return;
+  }
   if (B <= 2 || B > 128) {
     wkv_fp16_v1_kernel<true, false, 2><<<dim3(B * H), dim3(N), 0, stream>>>(
         B, 1, C, H, state, r, w, w0, k, v, a, b, y, elapsed_t, slot_indices);

@@ -122,28 +122,34 @@ void linear_orig_layout_launch(
     workspace.resize(bytes, "alloc backend hipblasLt workspace");
     return true;
   };
-  if (gfx90a && adapter == nullptr && fp16_autotune_enabled() &&
-      M >= 4 && (M <= 64 || M % 64 == 0) &&
-      K >= 2048 && N >= 2048 && (K & 7) == 0 && (N & 7) == 0) {
-    const std::size_t ws_bytes = static_cast<std::size_t>(32) << 20;
-    if (!ensure_workspace(ws_bytes))
-      return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
-    rwkv7_v3a_linear_f16_orig_tuned_launch(stream, M, K, N, x, weight_orig,
-                                          workspace.p, ws_bytes, y);
-    return;
-  }
-  if (gfx90a && K == 4096) {
-    // Each wave reads aligned vectors of eight FP16 values from an NK weight.
-    const bool wave_shape = (M == 1 && (N == 4096 || N == 16384 || N == 65536)) ||
-                            (M == 2 && N == 4096);
-    if (wave_shape && (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(weight_orig) % 16 == 0)) {
+  // On gfx90a, wave64 Half8 GEMV/small-M beats BLAS for M==1 across all shapes,
+  // and for M=2..4 on wide outputs (N >= 16384: 7.2B FfnKey and 2.9B/7.2B Head).
+  if (gfx90a && K >= 512 && (K & 7) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(weight_orig) % 16 == 0)) {
+    const bool wave_shape = (adapter != nullptr)
+        ? (M == 1 && K == 4096 && (N == 4096 || N == 16384 || N == 65536))
+        : (M == 1 || (M >= 2 && M <= 4 && N >= 16384));
+    if (wave_shape) {
       rwkv7_v3a_linear_wave64_f16_launch(stream, M, K, N, x, weight_orig, y, adapter);
       return;
     }
     if (adapter != nullptr)
       throw std::invalid_argument(
           "adapter latent producer requires the fp16 wave64 decode path");
+  } else if (adapter != nullptr) {
+    throw std::invalid_argument(
+        "adapter latent producer requires the fp16 wave64 decode path");
+  }
+  if (gfx90a && adapter == nullptr && fp16_autotune_enabled() &&
+      M >= 2 && (M <= 64 || M % 32 == 0) &&
+      K >= 2048 && N >= 2048 && (K & 7) == 0 && (N & 7) == 0) {
+    const std::size_t ws_bytes = static_cast<std::size_t>(32) << 20;
+    if (!ensure_workspace(ws_bytes))
+      return rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+    rwkv7_v3a_linear_f16_orig_tuned_launch(stream, M, K, N, x, weight_orig,
+                                          workspace.p, ws_bytes, y, true);
+    return;
   }
   if (M == 1) {
     if (group == LinearGroup::FfnKey) {
@@ -251,6 +257,39 @@ void linear_weight_launch(hipStream_t stream, bool gfx90a, LinearGroup group,
   }
 }
 
+void linear_ffn_value_dense_launch(
+    hipStream_t stream, bool gfx90a, int M, int K, int N,
+    const half* x, const half* weight_kn,
+    DeviceBuffer<unsigned char>& workspace, half* y) {
+  if (gfx90a && fp16_autotune_enabled() &&
+      M >= 1 && (M <= 64 || M % 32 == 0) &&
+      K >= 2048 && N >= 2048 && (K & 7) == 0 && (N & 7) == 0) {
+    constexpr std::size_t ws_bytes = static_cast<std::size_t>(32) << 20;
+    bool have_ws = (workspace.n >= ws_bytes);
+    if (!have_ws) {
+      hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(stream, &status) == hipSuccess &&
+          status == hipStreamCaptureStatusNone) {
+        workspace.resize(ws_bytes, "alloc backend hipblasLt workspace");
+        have_ws = true;
+      }
+    }
+    if (have_ws) {
+      rwkv7_v3a_linear_f16_orig_tuned_launch(stream, M, K, N, x, weight_kn,
+                                             workspace.p, ws_bytes, y, false);
+      return;
+    }
+  }
+  if (gfx90a && K == 16384 && N == 4096 &&
+      (M == 2 || M == 4 || M == 8 || M == 16 || M == 32)) {
+    const int algo = M == 32 ? 5 : 0;
+    rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, M, K, N, x, weight_kn,
+                                            nullptr, 0, algo, y, false);
+    return;
+  }
+  rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight_kn, y);
+}
+
 void linear_rank_in_launch(
     hipStream_t stream,
     bool gfx90a,
@@ -263,8 +302,8 @@ void linear_rank_in_launch(
     half* y) {
   if (rows <= kLowrankInRowsT) {
     rwkv7_v3a_linear_t_f16_launch(stream, rows, K, N, x, weight_t, y);
-  } else if (gfx90a && rows >= 256 && weight_t) {
-    // On gfx90a, OP_N/OP_N hits slow MT4x16x64 at large prefill M while small M benefits from GSU8 split-K.
+  } else if (gfx90a && weight_t) {
+    // On gfx90a, OP_T/OP_N avoids rocBLAS Tensile picking slow MT32x32x64/MT4x16x64 on OP_N/OP_N.
     rwkv7_v3a_linear_f16_orig_launch(stream, rows, K, N, x, weight_t, y);
   } else {
     rwkv7_v3a_linear_f16_launch(stream, rows, K, N, x, weight, y);

@@ -154,6 +154,14 @@ bool allow_3way_rkv() {
   return enabled;
 }
 
+bool allow_fp16_3way_rkv() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("RWKV_FP16_3WAY");
+    return !(env && env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
 bool allow_wkv_fused_one() {
   static const bool enabled = []() {
     const char* env = std::getenv("RWKV_WKV_FUSED_ONE");
@@ -636,6 +644,12 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
         w.att_receptance_w->is_int8() && w.att_receptance_w->i8_packed &&
         w.att_key_w->is_int8() && w.att_key_w->i8_packed &&
         w.att_value_w->is_int8() && w.att_value_w->i8_packed;
+    const bool use_fp16_3way_rkv =
+        allow_fp16_3way_rkv() && !ctx.packed_adapters && !ctx.uniform_adapter &&
+        rows <= 128 && C >= 1024 &&
+        !w.att_receptance_w->is_quantized() &&
+        !w.att_key_w->is_quantized() &&
+        !w.att_value_w->is_quantized();
     if (use_3way_rkv) {
       const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
       rwkv7_w8a16_linear_3way_launch(
@@ -645,6 +659,14 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
           reinterpret_cast<const half*>(w.att_receptance_w->scale.p),
           reinterpret_cast<const half*>(w.att_key_w->scale.p),
           reinterpret_cast<const half*>(w.att_value_w->scale.p),
+          buf.r, buf.k, buf.v_base, lt_workspace.p, lt_workspace.n);
+      profiler.end(stream, profile_att_rkv);
+    } else if (use_fp16_3way_rkv) {
+      const int profile_att_rkv = profiler.begin(stream, "att_rkv_3way");
+      rwkv7_v3a_linear_orig_3way_f16_launch(
+          stream, rows, C, C,
+          buf.xr, buf.xk, buf.xv,
+          hp(w.att_receptance_w), hp(w.att_key_w), hp(w.att_value_w),
           buf.r, buf.k, buf.v_base, lt_workspace.p, lt_workspace.n);
       profiler.end(stream, profile_att_rkv);
     } else {
@@ -665,14 +687,15 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
     bool v_done = false;
 
     const bool use_lr_mma =
-        rows >= (dense ? 5 : 9) && C >= kLowrankFusedMinC && (C % 64 == 0) &&
+        rows >= 3 && C >= kLowrankFusedMinC && (C % 64 == 0) &&
         (Rw % 32 == 0) && (Ra % 32 == 0) && (Rg % 32 == 0) &&
         (layer == 0 || (Rv % 32 == 0)) &&
         rwkv7_v3a_lowrank_mma_supported();
     const bool use_lr_fused = use_lr_mma || (C >= kLowrankFusedMinC && rows <= lr_limit);
+    const bool use_lr_preact = use_lr_fused;
     const bool use_lr_lt =
-        rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
-        (use_lr_mma || (C >= kLowrankFusedMinC && rows > lr_limit));
+        !use_lr_preact && rows > 8 && rows <= 96 && rwkv7_v3a_lt_autotune_enabled() &&
+        (C >= kLowrankFusedMinC && rows > lr_limit);
 
     const int profile_att_lowrank = profiler.begin(stream, "att_lowrank");
     if (use_lr_lt) {
@@ -682,6 +705,16 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
       if (layer != 0) {
         rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, rows, C, Rv, buf.xv, hp(w.att_v1_t), lt_workspace.p, lt_workspace.n, buf.v1);
       }
+    } else if (use_lr_preact && layer != 0) {
+      rwkv7_v3a_linear_wagv_rank_in_preact_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, Rv, buf.xw, buf.xa, buf.xg, buf.xv,
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
+          buf.w1, buf.a1, buf.g1, buf.v1, lt_workspace.p, lt_workspace.n);
+    } else if (use_lr_preact) {
+      rwkv7_v3a_linear_wag_rank_in_preact_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, buf.xw, buf.xa, buf.xg,
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
+          buf.w1, buf.a1, buf.g1, lt_workspace.p, lt_workspace.n);
     } else if (use_lr_fused && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, buf.xw, buf.xa, buf.xg, buf.xv,
@@ -700,7 +733,18 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
     profiler.end(stream, profile_att_lowrank);
 
     const int profile_att_lowrank_out = profiler.begin(stream, "att_lowrank_out");
-    if (use_lr_fused && layer != 0) {
+    if (use_lr_preact && layer != 0) {
+      rwkv7_v3a_linear_wagv_rank_out_preact_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, Rv, buf.w1, buf.a1, buf.g1, buf.v1,
+          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
+          buf.v_base, buf.v_first, hp(w.att_v0), buf.w12, buf.a12, buf.g, buf.v_out);
+      v_use = buf.v_out;
+      v_done = true;
+    } else if (use_lr_preact) {
+      rwkv7_v3a_linear_wag_rank_out_preact_f16_launch(
+          stream, rows, C, Rw, Ra, Rg, buf.w1, buf.a1, buf.g1,
+          hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), buf.w12, buf.a12, buf.g);
+    } else if (use_lr_fused && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, buf.w1, buf.a1, buf.g1, buf.v1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
@@ -868,6 +912,10 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
     if (*ctx.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
         w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
       cmix_mode = CmixMode::NoFcRows2;
+    } else if (*ctx.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
+               !w.ffn_value_w->is_quantized() && (C % 2560) == 0 && (F % 1024) == 0 &&
+               rows <= 32) {
+      cmix_mode = CmixMode::NoFcRows2;
     }
 
     const bool fuse_ffn_key_relu2 =
@@ -908,6 +956,10 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
           rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
               stream, B, T, C, F, buf.hid, w.ffn_value_w->i8.p,
               reinterpret_cast<const half*>(w.ffn_value_w->scale.p), buf.cmix_out);
+        } else if (rows > 12) {
+          rwkv7_cmix_sparse_down_relu_rows_fp32ws_launch(
+              stream, B, T, C, F, buf.hid, hp(w.ffn_value_w),
+              lt_workspace.p, lt_workspace.n, buf.cmix_out);
         } else {
           rwkv7_cmix_sparse_down_relu_rows_t512_launch(stream, B, T, C, F, buf.hid, hp(w.ffn_value_w), buf.cmix_out);
         }
@@ -935,7 +987,7 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
             stream, rows, F, C, buf.hid, w.ffn_value_w->planes.p,
             reinterpret_cast<const half2*>(w.ffn_value_w->scale.p), buf.cmix_out,
             w.ffn_value_w->quant_bits, lt_workspace.p, lt_workspace.n);
-      } else if (rows >= 48 && rwkv7_v3a_lt_autotune_enabled()) {
+      } else if (rwkv7_v3a_lt_autotune_enabled()) {
         rwkv7_v3a_linear_f16_lt_best_launch(
             stream, rows, F, C, buf.hid, hp(w.ffn_value_w), lt_workspace.p, lt_workspace.n, buf.cmix_out);
       } else {

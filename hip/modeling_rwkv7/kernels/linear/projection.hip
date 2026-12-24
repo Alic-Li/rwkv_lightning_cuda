@@ -62,7 +62,7 @@ struct ThreadBlasHandles {
   std::map<PlanKey, std::unique_ptr<LtDescriptors>> plans;
   using F32OutPlanKey = std::tuple<int, int, int, std::size_t>;
   std::map<F32OutPlanKey, std::unique_ptr<LtDescriptors>> f32out_plans;
-  using TunedKey = std::tuple<int, int, int, std::size_t>;
+  using TunedKey = std::tuple<int, int, int, std::size_t, bool>;
   std::map<TunedKey, std::unique_ptr<TunedFp16Plan>> tuned;
   ~ThreadBlasHandles() {
     tuned.clear();
@@ -360,6 +360,53 @@ __global__ __launch_bounds__(Threads, 1) void linear_orig_rows_f16_kernel(
           }
         }
       }
+    }
+  }
+}
+
+template <int Rows, int OutTile>
+__global__ __launch_bounds__(256, 2) void linear_wave64_ot_f16_kernel(
+    int K, const half* __restrict__ x, const half* __restrict__ w, int N, half* __restrict__ y) {
+  using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+  const int lane = threadIdx.x & 63;
+  const int wave_id = (static_cast<int>(blockIdx.x) * 4) + (threadIdx.x >> 6);
+  const int n0 = wave_id * OutTile;
+  if (n0 >= N) return;
+  float sum[Rows][OutTile];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r)
+#pragma unroll
+    for (int j = 0; j < OutTile; ++j)
+      sum[r][j] = 0.0f;
+  for (int k = lane * 8; k < K; k += 512) {
+    Half8 xvec[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      xvec[r] = *reinterpret_cast<const Half8*>(x + static_cast<std::size_t>(r) * K + k);
+#pragma unroll
+    for (int j = 0; j < OutTile; ++j) {
+      const int n = n0 + j;
+      if (n < N) {
+        const Half8 wvec = *reinterpret_cast<const Half8*>(w + static_cast<std::size_t>(n) * K + k);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            sum[r][j] = fmaf(float(wvec[i]), float(xvec[r][i]), sum[r][j]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int j = 0; j < OutTile; ++j) {
+      float acc = sum[r][j];
+#pragma unroll
+      for (int offset = 32; offset; offset >>= 1)
+        acc += __shfl_down(acc, offset, 64);
+      if (lane == 0 && (n0 + j) < N)
+        y[static_cast<std::size_t>(r) * N + (n0 + j)] = __float2half_rn(acc);
     }
   }
 }
@@ -1100,6 +1147,184 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_out_f16_kernel(
   }
 }
 
+// Wave64 multi-row low-rank input projection: y_g[m, r] = dot(x_g[m, :], wt_g[r, :]).
+// Each wave64 owns one rank r and reuses coalesced 16-byte Half8 weight loads across RowTile rows.
+template <int RowTile, bool HasV>
+__global__ __launch_bounds__(256, 2) void linear_wagv_rank_in_wave64_kernel(
+    int M, int K, int Rw, int Ra, int Rg, int Rv,
+    const dtype* __restrict__ xw, const dtype* __restrict__ xa,
+    const dtype* __restrict__ xg, const dtype* __restrict__ xv,
+    const dtype* __restrict__ w1_t, const dtype* __restrict__ a1_t,
+    const dtype* __restrict__ g1_t, const dtype* __restrict__ v1_t,
+    dtype* __restrict__ w1, dtype* __restrict__ a1,
+    dtype* __restrict__ g1, dtype* __restrict__ v1) {
+  using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+  const int wave = threadIdx.x >> 6;
+  const int lane = threadIdx.x & 63;
+  const int r = static_cast<int>(blockIdx.x) * 4 + wave;
+  const int m0 = static_cast<int>(blockIdx.y) * RowTile;
+  const int group = static_cast<int>(blockIdx.z);
+  int R = Rw;
+  const dtype* x = xw;
+  const dtype* wt = w1_t;
+  dtype* y = w1;
+  if (group == 1) {
+    R = Ra; x = xa; wt = a1_t; y = a1;
+  } else if (group == 2) {
+    R = Rg; x = xg; wt = g1_t; y = g1;
+  } else if constexpr (HasV) {
+    if (group == 3) {
+      R = Rv; x = xv; wt = v1_t; y = v1;
+    }
+  }
+  if (r >= R || m0 >= M) return;
+
+  const int m_cnt = (m0 + RowTile <= M) ? RowTile : (M - m0);
+  const dtype* w_row = wt + static_cast<std::size_t>(r) * K;
+  float sum[RowTile];
+#pragma unroll
+  for (int j = 0; j < RowTile; ++j) sum[j] = 0.0f;
+
+  for (int k = lane * 8; k < K; k += 512) {
+    const Half8 wv = *reinterpret_cast<const Half8*>(w_row + k);
+#pragma unroll
+    for (int j = 0; j < RowTile; ++j) {
+      if (j < m_cnt) {
+        const Half8 xv_vec = *reinterpret_cast<const Half8*>(
+            x + static_cast<std::size_t>(m0 + j) * K + k);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          sum[j] = fmaf(float(wv[i]), float(xv_vec[i]), sum[j]);
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < RowTile; ++j) {
+    if (j < m_cnt) {
+      float acc = sum[j];
+#pragma unroll
+      for (int offset = 32; offset; offset >>= 1)
+        acc += __shfl_down(acc, offset, 64);
+      if (lane == 0) {
+        y[static_cast<std::size_t>(m0 + j) * R + r] = __float2half_rn(acc);
+      }
+    }
+  }
+}
+
+// Generalized multi-row low-rank output projection with LDS-cached activated inputs
+// and fused v_res gating for group == 3. Works for any C > 0 and K <= 512.
+template <int RowTile, bool HasV>
+__global__ __launch_bounds__(256, 2) void linear_wagv_rank_out_wave64_kernel(
+    int M, int C, int Kw, int Ka, int Kg, int Kv,
+    const dtype* __restrict__ w1, const dtype* __restrict__ a1,
+    const dtype* __restrict__ g1, const dtype* __restrict__ v1,
+    const dtype* __restrict__ w2_t, const dtype* __restrict__ a2_t,
+    const dtype* __restrict__ g2_t, const dtype* __restrict__ v2_t,
+    const dtype* __restrict__ v, const dtype* __restrict__ v_first,
+    const dtype* __restrict__ v0,
+    dtype* __restrict__ w, dtype* __restrict__ a,
+    dtype* __restrict__ g, dtype* __restrict__ v_out) {
+  const int group = static_cast<int>(blockIdx.z);
+  const int m0 = static_cast<int>(blockIdx.y) * RowTile;
+  if (m0 >= M) return;
+  const int m_cnt = (m0 + RowTile <= M) ? RowTile : (M - m0);
+
+  int K = Kw;
+  const dtype* x = w1;
+  const dtype* wt = w2_t;
+  dtype* out = w;
+  if (group == 1) {
+    K = Ka; x = a1; wt = a2_t; out = a;
+  } else if (group == 2) {
+    K = Kg; x = g1; wt = g2_t; out = g;
+  } else if constexpr (HasV) {
+    if (group == 3) {
+      K = Kv; x = v1; wt = v2_t; out = v_out;
+    }
+  }
+
+  __shared__ float inputs[RowTile][512];
+  const int total_in = m_cnt * K;
+  for (int idx = threadIdx.x; idx < total_in; idx += 256) {
+    const int r = idx / K;
+    const int k = idx - r * K;
+    float z = __half2float(x[static_cast<std::size_t>(m0 + r) * K + k]);
+    if (group == 0) z = tanhf(z);
+    else if (group == 2) z = 1.0f / (1.0f + expf(-z));
+    inputs[r][k] = z;
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x & 15;
+  const int n = ((static_cast<int>(blockIdx.x) * 256 + threadIdx.x) >> 4) * 2;
+  if (n >= C) return;
+  const bool has_n1 = (n + 1 < C);
+
+  float acc[RowTile][2];
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r) {
+    acc[r][0] = 0.0f;
+    acc[r][1] = 0.0f;
+  }
+
+  const int K2 = K & ~1;
+  const dtype* wt0 = wt + static_cast<std::size_t>(n) * K;
+  const dtype* wt1 = has_n1 ? (wt + static_cast<std::size_t>(n + 1) * K) : wt0;
+  for (int k = lane * 2; k < K2; k += 32) {
+    const float2 p0 = __half22float2(load_pair(wt0 + k));
+    const float2 p1 = has_n1 ? __half22float2(load_pair(wt1 + k)) : make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+      if (r < m_cnt) {
+        const float in0 = inputs[r][k];
+        const float in1 = inputs[r][k + 1];
+        acc[r][0] = fmaf(in0, p0.x, acc[r][0]);
+        acc[r][0] = fmaf(in1, p0.y, acc[r][0]);
+        if (has_n1) {
+          acc[r][1] = fmaf(in0, p1.x, acc[r][1]);
+          acc[r][1] = fmaf(in1, p1.y, acc[r][1]);
+        }
+      }
+    }
+  }
+  if ((K & 1) && lane == 0) {
+    const float w0_last = __half2float(wt0[K - 1]);
+    const float w1_last = has_n1 ? __half2float(wt1[K - 1]) : 0.0f;
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+      if (r < m_cnt) {
+        const float in_last = inputs[r][K - 1];
+        acc[r][0] = fmaf(in_last, w0_last, acc[r][0]);
+        if (has_n1) acc[r][1] = fmaf(in_last, w1_last, acc[r][1]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r) {
+    if (r < m_cnt) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        float sum = acc[r][j];
+#pragma unroll
+        for (int delta = 8; delta; delta >>= 1) sum += __shfl_down(sum, delta, 16);
+        if (lane == 0 && (j == 0 || has_n1)) {
+          const std::size_t idx = static_cast<std::size_t>(m0 + r) * C + (n + j);
+          if constexpr (HasV) {
+            if (group == 3) {
+              const float value = __half2float(v[idx]);
+              const float gate = 1.0f / (1.0f + expf(-(__half2float(v0[n + j]) + sum)));
+              sum = value + (__half2float(v_first[idx]) - value) * gate;
+            }
+          }
+          out[idx] = __float2half_rn(sum);
+        }
+      }
+    }
+  }
+}
+
 // A block computes 32 channels of one low-rank projection for all four
 // verification tokens. Cache the activated inputs once per block in LDS.
 __global__ void verify_rank_out(
@@ -1475,19 +1700,26 @@ void rwkv7_v3a_linear_f16_orig_f32out_launch(
 void rwkv7_v3a_linear_wave64_f16_launch(
     hipStream_t stream, int M, int K, int N, const half* x, const half* weight, half* y,
     const rwkv7_server::modeling::ProjectionAdapter* adapter) {
-  if ((M != 1 && M != 2) || K % 8 != 0)
-    throw std::invalid_argument("wave64 linear requires one or two rows and K divisible by eight");
+  if ((M < 1 || M > 4) || K % 8 != 0)
+    throw std::invalid_argument("wave64 linear requires 1..4 rows and K divisible by eight");
   const rwkv7_server::modeling::ProjectionAdapter e =
       adapter ? *adapter : rwkv7_server::modeling::ProjectionAdapter{};
-  const int blocks = (N + 3) / 4;
   if (e.latent) {
+    if (M != 1)
+      throw std::invalid_argument("wave64 adapter producer requires M == 1");
+    const int blocks = (N + 3) / 4;
     linear_wave64_f16_kernel<1, true><<<blocks + e.max_rank, 256, 0, stream>>>(K, x, weight, N, y, e);
     return;
   }
-  if (M == 1)
-    linear_wave64_f16_kernel<1><<<blocks, 256, 0, stream>>>(K, x, weight, N, y, e);
-  else
-    linear_wave64_f16_kernel<2><<<blocks, 256, 0, stream>>>(K, x, weight, N, y, e);
+  if (M == 1) {
+    linear_wave64_f16_kernel<1><<<(N + 3) / 4, 256, 0, stream>>>(K, x, weight, N, y, e);
+  } else if (M == 2) {
+    linear_wave64_ot_f16_kernel<2, 2><<<(N + 7) / 8, 256, 0, stream>>>(K, x, weight, N, y);
+  } else if (M == 3) {
+    linear_wave64_ot_f16_kernel<3, 2><<<(N + 7) / 8, 256, 0, stream>>>(K, x, weight, N, y);
+  } else {
+    linear_wave64_ot_f16_kernel<4, 2><<<(N + 7) / 8, 256, 0, stream>>>(K, x, weight, N, y);
+  }
 }
 
 void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
@@ -1592,23 +1824,30 @@ void rwkv7_v3a_linear_f16_orig_lt_cfg_launch(
 void rwkv7_v3a_linear_f16_orig_tuned_launch(
     hipStream_t stream, int M, int K, int N,
     const half* x, const half* weight_orig,
-    void* workspace, std::size_t workspace_bytes, half* y) {
+    void* workspace, std::size_t workspace_bytes, half* y,
+    bool transpose_weight) {
   if (M == 0 || N == 0 || K == 0) {
     return;
   }
+  auto fallback_blas = [&]() {
+    if (transpose_weight)
+      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+    else
+      rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight_orig, y);
+  };
   auto& handles = thread_blas_handles();
   const std::size_t ws_cap = workspace ? workspace_bytes : 0;
-  const auto key = std::make_tuple(M, K, N, ws_cap);
+  const auto key = std::make_tuple(M, K, N, ws_cap, transpose_weight);
   auto it = handles.tuned.find(key);
   if (it == handles.tuned.end()) {
     // Capture can replay an existing plan, but a cold miss must not time
     // kernels, initialize Lt or read the disk cache on the capturing stream.
     hipStreamCaptureStatus status;
-    if ((M > 64 && M % 64 != 0) ||
+    if ((M > 64 && M % 32 != 0) ||
         hipStreamIsCapturing(stream, &status) != hipSuccess ||
         status != hipStreamCaptureStatusNone ||
         (!handles.lt && hipblasLtCreate(&handles.lt) != HIPBLAS_STATUS_SUCCESS)) {
-      rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+      fallback_blas();
       return;
     }
     const auto lt = handles.lt;
@@ -1616,18 +1855,22 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
     auto& plan = *plan_ptr;
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    const hipblasOperation_t transa = HIPBLAS_OP_T;
+    const hipblasOperation_t transa = transpose_weight ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     const hipblasOperation_t transb = HIPBLAS_OP_N;
+    const int lda = transpose_weight ? K : N;
+    const std::uint64_t a_rows = static_cast<std::uint64_t>(transpose_weight ? K : N);
+    const std::uint64_t a_cols = static_cast<std::uint64_t>(transpose_weight ? N : K);
 
     bool desc_ok =
         hipblasLtMatmulDescCreate(&plan.op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == HIPBLAS_STATUS_SUCCESS &&
-        hipblasLtMatrixLayoutCreate(&plan.a, HIP_R_16F, K, N, K) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&plan.a, HIP_R_16F, a_rows, a_cols, lda) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatrixLayoutCreate(&plan.b, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatrixLayoutCreate(&plan.c, HIP_R_16F, N, M, N) == HIPBLAS_STATUS_SUCCESS;
 
-    const rwkv_hip_gemm_cache::Key cache_key{2u, M, N, K, K, K, 1u};
+    const rwkv_hip_gemm_cache::Key cache_key{
+        2u, M, N, K, lda, K, transpose_weight ? 1u : 0u};
     bool restored = false;
     if (desc_ok) {
       restored = rwkv_hip_gemm_cache::lookup_and_restore(
@@ -1653,22 +1896,9 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
         bool pick_rocblas = false;
         hipEvent_t e0 = nullptr, e1 = nullptr;
         if (hipEventCreate(&e0) == hipSuccess && hipEventCreate(&e1) == hipSuccess) {
-          // Never persist a candidate if a launch or timing operation failed.
-          auto measure = [&](auto launch, int index) {
-            if (launch() != HIPBLAS_STATUS_SUCCESS ||
-                hipEventRecord(e0, stream) != hipSuccess) return;
-            for (int repeat = 0; repeat < 5; ++repeat) {
-              if (launch() != HIPBLAS_STATUS_SUCCESS) return;
-            }
-            float ms = 0;
-            if (hipEventRecord(e1, stream) == hipSuccess &&
-                hipEventSynchronize(e1) == hipSuccess &&
-                hipEventElapsedTime(&ms, e0, e1) == hipSuccess && ms < best_ms) {
-              best_ms = ms;
-              best_cand = index;
-              pick_rocblas = index < 0;
-            }
-          };
+          // Warm up GPU clocks before timing any candidate, then take the minimum
+          // across 3 independent bursts of 6 repeats so neither cold DPM clocks nor
+          // a single KFD/OS scheduling hiccup can mis-rank rocBLAS vs hipBLASLt.
           auto& th = thread_blas_handles();
           if (!th.blas) check_hipblas(hipblasCreate(&th.blas), "hipblasCreate");
           hipblasHandle_t bh = th.blas;
@@ -1678,13 +1908,40 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
             stream_ok = true;
           }
           if (stream_ok) {
-            measure([&] {
-              return hipblasGemmEx(bh, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha,
-                                   weight_orig, HIP_R_16F, K, x, HIP_R_16F, K, &beta,
-                                   y, HIP_R_16F, N, HIPBLAS_COMPUTE_32F,
-                                   HIPBLAS_GEMM_DEFAULT);
-            }, -1);
+            for (int w = 0; w < 8; ++w) {
+              if (hipblasGemmEx(bh, transa, transb, N, M, K, &alpha,
+                                weight_orig, HIP_R_16F, lda, x, HIP_R_16F, K, &beta,
+                                y, HIP_R_16F, N, HIPBLAS_COMPUTE_32F,
+                                HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) break;
+            }
+            (void)hipStreamSynchronize(stream);
           }
+          constexpr int kBursts = 3;
+          constexpr int kRepeats = 6;
+          auto measure = [&](auto launch, int index) {
+            for (int w = 0; w < 2; ++w) {
+              if (launch() != HIPBLAS_STATUS_SUCCESS) return;
+            }
+            if (hipStreamSynchronize(stream) != hipSuccess) return;
+            float cand_best = 1e30f;
+            for (int b = 0; b < kBursts; ++b) {
+              if (hipEventRecord(e0, stream) != hipSuccess) return;
+              for (int repeat = 0; repeat < kRepeats; ++repeat) {
+                if (launch() != HIPBLAS_STATUS_SUCCESS) return;
+              }
+              float ms = 0;
+              if (hipEventRecord(e1, stream) != hipSuccess ||
+                  hipEventSynchronize(e1) != hipSuccess ||
+                  hipEventElapsedTime(&ms, e0, e1) != hipSuccess ||
+                  !(ms > 0.0f)) return;
+              if (ms < cand_best) cand_best = ms;
+            }
+            if (cand_best < best_ms) {
+              best_ms = cand_best;
+              best_cand = index;
+              pick_rocblas = index < 0;
+            }
+          };
           for (int cand = 0; cand < found; ++cand) {
             if (res[cand].state != HIPBLAS_STATUS_SUCCESS ||
                 res[cand].workspaceSize > ws_cap) continue;
@@ -1694,6 +1951,14 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
                                      &res[cand].algo, workspace, ws_cap, stream);
             }, cand);
           }
+          if (stream_ok) {
+            measure([&] {
+              return hipblasGemmEx(bh, transa, transb, N, M, K, &alpha,
+                                   weight_orig, HIP_R_16F, lda, x, HIP_R_16F, K, &beta,
+                                   y, HIP_R_16F, N, HIPBLAS_COMPUTE_32F,
+                                   HIPBLAS_GEMM_DEFAULT);
+            }, -1);
+          }
         }
         if (e0) (void)hipEventDestroy(e0);
         if (e1) (void)hipEventDestroy(e1);
@@ -1702,7 +1967,7 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
           plan.use_rocblas = pick_rocblas;
           plan.valid = true;
           rwkv_hip_gemm_cache::insert(
-              lt, cache_key, plan.algo, plan.use_rocblas, best_ms / 5.0f);
+              lt, cache_key, plan.algo, plan.use_rocblas, best_ms / 6.0f);
         }
       }
       if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
@@ -1722,7 +1987,7 @@ void rwkv7_v3a_linear_f16_orig_tuned_launch(
       return;
     }
   }
-  rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+  fallback_blas();
 }
 
 template <int RowTile, int OutTile>
@@ -1854,11 +2119,74 @@ void rwkv7_v3a_linear_t_act_f16_launch(
   }
 }
 
+namespace {
+
+inline bool aligned16(const void* p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+template <bool HasV>
+void launch_wagv_rank_in_wave64(
+    hipStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
+    const half* xw, const half* xa, const half* xg, const half* xv,
+    const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
+    half* w1, half* a1, half* g1, half* v1) {
+  const int Rmax = HasV ? std::max({Rw, Ra, Rg, Rv}) : std::max({Rw, Ra, Rg});
+  const int gx = static_cast<int>(ceil_div(Rmax, 4));
+  const int gz = HasV ? 4 : 3;
+  auto run = [&](auto row_tile_tag) {
+    constexpr int RT = decltype(row_tile_tag)::value;
+    linear_wagv_rank_in_wave64_kernel<RT, HasV>
+        <<<dim3(gx, static_cast<unsigned>(ceil_div(M, RT)), gz), 256, 0, stream>>>(
+            M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+  };
+  if (M == 1) run(std::integral_constant<int, 1>{});
+  else if (M == 2) run(std::integral_constant<int, 2>{});
+  else if (M == 3) run(std::integral_constant<int, 3>{});
+  else if (M <= 4) run(std::integral_constant<int, 4>{});
+  else if (M <= 6) run(std::integral_constant<int, 6>{});
+  else run(std::integral_constant<int, 8>{});
+}
+
+template <bool HasV>
+void launch_wagv_rank_out_wave64(
+    hipStream_t stream, int M, int C, int Kw, int Ka, int Kg, int Kv,
+    const half* w1, const half* a1, const half* g1, const half* v1,
+    const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
+    const half* v, const half* v_first, const half* v0,
+    half* w, half* a, half* g, half* v_out) {
+  const int gx = static_cast<int>(ceil_div(C, 32));
+  const int gz = HasV ? 4 : 3;
+  auto run = [&](auto row_tile_tag) {
+    constexpr int RT = decltype(row_tile_tag)::value;
+    linear_wagv_rank_out_wave64_kernel<RT, HasV>
+        <<<dim3(gx, static_cast<unsigned>(ceil_div(M, RT)), gz), 256, 0, stream>>>(
+            M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+            v, v_first, v0, w, a, g, v_out);
+  };
+  if (M == 1) run(std::integral_constant<int, 1>{});
+  else if (M == 2) run(std::integral_constant<int, 2>{});
+  else if (M == 3) run(std::integral_constant<int, 3>{});
+  else if (M <= 4) run(std::integral_constant<int, 4>{});
+  else if (M <= 6) run(std::integral_constant<int, 6>{});
+  else run(std::integral_constant<int, 8>{});
+}
+
+}  // namespace
+
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
-    half* w1, half* a1, half* g1, const PointCorrections *point) {
+    half* w1, half* a1, half* g1, const PointCorrections *point, bool gfx90a) {
+  if (gfx90a && !point && (K & 7) == 0 &&
+      aligned16(xw) && aligned16(xa) && aligned16(xg) &&
+      aligned16(w1_t) && aligned16(a1_t) && aligned16(g1_t)) {
+    launch_wagv_rank_in_wave64<false>(stream, M, K, Rw, Ra, Rg, 0,
+                                      xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr,
+                                      w1, a1, g1, nullptr);
+    return;
+  }
   const int Rmax = std::max(Rw, std::max(Ra, Rg));
   linear_wag_rank_in_f16_kernel<256><<<dim3(point ? std::max(Rmax,int(ceil_div(K,64))) : Rmax, M, point ? 6 : 3), 256, 0, stream>>>(
       M, K, Rw, Ra, Rg, Rmax, xw, xa, xg, w1_t, a1_t, g1_t, w1, a1, g1, point ? *point : PointCorrections{});
@@ -1868,11 +2196,19 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     hipStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point, bool verify4) {
+    half* w1, half* a1, half* g1, half* v1, const PointCorrections *point, bool verify4, bool gfx90a) {
   const int Rmax = std::max(std::max(Rw, Ra), std::max(Rg, Rv));
   if (verify4 && M == 4 && K == 4096 && !point) {
     linear_wagv_rank_in_f16_kernel<256, true><<<dim3(Rmax, 1, 4), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1, {});
+    return;
+  }
+  if (gfx90a && !point && (K & 7) == 0 &&
+      aligned16(xw) && aligned16(xa) && aligned16(xg) && aligned16(xv) &&
+      aligned16(w1_t) && aligned16(a1_t) && aligned16(g1_t) && aligned16(v1_t)) {
+    launch_wagv_rank_in_wave64<true>(stream, M, K, Rw, Ra, Rg, Rv,
+                                     xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t,
+                                     w1, a1, g1, v1);
     return;
   }
   linear_wagv_rank_in_f16_kernel<256><<<dim3(point ? std::max(Rmax,int(ceil_div(K,64))) : Rmax, M, point ? 7 : 4), 256, 0, stream>>>(
@@ -1883,7 +2219,13 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     hipStream_t stream, int M, int C, int Kw, int Ka, int Kg,
     const half* w1, const half* a1, const half* g1,
     const half* w2_t, const half* a2_t, const half* g2_t,
-    half* w, half* a, half* g) {
+    half* w, half* a, half* g, bool gfx90a) {
+  if (gfx90a && std::max({Kw, Ka, Kg}) <= 512) {
+    launch_wagv_rank_out_wave64<false>(stream, M, C, Kw, Ka, Kg, 0,
+                                       w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+                                       nullptr, nullptr, nullptr, w, a, g, nullptr);
+    return;
+  }
   linear_wag_rank_out_f16_kernel<128, 4><<<dim3(ceil_div(C, 4), M, 3), 128, 0, stream>>>(
       M, C, Kw, Ka, Kg, w1, a1, g1, w2_t, a2_t, g2_t, w, a, g);
 }
@@ -1893,11 +2235,17 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w1, const half* a1, const half* g1, const half* v1,
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
-    half* w, half* a, half* g, half* v_out, bool wave64) {
+    half* w, half* a, half* g, half* v_out, bool wave64, bool gfx90a) {
   if (wave64 && M == 4 && C == 4096 && (Kw | Ka | Kg | Kv) % 32 == 0 &&
       std::max({Kw, Ka, Kg, Kv}) <= 512) {
     verify_rank_out<<<dim3(128, 1, 4), 256, 0, stream>>>(
         Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
+    return;
+  }
+  if (gfx90a && std::max({Kw, Ka, Kg, Kv}) <= 512) {
+    launch_wagv_rank_out_wave64<true>(stream, M, C, Kw, Ka, Kg, Kv,
+                                      w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+                                      v, v_first, v0, w, a, g, v_out);
     return;
   }
   linear_wagv_rank_out_f16_kernel<128, 4><<<dim3(ceil_div(C, 4), M, 4), 128, 0, stream>>>(

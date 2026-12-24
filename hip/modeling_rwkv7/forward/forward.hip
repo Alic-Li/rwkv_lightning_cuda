@@ -48,9 +48,13 @@ bool use_sparse_ffn(const std::string& mode, int rows, int C, int F, bool adapte
 }
 
 half* sparse_scratch(ForwardWorkspace& workspace, const HipWeights& weights, int rows, bool enabled) {
-  if (!enabled || !weights.gfx90a || weights.dims.channels != 4096 || weights.dims.ffn != 16384)
+  const int C = weights.dims.channels;
+  const int F = weights.dims.ffn;
+  if (!enabled || !weights.gfx90a || C <= 0 || F <= 0 || (C % 512) != 0 || (F % 256) != 0)
     return nullptr;
-  workspace.sparse_partials.resize(64 * rows * 4096, "allocate sparse reduction partials");
+  const std::size_t tiles = static_cast<std::size_t>(F / 256);
+  workspace.sparse_partials.resize(tiles * static_cast<std::size_t>(rows) * static_cast<std::size_t>(C),
+                                   "allocate sparse reduction partials");
   return workspace.sparse_partials.p;
 }
 
@@ -405,7 +409,10 @@ void run_backend_forward(
   static const bool ordered_enabled = rwkv_adapter::enabled("RWKV_HIP_ORDERED_FFN");
   const bool ordered = ordered_enabled && adapter_present && weights.gfx90a && rows == 1 &&
                        sparse_ffn && C == 4096 && F == 16384;
-  half* partials = sparse_scratch(*workspace, weights, rows, ordered || (sparse_ffn && rows > 1));
+  const bool sparse_row1_partials = sparse_ffn && rows == 1 && !adapter_present && weights.gfx90a &&
+                                    (C % 512 == 0) && (F % 256 == 0);
+  half* partials = sparse_scratch(*workspace, weights, rows,
+                                  ordered || sparse_row1_partials || (sparse_ffn && rows > 1));
   // One forward body, shared by the eager path and by graph capture. Capturing
   // turns launch errors into deferred ones, so they are only checked eagerly.
   auto enqueue_forward_body = [&](bool capturing) {
@@ -655,15 +662,19 @@ void run_backend_forward(
       half *v_use = v_base;
       bool v_done = false;
 
-      if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT && rows <= kLowrankOutRowsT &&
-          layer != 0) {
+      const int lowrank_in_max = (weights.gfx90a && !fuse_first) ? 32 : kLowrankInRowsT;
+      const int lowrank_out_max = weights.gfx90a ? 16 : kLowrankOutRowsT;
+      bool v1_ready = false;
+      if (C >= kLowrankFusedMinC && rows <= lowrank_in_max && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv, hp(w.att_w1_t), hp(w.att_a1_t),
-            hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, fuse_first ? &corrections : nullptr, verify4);
-      } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
+            hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1, fuse_first ? &corrections : nullptr,
+            verify4, weights.gfx90a);
+        v1_ready = true;
+      } else if (C >= kLowrankFusedMinC && rows <= lowrank_in_max) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
                                                 hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1,
-                                                g1, fuse_first ? &corrections : nullptr);
+                                                g1, fuse_first ? &corrections : nullptr, weights.gfx90a);
       } else {
         linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t),
                               w1);
@@ -673,17 +684,17 @@ void run_backend_forward(
                               g1);
       }
 
-      if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 &&
-          rows <= kLowrankInRowsT) {
+      if (C >= kLowrankFusedMinC && rows <= lowrank_out_max && layer != 0 && v1_ready) {
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1, hp(w.att_w2_t), hp(w.att_a2_t),
-            hp(w.att_g2_t), hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, verify4);
+            hp(w.att_g2_t), hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), w12, a12, g, v_out,
+            verify4, weights.gfx90a);
         v_use = v_out;
         v_done = true;
-      } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
+      } else if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
         rwkv7_v3a_linear_wag_rank_out_f16_launch(stream, rows, C, Rw, Ra, Rg, w1, a1, g1,
                                                  hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12,
-                                                 a12, g);
+                                                 a12, g, weights.gfx90a);
       } else {
         linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2),
                                    hp(w.att_w2_t), 1, w_raw, w12);
@@ -709,15 +720,17 @@ void run_backend_forward(
                     "copy v_first");
         }
       } else if (!v_done) {
-        if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
-          if (rows > kLowrankInRowsT) {
+        if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
+          if (!v1_ready) {
             linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1),
                                   hp(w.att_v1_t), v1);
           }
           rwkv7_v3a_linear_t_vres_f16_launch(stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first,
                                              hp(w.att_v0), v_out);
         } else {
-          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          if (!v1_ready) {
+            linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          }
           linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
           rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
         }
@@ -788,15 +801,8 @@ void run_backend_forward(
         if (!key_squared)
           rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
         mark_input_ready();
-        if (weights.gfx90a && F == 16384 && C == 4096 &&
-            (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
-          // Measured with the 64-candidate production heuristic and zero workspace.
-          const int algo = rows == 32 ? 5 : 0;
-          rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), nullptr,
-                                                  0, algo, cmix_out, false);
-        } else {
-          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-        }
+        linear_ffn_value_dense_launch(stream, weights.gfx90a, rows, F, C, hid,
+                                      hp(w.ffn_value_w), lt_workspace, cmix_out);
       }
 
       // Quantized/dense branches squared `hid` in place; sparse ones did not.
@@ -1087,7 +1093,10 @@ void run_backend_forward_indexed_decode(
   const int rows = B;
   const int output_rows = B;
   const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, packed_adapters || uniform_adapter);
-  half* partials = sparse_scratch(*workspace, weights, rows, sparse_ffn && rows > 1);
+  const bool sparse_partials_needed =
+      sparse_ffn && (rows > 1 || (!packed_adapters && !uniform_adapter && weights.gfx90a &&
+                                  (C % 512 == 0) && (F % 256 == 0)));
+  half* partials = sparse_scratch(*workspace, weights, rows, sparse_partials_needed);
 
   auto& arena = workspace->arena;
   arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
@@ -1258,29 +1267,36 @@ void run_backend_forward_indexed_decode(
       half* v_use = v_base;
       bool v_done = false;
 
-      if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT && layer != 0) {
+      const int lowrank_in_max = weights.gfx90a ? 32 : kLowrankInRowsT;
+      const int lowrank_out_max = weights.gfx90a ? 16 : kLowrankOutRowsT;
+      bool v1_ready = false;
+      if (C >= kLowrankFusedMinC && rows <= lowrank_in_max && layer != 0) {
         rwkv7_v3a_linear_wagv_rank_in_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-      } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
+            hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
+            w1, a1, g1, v1, nullptr, false, weights.gfx90a);
+        v1_ready = true;
+      } else if (C >= kLowrankFusedMinC && rows <= lowrank_in_max) {
         rwkv7_v3a_linear_wag_rank_in_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
+            stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
+            w1, a1, g1, nullptr, weights.gfx90a);
       } else {
         linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
         linear_rank_in_launch(stream, weights.gfx90a, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
         linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
       }
 
-      if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 && rows <= kLowrankInRowsT) {
+      if (C >= kLowrankFusedMinC && rows <= lowrank_out_max && layer != 0 && v1_ready) {
         rwkv7_v3a_linear_wagv_rank_out_f16_launch(
             stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
             hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+            v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.gfx90a);
         v_use = v_out;
         v_done = true;
-      } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
+      } else if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
         rwkv7_v3a_linear_wag_rank_out_f16_launch(
-            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
+            stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t),
+            w12, a12, g, weights.gfx90a);
       } else {
         linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
         linear_rank_out_launch(stream, weights.gfx90a, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -1294,14 +1310,16 @@ void run_backend_forward_indexed_decode(
           check_hip(hipMemcpyAsync(v_first, v_base, row_elems * sizeof(half), hipMemcpyDeviceToDevice, stream), "copy v_first");
         }
       } else if (!v_done) {
-        if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
-          if (rows > kLowrankInRowsT) {
+        if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
+          if (!v1_ready) {
             linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
           }
           rwkv7_v3a_linear_t_vres_f16_launch(
               stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
         } else {
-          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          if (!v1_ready) {
+            linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+          }
           linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
           rwkv7_tmix_vres_gate_launch(stream, B, 1, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
         }
@@ -1340,17 +1358,11 @@ void run_backend_forward_indexed_decode(
         rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
       } else if (sparse_ffn) {
         rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
-                                               weights.gfx90a);
+                                               weights.gfx90a, nullptr, partials);
       } else {
         rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-        if (weights.gfx90a && F == 16384 && C == 4096 &&
-            (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
-          const int algo = rows == 32 ? 5 : 0;
-          rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), nullptr,
-                                                  0, algo, cmix_out, false);
-        } else {
-          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-        }
+        linear_ffn_value_dense_launch(stream, weights.gfx90a, rows, F, C, hid,
+                                      hp(w.ffn_value_w), lt_workspace, cmix_out);
       }
       miss_add(5, hid, cmix_out, !w.ffn_value_w->is_quantized() && sparse_ffn);
 
@@ -1592,7 +1604,10 @@ void run_backend_forward_varlen(
   const int rows = (total_tokens <= 8) ? total_tokens : ((total_tokens + align - 1) & ~(align - 1));
   const int output_rows = std::max(1, num_outputs);
   const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, uniform_adapter != nullptr);
-  half* partials = sparse_scratch(*workspace, weights, rows, sparse_ffn && rows > 1);
+  const bool sparse_partials_needed =
+      sparse_ffn && (rows > 1 || (!uniform_adapter && weights.gfx90a &&
+                                  (C % 512 == 0) && (F % 256 == 0)));
+  half* partials = sparse_scratch(*workspace, weights, rows, sparse_partials_needed);
 
   workspace->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
                                    static_cast<std::size_t>(output_rows) * C +
@@ -1783,29 +1798,36 @@ void run_backend_forward_varlen(
     half* v_use = v_base;
     bool v_done = false;
 
-    if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT && layer != 0) {
+    const int lowrank_in_max = weights.gfx90a ? 32 : kLowrankInRowsT;
+    const int lowrank_out_max = weights.gfx90a ? 16 : kLowrankOutRowsT;
+    bool v1_ready = false;
+    if (C >= kLowrankFusedMinC && rows <= lowrank_in_max && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
-          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t), w1, a1, g1, v1);
-    } else if (C >= kLowrankFusedMinC && rows <= kLowrankInRowsT) {
+          hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
+          w1, a1, g1, v1, nullptr, false, weights.gfx90a);
+      v1_ready = true;
+    } else if (C >= kLowrankFusedMinC && rows <= lowrank_in_max) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), w1, a1, g1);
+          stream, rows, C, Rw, Ra, Rg, xw, xa, xg, hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
+          w1, a1, g1, nullptr, weights.gfx90a);
     } else {
       linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.gfx90a, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
       linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
     }
 
-    if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT && layer != 0 && rows <= kLowrankInRowsT) {
+    if (C >= kLowrankFusedMinC && rows <= lowrank_out_max && layer != 0 && v1_ready) {
       rwkv7_v3a_linear_wagv_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out);
+          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.gfx90a);
       v_use = v_out;
       v_done = true;
-    } else if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
+    } else if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
       rwkv7_v3a_linear_wag_rank_out_f16_launch(
-          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), w12, a12, g);
+          stream, rows, C, Rw, Ra, Rg, w1, a1, g1, hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t),
+          w12, a12, g, weights.gfx90a);
     } else {
       linear_rank_out_act_launch(stream, weights.gfx90a, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
       linear_rank_out_launch(stream, weights.gfx90a, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -1815,14 +1837,16 @@ void run_backend_forward_varlen(
     if (layer == 0) {
       check_hip(hipMemcpyAsync(v_first, v_base, row_elems * sizeof(half), hipMemcpyDeviceToDevice, stream), "copy v_first");
     } else if (!v_done) {
-      if (C >= kLowrankFusedMinC && rows <= kLowrankOutRowsT) {
-        if (rows > kLowrankInRowsT) {
+      if (C >= kLowrankFusedMinC && rows <= lowrank_out_max) {
+        if (!v1_ready) {
           linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
         }
         rwkv7_v3a_linear_t_vres_f16_launch(
             stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
       } else {
-        linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+        if (!v1_ready) {
+          linear_rank_in_launch(stream, weights.gfx90a, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
+        }
         linear_rank_out_launch(stream, weights.gfx90a, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
         rwkv7_tmix_vres_gate_launch(stream, 1, rows, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
       }
@@ -1866,17 +1890,11 @@ void run_backend_forward_varlen(
       rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
     } else if (sparse_ffn) {
       rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
-                                             weights.gfx90a);
+                                             weights.gfx90a, nullptr, partials);
     } else {
       rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      if (weights.gfx90a && F == 16384 && C == 4096 &&
-          (rows == 2 || rows == 4 || rows == 8 || rows == 16 || rows == 32)) {
-        const int algo = rows == 32 ? 5 : 0;
-        rwkv7_v3a_linear_f16_orig_lt_cfg_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), nullptr,
-                                                0, algo, cmix_out, false);
-      } else {
-        rwkv7_v3a_linear_f16_launch(stream, rows, F, C, hid, hp(w.ffn_value_w), cmix_out);
-      }
+      linear_ffn_value_dense_launch(stream, weights.gfx90a, rows, F, C, hid,
+                                    hp(w.ffn_value_w), lt_workspace, cmix_out);
     }
     miss_add(5, hid, cmix_out, !w.ffn_value_w->is_quantized() && sparse_ffn);
 

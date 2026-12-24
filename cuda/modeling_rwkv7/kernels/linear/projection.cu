@@ -507,7 +507,7 @@ __global__ __launch_bounds__(Threads, kExactMinBlocks<Threads>) void linear_orig
 
 // Unified fallback low-rank input projection for Groups=3 (WAG) and Groups=4 (WAGV),
 // covering both single-row (RowTile=1) and multi-row register-tiled paths.
-template <int Groups, int Threads, int RowTile>
+template <int Groups, int Threads, int RowTile, bool PreAct = false>
 __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_fallback_kernel(
     int M,
     int K,
@@ -586,8 +586,12 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_fallback_kerne
     }
   }
   if constexpr (RowTile == 1) {
-    const float sum = block_sum_t<Threads>(acc[0]);
+    float sum = block_sum_t<Threads>(acc[0]);
     if (threadIdx.x == 0) {
+      if constexpr (PreAct) {
+        if (group == 0) sum = tanhf(sum);
+        else if (group == 2) sum = 1.0f / (1.0f + expf(-sum));
+      }
       *reinterpret_cast<__half*>(y + static_cast<int64_t>(m0) * R + r) = __float2half_rn(sum);
     }
   } else {
@@ -606,6 +610,10 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_fallback_kerne
         float sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < Threads / 32; ++w) sum += partial[w][lane];
+        if constexpr (PreAct) {
+          if (group == 0) sum = tanhf(sum);
+          else if (group == 2) sum = 1.0f / (1.0f + expf(-sum));
+        }
         *reinterpret_cast<__half*>(y + static_cast<int64_t>(m) * R + r) = __float2half_rn(sum);
       }
     }
@@ -614,7 +622,7 @@ __global__ __launch_bounds__(Threads, 2) void linear_wagv_rank_in_fallback_kerne
 
 // Unified fallback low-rank output projection for Groups=3 (WAG) and Groups=4 (WAGV),
 // covering both single-row (RowTile=1) and multi-row register-tiled paths.
-template <int Groups, int Threads, int RowTile, int OutTile, int MinBlocks>
+template <int Groups, int Threads, int RowTile, int OutTile, int MinBlocks, bool PreAct = false>
 __global__ __launch_bounds__(Threads, MinBlocks) void linear_wagv_rank_out_fallback_kernel(
     int M,
     int C,
@@ -676,8 +684,10 @@ __global__ __launch_bounds__(Threads, MinBlocks) void linear_wagv_rank_out_fallb
       float val = 0.0f;
       if (m < M) {
         val = __half2float(*reinterpret_cast<const __half*>(x + static_cast<int64_t>(m) * K + k));
-        if (group == 0) val = tanhf(val);
-        else if (group == 2) val = 1.0f / (1.0f + expf(-val));
+        if constexpr (!PreAct) {
+          if (group == 0) val = tanhf(val);
+          else if (group == 2) val = 1.0f / (1.0f + expf(-val));
+        }
       }
       xv[rt] = val;
     }
@@ -783,7 +793,7 @@ __device__ __forceinline__ __half* lr_smem_addr(__half* stage, int row, int chun
 //   Y_g[M, R_g] = X_g[M, K] @ W_g_t^T[R_g, K],  g in [0, Groups)
 // Zero wasted CTAs: active N-tiles across all groups are packed contiguously into blockIdx.x.
 // WARP_K > 1 splits K across warps within each CTA to saturate DRAM bandwidth when grid.x is small.
-template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int WARP_K, int STAGES, int MIN_BLOCKS>
+template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int WARP_K, int STAGES, int MIN_BLOCKS, bool PreAct = false>
 __global__ __launch_bounds__(WARP_M * WARP_N * WARP_K * 32, MIN_BLOCKS)
 void linear_wagv_rank_in_mma_kernel(
     int M,
@@ -819,24 +829,28 @@ void linear_wagv_rank_in_mma_kernel(
 
   int R = Rw;
   int tile_n = bid;
+  int grp = 0;
   const dtype* x_ptr = xw;
   const dtype* wt_ptr = w1_t;
   dtype* y_ptr = w1;
   if (bid < nw) {
     // group 0
   } else if (bid < nw + na) {
+    grp = 1;
     tile_n = bid - nw;
     R = Ra;
     x_ptr = xa;
     wt_ptr = a1_t;
     y_ptr = a1;
   } else if (Groups == 3 || bid < nw + na + ng) {
+    grp = 2;
     tile_n = bid - nw - na;
     R = Rg;
     x_ptr = xg;
     wt_ptr = g1_t;
     y_ptr = g1;
   } else {
+    grp = 3;
     tile_n = bid - nw - na - ng;
     R = Rv;
     x_ptr = xv;
@@ -982,6 +996,13 @@ void linear_wagv_rank_in_mma_kernel(
   }
   lr_cp_async_wait<0>();
 
+  auto maybe_act = [&](float v) -> float {
+    if constexpr (PreAct) {
+      if (grp == 0) return tanhf(v);
+      if (grp == 2) return 1.0f / (1.0f + expf(-v));
+    }
+    return v;
+  };
   const int g = lane >> 2;
   const int r = lane & 3;
   if constexpr (WARP_K == 1) {
@@ -995,11 +1016,11 @@ void linear_wagv_rank_in_mma_kernel(
         if (col < R) {
           if (row0 < M) {
             *reinterpret_cast<__half2*>(y_ptr + static_cast<int64_t>(row0) * R + col) =
-                __floats2half2_rn(acc[m][ns][0], acc[m][ns][1]);
+                __floats2half2_rn(maybe_act(acc[m][ns][0]), maybe_act(acc[m][ns][1]));
           }
           if (row1 < M) {
             *reinterpret_cast<__half2*>(y_ptr + static_cast<int64_t>(row1) * R + col) =
-                __floats2half2_rn(acc[m][ns][2], acc[m][ns][3]);
+                __floats2half2_rn(maybe_act(acc[m][ns][2]), maybe_act(acc[m][ns][3]));
           }
         }
       }
@@ -1034,7 +1055,7 @@ void linear_wagv_rank_in_mma_kernel(
           s1 += smem.red[wk][rm][lc + 1];
         }
         *reinterpret_cast<__half2*>(y_ptr + static_cast<int64_t>(row) * R + col) =
-            __floats2half2_rn(s0, s1);
+            __floats2half2_rn(maybe_act(s0), maybe_act(s1));
       }
     }
   }
@@ -1047,11 +1068,11 @@ void linear_wagv_rank_in_mma_kernel(
 }
 
 // Fused multi-group Tensor Core low-rank output projection:
-//   group 0: w12   = tanh(w1) @ w2_t^T
+//   group 0: w12   = tanh(w1) @ w2_t^T (or w1 @ w2_t^T when PreAct=true)
 //   group 1: a12   = a1       @ a2_t^T
-//   group 2: g     = sigmoid(g1) @ g2_t^T
+//   group 2: g     = sigmoid(g1) @ g2_t^T (or g1 @ g2_t^T when PreAct=true)
 //   group 3: v_out = lerp(v_base, v_first, sigmoid(v0 + v1 @ v2_t^T))
-template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int STAGES, int MIN_BLOCKS>
+template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_N, int STAGES, int MIN_BLOCKS, bool PreAct = false>
 __global__ __launch_bounds__(WARP_M * WARP_N * 32, MIN_BLOCKS)
 void linear_wagv_rank_out_mma_kernel(
     int M,
@@ -1079,7 +1100,8 @@ void linear_wagv_rank_out_mma_kernel(
   constexpr int THREADS = WARP_M * WARP_N * 32;
   constexpr int M_SUBS = BM / (WARP_M * 16);
   constexpr int N_SUBS = BN / (WARP_N * 8);
-  static_assert(N_SUBS == 4 && (BK == 32 || BK == 64), "expected 32 cols/warp (N_SUBS=4), BK in {32,64}");
+  static_assert((N_SUBS == 2 || N_SUBS == 4) && (BK == 32 || BK == 64),
+                "expected 16 or 32 cols/warp (N_SUBS in {2,4}), BK in {32,64}");
   constexpr int K_PARTS = BK / 16;  // 2 or 4
   constexpr int CHUNKS = BK / 8;    // 4 or 8
 
@@ -1132,7 +1154,7 @@ void linear_wagv_rank_out_mma_kernel(
   auto fetch_stage = [&](int stage, int tile, bool pred) {
     if (pred) {
       const int k_base = tile * BK;
-      // Load W_t[block_n..block_n+63, k_base..k_base+31] via cp.async.16
+      // Load W_t[block_n..block_n+BN-1, k_base..k_base+BK-1] via cp.async.16
       constexpr int w_segs = BN * CHUNKS;
 #pragma unroll
       for (int idx = tid; idx < w_segs; idx += THREADS) {
@@ -1143,9 +1165,9 @@ void linear_wagv_rank_out_mma_kernel(
             wt_ptr + static_cast<int64_t>(block_n + row) * K + k_base + ch * 8,
             16);
       }
-      // Load X[block_m..block_m+BM-1, k_base..k_base+31] with fused tanh/sigmoid for groups 0/2
+      // Load X[block_m..block_m+BM-1, k_base..k_base+BK-1]
       constexpr int x_segs = BM * CHUNKS;
-      if (group == 0 || group == 2) {
+      if (!PreAct && (group == 0 || group == 2)) {
 #pragma unroll
         for (int idx = tid; idx < x_segs; idx += THREADS) {
           const int row = idx / CHUNKS;
@@ -1187,7 +1209,7 @@ void linear_wagv_rank_out_mma_kernel(
     lr_cp_async_commit();
   };
 
-  auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[8]) {
+  auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[N_SUBS * 2]) {
 #pragma unroll
     for (int m = 0; m < M_SUBS; ++m) {
       const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
@@ -1197,10 +1219,11 @@ void linear_wagv_rank_out_mma_kernel(
     }
     const int n_off = ((lane >> 4) << 3) + (lane & 7);
     const int k_ch = kp * 2 + ((lane >> 3) & 1);
-    lr_ldmatrix_x4(b[0], b[1], b[2], b[3],
-                   lr_smem_addr<BK>(w_shared[stage], warp_n * 32 + n_off, k_ch));
-    lr_ldmatrix_x4(b[4], b[5], b[6], b[7],
-                   lr_smem_addr<BK>(w_shared[stage], warp_n * 32 + 16 + n_off, k_ch));
+#pragma unroll
+    for (int ns = 0; ns < N_SUBS / 2; ++ns) {
+      lr_ldmatrix_x4(b[ns * 4 + 0], b[ns * 4 + 1], b[ns * 4 + 2], b[ns * 4 + 3],
+                     lr_smem_addr<BK>(w_shared[stage], (warp_n * (N_SUBS / 2) + ns) * 16 + n_off, k_ch));
+    }
   };
 
 #pragma unroll
@@ -1210,7 +1233,7 @@ void linear_wagv_rank_out_mma_kernel(
 
   if (k_tiles > 0) {
     uint32_t a_buf[2][M_SUBS][4];
-    uint32_t b_buf[2][8];
+    uint32_t b_buf[2][N_SUBS * 2];
 
     lr_cp_async_wait<STAGES - 2>();
     __syncthreads();
@@ -1229,7 +1252,7 @@ void linear_wagv_rank_out_mma_kernel(
           fetch_stage(write_stage, next_tile, next_tile < k_tiles);
         }
 #pragma unroll
-        for (int ns = 0; ns < 2; ++ns) {
+        for (int ns = 0; ns < N_SUBS / 2; ++ns) {
 #pragma unroll
           for (int m = 0; m < M_SUBS; ++m) {
             lr_mma_m16n8k16(acc[m][ns][0], acc[m][ns][1], acc[m][ns][2], acc[m][ns][3],
@@ -1245,7 +1268,7 @@ void linear_wagv_rank_out_mma_kernel(
           load_ab((tile + 1) % STAGES, 0, a_buf[0], b_buf[0]);
         }
 #pragma unroll
-        for (int ns = 2; ns < 4; ++ns) {
+        for (int ns = N_SUBS / 2; ns < N_SUBS; ++ns) {
 #pragma unroll
           for (int m = 0; m < M_SUBS; ++m) {
             lr_mma_m16n8k16(acc[m][ns][0], acc[m][ns][1], acc[m][ns][2], acc[m][ns][3],
@@ -1260,11 +1283,11 @@ void linear_wagv_rank_out_mma_kernel(
 
   const int g = lane >> 2;
   const int r = lane & 3;
-  float2 v0_reg[4];
+  float2 v0_reg[N_SUBS];
   if (Groups == 4 && group == 3) {
 #pragma unroll
-    for (int ns = 0; ns < 4; ++ns) {
-      const int col = block_n + (warp_n * 4 + ns) * 8 + 2 * r;
+    for (int ns = 0; ns < N_SUBS; ++ns) {
+      const int col = block_n + (warp_n * N_SUBS + ns) * 8 + 2 * r;
       v0_reg[ns] = __half22float2(__ldg(reinterpret_cast<const __half2*>(v0 + col)));
     }
   }
@@ -1273,8 +1296,8 @@ void linear_wagv_rank_out_mma_kernel(
     const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
     const int row1 = row0 + 8;
 #pragma unroll
-    for (int ns = 0; ns < 4; ++ns) {
-      const int col = block_n + (warp_n * 4 + ns) * 8 + 2 * r;
+    for (int ns = 0; ns < N_SUBS; ++ns) {
+      const int col = block_n + (warp_n * N_SUBS + ns) * 8 + 2 * r;
       if (row0 < M) {
         const int64_t off0 = static_cast<int64_t>(row0) * C + col;
         if (Groups == 4 && group == 3) {
@@ -1317,7 +1340,7 @@ void linear_wagv_rank_out_mma_kernel(
 // Vectorized 16B uint4 compact Warp-GEMV for small-batch (M = 1..8) low-rank input
 // projection: zero wasted CTAs (active channels packed contiguously across groups),
 // zero shared memory, zero __syncthreads(), 100% coalesced 512B/warp loads.
-template <int Groups, int Rows>
+template <int Groups, int Rows, bool PreAct = false>
 __global__ __launch_bounds__(128, 6) void linear_wagv_rank_in_vec_kernel(
     int M,
     int K,
@@ -1345,24 +1368,28 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_in_vec_kernel(
 
   int r = gw;
   int R = Rw;
+  int grp = 0;
   const dtype* x_ptr = xw;
   const dtype* wt_ptr = w1_t;
   dtype* y_ptr = w1;
   if (gw < Rw) {
     // group 0
   } else if (gw < Rw + Ra) {
+    grp = 1;
     r = gw - Rw;
     R = Ra;
     x_ptr = xa;
     wt_ptr = a1_t;
     y_ptr = a1;
   } else if (Groups == 3 || gw < Rw + Ra + Rg) {
+    grp = 2;
     r = gw - Rw - Ra;
     R = Rg;
     x_ptr = xg;
     wt_ptr = g1_t;
     y_ptr = g1;
   } else {
+    grp = 3;
     r = gw - Rw - Ra - Rg;
     R = Rv;
     x_ptr = xv;
@@ -1399,8 +1426,12 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_in_vec_kernel(
 #pragma unroll
   for (int m = 0; m < Rows; ++m) {
     if (Rows == 1 || m < M) {
-      const float s = warp_sum(acc[m]);
+      float s = warp_sum(acc[m]);
       if (lane == 0) {
+        if constexpr (PreAct) {
+          if (grp == 0) s = tanhf(s);
+          else if (grp == 2) s = 1.0f / (1.0f + expf(-s));
+        }
         *reinterpret_cast<__half*>(y_ptr + static_cast<int64_t>(m) * R + r) = __float2half_rn(s);
       }
     }
@@ -1411,7 +1442,7 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_in_vec_kernel(
 // projection with fused tanh (group 0), sigmoid (group 2), and vres_gate (group 3).
 // Cooperatively stages activated FP32 x into SMEM once per CTA (16x fewer tanh/sigmoid
 // SFU ops and L1 loads across the 16 sub-warps) and converts weights once across Rows.
-template <int Groups, int Rows>
+template <int Groups, int Rows, bool PreAct = false>
 __global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
     int M,
     int C,
@@ -1494,12 +1525,14 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
 #pragma unroll
           for (int p = 0; p < 4; ++p) {
             float2 xf = __half22float2(xh[p]);
-            if (group == 0) {
-              xf.x = tanhf(xf.x);
-              xf.y = tanhf(xf.y);
-            } else if (group == 2) {
-              xf.x = 1.0f / (1.0f + expf(-xf.x));
-              xf.y = 1.0f / (1.0f + expf(-xf.y));
+            if constexpr (!PreAct) {
+              if (group == 0) {
+                xf.x = tanhf(xf.x);
+                xf.y = tanhf(xf.y);
+              } else if (group == 2) {
+                xf.x = 1.0f / (1.0f + expf(-xf.x));
+                xf.y = 1.0f / (1.0f + expf(-xf.y));
+              }
             }
             acc0[m] = fmaf(xf.x, w0f[p].x, acc0[m]);
             acc0[m] = fmaf(xf.y, w0f[p].y, acc0[m]);
@@ -1523,12 +1556,14 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
           const int kp = (idx - m * half_pairs) << 1;
           float2 xf = __half22float2(__ldg(
               reinterpret_cast<const __half2*>(x_ptr + static_cast<int64_t>(m) * K + k0 + kp)));
-          if (group == 0) {
-            xf.x = tanhf(xf.x);
-            xf.y = tanhf(xf.y);
-          } else if (group == 2) {
-            xf.x = 1.0f / (1.0f + expf(-xf.x));
-            xf.y = 1.0f / (1.0f + expf(-xf.y));
+          if constexpr (!PreAct) {
+            if (group == 0) {
+              xf.x = tanhf(xf.x);
+              xf.y = tanhf(xf.y);
+            } else if (group == 2) {
+              xf.x = 1.0f / (1.0f + expf(-xf.x));
+              xf.y = 1.0f / (1.0f + expf(-xf.y));
+            }
           }
           *reinterpret_cast<float2*>(&xs[m][kp]) = xf;
         }
@@ -1610,6 +1645,713 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
       }
     }
   }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr int kWarpU4MinBlocks = 4;
+#else
+constexpr int kWarpU4MinBlocks = 6;
+#endif
+
+// Zero-SMEM, zero-barrier warp-per-output-row 16B vectorized GEMV for 1-way (att_output)
+// and 3-way fused (att_receptance/key/value) projections at M = 1..4.
+template <int Groups, int RowTile>
+__global__ __launch_bounds__(128, kWarpU4MinBlocks) void linear_orig_warp_u4_nway_kernel(
+    int M, int K, int N,
+    const dtype* __restrict__ x0, const dtype* __restrict__ x1, const dtype* __restrict__ x2,
+    const dtype* __restrict__ w0, const dtype* __restrict__ w1, const dtype* __restrict__ w2,
+    dtype* __restrict__ y0, dtype* __restrict__ y1, dtype* __restrict__ y2) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int n = static_cast<int>(blockIdx.x) * 4 + warp;
+  const int g = (Groups == 1) ? 0 : static_cast<int>(blockIdx.y);
+  if (n >= N) return;
+  const dtype* x_ptr = (g == 0) ? x0 : ((g == 1) ? x1 : x2);
+  const dtype* w_ptr = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
+  dtype* y_ptr = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
+
+  float acc[RowTile];
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r) acc[r] = 0.0f;
+
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(w_ptr + static_cast<int64_t>(n) * K);
+  const int K8 = K >> 3;
+  for (int k8 = lane; k8 < K8; k8 += 32) {
+    const uint4 wv = __ldcs(w_u4 + k8);
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+      if (RowTile == 1 || r < M) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_ptr + static_cast<int64_t>(r) * K) + k8);
+        acc[r] = fma_u4_h2(xv, wv, acc[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RowTile; ++r) {
+    if (RowTile == 1 || r < M) {
+      const float s = warp_sum(acc[r]);
+      if (lane == 0) {
+        *reinterpret_cast<__half*>(y_ptr + static_cast<int64_t>(r) * N + n) = __float2half_rn(s);
+      }
+    }
+  }
+}
+
+// 1-way Tensor Core MMA with intra-CTA WARP_K split for AttC2C (att_output) at M = 4..64.
+// Single kernel, zero workspace, high SM occupancy on narrow N (BN=16 -> N/16 CTAs x 4 warps).
+template <int BM, int BN, int BK, int WARP_M, int WARP_N, int WARP_K, int STAGES, int MIN_BLOCKS>
+__global__ __launch_bounds__(WARP_M * WARP_N * WARP_K * 32, MIN_BLOCKS)
+void linear_orig_1way_wk_mma_kernel(
+    int M, int K, int N,
+    const dtype* __restrict__ xp,
+    const dtype* __restrict__ wp,
+    dtype* __restrict__ yp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int THREADS = WARP_M * WARP_N * WARP_K * 32;
+  constexpr int M_SUBS = BM / (WARP_M * 16);
+  constexpr int N_SUBS = BN / (WARP_N * 8);
+  static_assert(N_SUBS == 2 && BK == 64, "1-way WK MMA requires N_SUBS=2, BK=64");
+  constexpr int K_PARTS = BK / 16;
+  constexpr int CHUNKS = BK / 8;
+
+  const int block_n = static_cast<int>(blockIdx.x) * BN;
+  const int block_m = static_cast<int>(blockIdx.y) * BM;
+  if (block_m >= M || block_n >= N) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_k = (WARP_K == 1) ? 0 : (warp / (WARP_M * WARP_N));
+  const int warp_mn = (WARP_K == 1) ? warp : (warp - warp_k * (WARP_M * WARP_N));
+  const int warp_m = (WARP_N == 1) ? warp_mn : (warp_mn / WARP_N);
+  const int warp_n = (WARP_N == 1) ? 0 : (warp_mn % WARP_N);
+
+  union Smem {
+    struct {
+      __align__(128) __half x[STAGES][WARP_K][BM * BK];
+      __align__(128) __half w[STAGES][WARP_K][BN * BK];
+    } pipes;
+    __align__(128) float red[WARP_K][BM][BN];
+  };
+  __shared__ Smem smem;
+
+  float acc[M_SUBS][2][4];
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m)
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[m][n][i] = 0.0f;
+
+  const int k_tiles = K / BK;
+  const int k_steps = (k_tiles + WARP_K - 1) / WARP_K;
+
+  auto fetch_stage = [&](int stage, int step, bool pred) {
+    if (pred) {
+      constexpr int x_per_wk = BM * CHUNKS;
+      constexpr int x_segs = WARP_K * x_per_wk;
+#pragma unroll
+      for (int idx = tid; idx < x_segs; idx += THREADS) {
+        const int wk = (WARP_K == 1) ? 0 : (idx / x_per_wk);
+        const int rem = (WARP_K == 1) ? idx : (idx - wk * x_per_wk);
+        const int row = rem / CHUNKS;
+        const int ch = rem & (CHUNKS - 1);
+        const int tile = step * WARP_K + wk;
+        const bool vt = (WARP_K == 1) || (tile < k_tiles);
+        const int gr = block_m + row;
+        const int safe_r = (gr < M) ? gr : (M - 1);
+        const int kb = vt ? (tile * BK) : 0;
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(smem.pipes.x[stage][wk], row, ch),
+            xp + static_cast<int64_t>(safe_r) * K + kb + ch * 8,
+            (vt && gr < M) ? 16 : 0);
+      }
+      constexpr int w_per_wk = BN * CHUNKS;
+      constexpr int w_segs = WARP_K * w_per_wk;
+#pragma unroll
+      for (int idx = tid; idx < w_segs; idx += THREADS) {
+        const int wk = (WARP_K == 1) ? 0 : (idx / w_per_wk);
+        const int rem = (WARP_K == 1) ? idx : (idx - wk * w_per_wk);
+        const int row = rem / CHUNKS;
+        const int ch = rem & (CHUNKS - 1);
+        const int tile = step * WARP_K + wk;
+        const bool vt = (WARP_K == 1) || (tile < k_tiles);
+        const int gn = block_n + row;
+        const int safe_n = (gn < N) ? gn : (N - 1);
+        const int kb = vt ? (tile * BK) : 0;
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(smem.pipes.w[stage][wk], row, ch),
+            wp + static_cast<int64_t>(safe_n) * K + kb + ch * 8,
+            (vt && gn < N) ? 16 : 0);
+      }
+    }
+    lr_cp_async_commit();
+  };
+
+  auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[4]) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
+      const int ch = kp * 2 + (lane >> 4);
+      lr_ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
+                     lr_smem_addr<BK>(smem.pipes.x[stage][warp_k], row, ch));
+    }
+    const int n_row = warp_n * 16 + ((lane >> 4) << 3) + (lane & 7);
+    const int k_ch = kp * 2 + ((lane >> 3) & 1);
+    lr_ldmatrix_x4(b[0], b[1], b[2], b[3],
+                   lr_smem_addr<BK>(smem.pipes.w[stage][warp_k], n_row, k_ch));
+  };
+
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    fetch_stage(s, s, s < k_steps);
+  }
+  if (k_steps > 0) {
+    uint32_t a_buf[2][M_SUBS][4];
+    uint32_t b_buf[2][4];
+    lr_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    load_ab(0, 0, a_buf[0], b_buf[0]);
+    for (int step = 0; step < k_steps; ++step) {
+      const int stage = step % STAGES;
+      const int write_stage = (step + STAGES - 1) % STAGES;
+      const int next_step = step + STAGES - 1;
+#pragma unroll
+      for (int kp = 0; kp < K_PARTS; ++kp) {
+        const int cur = kp & 1;
+        const int nxt = cur ^ 1;
+        if (kp == 0) {
+          fetch_stage(write_stage, next_step, next_step < k_steps);
+        }
+#pragma unroll
+        for (int m = 0; m < M_SUBS; ++m) {
+          lr_mma_m16n8k16(acc[m][0][0], acc[m][0][1], acc[m][0][2], acc[m][0][3],
+                          a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                          b_buf[cur][0], b_buf[cur][1]);
+        }
+        if (kp + 1 < K_PARTS) {
+          load_ab(stage, kp + 1, a_buf[nxt], b_buf[nxt]);
+        } else if (step + 1 < k_steps) {
+          lr_cp_async_wait<STAGES - 2>();
+          __syncthreads();
+          load_ab((step + 1) % STAGES, 0, a_buf[0], b_buf[0]);
+        }
+#pragma unroll
+        for (int m = 0; m < M_SUBS; ++m) {
+          lr_mma_m16n8k16(acc[m][1][0], acc[m][1][1], acc[m][1][2], acc[m][1][3],
+                          a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                          b_buf[cur][2], b_buf[cur][3]);
+        }
+      }
+    }
+  }
+  lr_cp_async_wait<0>();
+
+  const int gl = lane >> 2;
+  const int rl = lane & 3;
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+    const int lr0 = (warp_m * M_SUBS + m) * 16 + gl;
+    const int lr1 = lr0 + 8;
+#pragma unroll
+    for (int ns = 0; ns < 2; ++ns) {
+      const int lc = (warp_n * 2 + ns) * 8 + 2 * rl;
+      smem.red[warp_k][lr0][lc] = acc[m][ns][0];
+      smem.red[warp_k][lr0][lc + 1] = acc[m][ns][1];
+      smem.red[warp_k][lr1][lc] = acc[m][ns][2];
+      smem.red[warp_k][lr1][lc + 1] = acc[m][ns][3];
+    }
+  }
+  __syncthreads();
+  constexpr int out_pairs = BM * (BN / 2);
+  for (int idx = tid; idx < out_pairs; idx += THREADS) {
+    const int rm = idx / (BN / 2);
+    const int lc = (idx - rm * (BN / 2)) * 2;
+    const int row = block_m + rm;
+    const int col = block_n + lc;
+    if (row < M && col < N) {
+      float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+      for (int wk = 0; wk < WARP_K; ++wk) {
+        s0 += smem.red[wk][rm][lc];
+        s1 += smem.red[wk][rm][lc + 1];
+      }
+      *reinterpret_cast<__half2*>(yp + static_cast<int64_t>(row) * N + col) =
+          __floats2half2_rn(s0, s1);
+    }
+  }
+#else
+  (void)M; (void)K; (void)N; (void)xp; (void)wp; (void)yp;
+#endif
+}
+
+// Fused 3-way Tensor Core MMA for AttC2C r/k/v projections (M = 3..128):
+//   Y_g[M, N] = X_g[M, K] @ W_g[N, K]^T, g in {0, 1, 2}
+// Launches all 3 matrices in one wave (3x CTA parallelism, eliminates 64 launches/step).
+template <int BM, int BN, int BK, int WARP_M, int WARP_N, int STAGES, int MIN_BLOCKS>
+__global__ __launch_bounds__(WARP_M * WARP_N * 32, MIN_BLOCKS)
+void linear_orig_3way_mma_kernel(
+    int M, int K, int N,
+    const dtype* __restrict__ x0, const dtype* __restrict__ x1, const dtype* __restrict__ x2,
+    const dtype* __restrict__ w0, const dtype* __restrict__ w1, const dtype* __restrict__ w2,
+    dtype* __restrict__ y0, dtype* __restrict__ y1, dtype* __restrict__ y2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int THREADS = WARP_M * WARP_N * 32;
+  constexpr int M_SUBS = BM / (WARP_M * 16);
+  constexpr int N_SUBS = BN / (WARP_N * 8);
+  static_assert((N_SUBS == 2 || N_SUBS == 4) && BK == 64, "3-way MMA requires N_SUBS in {2,4}, BK=64");
+  constexpr int K_PARTS = BK / 16;
+  constexpr int CHUNKS = BK / 8;
+
+  const int g = static_cast<int>(blockIdx.z);
+  const dtype* xp = (g == 0) ? x0 : ((g == 1) ? x1 : x2);
+  const dtype* wp = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
+  dtype* yp = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
+
+  const int block_n = static_cast<int>(blockIdx.x) * BN;
+  const int block_m = static_cast<int>(blockIdx.y) * BM;
+  if (block_m >= M || block_n >= N) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = (WARP_M == 1) ? 0 : (warp / WARP_N);
+  const int warp_n = (WARP_M == 1) ? warp : (warp % WARP_N);
+
+  __shared__ __align__(128) __half x_shared[STAGES][BM * BK];
+  __shared__ __align__(128) __half w_shared[STAGES][BN * BK];
+
+  float acc[M_SUBS][N_SUBS][4];
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+#pragma unroll
+    for (int n = 0; n < N_SUBS; ++n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[m][n][i] = 0.0f;
+    }
+  }
+
+  const int k_tiles = K / BK;
+  auto fetch_stage = [&](int stage, int tile, bool pred) {
+    if (pred) {
+      const int k_base = tile * BK;
+      constexpr int x_segs = BM * CHUNKS;
+#pragma unroll
+      for (int idx = tid; idx < x_segs; idx += THREADS) {
+        const int row = idx / CHUNKS;
+        const int ch = idx & (CHUNKS - 1);
+        const int gr = block_m + row;
+        const int safe_r = (gr < M) ? gr : (M - 1);
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(x_shared[stage], row, ch),
+            xp + static_cast<int64_t>(safe_r) * K + k_base + ch * 8,
+            (gr < M) ? 16 : 0);
+      }
+      constexpr int w_segs = BN * CHUNKS;
+#pragma unroll
+      for (int idx = tid; idx < w_segs; idx += THREADS) {
+        const int row = idx / CHUNKS;
+        const int ch = idx & (CHUNKS - 1);
+        const int gn = block_n + row;
+        const int safe_n = (gn < N) ? gn : (N - 1);
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(w_shared[stage], row, ch),
+            wp + static_cast<int64_t>(safe_n) * K + k_base + ch * 8,
+            (gn < N) ? 16 : 0);
+      }
+    }
+    lr_cp_async_commit();
+  };
+
+  auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[N_SUBS * 2]) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
+      const int ch = kp * 2 + (lane >> 4);
+      lr_ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
+                     lr_smem_addr<BK>(x_shared[stage], row, ch));
+    }
+    const int n_off = ((lane >> 4) << 3) + (lane & 7);
+    const int k_ch = kp * 2 + ((lane >> 3) & 1);
+#pragma unroll
+    for (int ns = 0; ns < N_SUBS / 2; ++ns) {
+      lr_ldmatrix_x4(b[ns * 4 + 0], b[ns * 4 + 1], b[ns * 4 + 2], b[ns * 4 + 3],
+                     lr_smem_addr<BK>(w_shared[stage], (warp_n * (N_SUBS / 2) + ns) * 16 + n_off, k_ch));
+    }
+  };
+
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    fetch_stage(s, s, s < k_tiles);
+  }
+  if (k_tiles > 0) {
+    uint32_t a_buf[2][M_SUBS][4];
+    uint32_t b_buf[2][N_SUBS * 2];
+    lr_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    load_ab(0, 0, a_buf[0], b_buf[0]);
+
+    for (int tile = 0; tile < k_tiles; ++tile) {
+      const int stage = tile % STAGES;
+      const int write_stage = (tile + STAGES - 1) % STAGES;
+      const int next_tile = tile + STAGES - 1;
+#pragma unroll
+      for (int kp = 0; kp < K_PARTS; ++kp) {
+        const int cur = kp & 1;
+        const int nxt = cur ^ 1;
+        if (kp == 0) {
+          fetch_stage(write_stage, next_tile, next_tile < k_tiles);
+        }
+#pragma unroll
+        for (int ns = 0; ns < N_SUBS / 2; ++ns) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            lr_mma_m16n8k16(acc[m][ns][0], acc[m][ns][1], acc[m][ns][2], acc[m][ns][3],
+                            a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                            b_buf[cur][ns * 2], b_buf[cur][ns * 2 + 1]);
+          }
+        }
+        if (kp + 1 < K_PARTS) {
+          load_ab(stage, kp + 1, a_buf[nxt], b_buf[nxt]);
+        } else if (tile + 1 < k_tiles) {
+          lr_cp_async_wait<STAGES - 2>();
+          __syncthreads();
+          load_ab((tile + 1) % STAGES, 0, a_buf[0], b_buf[0]);
+        }
+#pragma unroll
+        for (int ns = N_SUBS / 2; ns < N_SUBS; ++ns) {
+#pragma unroll
+          for (int m = 0; m < M_SUBS; ++m) {
+            lr_mma_m16n8k16(acc[m][ns][0], acc[m][ns][1], acc[m][ns][2], acc[m][ns][3],
+                            a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                            b_buf[cur][ns * 2], b_buf[cur][ns * 2 + 1]);
+          }
+        }
+      }
+    }
+  }
+  lr_cp_async_wait<0>();
+
+  const int gl = lane >> 2;
+  const int rl = lane & 3;
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m) {
+    const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + gl;
+    const int row1 = row0 + 8;
+#pragma unroll
+    for (int ns = 0; ns < N_SUBS; ++ns) {
+      const int col = block_n + (warp_n * N_SUBS + ns) * 8 + 2 * rl;
+      if (col < N) {
+        if (row0 < M) {
+          *reinterpret_cast<__half2*>(yp + static_cast<int64_t>(row0) * N + col) =
+              __floats2half2_rn(acc[m][ns][0], acc[m][ns][1]);
+        }
+        if (row1 < M) {
+          *reinterpret_cast<__half2*>(yp + static_cast<int64_t>(row1) * N + col) =
+              __floats2half2_rn(acc[m][ns][2], acc[m][ns][3]);
+        }
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)N;
+  (void)x0; (void)x1; (void)x2;
+  (void)w0; (void)w1; (void)w2;
+  (void)y0; (void)y1; (void)y2;
+#endif
+}
+
+// Grid-level Split-K Tensor Core MMA for low-rank input projection (fills high-SM GPUs).
+template <int Groups, int BM, int BN, int BK, int WARP_M, int WARP_K, int STAGES, int MIN_BLOCKS>
+__global__ __launch_bounds__(WARP_M * WARP_K * 32, MIN_BLOCKS)
+void linear_wagv_rank_in_splitk_mma_kernel(
+    int M, int K, int Rw, int Ra, int Rg, int Rv, int split_k, int total_r,
+    const dtype* __restrict__ xw, const dtype* __restrict__ xa,
+    const dtype* __restrict__ xg, const dtype* __restrict__ xv,
+    const dtype* __restrict__ w1_t, const dtype* __restrict__ a1_t,
+    const dtype* __restrict__ g1_t, const dtype* __restrict__ v1_t,
+    float* __restrict__ partial) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int THREADS = WARP_M * WARP_K * 32;
+  constexpr int M_SUBS = BM / (WARP_M * 16);
+  constexpr int K_PARTS = BK / 16;
+  constexpr int CHUNKS = BK / 8;
+
+  const int nw = (Rw + BN - 1) / BN;
+  const int na = (Ra + BN - 1) / BN;
+  const int ng = (Rg + BN - 1) / BN;
+  const int bid = static_cast<int>(blockIdx.x);
+
+  int R = Rw, tile_n = bid, r_off = 0;
+  const dtype* x_ptr = xw;
+  const dtype* wt_ptr = w1_t;
+  if (bid < nw) {
+  } else if (bid < nw + na) {
+    tile_n = bid - nw; R = Ra; r_off = Rw; x_ptr = xa; wt_ptr = a1_t;
+  } else if (Groups == 3 || bid < nw + na + ng) {
+    tile_n = bid - nw - na; R = Rg; r_off = Rw + Ra; x_ptr = xg; wt_ptr = g1_t;
+  } else {
+    tile_n = bid - nw - na - ng; R = Rv; r_off = Rw + Ra + Rg; x_ptr = xv; wt_ptr = v1_t;
+  }
+
+  const int block_m = static_cast<int>(blockIdx.y) * BM;
+  const int block_n = tile_n * BN;
+  const int sk = static_cast<int>(blockIdx.z);
+  if (block_m >= M || block_n >= R) return;
+
+  const int k_tiles_total = K / BK;
+  const int t0 = (k_tiles_total * sk) / split_k;
+  const int t1 = (k_tiles_total * (sk + 1)) / split_k;
+  const int n_tiles = t1 - t0;
+  const int k_steps = (n_tiles + WARP_K - 1) / WARP_K;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_k = (WARP_K == 1) ? 0 : (warp / WARP_M);
+  const int warp_m = (WARP_K == 1) ? warp : (warp - warp_k * WARP_M);
+
+  union Smem {
+    struct {
+      __align__(128) __half x[STAGES][WARP_K][BM * BK];
+      __align__(128) __half w[STAGES][WARP_K][BN * BK];
+    } pipes;
+    __align__(128) float red[WARP_K][BM][BN];
+  };
+  __shared__ Smem smem;
+
+  float acc[M_SUBS][2][4];
+#pragma unroll
+  for (int m = 0; m < M_SUBS; ++m)
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[m][n][i] = 0.0f;
+
+  auto fetch_stage = [&](int stage, int step, bool pred) {
+    if (pred) {
+      constexpr int x_per_wk = BM * CHUNKS;
+      constexpr int x_segs = WARP_K * x_per_wk;
+#pragma unroll
+      for (int idx = tid; idx < x_segs; idx += THREADS) {
+        const int wk = (WARP_K == 1) ? 0 : (idx / x_per_wk);
+        const int rem = (WARP_K == 1) ? idx : (idx - wk * x_per_wk);
+        const int row = rem / CHUNKS;
+        const int ch = rem & (CHUNKS - 1);
+        const int lt = step * WARP_K + wk;
+        const bool vt = (WARP_K == 1) || (lt < n_tiles);
+        const int gr = block_m + row;
+        const int safe_r = (gr < M) ? gr : (M - 1);
+        const int safe_k_base = vt ? ((t0 + lt) * BK) : 0;
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(smem.pipes.x[stage][wk], row, ch),
+            x_ptr + static_cast<int64_t>(safe_r) * K + safe_k_base + ch * 8,
+            (vt && gr < M) ? 16 : 0);
+      }
+      constexpr int w_per_wk = BN * CHUNKS;
+      constexpr int w_segs = WARP_K * w_per_wk;
+#pragma unroll
+      for (int idx = tid; idx < w_segs; idx += THREADS) {
+        const int wk = (WARP_K == 1) ? 0 : (idx / w_per_wk);
+        const int rem = (WARP_K == 1) ? idx : (idx - wk * w_per_wk);
+        const int row = rem / CHUNKS;
+        const int ch = rem & (CHUNKS - 1);
+        const int lt = step * WARP_K + wk;
+        const bool vt = (WARP_K == 1) || (lt < n_tiles);
+        const int gn = block_n + row;
+        const int safe_n = (gn < R) ? gn : (R - 1);
+        const int safe_k_base = vt ? ((t0 + lt) * BK) : 0;
+        lr_cp_async_16_z(
+            lr_smem_addr<BK>(smem.pipes.w[stage][wk], row, ch),
+            wt_ptr + static_cast<int64_t>(safe_n) * K + safe_k_base + ch * 8,
+            (vt && gn < R) ? 16 : 0);
+      }
+    }
+    lr_cp_async_commit();
+  };
+
+  auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[4]) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
+      const int ch = kp * 2 + (lane >> 4);
+      lr_ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
+                     lr_smem_addr<BK>(smem.pipes.x[stage][warp_k], row, ch));
+    }
+    const int n_row = ((lane >> 4) << 3) + (lane & 7);
+    const int k_ch = kp * 2 + ((lane >> 3) & 1);
+    lr_ldmatrix_x4(b[0], b[1], b[2], b[3],
+                   lr_smem_addr<BK>(smem.pipes.w[stage][warp_k], n_row, k_ch));
+  };
+
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    fetch_stage(s, s, s < k_steps);
+  }
+  if (k_steps > 0) {
+    uint32_t a_buf[2][M_SUBS][4];
+    uint32_t b_buf[2][4];
+    lr_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    load_ab(0, 0, a_buf[0], b_buf[0]);
+    for (int step = 0; step < k_steps; ++step) {
+      const int stage = step % STAGES;
+      const int write_stage = (step + STAGES - 1) % STAGES;
+      const int next_step = step + STAGES - 1;
+#pragma unroll
+      for (int kp = 0; kp < K_PARTS; ++kp) {
+        const int cur = kp & 1;
+        const int nxt = cur ^ 1;
+        if (kp == 0) {
+          fetch_stage(write_stage, next_step, next_step < k_steps);
+        }
+#pragma unroll
+        for (int m = 0; m < M_SUBS; ++m) {
+          lr_mma_m16n8k16(acc[m][0][0], acc[m][0][1], acc[m][0][2], acc[m][0][3],
+                          a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                          b_buf[cur][0], b_buf[cur][1]);
+        }
+        if (kp + 1 < K_PARTS) {
+          load_ab(stage, kp + 1, a_buf[nxt], b_buf[nxt]);
+        } else if (step + 1 < k_steps) {
+          lr_cp_async_wait<STAGES - 2>();
+          __syncthreads();
+          load_ab((step + 1) % STAGES, 0, a_buf[0], b_buf[0]);
+        }
+#pragma unroll
+        for (int m = 0; m < M_SUBS; ++m) {
+          lr_mma_m16n8k16(acc[m][1][0], acc[m][1][1], acc[m][1][2], acc[m][1][3],
+                          a_buf[cur][m][0], a_buf[cur][m][1], a_buf[cur][m][2], a_buf[cur][m][3],
+                          b_buf[cur][2], b_buf[cur][3]);
+        }
+      }
+    }
+  }
+  lr_cp_async_wait<0>();
+
+  float* dst_sk = partial + static_cast<int64_t>(sk) * M * total_r;
+  const int gl = lane >> 2;
+  const int rl = lane & 3;
+  if constexpr (WARP_K == 1) {
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + gl;
+      const int row1 = row0 + 8;
+#pragma unroll
+      for (int ns = 0; ns < 2; ++ns) {
+        const int col = block_n + ns * 8 + 2 * rl;
+        if (col < R) {
+          if (row0 < M) {
+            *reinterpret_cast<float2*>(dst_sk + static_cast<int64_t>(row0) * total_r + r_off + col) =
+                make_float2(acc[m][ns][0], acc[m][ns][1]);
+          }
+          if (row1 < M) {
+            *reinterpret_cast<float2*>(dst_sk + static_cast<int64_t>(row1) * total_r + r_off + col) =
+                make_float2(acc[m][ns][2], acc[m][ns][3]);
+          }
+        }
+      }
+    }
+  } else {
+    __syncthreads();
+#pragma unroll
+    for (int m = 0; m < M_SUBS; ++m) {
+      const int lr0 = (warp_m * M_SUBS + m) * 16 + gl;
+      const int lr1 = lr0 + 8;
+#pragma unroll
+      for (int ns = 0; ns < 2; ++ns) {
+        const int lc = ns * 8 + 2 * rl;
+        smem.red[warp_k][lr0][lc] = acc[m][ns][0];
+        smem.red[warp_k][lr0][lc + 1] = acc[m][ns][1];
+        smem.red[warp_k][lr1][lc] = acc[m][ns][2];
+        smem.red[warp_k][lr1][lc + 1] = acc[m][ns][3];
+      }
+    }
+    __syncthreads();
+    constexpr int out_pairs = BM * (BN / 2);
+    for (int idx = tid; idx < out_pairs; idx += THREADS) {
+      const int rm = idx / (BN / 2);
+      const int lc = (idx - rm * (BN / 2)) * 2;
+      const int row = block_m + rm;
+      const int col = block_n + lc;
+      if (row < M && col < R) {
+        float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+        for (int wk = 0; wk < WARP_K; ++wk) {
+          s0 += smem.red[wk][rm][lc];
+          s1 += smem.red[wk][rm][lc + 1];
+        }
+        *reinterpret_cast<float2*>(dst_sk + static_cast<int64_t>(row) * total_r + r_off + col) =
+            make_float2(s0, s1);
+      }
+    }
+  }
+#else
+  (void)M; (void)K; (void)Rw; (void)Ra; (void)Rg; (void)Rv; (void)split_k; (void)total_r;
+  (void)xw; (void)xa; (void)xg; (void)xv;
+  (void)w1_t; (void)a1_t; (void)g1_t; (void)v1_t;
+  (void)partial;
+#endif
+}
+
+template <int Groups, bool PreAct>
+__global__ void linear_wagv_rank_in_splitk_reduce_kernel(
+    int M, int Rw, int Ra, int Rg, int Rv, int split_k, int total_r,
+    const float* __restrict__ partial,
+    dtype* __restrict__ w1, dtype* __restrict__ a1,
+    dtype* __restrict__ g1, dtype* __restrict__ v1) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total_pairs = static_cast<int64_t>(M) * (total_r >> 1);
+  if (idx >= total_pairs) return;
+  const int r_pairs = total_r >> 1;
+  const int m = static_cast<int>(idx / r_pairs);
+  const int r2 = static_cast<int>(idx - static_cast<int64_t>(m) * r_pairs) << 1;
+  const int64_t stride = static_cast<int64_t>(M) * total_r;
+  const int64_t base = static_cast<int64_t>(m) * total_r + r2;
+  float s0 = 0.0f, s1 = 0.0f;
+  for (int sk = 0; sk < split_k; ++sk) {
+    const float2 v = *reinterpret_cast<const float2*>(partial + sk * stride + base);
+    s0 += v.x;
+    s1 += v.y;
+  }
+  dtype* dst = w1;
+  int r_local = r2;
+  int R = Rw;
+  int grp = 0;
+  if (r2 < Rw) {
+    grp = 0;
+  } else if (r2 < Rw + Ra) {
+    grp = 1; dst = a1; r_local = r2 - Rw; R = Ra;
+  } else if (Groups == 3 || r2 < Rw + Ra + Rg) {
+    grp = 2; dst = g1; r_local = r2 - Rw - Ra; R = Rg;
+  } else {
+    grp = 3; dst = v1; r_local = r2 - Rw - Ra - Rg; R = Rv;
+  }
+  if constexpr (PreAct) {
+    if (grp == 0) {
+      s0 = tanhf(s0);
+      s1 = tanhf(s1);
+    } else if (grp == 2) {
+      s0 = 1.0f / (1.0f + expf(-s0));
+      s1 = 1.0f / (1.0f + expf(-s1));
+    }
+  }
+  *reinterpret_cast<__half2*>(dst + static_cast<int64_t>(m) * R + r_local) =
+      __floats2half2_rn(s0, s1);
+}
+
+inline int current_device_sm_count() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 80;
+  thread_local std::map<int, int> sm_cache;
+  auto it = sm_cache.find(dev);
+  if (it != sm_cache.end()) return it->second;
+  int count = 80;
+  cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev);
+  if (count <= 0) count = 80;
+  sm_cache.emplace(dev, count);
+  return count;
 }
 
 }  // namespace
@@ -1780,6 +2522,12 @@ namespace {
 
 inline bool is_lt_autotune_bucket(int M) {
   switch (M) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+    case 6:
+    case 8:
     case 12:
     case 16:
     case 24:
@@ -1790,6 +2538,7 @@ inline bool is_lt_autotune_bucket(int M) {
     case 128:
     case 192:
     case 256:
+    case 384:
     case 512:
     case 1024:
     case 2048:
@@ -1817,9 +2566,19 @@ void linear_f16_lt_best_impl(
     const bool capturing =
         (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
          cap_status != cudaStreamCaptureStatusNone);
+    if (capturing) {
+      // Cold miss inside CUDA Graph capture: never initialize cuBLASLt plans,
+      // sync, or poison the cache; fall back cleanly to capturable cublasGemmEx.
+      if (trans_a) {
+        rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight, y);
+      } else {
+        rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight, y);
+      }
+      return;
+    }
     // Only run the one-time micro-benchmark on fixed decode/prefill bucket sizes;
     // arbitrary variable-length hybrid token counts must NEVER synchronize the GPU!
-    const bool allow_bench = !capturing && is_lt_autotune_bucket(M);
+    const bool allow_bench = is_lt_autotune_bucket(M);
 
     LtPlan plan{};
     cublasLtMatmulPreference_t pref = nullptr;
@@ -1873,10 +2632,9 @@ void linear_f16_lt_best_impl(
           }
         };
         run_once();
+        run_once();
         cudaEventRecord(ev_start, stream);
-        run_once();
-        run_once();
-        run_once();
+        for (int it_b = 0; it_b < 6; ++it_b) run_once();
         cudaEventRecord(ev_stop, stream);
         if (cudaEventSynchronize(ev_stop) != cudaSuccess) return 1e30f;
         float ms = 1e30f;
@@ -1884,7 +2642,8 @@ void linear_f16_lt_best_impl(
         return ms;
       };
 
-      float best_ms = time_gemm_ex();
+      const float ex_ms = time_gemm_ex();
+      float best_ms = ex_ms * 0.98f;  // Require >=2% margin over cublasGemmEx to avoid L2 noise.
       int best_idx = -1;  // -1 => cublasGemmEx
       const int n_eval = std::min(returned, 12);
       for (int i = 0; i < n_eval; ++i) {
@@ -1897,10 +2656,10 @@ void linear_f16_lt_best_impl(
               &heuristics[i].algo, workspace, cap_ws, stream);
         };
         if (run_lt() != CUBLAS_STATUS_SUCCESS) continue;
+        if (run_lt() != CUBLAS_STATUS_SUCCESS) continue;
         cudaEventRecord(ev_start, stream);
-        cublasStatus_t st = run_lt();
-        if (st == CUBLAS_STATUS_SUCCESS) st = run_lt();
-        if (st == CUBLAS_STATUS_SUCCESS) st = run_lt();
+        cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+        for (int it_b = 0; it_b < 6 && st == CUBLAS_STATUS_SUCCESS; ++it_b) st = run_lt();
         cudaEventRecord(ev_stop, stream);
         if (st != CUBLAS_STATUS_SUCCESS || cudaEventSynchronize(ev_stop) != cudaSuccess) {
           (void)cudaGetLastError();
@@ -2074,6 +2833,113 @@ void rwkv7_v3a_linear_orig_rows_exact_f16_launch(
   throw std::invalid_argument("unsupported linear_orig_rows_exact_f16 rows/threads/out_tile/use4");
 }
 
+void rwkv7_v3a_linear_orig_warp_u4_f16_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig, half* y) {
+  if (M == 0 || N == 0 || K == 0) return;
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(weight_orig);
+  if (M >= 1 && M <= 4 && (K % 8 == 0) && (align_mask & 15u) == 0) {
+    const int blocks = static_cast<int>(ceil_div(N, 4));
+    if (M == 1) {
+      linear_orig_warp_u4_nway_kernel<1, 1><<<dim3(blocks, 1, 1), 128, 0, stream>>>(
+          M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
+    } else if (M == 2) {
+      linear_orig_warp_u4_nway_kernel<1, 2><<<dim3(blocks, 1, 1), 128, 0, stream>>>(
+          M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
+    } else {
+      linear_orig_warp_u4_nway_kernel<1, 4><<<dim3(blocks, 1, 1), 128, 0, stream>>>(
+          M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
+    }
+    return;
+  }
+  rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+}
+
+void rwkv7_v3a_linear_orig_1way_mma_f16_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const half* weight_orig, half* y) {
+  if (M == 0 || N == 0 || K == 0) return;
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(weight_orig);
+  const std::uintptr_t out_align_mask = reinterpret_cast<std::uintptr_t>(y);
+  if (M >= 3 && M <= 64 && rwkv7_v3a_lowrank_mma_supported() &&
+      (K % 64 == 0) && (N % 16 == 0) &&
+      (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
+    if (M <= 16) {
+      linear_orig_1way_wk_mma_kernel<16, 16, 64, 1, 1, 4, 2, 3>
+          <<<dim3(N / 16, 1, 1), 128, 0, stream>>>(M, K, N, x, weight_orig, y);
+    } else {
+      linear_orig_1way_wk_mma_kernel<32, 16, 64, 1, 1, 4, 2, 2>
+          <<<dim3(N / 16, ceil_div(M, 32), 1), 128, 0, stream>>>(M, K, N, x, weight_orig, y);
+    }
+    return;
+  }
+  rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight_orig, y);
+}
+
+void rwkv7_v3a_linear_orig_3way_f16_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x0, const half* x1, const half* x2,
+    const half* w0, const half* w1, const half* w2,
+    half* y0, half* y1, half* y2,
+    void* workspace, std::size_t workspace_bytes) {
+  if (M == 0 || N == 0 || K == 0) return;
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(x0) | reinterpret_cast<std::uintptr_t>(x1) |
+      reinterpret_cast<std::uintptr_t>(x2) | reinterpret_cast<std::uintptr_t>(w0) |
+      reinterpret_cast<std::uintptr_t>(w1) | reinterpret_cast<std::uintptr_t>(w2);
+  const std::uintptr_t out_align_mask =
+      reinterpret_cast<std::uintptr_t>(y0) | reinterpret_cast<std::uintptr_t>(y1) |
+      reinterpret_cast<std::uintptr_t>(y2);
+  if ((align_mask & 15u) == 0 && (K % 8 == 0)) {
+    if (M <= 2) {
+      const int blocks = static_cast<int>(ceil_div(N, 4));
+      if (M == 1) {
+        linear_orig_warp_u4_nway_kernel<3, 1><<<dim3(blocks, 3, 1), 128, 0, stream>>>(
+            M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      } else {
+        linear_orig_warp_u4_nway_kernel<3, 2><<<dim3(blocks, 3, 1), 128, 0, stream>>>(
+            M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      }
+      return;
+    }
+    if (M <= 128 && rwkv7_v3a_lowrank_mma_supported() &&
+        (K % 64 == 0) && (N % 64 == 0) && (out_align_mask & 3u) == 0) {
+      if (M <= 16) {
+        linear_orig_3way_mma_kernel<16, 32, 64, 1, 2, 3, 4>
+            <<<dim3(N / 32, 1, 3), 64, 0, stream>>>(M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      } else if (M <= 32) {
+        linear_orig_3way_mma_kernel<32, 32, 64, 2, 2, 3, 3>
+            <<<dim3(N / 32, 1, 3), 128, 0, stream>>>(M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      } else if (M <= 64) {
+        linear_orig_3way_mma_kernel<64, 32, 64, 2, 2, 3, 2>
+            <<<dim3(N / 32, 1, 3), 128, 0, stream>>>(M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      } else {
+        linear_orig_3way_mma_kernel<64, 64, 64, 2, 2, 3, 2>
+            <<<dim3(N / 64, ceil_div(M, 64), 3), 128, 0, stream>>>(
+                M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      }
+      return;
+    }
+    if (M <= 4) {
+      const int blocks = static_cast<int>(ceil_div(N, 4));
+      linear_orig_warp_u4_nway_kernel<3, 4><<<dim3(blocks, 3, 1), 128, 0, stream>>>(
+          M, K, N, x0, x1, x2, w0, w1, w2, y0, y1, y2);
+      return;
+    }
+  }
+  if (rwkv7_v3a_lt_autotune_enabled() && workspace != nullptr && workspace_bytes > 0) {
+    rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, M, K, N, x0, w0, workspace, workspace_bytes, y0);
+    rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, M, K, N, x1, w1, workspace, workspace_bytes, y1);
+    rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, M, K, N, x2, w2, workspace, workspace_bytes, y2);
+  } else {
+    rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x0, w0, y0);
+    rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x1, w1, y1);
+    rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x2, w2, y2);
+  }
+}
+
 void rwkv7_v3a_linear_t_act_f16_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, int act, half* y) {
@@ -2112,12 +2978,13 @@ bool rwkv7_v3a_lowrank_mma_supported() {
 
 namespace {
 
-template <int Groups>
+template <int Groups, bool PreAct>
 void linear_wagv_rank_in_launch_impl(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1) {
+    half* w1, half* a1, half* g1, half* v1,
+    void* workspace = nullptr, std::size_t workspace_bytes = 0) {
   const std::uintptr_t align_mask =
       reinterpret_cast<std::uintptr_t>(xw) | reinterpret_cast<std::uintptr_t>(xa) |
       reinterpret_cast<std::uintptr_t>(xg) | reinterpret_cast<std::uintptr_t>(w1_t) |
@@ -2129,44 +2996,79 @@ void linear_wagv_rank_in_launch_impl(
       (Groups == 4 ? reinterpret_cast<std::uintptr_t>(v1) : 0u);
   const bool ranks_mma_ok = (Rw % 16 == 0) && (Ra % 16 == 0) && (Rg % 16 == 0) &&
                             (Groups < 4 || (Rv % 16 == 0));
+  const int total_r = Rw + Ra + Rg + (Groups == 4 ? Rv : 0);
+  const bool splitk_out_ok = (total_r % 2 == 0) && (Rw % 2 == 0) && (Ra % 2 == 0) &&
+                             (Rg % 2 == 0) && (Groups < 4 || (Rv % 2 == 0)) &&
+                             ((out_align_mask & 3u) == 0);
+
   if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (K % 64 == 0) && ranks_mma_ok &&
       (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
     const int n_tiles_16 = ceil_div(Rw, 16) + ceil_div(Ra, 16) + ceil_div(Rg, 16) +
                            (Groups == 4 ? ceil_div(Rv, 16) : 0);
+    const int sm_count = current_device_sm_count();
+    const int k_tiles = K / 64;
+    if (M <= 64 && workspace != nullptr && splitk_out_ok && n_tiles_16 < sm_count) {
+      const int wk = (M <= 32) ? 2 : 1;
+      const int max_sk = std::max(1, k_tiles / (wk * 2));
+      const int target_sk = static_cast<int>(ceil_div(2 * sm_count, n_tiles_16));
+      const int sk = std::min(max_sk, std::max(1, target_sk));
+      const std::size_t need_bytes = static_cast<std::size_t>(sk) * M * total_r * sizeof(float);
+      if (sk > 1 && need_bytes <= workspace_bytes) {
+        float* partial = reinterpret_cast<float*>(workspace);
+        if (M <= 16) {
+          linear_wagv_rank_in_splitk_mma_kernel<Groups, 16, 16, 64, 1, 2, 2, 4>
+              <<<dim3(n_tiles_16, 1, sk), 64, 0, stream>>>(
+                  M, K, Rw, Ra, Rg, Rv, sk, total_r, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, partial);
+        } else if (M <= 32) {
+          linear_wagv_rank_in_splitk_mma_kernel<Groups, 32, 16, 64, 2, 2, 2, 3>
+              <<<dim3(n_tiles_16, 1, sk), 128, 0, stream>>>(
+                  M, K, Rw, Ra, Rg, Rv, sk, total_r, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, partial);
+        } else {
+          linear_wagv_rank_in_splitk_mma_kernel<Groups, 64, 16, 64, 4, 1, 2, 3>
+              <<<dim3(n_tiles_16, 1, sk), 128, 0, stream>>>(
+                  M, K, Rw, Ra, Rg, Rv, sk, total_r, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, partial);
+        }
+        const int64_t total_pairs = static_cast<int64_t>(M) * (total_r >> 1);
+        linear_wagv_rank_in_splitk_reduce_kernel<Groups, PreAct>
+            <<<static_cast<int>(ceil_div(total_pairs, 256)), 256, 0, stream>>>(
+                M, Rw, Ra, Rg, Rv, sk, total_r, partial, w1, a1, g1, v1);
+        return;
+      }
+    }
     if (M <= 16) {
-      linear_wagv_rank_in_mma_kernel<Groups, 16, 16, 64, 1, 1, 4, 2, 3>
+      linear_wagv_rank_in_mma_kernel<Groups, 16, 16, 64, 1, 1, 4, 2, 3, PreAct>
           <<<dim3(n_tiles_16, 1, 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 32) {
-      linear_wagv_rank_in_mma_kernel<Groups, 32, 16, 64, 2, 1, 2, 3, 2>
+      linear_wagv_rank_in_mma_kernel<Groups, 32, 16, 64, 2, 1, 2, 3, 2, PreAct>
           <<<dim3(n_tiles_16, 1, 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 64) {
-      linear_wagv_rank_in_mma_kernel<Groups, 64, 16, 64, 4, 1, 1, 3, 3>
+      linear_wagv_rank_in_mma_kernel<Groups, 64, 16, 64, 4, 1, 1, 3, 3, PreAct>
           <<<dim3(n_tiles_16, 1, 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else {
       const int n_tiles_32 = ceil_div(Rw, 32) + ceil_div(Ra, 32) + ceil_div(Rg, 32) +
                              (Groups == 4 ? ceil_div(Rv, 32) : 0);
-      linear_wagv_rank_in_mma_kernel<Groups, 64, 32, 64, 2, 2, 1, 3, 2>
+      linear_wagv_rank_in_mma_kernel<Groups, 64, 32, 64, 2, 2, 1, 3, 2, PreAct>
           <<<dim3(n_tiles_32, ceil_div(M, 64), 1), 128, 0, stream>>>(
               M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     }
     return;
   }
   if (M >= 1 && M <= 8 && (K % 8 == 0) && (align_mask & 15u) == 0) {
-    const int blocks = static_cast<int>(ceil_div(Rw + Ra + Rg + (Groups == 4 ? Rv : 0), 4));
+    const int blocks = static_cast<int>(ceil_div(total_r, 4));
     if (M == 1) {
-      linear_wagv_rank_in_vec_kernel<Groups, 1><<<blocks, 128, 0, stream>>>(
+      linear_wagv_rank_in_vec_kernel<Groups, 1, PreAct><<<blocks, 128, 0, stream>>>(
           M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 2) {
-      linear_wagv_rank_in_vec_kernel<Groups, 2><<<blocks, 128, 0, stream>>>(
+      linear_wagv_rank_in_vec_kernel<Groups, 2, PreAct><<<blocks, 128, 0, stream>>>(
           M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else if (M <= 4) {
-      linear_wagv_rank_in_vec_kernel<Groups, 4><<<blocks, 128, 0, stream>>>(
+      linear_wagv_rank_in_vec_kernel<Groups, 4, PreAct><<<blocks, 128, 0, stream>>>(
           M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     } else {
-      linear_wagv_rank_in_vec_kernel<Groups, 8><<<blocks, 128, 0, stream>>>(
+      linear_wagv_rank_in_vec_kernel<Groups, 8, PreAct><<<blocks, 128, 0, stream>>>(
           M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
     }
     return;
@@ -2174,18 +3076,18 @@ void linear_wagv_rank_in_launch_impl(
   const int Rmax = Groups == 4 ? std::max(std::max(Rw, Ra), std::max(Rg, Rv))
                                : std::max(Rw, std::max(Ra, Rg));
   if (M <= 1) {
-    linear_wagv_rank_in_fallback_kernel<Groups, 256, 1><<<dim3(Rmax, M, Groups), 256, 0, stream>>>(
+    linear_wagv_rank_in_fallback_kernel<Groups, 256, 1, PreAct><<<dim3(Rmax, M, Groups), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
   } else if (M <= 4) {
-    linear_wagv_rank_in_fallback_kernel<Groups, 256, 4><<<dim3(Rmax, ceil_div(M, 4), Groups), 256, 0, stream>>>(
+    linear_wagv_rank_in_fallback_kernel<Groups, 256, 4, PreAct><<<dim3(Rmax, ceil_div(M, 4), Groups), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
   } else {
-    linear_wagv_rank_in_fallback_kernel<Groups, 256, 8><<<dim3(Rmax, ceil_div(M, 8), Groups), 256, 0, stream>>>(
+    linear_wagv_rank_in_fallback_kernel<Groups, 256, 8, PreAct><<<dim3(Rmax, ceil_div(M, 8), Groups), 256, 0, stream>>>(
         M, K, Rw, Ra, Rg, Rv, Rmax, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
   }
 }
 
-template <int Groups>
+template <int Groups, bool PreAct>
 void linear_wagv_rank_out_launch_impl(
     cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg, int Kv,
     const half* w1, const half* a1, const half* g1, const half* v1,
@@ -2209,26 +3111,46 @@ void linear_wagv_rank_out_launch_impl(
                           (Groups < 4 || (Kv % 64 == 0));
   if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (C % 64 == 0) && k_mma_ok &&
       (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
+    const bool use_bn32 = PreAct && (C / 32 <= current_device_sm_count());
     if (k_mma64_ok) {
-      // BK=64 reads full 128B L2/DRAM cache lines per row of W_t[C, K].
-      if (M <= 16) {
-        linear_wagv_rank_out_mma_kernel<Groups, 16, 64, 64, 1, 2, 2, 4>
+      if (use_bn32 && M <= 16) {
+        linear_wagv_rank_out_mma_kernel<Groups, 16, 32, 64, 1, 2, 2, 4, PreAct>
+            <<<dim3(C / 32, 1, Groups), 64, 0, stream>>>(
+                M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+                v, v_first, v0, w, a, g, v_out);
+      } else if (use_bn32 && M <= 64) {
+        linear_wagv_rank_out_mma_kernel<Groups, 32, 32, 64, 2, 2, 2, 3, PreAct>
+            <<<dim3(C / 32, ceil_div(M, 32), Groups), 128, 0, stream>>>(
+                M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+                v, v_first, v0, w, a, g, v_out);
+      } else if (M <= 16) {
+        linear_wagv_rank_out_mma_kernel<Groups, 16, 64, 64, 1, 2, 2, 4, PreAct>
             <<<dim3(C / 64, 1, Groups), 64, 0, stream>>>(
                 M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
                 v, v_first, v0, w, a, g, v_out);
       } else {
-        linear_wagv_rank_out_mma_kernel<Groups, 32, 64, 64, 2, 2, 2, 3>
+        linear_wagv_rank_out_mma_kernel<Groups, 32, 64, 64, 2, 2, 2, 3, PreAct>
             <<<dim3(C / 64, ceil_div(M, 32), Groups), 128, 0, stream>>>(
                 M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
                 v, v_first, v0, w, a, g, v_out);
       }
+    } else if (use_bn32 && M <= 16) {
+      linear_wagv_rank_out_mma_kernel<Groups, 16, 32, 32, 1, 2, 3, 6, PreAct>
+          <<<dim3(C / 32, 1, Groups), 64, 0, stream>>>(
+              M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+              v, v_first, v0, w, a, g, v_out);
+    } else if (use_bn32 && M <= 64) {
+      linear_wagv_rank_out_mma_kernel<Groups, 32, 32, 32, 2, 2, 3, 4, PreAct>
+          <<<dim3(C / 32, ceil_div(M, 32), Groups), 128, 0, stream>>>(
+              M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+              v, v_first, v0, w, a, g, v_out);
     } else if (M <= 16) {
-      linear_wagv_rank_out_mma_kernel<Groups, 16, 64, 32, 1, 2, 3, 8>
+      linear_wagv_rank_out_mma_kernel<Groups, 16, 64, 32, 1, 2, 3, 8, PreAct>
           <<<dim3(C / 64, 1, Groups), 64, 0, stream>>>(
               M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
               v, v_first, v0, w, a, g, v_out);
     } else {
-      linear_wagv_rank_out_mma_kernel<Groups, 32, 64, 32, 2, 2, 3, 5>
+      linear_wagv_rank_out_mma_kernel<Groups, 32, 64, 32, 2, 2, 3, 5, PreAct>
           <<<dim3(C / 64, ceil_div(M, 32), Groups), 128, 0, stream>>>(
               M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
               v, v_first, v0, w, a, g, v_out);
@@ -2241,32 +3163,32 @@ void linear_wagv_rank_out_launch_impl(
       (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
     const dim3 grid(static_cast<unsigned>(C / 32), 1, Groups);
     if (M == 1) {
-      linear_wagv_rank_out_vec_kernel<Groups, 1><<<grid, 128, 0, stream>>>(
+      linear_wagv_rank_out_vec_kernel<Groups, 1, PreAct><<<grid, 128, 0, stream>>>(
           M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
           v, v_first, v0, w, a, g, v_out);
     } else if (M <= 2) {
-      linear_wagv_rank_out_vec_kernel<Groups, 2><<<grid, 128, 0, stream>>>(
+      linear_wagv_rank_out_vec_kernel<Groups, 2, PreAct><<<grid, 128, 0, stream>>>(
           M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
           v, v_first, v0, w, a, g, v_out);
     } else if (M <= 4) {
-      linear_wagv_rank_out_vec_kernel<Groups, 4><<<grid, 128, 0, stream>>>(
+      linear_wagv_rank_out_vec_kernel<Groups, 4, PreAct><<<grid, 128, 0, stream>>>(
           M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
           v, v_first, v0, w, a, g, v_out);
     } else {
-      linear_wagv_rank_out_vec_kernel<Groups, 8><<<grid, 128, 0, stream>>>(
+      linear_wagv_rank_out_vec_kernel<Groups, 8, PreAct><<<grid, 128, 0, stream>>>(
           M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
           v, v_first, v0, w, a, g, v_out);
     }
     return;
   }
   if (M <= 1) {
-    linear_wagv_rank_out_fallback_kernel<Groups, 128, 1, 4, 2><<<dim3(ceil_div(C, 4), M, Groups), 128, 0, stream>>>(
+    linear_wagv_rank_out_fallback_kernel<Groups, 128, 1, 4, 2, PreAct><<<dim3(ceil_div(C, 4), M, Groups), 128, 0, stream>>>(
         M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
   } else if (M <= 4) {
-    linear_wagv_rank_out_fallback_kernel<Groups, 64, 4, 4, 4><<<dim3(ceil_div(C, 4), ceil_div(M, 4), Groups), 64, 0, stream>>>(
+    linear_wagv_rank_out_fallback_kernel<Groups, 64, 4, 4, 4, PreAct><<<dim3(ceil_div(C, 4), ceil_div(M, 4), Groups), 64, 0, stream>>>(
         M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
   } else {
-    linear_wagv_rank_out_fallback_kernel<Groups, 64, 8, 4, 4><<<dim3(ceil_div(C, 4), ceil_div(M, 8), Groups), 64, 0, stream>>>(
+    linear_wagv_rank_out_fallback_kernel<Groups, 64, 8, 4, 4, PreAct><<<dim3(ceil_div(C, 4), ceil_div(M, 8), Groups), 64, 0, stream>>>(
         M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t, v, v_first, v0, w, a, g, v_out);
   }
 }
@@ -2278,7 +3200,7 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
     half* w1, half* a1, half* g1) {
-  linear_wagv_rank_in_launch_impl<3>(
+  linear_wagv_rank_in_launch_impl<3, false>(
       stream, M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr, w1, a1, g1, nullptr);
 }
 
@@ -2287,8 +3209,30 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1) {
-  linear_wagv_rank_in_launch_impl<4>(
+  linear_wagv_rank_in_launch_impl<4, false>(
       stream, M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t, w1, a1, g1, v1);
+}
+
+void rwkv7_v3a_linear_wag_rank_in_preact_f16_launch(
+    cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
+    const half* xw, const half* xa, const half* xg,
+    const half* w1_t, const half* a1_t, const half* g1_t,
+    half* w1, half* a1, half* g1,
+    void* workspace, std::size_t workspace_bytes) {
+  linear_wagv_rank_in_launch_impl<3, true>(
+      stream, M, K, Rw, Ra, Rg, 0, xw, xa, xg, nullptr, w1_t, a1_t, g1_t, nullptr,
+      w1, a1, g1, nullptr, workspace, workspace_bytes);
+}
+
+void rwkv7_v3a_linear_wagv_rank_in_preact_f16_launch(
+    cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
+    const half* xw, const half* xa, const half* xg, const half* xv,
+    const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
+    half* w1, half* a1, half* g1, half* v1,
+    void* workspace, std::size_t workspace_bytes) {
+  linear_wagv_rank_in_launch_impl<4, true>(
+      stream, M, K, Rw, Ra, Rg, Rv, xw, xa, xg, xv, w1_t, a1_t, g1_t, v1_t,
+      w1, a1, g1, v1, workspace, workspace_bytes);
 }
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(
@@ -2296,7 +3240,7 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     const half* w1, const half* a1, const half* g1,
     const half* w2_t, const half* a2_t, const half* g2_t,
     half* w, half* a, half* g) {
-  linear_wagv_rank_out_launch_impl<3>(
+  linear_wagv_rank_out_launch_impl<3, false>(
       stream, M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
       nullptr, nullptr, nullptr, w, a, g, nullptr);
 }
@@ -2307,7 +3251,28 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
     half* w, half* a, half* g, half* v_out) {
-  linear_wagv_rank_out_launch_impl<4>(
+  linear_wagv_rank_out_launch_impl<4, false>(
+      stream, M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
+      v, v_first, v0, w, a, g, v_out);
+}
+
+void rwkv7_v3a_linear_wag_rank_out_preact_f16_launch(
+    cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg,
+    const half* w1, const half* a1, const half* g1,
+    const half* w2_t, const half* a2_t, const half* g2_t,
+    half* w, half* a, half* g) {
+  linear_wagv_rank_out_launch_impl<3, true>(
+      stream, M, C, Kw, Ka, Kg, 0, w1, a1, g1, nullptr, w2_t, a2_t, g2_t, nullptr,
+      nullptr, nullptr, nullptr, w, a, g, nullptr);
+}
+
+void rwkv7_v3a_linear_wagv_rank_out_preact_f16_launch(
+    cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg, int Kv,
+    const half* w1, const half* a1, const half* g1, const half* v1,
+    const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
+    const half* v, const half* v_first, const half* v0,
+    half* w, half* a, half* g, half* v_out) {
+  linear_wagv_rank_out_launch_impl<4, true>(
       stream, M, C, Kw, Ka, Kg, Kv, w1, a1, g1, v1, w2_t, a2_t, g2_t, v2_t,
       v, v_first, v0, w, a, g, v_out);
 }

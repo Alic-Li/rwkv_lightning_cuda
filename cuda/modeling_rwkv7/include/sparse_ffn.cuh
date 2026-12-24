@@ -17,6 +17,11 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
     cudaStream_t stream, int B, int T, int C, int F,
     const half* preact, const half* value_fc, half* out);
 
+void rwkv7_cmix_sparse_down_relu_rows_fp32ws_launch(
+    cudaStream_t stream, int B, int T, int C, int F,
+    const half* preact, const half* value_fc,
+    void* workspace, std::size_t workspace_bytes, half* out);
+
 void rwkv7_cmix_sparse_down_relu_one_i8_launch(
     cudaStream_t stream, int C, int F, const half* preact,
     const std::int8_t* value_i8, const half* scale, half* out);

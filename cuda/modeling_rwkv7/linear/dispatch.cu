@@ -38,6 +38,10 @@ void linear_orig_layout_launch(
 
   const half* weight_orig = hp(weight_tensor);
   if (path.rows == 1) {
+    if (group == LinearGroup::AttC2C && K >= 2048) {
+      rwkv7_v3a_linear_orig_warp_u4_f16_launch(stream, M, K, N, x, weight_orig, y);
+      return;
+    }
     if (group == LinearGroup::FfnKey) {
       if (K == 2560) {
         rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 128, 2, true, y);
@@ -51,6 +55,10 @@ void linear_orig_layout_launch(
   }
   if (path.rows == 2) {
     if (group == LinearGroup::AttC2C) {
+      if (K >= 2048) {
+        rwkv7_v3a_linear_orig_warp_u4_f16_launch(stream, M, K, N, x, weight_orig, y);
+        return;
+      }
       rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 64, 2, true, y);
     } else if (group == LinearGroup::FfnKey) {
       if (K == 2560) {
@@ -67,6 +75,22 @@ void linear_orig_layout_launch(
     } else {
       rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 64, 2, true, y);
     }
+    return;
+  }
+  if (group == LinearGroup::AttC2C && K >= 1024) {
+    if (path.rows == 3 || path.rows == 4) {
+      rwkv7_v3a_linear_orig_warp_u4_f16_launch(stream, M, K, N, x, weight_orig, y);
+      return;
+    }
+    if (path.rows >= 5 && path.rows <= 64 && rwkv7_v3a_lowrank_mma_supported() &&
+        (K % 64 == 0) && (N % 16 == 0)) {
+      rwkv7_v3a_linear_orig_1way_mma_f16_launch(stream, M, K, N, x, weight_orig, y);
+      return;
+    }
+  }
+  if (path.rows >= 3 && rwkv7_v3a_lt_autotune_enabled() &&
+      (group != LinearGroup::AttC2C || path.rows >= 5 || K < 1024)) {
+    rwkv7_v3a_linear_f16_orig_lt_best_launch(stream, M, K, N, x, weight_orig, workspace, workspace_bytes, y);
     return;
   }
   auto lt = [&](int workspace_mb, int algo) {
