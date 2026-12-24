@@ -402,6 +402,18 @@ Json::Value Runtime::health() const {
   r["weights_consistent"] = !weights_inconsistent_;
   r["max_grad_norm"] = o_.max_grad_norm;
   r["ppo_dual_clip"] = o_.ppo_dual_clip;
+  {
+    auto &opd = r["anchor_opd"];
+    opd["supported"] = true;
+    opd["lambda"] = o_.opd.lambda;
+    opd["z_clip"] = o_.opd.z_clip;
+    opd["min_std"] = o_.opd.min_std;
+    opd["min_factor"] = o_.opd.min_factor;
+    opd["max_factor"] = o_.opd.max_factor;
+    opd["pmi_clip"] = o_.opd.pmi_clip;
+    opd["min_class_tokens"] = o_.opd.min_class_tokens;
+    opd["class_wise"] = o_.opd.class_wise;
+  }
   if (nora_) {
     r["lora_init"] = o_.lora_init;
     r["lr_a_mult"] = o_.lr_a_mult;

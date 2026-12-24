@@ -59,6 +59,14 @@ template <typename Visitor> void fields(Options &o, Visitor visit) {
   FIELD(save_every, "Checkpoint interval");
   FIELD(seed, "Deterministic seed");
   FIELD(rkl_clip, "Reverse-KL advantage clip");
+  visit("opd_lambda", o.opd.lambda, "Native RWKV-AnchorOPD modulation strength (0 disables)");
+  visit("opd_z_clip", o.opd.z_clip, "Within-episode z-score clip");
+  visit("opd_min_std", o.opd.min_std, "Minimum PMI std floor");
+  visit("opd_min_factor", o.opd.min_factor, "Sign-preserving lower factor");
+  visit("opd_max_factor", o.opd.max_factor, "Sign-preserving upper factor");
+  visit("opd_pmi_clip", o.opd.pmi_clip, "Raw PMI clamp");
+  visit("opd_min_class_tokens", o.opd.min_class_tokens, "Minimum tokens per class for class-wise norm");
+  visit("opd_class_wise", o.opd.class_wise, "Use class-wise PMI normalization");
   FIELD(max_grad_norm, "Global FP32 L2 gradient clip, 0 disables");
   FIELD(grad_spike_factor, "Gradient spike guard factor");
   FIELD(grad_spike_abs_max, "Absolute gradient spike floor");
@@ -209,8 +217,8 @@ void print_effective(Options &o, const Json::Value &sources) {
     if constexpr (std::is_same_v<T, bool>) {
       if (value)
         args.append(flag(key));
-      else if (key == "nora_fast_bf16")
-        args.append("--no-nora-fast-bf16");
+      else if (key == "nora_fast_bf16" || key == "opd_class_wise")
+        args.append("--no-" + flag(key).substr(2));
     } else {
       if (item.isString() && item.asString().empty())
         return;
@@ -259,7 +267,11 @@ Options parse(int argc, char **argv) {
     using T = std::decay_t<decltype(value)>;
     const auto name = flag(key);
     if constexpr (std::is_same_v<T, bool>) {
-      app.add_flag(name + ",!--no-" + name.substr(2), value, help)
+      const std::string spec =
+          key == "opd_class_wise"
+              ? (name + ",!--no-" + name.substr(2) + ",!--opd-no-class-wise")
+              : (name + ",!--no-" + name.substr(2));
+      app.add_flag(spec, value, help)
           ->multi_option_policy(CLI::MultiOptionPolicy::Throw);
     } else {
       auto *option = app.add_option(key == "batch_size" ? name + ",--batch" : name,

@@ -1,5 +1,6 @@
 #pragma once
 #include "../actor_decode.hpp"
+#include "rwkv/bf16_training/anchor_opd.hpp"
 #include "rwkv/bf16_training/executor.hpp"
 #include "rwkv/bf16_training/model.hpp"
 #include "rwkv/bf16_training/nora.hpp"

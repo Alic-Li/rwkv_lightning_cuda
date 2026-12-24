@@ -72,6 +72,12 @@ assert zero_ok["nora"]["max_grad_norm"] == 0 and zero_ok["nora"]["lr_a_mult"] ==
 check_replay(zero_ok)
 assert effective("--model", "base", "--data", "pack", "--output", "[[xx]]")["nora"]["output"] == str(Path.cwd() / "[[xx]]")
 run("--check-config", ok=False)
+opd_cli = effective(*base, "--opd-lambda", "0.35", "--opd-no-class-wise")
+assert abs(opd_cli["nora"]["opd_lambda"] - 0.35) < 1e-6
+assert opd_cli["nora"]["opd_class_wise"] is False
+assert "--no-opd-class-wise" in opd_cli["trainer_argv"]
+check_replay(opd_cli)
+run(*base, "--opd-min-class-tokens", "0", "--check-config", ok=False)
 if dp:
     example = Path(__file__).resolve().parents[2] / "configs/training/nora-mi250.toml"
     check_replay(effective(*base, "--config", str(example)))
@@ -94,6 +100,8 @@ nora_fast_bf16 = true
 lora_init = "ortho"
 lr = 3e-6
 max_grad_norm = 2
+opd_lambda = 0.25
+opd_class_wise = false
 """)
     from_file = ["--config", str(config)]
     obj = effective(*from_file)
@@ -102,6 +110,8 @@ max_grad_norm = 2
     assert obj["nora"]["alpha"] == 32 and obj["nora"]["adam_eps"] < 2e-10
     assert obj["nora"]["native_gates"] == "wagv"
     assert obj["nora"]["lr_a_mult"] == 2
+    assert abs(obj["nora"]["opd_lambda"] - 0.25) < 1e-6
+    assert obj["nora"]["opd_class_wise"] is False
     check_replay(obj)
     overrides = {"RWKV_NORA_FAST_BF16": "1", "RWKV_MAX_GRAD_NORM": "7"}
     cli = ["--no-nora-fast-bf16", "--lora-init", "paper", "--rank", "64", "--lr", "1e-4"]

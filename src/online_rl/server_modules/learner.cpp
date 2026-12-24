@@ -113,7 +113,19 @@ Json::Value Runtime::train(const Json::Value &r) {
   bwd_opts.tis_cap = o_.tis_cap;
   bwd_opts.kl_beta = o_.kl_beta;
   bwd_opts.kl_exp_cap = o_.kl_exp_cap;
+  AnchorOpdConfig opd_cfg = o_.opd;
+  AnchorOpdStats opd_stats;
+  bool any_opd_input = false;
+  struct SampleOpdMeta {
+    std::string episode_id;
+    bool has_episode_id = false;
+    std::vector<float> teacher_pmi;
+    std::vector<int> token_classes;
+    bool has_opd = false;
+    bool has_token_classes = false;
+  };
   std::vector<Sample> batch;
+  std::vector<SampleOpdMeta> opd_batch;
   size_t kept = 0, positions = 0;
   size_t expected_is = 0, expected_kl = 0;
   size_t global_kept = 0;
@@ -172,10 +184,45 @@ Json::Value Runtime::train(const Json::Value &r) {
     bwd_opts.tis_cap = real(r, "tis_cap", o_.tis_cap, 0.0f, 1e6f);
     bwd_opts.kl_beta = real(r, "kl_beta", o_.kl_beta, 0.0f, 100.0f);
     bwd_opts.kl_exp_cap = real(r, "kl_exp_cap", o_.kl_exp_cap, 1.0f, 1e6f);
+    if (r.isMember("anchor_opd") && !r["anchor_opd"].isNull()) {
+      const auto &ao = r["anchor_opd"];
+      require(ao.isObject(), "anchor_opd must be an object");
+      opd_cfg.lambda = real(ao, "lambda", opd_cfg.lambda, 0.0f, 100.0f);
+      opd_cfg.z_clip = real(ao, "z_clip", opd_cfg.z_clip, 1e-6f, 100.0f);
+      opd_cfg.min_std = real(ao, "min_std", opd_cfg.min_std, 1e-6f, 100.0f);
+      opd_cfg.min_factor =
+          real(ao, "min_factor", opd_cfg.min_factor, 1e-6f, 1.0f);
+      opd_cfg.max_factor =
+          real(ao, "max_factor", opd_cfg.max_factor, 1.0f, 100.0f);
+      opd_cfg.pmi_clip = real(ao, "pmi_clip", opd_cfg.pmi_clip, 1e-6f, 100.0f);
+      if (ao.isMember("min_class_tokens") &&
+          !ao["min_class_tokens"].isNull()) {
+        require(ao["min_class_tokens"].isInt() &&
+                    ao["min_class_tokens"].asInt() >= 1,
+                "anchor_opd.min_class_tokens must be integer >= 1");
+        opd_cfg.min_class_tokens = ao["min_class_tokens"].asInt();
+      }
+      if (ao.isMember("class_wise") && !ao["class_wise"].isNull()) {
+        require(ao["class_wise"].isBool(),
+                "anchor_opd.class_wise must be boolean");
+        opd_cfg.class_wise = ao["class_wise"].asBool();
+      }
+    }
+    opd_cfg.validate();
     for (const auto &row : rows) {
       require(row.isObject(), "sample must be an object");
       Sample s;
+      SampleOpdMeta om;
       s.temperature = real(row, "temperature", temperature, 0.01f, 100.0f);
+      if (row.isMember("episode_id") && !row["episode_id"].isNull()) {
+        if (row["episode_id"].isString())
+          om.episode_id = row["episode_id"].asString();
+        else if (row["episode_id"].isInt64())
+          om.episode_id = std::to_string(row["episode_id"].asInt64());
+        else
+          throw HttpError(400, "episode_id must be a string or integer");
+        om.has_episode_id = true;
+      }
       auto append = [&](const Json::Value &turn, const Json::Value &fallback) {
         require(turn.isObject(), "turn must be an object");
         auto ids = tokens(turn["tokens"], o_.ctx);
@@ -201,6 +248,38 @@ Json::Value Runtime::train(const Json::Value &r) {
           require(turn["ref_logprobs"].isArray() &&
                       turn["ref_logprobs"].size() == ids.size(),
                   "ref_logprobs must align with tokens");
+        }
+        const bool has_pmi =
+            turn.isMember("teacher_pmi") && !turn["teacher_pmi"].isNull();
+        const bool has_priv = turn.isMember("teacher_priv_logprobs") &&
+                              !turn["teacher_priv_logprobs"].isNull();
+        const bool has_blind = turn.isMember("teacher_blind_logprobs") &&
+                               !turn["teacher_blind_logprobs"].isNull();
+        require(!(has_pmi && (has_priv || has_blind)),
+                "use either teacher_pmi or "
+                "teacher_priv_logprobs+teacher_blind_logprobs");
+        require(has_priv == has_blind,
+                "teacher_priv_logprobs and teacher_blind_logprobs must be "
+                "provided together");
+        if (has_pmi) {
+          require(turn["teacher_pmi"].isArray() &&
+                      turn["teacher_pmi"].size() == ids.size(),
+                  "teacher_pmi must align with tokens");
+        }
+        if (has_priv) {
+          require(turn["teacher_priv_logprobs"].isArray() &&
+                      turn["teacher_priv_logprobs"].size() == ids.size() &&
+                      turn["teacher_blind_logprobs"].isArray() &&
+                      turn["teacher_blind_logprobs"].size() == ids.size(),
+                  "teacher_priv_logprobs/teacher_blind_logprobs must align "
+                  "with tokens");
+        }
+        const bool has_cls =
+            turn.isMember("token_classes") && !turn["token_classes"].isNull();
+        if (has_cls) {
+          require(turn["token_classes"].isArray() &&
+                      turn["token_classes"].size() == ids.size(),
+                  "token_classes must align with tokens");
         }
         require(s.tokens.size() + ids.size() <= size_t(o_.ctx),
                 "training history of " +
@@ -246,15 +325,57 @@ Json::Value Runtime::train(const Json::Value &r) {
               s.has_rl_meta = true;
             }
           }
+          float pmi_v = nan_val;
+          if (selected && has_pmi) {
+            const auto &pv = turn["teacher_pmi"][Json::ArrayIndex(i)];
+            if (!pv.isNull()) {
+              require(pv.isNumeric() && std::isfinite(pv.asFloat()) &&
+                          std::abs(pv.asFloat()) <= 1e4f,
+                      "teacher_pmi entries must be finite");
+              pmi_v = pv.asFloat();
+              om.has_opd = true;
+            }
+          } else if (selected && has_priv) {
+            const auto &pr =
+                turn["teacher_priv_logprobs"][Json::ArrayIndex(i)];
+            const auto &bl =
+                turn["teacher_blind_logprobs"][Json::ArrayIndex(i)];
+            if (!pr.isNull() && !bl.isNull()) {
+              require(pr.isNumeric() && std::isfinite(pr.asFloat()) &&
+                          pr.asFloat() <= 1e-4f && bl.isNumeric() &&
+                          std::isfinite(bl.asFloat()) && bl.asFloat() <= 1e-4f,
+                      "teacher_priv_logprobs/teacher_blind_logprobs entries "
+                      "must be finite <= 0");
+              pmi_v = static_cast<float>(pr.asDouble() - bl.asDouble());
+              om.has_opd = true;
+            }
+          }
+          int cls_v = 1;
+          if (has_cls) {
+            om.has_token_classes = true;
+            const auto &cv = turn["token_classes"][Json::ArrayIndex(i)];
+            if (cv.isNull()) {
+              cls_v = 0;
+            } else {
+              require(cv.isInt() && cv.asInt() >= 0,
+                      "token_classes entries must be non-negative integers or "
+                      "null");
+              cls_v = cv.asInt();
+            }
+          }
           if (!selected) {
             rm.behavior_logp = nan_val;
             rm.ref_logp = nan_val;
+            pmi_v = nan_val;
+            cls_v = 0;
           }
           any_weight |= (weight != 0.0f) ||
                         (bwd_opts.kl_beta > 0.0f && std::isfinite(rm.ref_logp));
           s.tokens.push_back(ids[i]);
           s.weights.push_back(weight);
           s.rl_meta.push_back(rm);
+          om.teacher_pmi.push_back(pmi_v);
+          om.token_classes.push_back(cls_v);
         }
       };
       if (row.isMember("turns")) {
@@ -271,7 +392,48 @@ Json::Value Runtime::train(const Json::Value &r) {
       require(s.tokens.size() >= 2,
               "training sample needs at least two tokens");
       positions += s.tokens.size() - 1;
+      any_opd_input |= om.has_opd;
       batch.push_back(std::move(s));
+      opd_batch.push_back(std::move(om));
+    }
+    if (any_opd_input) {
+      // Group slices sharing an episode_id (e.g. folded multi-epoch rollouts)
+      // in deterministic first-seen order so within-episode zero-mean
+      // standardization covers the entire episode. Include neutral slices
+      // (weighted tokens without PMI) that share an active episode_id so
+      // neutral_tokens telemetry counts them accurately.
+      std::set<std::string> active_ep_keys;
+      for (size_t idx = 0; idx < batch.size(); ++idx) {
+        if (opd_batch[idx].has_opd && opd_batch[idx].has_episode_id)
+          active_ep_keys.insert("ep:" + opd_batch[idx].episode_id);
+      }
+      std::vector<std::string> ep_order;
+      std::unordered_map<std::string, std::vector<size_t>> ep_groups;
+      for (size_t idx = 0; idx < batch.size(); ++idx) {
+        const auto &om = opd_batch[idx];
+        const std::string ep_key =
+            om.has_episode_id ? ("ep:" + om.episode_id) : std::string();
+        if (!om.has_opd &&
+            (!om.has_episode_id || !active_ep_keys.count(ep_key)))
+          continue;
+        const std::string key =
+            om.has_episode_id ? ep_key : ("__sample_" + std::to_string(idx));
+        auto &vec = ep_groups[key];
+        if (vec.empty())
+          ep_order.push_back(key);
+        vec.push_back(idx);
+      }
+      for (const auto &key : ep_order) {
+        std::vector<AnchorOpdSlice> slices;
+        for (size_t idx : ep_groups[key]) {
+          auto &s = batch[idx];
+          auto &om = opd_batch[idx];
+          slices.push_back(AnchorOpdSlice{
+              &s.weights, &om.teacher_pmi,
+              om.has_token_classes ? &om.token_classes : nullptr});
+        }
+        apply_anchor_opd_episode(slices, opd_cfg, &opd_stats);
+      }
     }
     global_kept = kept;
     if (dp_active) {
@@ -306,7 +468,11 @@ Json::Value Runtime::train(const Json::Value &r) {
           << max_grad_norm << ':' << temperature << ':' << bwd_opts.ppo_clip_low
           << ':' << bwd_opts.ppo_clip_high << ':' << bwd_opts.ppo_dual_clip
           << ':' << bwd_opts.tis_cap << ':'
-          << bwd_opts.kl_beta << ':' << bwd_opts.kl_exp_cap;
+          << bwd_opts.kl_beta << ':' << bwd_opts.kl_exp_cap << ':'
+          << opd_cfg.lambda << ':' << opd_cfg.z_clip << ':' << opd_cfg.min_std
+          << ':' << opd_cfg.min_factor << ':' << opd_cfg.max_factor << ':'
+          << opd_cfg.pmi_clip << ':' << opd_cfg.min_class_tokens << ':'
+          << opd_cfg.class_wise;
       const auto spec = key.str();
       const auto signature = digest(spec.data(), spec.size());
       if (part) {
@@ -529,6 +695,35 @@ Json::Value Runtime::train(const Json::Value &r) {
   }
   if (rl_stats.kl_tokens > 0) {
     out["mean_kl_k3"] = rl_stats.kl_k3_sum / double(rl_stats.kl_tokens);
+  }
+  if (any_opd_input || opd_cfg.lambda > 0.0f) {
+    auto &ao = out["anchor_opd"];
+    ao["enabled"] = (any_opd_input && opd_cfg.lambda > 0.0f);
+    ao["lambda"] = opd_cfg.lambda;
+    ao["episodes"] = Json::UInt64(opd_stats.episodes);
+    ao["active_tokens"] = Json::UInt64(opd_stats.active_tokens);
+    ao["neutral_tokens"] = Json::UInt64(opd_stats.neutral_tokens);
+    ao["max_zero_mean_residual"] = opd_stats.max_zero_mean_residual;
+    ao["sign_violations"] = Json::UInt64(opd_stats.sign_violations);
+    if (opd_stats.pmi_pos_count > 0)
+      ao["mean_pmi_pos"] =
+          opd_stats.pmi_pos_sum / double(opd_stats.pmi_pos_count);
+    if (opd_stats.pmi_neg_count > 0)
+      ao["mean_pmi_neg"] =
+          opd_stats.pmi_neg_sum / double(opd_stats.pmi_neg_count);
+    if (opd_stats.pmi_pos_count > 0 && opd_stats.pmi_neg_count > 0) {
+      ao["pass_minus_fail_pmi"] =
+          (opd_stats.pmi_pos_sum / double(opd_stats.pmi_pos_count)) -
+          (opd_stats.pmi_neg_sum / double(opd_stats.pmi_neg_count));
+    }
+    if (opd_stats.factor_count > 0) {
+      ao["mean_factor"] =
+          opd_stats.factor_sum / double(opd_stats.factor_count);
+      ao["clamp_low_fraction"] =
+          double(opd_stats.clamp_low) / double(opd_stats.factor_count);
+      ao["clamp_high_fraction"] =
+          double(opd_stats.clamp_high) / double(opd_stats.factor_count);
+    }
   }
   out["seconds"] =
       acc.seconds +
