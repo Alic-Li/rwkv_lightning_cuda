@@ -4,6 +4,7 @@
 #include "rwkv/version.hpp"
 #include <CLI/CLI.hpp>
 #include <toml++/toml.hpp>
+#include <cctype>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -72,6 +73,23 @@ template <typename Visitor> void fields(Options &o, Visitor visit) {
 std::string flag(std::string key) {
   std::replace(key.begin(), key.end(), '_', '-');
   return "--" + key;
+}
+
+float parse_finite_float(const std::string &text, const std::string &name) {
+  if (text.empty() || std::isspace(static_cast<unsigned char>(text.front())))
+    throw std::invalid_argument("invalid floating-point value for " + name);
+  std::size_t used = 0;
+  double parsed = 0.0;
+  try {
+    parsed = std::stod(text, &used);
+  } catch (const std::exception &) {
+    throw std::invalid_argument("invalid or out-of-range floating-point value for " + name);
+  }
+  if (used != text.size() || !std::isfinite(parsed) ||
+      std::abs(parsed) > static_cast<double>(std::numeric_limits<float>::max()) ||
+      (parsed != 0.0 && static_cast<float>(parsed) == 0.0f))
+    throw std::invalid_argument("invalid or out-of-range floating-point value for " + name);
+  return static_cast<float>(parsed);
 }
 
 template <typename T> T decode(const toml::node &node, const std::string &key) {
@@ -259,6 +277,15 @@ Options parse(int argc, char **argv) {
           const auto first = text.find_first_not_of('0');
           return first == std::string::npos ? std::string("0") : text.substr(first);
         });
+      } else if constexpr (std::is_floating_point_v<T>) {
+        option->transform([name](std::string text) {
+          try {
+            (void)parse_finite_float(text, name);
+          } catch (const std::invalid_argument &error) {
+            throw CLI::ValidationError(name, error.what());
+          }
+          return text;
+        });
       }
     }
   });
@@ -280,14 +307,7 @@ Options parse(int argc, char **argv) {
   }
   if (sources["max_grad_norm"] == "default") {
     if (const char *env = std::getenv("RWKV_MAX_GRAD_NORM"); env && *env) {
-      std::size_t used = 0;
-      try {
-        o.max_grad_norm = std::stof(env, &used);
-      } catch (const std::exception &) {
-        throw std::invalid_argument("invalid RWKV_MAX_GRAD_NORM");
-      }
-      if (used != std::string(env).size())
-        throw std::invalid_argument("invalid RWKV_MAX_GRAD_NORM");
+      o.max_grad_norm = parse_finite_float(env, "RWKV_MAX_GRAD_NORM");
       sources["max_grad_norm"] = "env";
     }
   }

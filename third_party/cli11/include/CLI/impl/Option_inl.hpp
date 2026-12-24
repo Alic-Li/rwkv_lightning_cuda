@@ -754,8 +754,9 @@ CLI11_INLINE int Option::_add_result(std::string &&result, std::vector<std::stri
     int result_count = 0;
 
     // Handle the vector escape possibility all characters duplicated and starting with [[ ending with ]]
-    // this is always a single result
-    if(result.size() >= 4 && result[0] == '[' && result[1] == '[' && result.back() == ']' &&
+    // this is always a single result; only apply to options that accept vector/multi-value input.
+    if((allow_extra_args_ || get_expected_max() > 1 || get_type_size() > 1) &&
+       result.size() >= 4 && result[0] == '[' && result[1] == '[' && result.back() == ']' &&
        (*(result.end() - 2) == ']')) {
         // this is an escape clause for odd strings
         std::string nstrs{'['};

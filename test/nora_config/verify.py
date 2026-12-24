@@ -52,6 +52,8 @@ check_replay(effective(*base, "--chunk-load", "--native-gates", "wagv",
 for rejected in [
     ["--seed", "0xff"], ["--ctx", "1_024"], ["--lr", "nan"], ["--lr", "inf"], ["--lr", "0"], ["--seed", "-1"],
     ["--lr", "1", "--lr", "2"], ["--rank", "32", "--alpha", "16"], ["--alpha", "-1"],
+    ["--max-grad-norm", ""], ["--lr-a-mult", ""], ["--grad-spike-factor", ""],
+    ["--max-grad-norm", "1e-50"], ["--lr-a-mult", "1e-50"], ["--max-grad-norm", "1e50"],
     ["--vocab", ""], ["--lr-gate-mult", "0"], ["--lr-gate-mult", "-1"],
     ["--optimizer", "muon"], ["--eval-at-start"], ["--grad-spike-mode", "invalid"],
     ["--lr-schedule", "bad"], ["--native-gates", "ww"], ["--native-gates", "x"],
@@ -64,6 +66,11 @@ for rejected in [
 ]:
     run(*base, *rejected, "--check-config", ok=False)
 run(*base, "--check-config", ok=False, overrides={"RWKV_MAX_GRAD_NORM": "abc"})
+run(*base, "--check-config", ok=False, overrides={"RWKV_MAX_GRAD_NORM": "1e-50"})
+zero_ok = effective(*base, "--max-grad-norm", "0", "--lr-a-mult", "0")
+assert zero_ok["nora"]["max_grad_norm"] == 0 and zero_ok["nora"]["lr_a_mult"] == 0
+check_replay(zero_ok)
+assert effective("--model", "base", "--data", "pack", "--output", "[[xx]]")["nora"]["output"] == str(Path.cwd() / "[[xx]]")
 run("--check-config", ok=False)
 if dp:
     example = Path(__file__).resolve().parents[2] / "configs/training/nora-mi250.toml"
