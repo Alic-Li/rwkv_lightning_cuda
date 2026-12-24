@@ -129,7 +129,20 @@ else()
 endif()
 
 if(RWKV7_STATE_TUNING AND (Drogon_FOUND OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-  add_library(rwkv_online_rl STATIC online_rl/server.cpp)
+  set(RWKV_ONLINE_RL_SOURCES
+    online_rl/server.cpp
+    online_rl/server_modules/options.cpp
+    online_rl/server_modules/runtime.cpp
+    online_rl/server_modules/actor.cpp
+    online_rl/server_modules/learner.cpp
+    online_rl/server_modules/policy.cpp
+    online_rl/server_modules/weight_sync.cpp
+    online_rl/server_modules/prefix_cache.cpp
+    online_rl/server_modules/continuous_batching.cpp
+    online_rl/server_modules/worker.cpp
+    online_rl/server_modules/http.cpp
+  )
+  add_library(rwkv_online_rl STATIC ${RWKV_ONLINE_RL_SOURCES})
   target_link_libraries(rwkv_online_rl PUBLIC rwkv_bf16_training rwkv::backend)
   target_link_libraries(rwkv_online_rl PRIVATE rwkv::version)
   target_compile_definitions(rwkv_online_rl PRIVATE
@@ -141,7 +154,7 @@ if(RWKV7_STATE_TUNING AND (Drogon_FOUND OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
   endif()
   rwkv_optimize_target(rwkv_online_rl)
   if(TARGET rwkv_nccl_dp)
-    add_library(rwkv_online_rl_dp STATIC online_rl/server.cpp)
+    add_library(rwkv_online_rl_dp STATIC ${RWKV_ONLINE_RL_SOURCES})
     target_link_libraries(rwkv_online_rl_dp PUBLIC rwkv_bf16_training rwkv_nccl_dp rwkv::backend)
     target_link_libraries(rwkv_online_rl_dp PRIVATE rwkv::version)
     target_compile_definitions(rwkv_online_rl_dp PRIVATE

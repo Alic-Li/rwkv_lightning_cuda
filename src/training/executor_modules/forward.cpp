@@ -7,10 +7,12 @@ namespace rwkv_bf16_training {
 void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
                              LogitsMode mode, bool record_tape,
                              const ForwardFeatures *features,
-                             const int *lane_offsets) {
+                             const int *lane_offsets, int skip_logits) {
   if (!lane_offsets)
     single_lane();
-  if (T <= 0 || T > capacity)
+  if (T <= 0 || T > (lane_offsets ? capacity : chunk) ||
+      skip_logits < 0 || skip_logits >= T ||
+      (skip_logits && mode != LogitsMode::All))
     throw std::invalid_argument("forward chunk length");
   upload_embeddings_and_offsets(m, tokens, T, lane_offsets, B + 1, offsets.p);
   if (record_tape) {
@@ -26,22 +28,26 @@ void Executor::Impl::forward(const FrozenModelView &m, const int *tokens, int T,
       t.doc_initial_state = nullptr;
     }
   }
-  if (mode == LogitsMode::All && logits.n < size_t(T) * V)
-    logits.resize(size_t(T) * V, "executor forward logits");
+  const int head_rows = mode == LogitsMode::None ? 0 :
+                        mode == LogitsMode::Last ? 1 : T - skip_logits;
+  if (logits.n < size_t(head_rows) * V)
+    logits.resize(size_t(head_rows) * V, "executor forward logits");
   const bf16 *final_block = model_forward_state_tuning_bf16(
       stream, L, B, T, m.blocks.data(), tapes.data(), input.p, carried.p,
       shifts.p, m.ln_out_weight, m.ln_out_bias, m.head_weight_orig, V, ping.p,
       pong.p, state_batch.p, state_final.p, workspace.p, workspace.n, norm.p,
-      logits.p, carried.p, mode == LogitsMode::All,
+      logits.p, carried.p, mode == LogitsMode::All && !skip_logits,
       lane_offsets ? offsets.p : nullptr, record_tape, nullptr, features);
-  if (mode == LogitsMode::Last) {
+  if (mode == LogitsMode::Last || skip_logits) {
+    // Keep the recurrent path at its original shape. Compact only the head.
+    const int rows = head_rows;
     rwkv7_v3a_layer_norm_bf16_launch(
-        stream, 1, C, final_block + size_t(T - 1) * C, m.ln_out_weight,
+        stream, rows, C, final_block + size_t(T - rows) * C, m.ln_out_weight,
         m.ln_out_bias, norm.p, 1.0e-5f);
-    rwkv7_v3a_linear_bf16_orig_launch(stream, 1, C, V, norm.p,
+    rwkv7_v3a_linear_bf16_orig_launch(stream, rows, C, V, norm.p,
                                       m.head_weight_orig, logits.p);
   }
-  last_time = mode == LogitsMode::None ? 0 : mode == LogitsMode::Last ? 1 : T;
+  last_time = head_rows;
   sync();
 }
 
