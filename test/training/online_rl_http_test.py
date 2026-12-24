@@ -448,6 +448,89 @@ def main():
                 idle_connection_acceptance(api)
             checkpoints = acceptance(api)
         if mode == "nora" and not args.adapter:
+            # Native RWKV-AnchorOPD HTTP acceptance:
+            # 1. /health advertises anchor_opd defaults.
+            # 2. lambda=0 with teacher_priv/blind_logprobs matches pure Dr.GRPO bit-identically.
+            # 3. lambda=0.35 with episode_id & token_classes returns exact zero-mean residual < 1e-12,
+            #    0 sign violations, positive pass_minus_fail_pmi, and distinct modulated grad_norm.
+            seq_a = [98, 99, 100, 101, 102, 103]
+            seq_b = [98, 104, 105, 106, 107, 108]
+            priv_a = [None, -0.1, -0.2, -1.8, -0.3, -0.1]
+            blind_a = [None, -1.5, -1.0, -0.5, -0.4, -0.1]
+            priv_b = [None, -2.0, -0.3, -2.5, -0.4, -0.5]
+            blind_b = [None, -0.4, -0.5, -0.3, -0.6, -0.5]
+            cls_seq = [0, 1, 1, 1, 2, 0]
+            with server(args, "nora", "nora-anchor-opd-base", state=args.state) as api_base:
+                hb = api_base.call("/health")
+                assert hb["anchor_opd"]["supported"] is True and hb["anchor_opd"]["lambda"] == 0.0, hb["anchor_opd"]
+                r_base = api_base.call("/v1/train", dict(
+                    policy_version=hb["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5),
+                        dict(tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5),
+                    ],
+                ))
+            with server(args, "nora", "nora-anchor-opd-lam0", state=args.state) as api_l0:
+                hl0 = api_l0.call("/health")
+                r_l0 = api_l0.call("/v1/train", dict(
+                    policy_version=hl0["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    anchor_opd={"lambda": 0.0, "min_class_tokens": 2},
+                    samples=[
+                        dict(episode_id="ep-pos", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                             teacher_priv_logprobs=priv_a, teacher_blind_logprobs=blind_a, token_classes=cls_seq),
+                        dict(episode_id="ep-neg", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_priv_logprobs=priv_b, teacher_blind_logprobs=blind_b, token_classes=cls_seq),
+                    ],
+                ))
+                assert math.isclose(r_l0["grad_norm"], r_base["grad_norm"], rel_tol=1e-5, abs_tol=1e-6), (r_l0, r_base)
+                assert r_l0["anchor_opd"]["enabled"] is False and r_l0["anchor_opd"]["sign_violations"] == 0, r_l0["anchor_opd"]
+            with server(args, "nora", "nora-anchor-opd-on", state=args.state,
+                        extra_args=["--opd-lambda", "0.35", "--opd-min-class-tokens", "2"]) as api_opd:
+                ho = api_opd.call("/health")
+                assert math.isclose(ho["anchor_opd"]["lambda"], 0.35, rel_tol=1e-6), ho["anchor_opd"]
+                r_opd = api_opd.call("/v1/train", dict(
+                    policy_version=ho["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(episode_id="ep-pos", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                             teacher_priv_logprobs=priv_a, teacher_blind_logprobs=blind_a, token_classes=cls_seq),
+                        dict(episode_id="ep-neg", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_priv_logprobs=priv_b, teacher_blind_logprobs=blind_b, token_classes=cls_seq),
+                    ],
+                ))
+                ao = r_opd["anchor_opd"]
+                assert ao["enabled"] is True and ao["sign_violations"] == 0, ao
+                assert ao["active_tokens"] == 8 and ao["neutral_tokens"] == 2, ao
+                assert ao["max_zero_mean_residual"] < 1e-12, ao
+                assert ao["pass_minus_fail_pmi"] > 0.0, ao
+                assert not math.isclose(r_opd["grad_norm"], r_base["grad_norm"], rel_tol=1e-5), (r_opd["grad_norm"], r_base["grad_norm"])
+            with server(args, "nora", "nora-anchor-opd-bad", state=args.state) as api_bad:
+                hb = api_bad.call("/health")
+                api_bad.call("/v1/train", dict(
+                    policy_version=hb["policy_version"], learning_rate=1e-3,
+                    samples=[dict(tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                                  teacher_priv_logprobs=priv_a)],
+                ), status=400)
+            # Regression: neutral slice sharing episode_id is counted in neutral_tokens,
+            # and empty-string episode_id "" groups together instead of acting as omitted.
+            with server(args, "nora", "nora-anchor-opd-neutral-ep", state=args.state,
+                        extra_args=["--opd-lambda", "0.35", "--opd-min-class-tokens", "2"]) as api_ep:
+                he = api_ep.call("/health")
+                r_ep = api_ep.call("/v1/train", dict(
+                    policy_version=he["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(episode_id="ep-mix", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                             teacher_priv_logprobs=priv_a, teacher_blind_logprobs=blind_a, token_classes=cls_seq),
+                        dict(episode_id="ep-mix", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5),
+                        dict(episode_id="", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_pmi=[None, 1.0, -1.0, 0.5, -0.5, 0.2]),
+                        dict(episode_id="", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_pmi=[None, 0.5, -0.5, 1.0, -1.0, 0.1]),
+                    ],
+                ))
+                ao_ep = r_ep["anchor_opd"]
+                assert ao_ep["episodes"] == 2, ao_ep
+                assert ao_ep["active_tokens"] == 14 and ao_ep["neutral_tokens"] == 6, ao_ep
+                assert ao_ep["sign_violations"] == 0 and ao_ep["max_zero_mean_residual"] < 1e-12, ao_ep
             # Verify ortho produces strictly smaller initial grad_norm than legacy paper
             # AND verify legacy paper checkpoints resume cleanly without CLI flags.
             seq = [98, 99, 100, 101, 102, 103]

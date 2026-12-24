@@ -22,6 +22,12 @@ struct TextSegment {
   // Optional teacher log-probability (<= 0) for online byte-span Reverse-KL.
   bool has_teacher_logp = false;
   float teacher_logp = 0.0f;
+  // Optional RWKV-AnchorOPD per-segment privileged PMI (either direct
+  // teacher_pmi or derived from teacher_priv_logp - teacher_blind_logp) and
+  // semantic token class (0 = neutral/bridge/wrapper, >0 = semantic class ID).
+  bool has_teacher_pmi = false;
+  float teacher_pmi = 0.0f;
+  int token_class = 1;
 };
 
 struct JsonlRowOffset {

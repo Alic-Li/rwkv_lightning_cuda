@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rwkv/bf16_training/anchor_opd.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -76,6 +77,7 @@ struct Options {
   std::uint64_t seed = 1234;
   bool shuffle = false;
   float rkl_clip = 2.0f;
+  rwkv_bf16_training::AnchorOpdConfig opd;
   float max_grad_norm = 1.0f;
   float grad_spike_factor = 0.0f;
   float grad_spike_abs_max = 0.0f;

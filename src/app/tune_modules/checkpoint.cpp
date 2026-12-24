@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -51,6 +52,18 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
   config["max_grad_norm"] = options.max_grad_norm;
   if (options.rkl_clip != 2.0f)
     config["rkl_clip"] = options.rkl_clip;
+  if (options.opd.lambda > 0.0f) {
+    Json::Value ao;
+    ao["lambda"] = options.opd.lambda;
+    ao["z_clip"] = options.opd.z_clip;
+    ao["min_std"] = options.opd.min_std;
+    ao["min_factor"] = options.opd.min_factor;
+    ao["max_factor"] = options.opd.max_factor;
+    ao["pmi_clip"] = options.opd.pmi_clip;
+    ao["min_class_tokens"] = options.opd.min_class_tokens;
+    ao["class_wise"] = options.opd.class_wise;
+    config["anchor_opd"] = ao;
+  }
 #ifdef RWKV_NCCL_DP
   config["dp_world_size"] = rwkv_dp::size();
   config["dp_micro_bsz"] = micro_bsz;
@@ -95,6 +108,30 @@ std::string checkpoint_name(const std::filesystem::path &directory,
   std::ostringstream name;
   name << "state-step-" << std::setw(8) << std::setfill('0') << step << ".pth";
   return (directory / name.str()).string();
+}
+
+void write_state_anchor_opd_sidecar(const std::string &pth_path,
+                                    const Options &options) {
+  if (options.opd.lambda <= 0.0f)
+    return;
+  Json::Value meta;
+  meta["lambda"] = options.opd.lambda;
+  meta["z_clip"] = options.opd.z_clip;
+  meta["min_std"] = options.opd.min_std;
+  meta["min_factor"] = options.opd.min_factor;
+  meta["max_factor"] = options.opd.max_factor;
+  meta["pmi_clip"] = options.opd.pmi_clip;
+  meta["min_class_tokens"] = options.opd.min_class_tokens;
+  meta["class_wise"] = options.opd.class_wise;
+  Json::StreamWriterBuilder writer;
+  writer["indentation"] = "  ";
+  std::ofstream out(pth_path + ".anchor_opd.json");
+  if (!out)
+    throw std::runtime_error("failed to write AnchorOPD sidecar metadata");
+  out << Json::writeString(writer, meta) << '\n';
+  out.close();
+  if (!out)
+    throw std::runtime_error("failed to flush AnchorOPD sidecar metadata");
 }
 } // namespace
 #endif
@@ -172,6 +209,7 @@ void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
     const auto path = checkpoint_name(options.output, global_step);
     rwkv_bf16_training::save_state_checkpoint_pth(path, stream.value, L, H, N,
                                                   buffers.time_state.p);
+    write_state_anchor_opd_sidecar(path, options);
 #endif
     std::cout << "\nsaved: " << path << '\n';
   }
@@ -193,6 +231,7 @@ void TrainingSession::export_final() {
         (std::filesystem::path(options.output) / "state-final.pth").string();
     rwkv_bf16_training::save_state_checkpoint_pth(final_path, stream.value, L,
                                                   H, N, buffers.time_state.p);
+    write_state_anchor_opd_sidecar(final_path, options);
 #endif
     std::cout << "saved: " << std::filesystem::absolute(final_path).string()
               << '\n';

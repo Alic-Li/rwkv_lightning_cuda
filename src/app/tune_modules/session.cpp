@@ -170,7 +170,7 @@ void TrainingSession::run_epoch(const rwkv7_server::TrieTokenizer &tokenizer,
                                 int epoch) {
   BatchReader reader(options.data, tokenizer, options.batch_size, options.ctx,
                      epoch == resume_epoch ? resume_row : 0, options.shuffle,
-                     options.seed, epoch);
+                     options.seed, epoch, options.opd);
   // Destroy the future before the reader, even on an exception.
   auto prefetch = [&] {
     return std::async(std::launch::async, &BatchReader::next, &reader);

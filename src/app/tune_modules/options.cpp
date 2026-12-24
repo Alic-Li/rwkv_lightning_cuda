@@ -84,6 +84,15 @@ namespace {
       << "  --rkl-clip FLOAT      Reverse-KL advantage clip bound in "
          "nats/token "
          "(default 2.0)\n"
+      << "  --opd-lambda FLOAT    native RWKV-AnchorOPD modulation strength "
+         "(default 0 = off; e.g. 0.35)\n"
+      << "  --opd-z-clip FLOAT    within-episode z-score clip (default 2.0)\n"
+      << "  --opd-min-std FLOAT   minimum PMI std floor (default 0.15)\n"
+      << "  --opd-min-factor FLOAT sign-preserving lower factor (default 0.15)\n"
+      << "  --opd-max-factor FLOAT sign-preserving upper factor (default 1.85)\n"
+      << "  --opd-pmi-clip FLOAT  raw PMI clamp (default 6.0)\n"
+      << "  --opd-min-class-tokens N minimum tokens per class for class-wise norm (default 16)\n"
+      << "  --opd-no-class-wise   use episode-wide PMI normalization instead of class-wise\n"
       << "  --max-grad-norm FLOAT global FP32 L2 gradient clip norm (default "
          "1.0;\n"
          "                        0 disables; or RWKV_MAX_GRAD_NORM)\n"
@@ -236,6 +245,23 @@ Options parse(int argc, char **argv) {
       out.shuffle = true;
     else if (arg == "--rkl-clip")
       out.rkl_clip = real(value(i, argc, argv), "rkl-clip");
+    else if (arg == "--opd-lambda")
+      out.opd.lambda = real(value(i, argc, argv), "opd-lambda");
+    else if (arg == "--opd-z-clip")
+      out.opd.z_clip = real(value(i, argc, argv), "opd-z-clip");
+    else if (arg == "--opd-min-std")
+      out.opd.min_std = real(value(i, argc, argv), "opd-min-std");
+    else if (arg == "--opd-min-factor")
+      out.opd.min_factor = real(value(i, argc, argv), "opd-min-factor");
+    else if (arg == "--opd-max-factor")
+      out.opd.max_factor = real(value(i, argc, argv), "opd-max-factor");
+    else if (arg == "--opd-pmi-clip")
+      out.opd.pmi_clip = real(value(i, argc, argv), "opd-pmi-clip");
+    else if (arg == "--opd-min-class-tokens")
+      out.opd.min_class_tokens =
+          integer<int>(value(i, argc, argv), "opd-min-class-tokens");
+    else if (arg == "--opd-no-class-wise")
+      out.opd.class_wise = false;
     else if (arg == "--max-grad-norm")
       out.max_grad_norm = real(value(i, argc, argv), "max-grad-norm");
     else if (arg == "--grad-spike-factor")
@@ -300,6 +326,11 @@ void validate_tune_options(Options &out, const char *program) {
                    "max-grad-norm/weight-decay >= 0");
   if (std::max(out.lr, out.lr_final) * out.weight_decay >= 1.0f)
     usage(program, "lr * weight-decay must be < 1.0");
+  try {
+    out.opd.validate();
+  } catch (const std::exception &e) {
+    usage(program, e.what());
+  }
   out.micro_bsz = std::min(out.micro_bsz, out.batch_size);
   if (static_cast<long long>(std::min(out.ctx, out.chunk)) * out.micro_bsz >
       65535)

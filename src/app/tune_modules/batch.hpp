@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dataset.hpp"
+#include "rwkv/bf16_training/anchor_opd.hpp"
 #include "rwkv/bf16_training/span_rkl.hpp"
 #include "rwkv/inference/rwkv_tokenizer.hpp"
 #include <cstddef>
@@ -49,7 +50,8 @@ public:
   BatchReader(const std::string &path,
               const rwkv7_server::TrieTokenizer &tokenizer, int batch_size,
               int ctx, std::uint64_t resume_row, bool shuffle = false,
-              std::uint64_t seed = 0, int epoch = 1);
+              std::uint64_t seed = 0, int epoch = 1,
+              const rwkv_bf16_training::AnchorOpdConfig &opd = {});
   PrefetchedBatch next();
 
 private:
@@ -63,6 +65,7 @@ private:
   bool shuffle_ = false;
   const rwkv7_server::TrieTokenizer &tokenizer;
   int batch_size, ctx;
+  rwkv_bf16_training::AnchorOpdConfig opd;
   std::uint64_t reader_row = 0;
 };
 
@@ -77,7 +80,9 @@ struct EvalBucket {
 bool encode_segments_sample(
     const std::vector<rwkv7_state_tuning::TextSegment> &segments,
     const rwkv7_server::TrieTokenizer &tokenizer, int ctx, Sample &out_sample,
-    std::size_t &out_trained_tokens);
+    std::size_t &out_trained_tokens,
+    const rwkv_bf16_training::AnchorOpdConfig *opd_cfg = nullptr,
+    rwkv_bf16_training::AnchorOpdStats *opd_stats = nullptr);
 
 // Loads held-out validation buckets from either a single JSONL file (optionally
 // split by per-row `"bucket"` tags, defaulting untagged rows to `"eval"`) or a

@@ -52,6 +52,12 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "  --tis-cap FLOAT (off-policy IS/PPO/GRPO)\n"
              "  --kl-beta FLOAT --kl-exp-cap FLOAT (exact Schulman k3 KL "
              "penalty when ref_logprobs given)\n"
+             "  --opd-lambda FLOAT (default 0; e.g. 0.35 enables native "
+             "RWKV-AnchorOPD modulation)\n"
+             "  --opd-z-clip FLOAT --opd-min-std FLOAT --opd-min-factor FLOAT "
+             "--opd-max-factor FLOAT\n"
+             "  --opd-pmi-clip FLOAT --opd-min-class-tokens INT "
+             "[--opd-no-class-wise]\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default "
              "1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target "
@@ -93,6 +99,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     }
     if (key == "--continuous-batching") {
       o.continuous_batching = true;
+      continue;
+    }
+    if (key == "--opd-no-class-wise") {
+      o.opd.class_wise = false;
       continue;
     }
     if (++i >= argc)
@@ -152,6 +162,20 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.kl_beta = floating();
     else if (key == "--kl-exp-cap")
       o.kl_exp_cap = floating();
+    else if (key == "--opd-lambda")
+      o.opd.lambda = floating();
+    else if (key == "--opd-z-clip")
+      o.opd.z_clip = floating();
+    else if (key == "--opd-min-std")
+      o.opd.min_std = floating();
+    else if (key == "--opd-min-factor")
+      o.opd.min_factor = floating();
+    else if (key == "--opd-max-factor")
+      o.opd.max_factor = floating();
+    else if (key == "--opd-pmi-clip")
+      o.opd.pmi_clip = floating();
+    else if (key == "--opd-min-class-tokens")
+      o.opd.min_class_tokens = integer();
     else if (key == "--max-grad-norm")
       o.max_grad_norm = floating();
     else if (key == "--max-tokens")
@@ -230,6 +254,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
         "invalid "
         "model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/role/lag/"
         "max-tokens/max-grad-norm");
+  o.opd.validate();
   if (o.aligned_prefixes &&
       (o.role == "colocated" || !o.cache_capacity.vram || o.cache_capacity.ram))
     throw std::invalid_argument(
