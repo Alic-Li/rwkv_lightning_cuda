@@ -129,6 +129,8 @@ inline void apply_anchor_opd_episode(const std::vector<AnchorOpdSlice> &slices,
         sl.token_classes && sl.token_classes->size() == w.size();
     for (std::size_t i = 0; i < w.size(); ++i) {
       const float wi = w[i];
+      if (!std::isfinite(wi))
+        throw std::invalid_argument("anchor_opd weights must be finite");
       if (wi == 0.0f)
         continue;
       const int cls = has_cls ? (*sl.token_classes)[i] : 1;
@@ -196,13 +198,25 @@ inline void apply_anchor_opd_episode(const std::vector<AnchorOpdSlice> &slices,
   const double lam = static_cast<double>(cfg.lambda);
   const double min_f = static_cast<double>(cfg.min_factor);
   const double max_f = static_cast<double>(cfg.max_factor);
+  struct PendingUpdate {
+    std::size_t slice_idx;
+    std::size_t tok_idx;
+    float value;
+    bool is_pos;
+    double abs_out;
+    bool clamped_low;
+    bool clamped_high;
+  };
+  std::vector<PendingUpdate> updates;
+  if (lam != 0.0)
+    updates.reserve(active.size());
 
   for (std::size_t i = 0; i < active.size(); ++i) {
     const double d_tilde = z_vals[i] - z_mean;
     residual_sum += d_tilde;
     if (lam == 0.0)
       continue;
-    auto &w_vec = *slices[active[i].slice_idx].weights;
+    const auto &w_vec = *slices[active[i].slice_idx].weights;
     const double w_out = static_cast<double>(w_vec[active[i].tok_idx]);
     const double abs_out = std::abs(w_out);
     if (abs_out <= 1e-12)
@@ -212,23 +226,42 @@ inline void apply_anchor_opd_episode(const std::vector<AnchorOpdSlice> &slices,
     const double hi = is_pos ? (max_f * abs_out) : (-min_f * abs_out);
     const double raw_adv = w_out + lam * abs_out * d_tilde;
     double clamped = raw_adv;
+    bool c_low = false;
+    bool c_high = false;
     if (clamped < lo) {
       clamped = lo;
-      if (stats)
-        ++(is_pos ? stats->clamp_low : stats->clamp_high);
+      if (is_pos)
+        c_low = true;
+      else
+        c_high = true;
     } else if (clamped > hi) {
       clamped = hi;
-      if (stats)
-        ++(is_pos ? stats->clamp_high : stats->clamp_low);
+      if (is_pos)
+        c_high = true;
+      else
+        c_low = true;
     }
     const float out_f = static_cast<float>(clamped);
+    if (!std::isfinite(out_f) || (is_pos ? out_f <= 0.0f : out_f >= 0.0f))
+      throw std::invalid_argument(
+          "anchor_opd modulated weight overflowed or underflowed float32");
+    updates.push_back(
+        {active[i].slice_idx, active[i].tok_idx, out_f, is_pos, abs_out, c_low,
+         c_high});
+  }
+
+  for (const auto &u : updates) {
+    (*slices[u.slice_idx].weights)[u.tok_idx] = u.value;
     if (stats) {
-      if ((is_pos && out_f <= 0.0f) || (!is_pos && out_f >= 0.0f))
+      if (u.clamped_low)
+        ++stats->clamp_low;
+      if (u.clamped_high)
+        ++stats->clamp_high;
+      if ((u.is_pos && u.value <= 0.0f) || (!u.is_pos && u.value >= 0.0f))
         ++stats->sign_violations;
-      stats->factor_sum += std::abs(clamped) / abs_out;
+      stats->factor_sum += std::abs(static_cast<double>(u.value)) / u.abs_out;
       ++stats->factor_count;
     }
-    w_vec[active[i].tok_idx] = out_f;
   }
 
   if (stats) {

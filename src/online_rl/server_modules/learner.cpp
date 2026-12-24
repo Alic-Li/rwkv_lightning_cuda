@@ -118,6 +118,7 @@ Json::Value Runtime::train(const Json::Value &r) {
   bool any_opd_input = false;
   struct SampleOpdMeta {
     std::string episode_id;
+    bool has_episode_id = false;
     std::vector<float> teacher_pmi;
     std::vector<int> token_classes;
     bool has_opd = false;
@@ -220,6 +221,7 @@ Json::Value Runtime::train(const Json::Value &r) {
           om.episode_id = std::to_string(row["episode_id"].asInt64());
         else
           throw HttpError(400, "episode_id must be a string or integer");
+        om.has_episode_id = true;
       }
       auto append = [&](const Json::Value &turn, const Json::Value &fallback) {
         require(turn.isObject(), "turn must be an object");
@@ -397,16 +399,25 @@ Json::Value Runtime::train(const Json::Value &r) {
     if (any_opd_input) {
       // Group slices sharing an episode_id (e.g. folded multi-epoch rollouts)
       // in deterministic first-seen order so within-episode zero-mean
-      // standardization covers the entire episode.
+      // standardization covers the entire episode. Include neutral slices
+      // (weighted tokens without PMI) that share an active episode_id so
+      // neutral_tokens telemetry counts them accurately.
+      std::set<std::string> active_ep_keys;
+      for (size_t idx = 0; idx < batch.size(); ++idx) {
+        if (opd_batch[idx].has_opd && opd_batch[idx].has_episode_id)
+          active_ep_keys.insert("ep:" + opd_batch[idx].episode_id);
+      }
       std::vector<std::string> ep_order;
       std::unordered_map<std::string, std::vector<size_t>> ep_groups;
       for (size_t idx = 0; idx < batch.size(); ++idx) {
-        if (!opd_batch[idx].has_opd)
+        const auto &om = opd_batch[idx];
+        const std::string ep_key =
+            om.has_episode_id ? ("ep:" + om.episode_id) : std::string();
+        if (!om.has_opd &&
+            (!om.has_episode_id || !active_ep_keys.count(ep_key)))
           continue;
         const std::string key =
-            opd_batch[idx].episode_id.empty()
-                ? ("__sample_" + std::to_string(idx))
-                : ("ep:" + opd_batch[idx].episode_id);
+            om.has_episode_id ? ep_key : ("__sample_" + std::to_string(idx));
         auto &vec = ep_groups[key];
         if (vec.empty())
           ep_order.push_back(key);

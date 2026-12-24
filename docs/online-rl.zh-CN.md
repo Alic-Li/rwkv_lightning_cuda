@@ -356,6 +356,7 @@ $$
   - 样本或 turn 级可选等长数组 `"teacher_pmi"`（`float | null`）或成对传入 `"teacher_priv_logprobs"` + `"teacher_blind_logprobs"`（`float <= 0 | null`），以及可选 `"token_classes"`（`0/null` 表示中性桥接/工具壳，正整数表示语义类）；
   - 响应自动附带 `"anchor_opd"` 诊断字段：`enabled`、`active_tokens`、`neutral_tokens`、`max_zero_mean_residual`（$< 10^{-12}$）、`sign_violations`（恒为 `0`）、`mean_pmi_pos`、`mean_pmi_neg`、`pass_minus_fail_pmi`、`mean_factor`、`clamp_low_fraction`、`clamp_high_fraction`。
 - **离线 `rwkv_*_tune` JSONL 扩展**：每个 segment 支持可选 `"teacher_pmi"` 或成对 `"teacher_priv_logp"` + `"teacher_blind_logp"` 及 `"token_class"`（允许与负 `"advantage"` 组合）。
+- **作用域与灰度/回滚检查**：`episode_id` 分组仅限单次 `/v1/train` 请求与单个 DP rank 内（请将同一轨迹的所有切片发往同一 rank 的同一次请求；拆分后的切片会独立标准化，多片 DP 累积仅返回本 rank/末片统计）。灰度发布或回滚时，请先确认 `GET /health` 返回 `anchor_opd.supported == true` 再发送 AnchorOPD 字段，避免旧服务忽略未知字段而执行未调制更新。
 
 目标为（**全 batch 有效生成 Token 均值归约，非 sum**）：
 

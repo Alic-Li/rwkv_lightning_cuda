@@ -510,6 +510,27 @@ def main():
                     samples=[dict(tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
                                   teacher_priv_logprobs=priv_a)],
                 ), status=400)
+            # Regression: neutral slice sharing episode_id is counted in neutral_tokens,
+            # and empty-string episode_id "" groups together instead of acting as omitted.
+            with server(args, "nora", "nora-anchor-opd-neutral-ep", state=args.state,
+                        extra_args=["--opd-lambda", "0.35", "--opd-min-class-tokens", "2"]) as api_ep:
+                he = api_ep.call("/health")
+                r_ep = api_ep.call("/v1/train", dict(
+                    policy_version=he["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(episode_id="ep-mix", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                             teacher_priv_logprobs=priv_a, teacher_blind_logprobs=blind_a, token_classes=cls_seq),
+                        dict(episode_id="ep-mix", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5),
+                        dict(episode_id="", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_pmi=[None, 1.0, -1.0, 0.5, -0.5, 0.2]),
+                        dict(episode_id="", tokens=seq_b, loss_mask=[0, 1, 1, 1, 1, 1], advantages=-0.5,
+                             teacher_pmi=[None, 0.5, -0.5, 1.0, -1.0, 0.1]),
+                    ],
+                ))
+                ao_ep = r_ep["anchor_opd"]
+                assert ao_ep["episodes"] == 2, ao_ep
+                assert ao_ep["active_tokens"] == 14 and ao_ep["neutral_tokens"] == 6, ao_ep
+                assert ao_ep["sign_violations"] == 0 and ao_ep["max_zero_mean_residual"] < 1e-12, ao_ep
             # Verify ortho produces strictly smaller initial grad_norm than legacy paper
             # AND verify legacy paper checkpoints resume cleanly without CLI flags.
             seq = [98, 99, 100, 101, 102, 103]

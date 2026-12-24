@@ -1,6 +1,7 @@
 #include "dataset.hpp"
 
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -126,7 +127,7 @@ void expect(const std::string &line, std::size_t &at, char c,
   whitespace(line, at);
 }
 
-float json_number(const std::string &line, std::size_t &at) {
+double json_number_d(const std::string &line, std::size_t &at) {
   whitespace(line, at);
   const std::size_t start = at;
   if (at < line.size() && line[at] == '-')
@@ -159,10 +160,42 @@ float json_number(const std::string &line, std::size_t &at) {
   }
   const std::string token = line.substr(start, at - start);
   char *end = nullptr;
-  const float val = std::strtof(token.c_str(), &end);
+  const double val = std::strtod(token.c_str(), &end);
   if (end != token.c_str() + token.size() || !std::isfinite(val))
     throw std::runtime_error("invalid finite JSON number");
   return val;
+}
+
+float json_number(const std::string &line, std::size_t &at) {
+  const double val = json_number_d(line, at);
+  const float fval = static_cast<float>(val);
+  if (!std::isfinite(fval))
+    throw std::runtime_error("invalid finite JSON number");
+  return fval;
+}
+
+int json_nonneg_int(const std::string &line, std::size_t &at,
+                    const char *error) {
+  whitespace(line, at);
+  if (at >= line.size() || line[at] < '0' || line[at] > '9')
+    throw std::runtime_error(error);
+  std::uint64_t val = 0;
+  if (line[at] == '0') {
+    ++at;
+    if (at < line.size() && line[at] >= '0' && line[at] <= '9')
+      throw std::runtime_error(error);
+  } else {
+    while (at < line.size() && line[at] >= '0' && line[at] <= '9') {
+      const unsigned digit = static_cast<unsigned>(line[at++] - '0');
+      if (val > (static_cast<std::uint64_t>(INT_MAX) - digit) / 10u)
+        throw std::runtime_error(error);
+      val = val * 10u + digit;
+    }
+  }
+  if (at < line.size() &&
+      (line[at] == '.' || line[at] == 'e' || line[at] == 'E'))
+    throw std::runtime_error(error);
+  return static_cast<int>(val);
 }
 
 bool json_bool(const std::string &line, std::size_t &at) {
@@ -188,8 +221,8 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
   bool has_priv_logp = false;
   bool has_blind_logp = false;
   bool has_token_class = false;
-  float priv_logp = 0.0f;
-  float blind_logp = 0.0f;
+  double priv_logp = 0.0;
+  double blind_logp = 0.0;
   TextSegment segment;
   while (true) {
     const std::string key = json_string(line, at);
@@ -220,23 +253,20 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
       segment.has_teacher_pmi = true;
       has_teacher_pmi = true;
     } else if (key == "teacher_priv_logp" && !has_priv_logp) {
-      const float lp = json_number(line, at);
-      if (lp > 1.0e-4f)
+      const double lp = json_number_d(line, at);
+      if (lp > 1.0e-4)
         throw std::runtime_error("teacher_priv_logp must be <= 0");
-      priv_logp = lp > 0.0f ? 0.0f : lp;
+      priv_logp = lp > 0.0 ? 0.0 : lp;
       has_priv_logp = true;
     } else if (key == "teacher_blind_logp" && !has_blind_logp) {
-      const float lp = json_number(line, at);
-      if (lp > 1.0e-4f)
+      const double lp = json_number_d(line, at);
+      if (lp > 1.0e-4)
         throw std::runtime_error("teacher_blind_logp must be <= 0");
-      blind_logp = lp > 0.0f ? 0.0f : lp;
+      blind_logp = lp > 0.0 ? 0.0 : lp;
       has_blind_logp = true;
     } else if (key == "token_class" && !has_token_class) {
-      const float cls = json_number(line, at);
-      const int icls = static_cast<int>(cls);
-      if (cls < 0.0f || static_cast<float>(icls) != cls)
-        throw std::runtime_error("token_class must be a non-negative integer");
-      segment.token_class = icls;
+      segment.token_class = json_nonneg_int(
+          line, at, "token_class must be a non-negative integer");
       has_token_class = true;
     } else {
       throw std::runtime_error("unknown or duplicate segment field");
@@ -261,7 +291,10 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
         "use either teacher_pmi or teacher_priv_logp+teacher_blind_logp");
   if (has_priv_logp) {
     segment.has_teacher_pmi = true;
-    segment.teacher_pmi = priv_logp - blind_logp;
+    const float diff = static_cast<float>(priv_logp - blind_logp);
+    if (!std::isfinite(diff))
+      throw std::runtime_error("teacher_priv_logp - teacher_blind_logp must be finite");
+    segment.teacher_pmi = diff;
   }
   if (has_teacher_logp && segment.has_teacher_pmi)
     throw std::runtime_error(

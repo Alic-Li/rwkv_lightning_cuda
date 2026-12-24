@@ -123,6 +123,58 @@ void test_multi_slice_folded_episode_equivalence() {
           "folded zero-mean residual too large");
 }
 
+void test_float_bounds_and_nonfinite_weights() {
+  const auto expect_throw = [](auto &&fn, const char *msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    require(threw, msg);
+  };
+
+  // Underflow to 0.0f must throw without mutating any weight.
+  {
+    AnchorOpdConfig cfg;
+    cfg.lambda = 2.0f;
+    cfg.min_factor = 1e-35f;
+    std::vector<float> w = {1e-11f, 1e-11f};
+    const std::vector<float> orig = w;
+    const std::vector<float> pmi = {-1.0f, 1.0f};
+    expect_throw([&] { apply_anchor_opd_episode({{&w, &pmi, nullptr}}, cfg); },
+                 "expected throw on float32 underflow to zero");
+    require(w == orig, "weights mutated on underflow throw");
+  }
+
+  // Overflow to +inf must throw without mutating any weight.
+  {
+    AnchorOpdConfig cfg;
+    cfg.lambda = 0.35f;
+    std::vector<float> w = {3e38f, 3e38f};
+    const std::vector<float> orig = w;
+    const std::vector<float> pmi = {-1.0f, 1.0f};
+    expect_throw([&] { apply_anchor_opd_episode({{&w, &pmi, nullptr}}, cfg); },
+                 "expected throw on float32 overflow to inf");
+    require(w == orig, "weights mutated on overflow throw");
+  }
+
+  // Non-finite weights must throw without mutating any weight.
+  {
+    AnchorOpdConfig cfg;
+    cfg.lambda = 0.35f;
+    std::vector<float> w_nan = {std::numeric_limits<float>::quiet_NaN(), 0.5f};
+    const std::vector<float> pmi = {0.5f, -0.5f};
+    expect_throw(
+        [&] { apply_anchor_opd_episode({{&w_nan, &pmi, nullptr}}, cfg); },
+        "expected throw on NaN weight");
+    std::vector<float> w_inf = {std::numeric_limits<float>::infinity(), 0.5f};
+    expect_throw(
+        [&] { apply_anchor_opd_episode({{&w_inf, &pmi, nullptr}}, cfg); },
+        "expected throw on Inf weight");
+  }
+}
+
 void test_offline_jsonl_segment_parsing() {
   namespace fs = std::filesystem;
   const fs::path tmp = fs::temp_directory_path() / "rwkv_anchor_opd_test.jsonl";
@@ -131,23 +183,48 @@ void test_offline_jsonl_segment_parsing() {
     f << "{\"segments\":["
       << "{\"text\":\"User: hi\",\"train\":false},"
       << "{\"text\":\" plan\",\"train\":true,\"advantage\":-0.5,\"teacher_priv_logp\":-0.2,\"teacher_blind_logp\":-1.2,\"token_class\":1},"
-      << "{\"text\":\" loop\",\"train\":true,\"advantage\":-0.5,\"teacher_pmi\":-2.5,\"token_class\":1},"
+      << "{\"text\":\" loop\",\"train\":true,\"advantage\":-0.5,\"teacher_pmi\":-2.5,\"token_class\":16777217},"
+      << "{\"text\":\" max\",\"train\":true,\"advantage\":0.5,\"token_class\":2147483647},"
       << "{\"text\":\"</think>\",\"train\":true,\"advantage\":-0.5,\"token_class\":0}"
       << "]}\n";
   }
-  rwkv7_state_tuning::JsonlTextReader reader(tmp.string());
-  std::vector<rwkv7_state_tuning::TextSegment> segs;
-  require(reader.next(segs), "expected 1 JSONL row");
-  require(segs.size() == 4, "expected 4 segments");
-  require(segs[1].has_teacher_pmi && std::abs(segs[1].teacher_pmi - 1.0f) < 1e-5f,
-          "priv-blind PMI mismatch");
-  require(segs[1].weight == -0.5f && segs[1].token_class == 1,
-          "negative advantage + token_class mismatch");
-  require(segs[2].has_teacher_pmi && std::abs(segs[2].teacher_pmi - (-2.5f)) < 1e-5f,
-          "direct teacher_pmi mismatch");
-  require(!segs[3].has_teacher_pmi && segs[3].token_class == 0,
-          "neutral token_class=0 mismatch");
+  {
+    rwkv7_state_tuning::JsonlTextReader reader(tmp.string());
+    std::vector<rwkv7_state_tuning::TextSegment> segs;
+    require(reader.next(segs), "expected 1 JSONL row");
+    require(segs.size() == 5, "expected 5 segments");
+    require(segs[1].has_teacher_pmi && std::abs(segs[1].teacher_pmi - 1.0f) < 1e-5f,
+            "priv-blind PMI mismatch");
+    require(segs[1].weight == -0.5f && segs[1].token_class == 1,
+            "negative advantage + token_class mismatch");
+    require(segs[2].has_teacher_pmi && std::abs(segs[2].teacher_pmi - (-2.5f)) < 1e-5f,
+            "direct teacher_pmi mismatch");
+    require(segs[2].token_class == 16777217,
+            "token_class > 2^24 rounded through float");
+    require(segs[3].token_class == 2147483647,
+            "INT_MAX token_class mismatch");
+    require(!segs[4].has_teacher_pmi && segs[4].token_class == 0,
+            "neutral token_class=0 mismatch");
+  }
   fs::remove(tmp);
+
+  for (const char *bad_cls : {"2147483648", "-1", "1.5", "1e2", "01"}) {
+    {
+      std::ofstream f(tmp);
+      f << "{\"segments\":[{\"text\":\"x\",\"train\":true,\"token_class\":"
+        << bad_cls << "}]}\n";
+    }
+    bool threw = false;
+    try {
+      rwkv7_state_tuning::JsonlTextReader reader(tmp.string());
+      std::vector<rwkv7_state_tuning::TextSegment> segs;
+      (void)reader.next(segs);
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    fs::remove(tmp);
+    require(threw, "invalid token_class should be rejected");
+  }
 }
 
 } // namespace
@@ -157,6 +234,7 @@ int main() {
     test_adversarial_skewed_negative_pmi();
     test_lambda_zero_bit_exact_dr_grpo();
     test_multi_slice_folded_episode_equivalence();
+    test_float_bounds_and_nonfinite_weights();
     test_offline_jsonl_segment_parsing();
     std::cout << "ALL RWKV-AnchorOPD C++ UNIT TESTS PASSED!\n";
     return 0;

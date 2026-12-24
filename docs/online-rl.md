@@ -365,6 +365,13 @@ zero-mean sign-preserving privileged PMI modulation):
   `max_zero_mean_residual`, `sign_violations`, `pass_minus_fail_pmi`, `mean_factor`,
   `clamp_low_fraction`, `clamp_high_fraction`). Setting `lambda = 0` reduces
   bit-identically to the unmodulated outer advantages.
+- **Scope & rollout safety**: `episode_id` grouping is per-request and per-DP-rank
+  (send all slices sharing an `episode_id` in the same `/v1/train` request on the
+  same rank; split episodes normalize independently, and multi-part DP accumulation
+  reports local-rank/last-part `anchor_opd` telemetry). During rollout or rollback,
+  verify `GET /health` reports `anchor_opd.supported == true` before sending
+  AnchorOPD fields, since older servers ignore unknown fields and apply unmodulated
+  updates.
 
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
 
