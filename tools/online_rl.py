@@ -665,12 +665,12 @@ def _invoke_judge(judge, arity, ctx):
 def parse_stops(value):
     try:
         stops = json.loads(value)
-        valid = (isinstance(stops, list) and len(stops) <= 16 and
+        valid = (isinstance(stops, list) and len(stops) <= 64 and
                  all(isinstance(s, str) and 1 <= len(s.encode("utf-8")) <= 256 for s in stops))
     except (json.JSONDecodeError, UnicodeEncodeError) as exc:
         raise argparse.ArgumentTypeError("--stop requires a JSON array of strings") from exc
     if not valid:
-        raise argparse.ArgumentTypeError("--stop requires up to 16 nonempty strings, each at most 256 UTF-8 bytes")
+        raise argparse.ArgumentTypeError("--stop requires up to 64 nonempty strings, each at most 256 UTF-8 bytes")
     return stops
 
 

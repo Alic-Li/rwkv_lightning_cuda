@@ -22,12 +22,53 @@ IFS=, read -ra gpu_ids <<< "$devices"
 export WORLD_SIZE="${#gpu_ids[@]}"
 RWKV_RENDEZVOUS=$(mktemp -d)
 export RWKV_RENDEZVOUS
-trap 'rmdir -- "$RWKV_RENDEZVOUS"' EXIT
+trap 'rm -rf -- "$RWKV_RENDEZVOUS"' EXIT
+
+abs_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *)  printf '%s/%s' "$PWD" "$1" ;;
+    esac
+}
+
+toml_quote() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '"%s"' "$s"
+}
+
+has_config=0
+for arg in "$@"; do
+    case "$arg" in
+        --config|--config=*) has_config=1; break ;;
+    esac
+done
 
 # _dp 父进程按 --devices 创建 worker 并管理各 rank。
-"$trainer" \
-    --model "$model" --vocab "$vocab" --data "$data" --output "$output" \
-    --devices "$devices" --batch-size "32" --micro-bsz 2 \
-    --ctx 20480 --chunk 20480  \
-    --targets all --rank 16 --alpha 16 --lr 0.00002 --lr-final 0.000002 --gemm-mode auto \
-    "$@"
+# 默认参数写入临时 TOML，使 "$@" 可按 CLI > TOML 规则覆盖而不会触发重复参数错误。
+if (( has_config )); then
+    "$trainer" "$@"
+else
+    config_file="$RWKV_RENDEZVOUS/nora.toml"
+    cat > "$config_file" <<EOF
+schema_version = 1
+
+[nora]
+model = $(toml_quote "$(abs_path "$model")")
+vocab = $(toml_quote "$(abs_path "$vocab")")
+data = $(toml_quote "$(abs_path "$data")")
+output = $(toml_quote "$(abs_path "$output")")
+devices = $(toml_quote "$devices")
+batch_size = 32
+micro_bsz = 2
+ctx = 20480
+chunk = 20480
+targets = "all"
+rank = 16
+lr = 0.00002
+lr_final = 0.000002
+gemm_mode = "auto"
+EOF
+    "$trainer" --config "$config_file" "$@"
+fi

@@ -116,11 +116,74 @@ void check_pinned_bf16_rows() {
 }
 #endif
 
+void test_actor_decode() {
+  // Import a nonzero slot in a padded batch. The other slots must not change.
+  constexpr int L = 2, C = 320, B = 5;
+  std::vector<bf16> x(2 * L * C);
+  for (int i = 0; i < int(x.size()); ++i)
+    x[i] = to_bf16(i % 2 ? 1.5f : -2.f);
+  DeviceBuffer<bf16> src;
+  DeviceBuffer<uint16_t> dst;
+  DeviceBuffer<int> time;
+  upload(src, x);
+  upload(dst, std::vector<uint16_t>(x.size() * B, 0));
+  upload(time, std::vector<int>(B, 0));
+  import_decode_shift(nullptr, L, C, B, 2, src.p, dst.p, 1791, time.p);
+  const auto shifted = download(dst);
+  const auto elapsed = download(time);
+  for (int i = 0; i < B; ++i) {
+    near(elapsed[i], i == 2 ? 1791 : 0, 0, "elapsed");
+    for (int l = 0; l < 2 * L; ++l)
+      for (int j = 0; j < C; ++j)
+        near(shifted[(l * B + i) * C + j],
+             i == 2 ? (j % 2 ? 0x3e00 : 0xc000) : 0, 0, "shift");
+  }
+
+  // Verify the sampled IDs and logprob against a double precision CDF.
+  constexpr int V = 65536;
+  std::vector<float> logits(B * V);
+  for (int i = 0; i < B * V; ++i)
+    logits[i] = 3.f * std::sin(i * .0043);
+  for (int i = 0; i < B; ++i)
+    logits[i * V + 9973 * (i + 1)] = 10.05f;
+  DeviceBuffer<float> values, draws, lp;
+  DeviceBuffer<int> ids, bad;
+  const std::vector<float> u{1.f / .6f, .22f, .35f, .48f, .61f, .74f};
+  upload(draws, u);
+  lp.resize(B, "test lp");
+  ids.resize(B, "test ids");
+  bad.resize(1, "test flag");
+  auto run = [&] {
+    upload(values, logits);
+    sample_logits_f32(nullptr, B, V, values.p, draws.p, draws.p + 1,
+                      ids.p, lp.p, bad.p);
+    return download(bad)[0];
+  };
+  near(run(), 0, 0, "finite logits");
+  auto tokens = download(ids);
+  auto probs = download(lp);
+  for (int b = 0; b < B; ++b) {
+    double sum = 0;
+    std::vector<double> cdf;
+    for (int j = 0; j < V; ++j) {
+      sum += std::exp(double(logits[b * V + j]) * u[0]);
+      cdf.push_back(sum);
+    }
+    int token = std::lower_bound(cdf.begin(), cdf.end(), sum * u[b + 1]) - cdf.begin();
+    near(tokens[b], token, 0, "actor token");
+    near(probs[b], double(logits[b * V + token]) * u[0] - std::log(sum),
+         1.e-5, "actor logprob");
+  }
+  logits.back() = std::numeric_limits<float>::quiet_NaN();
+  near(run(), 1, 0, "nonfinite logits");
+}
+
 int main() {
   try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
       return 77;
+    test_actor_decode();
     constexpr int N = 64, T = 5, E = T * N, S = N * N;
     std::array<std::vector<double>, 6> x;
     std::array<DeviceBuffer<bf16>, 6> gpu, grad;
@@ -508,8 +571,10 @@ int main() {
         h.resize(DE);
       for (size_t i = 0; i < DE; i += N) {
         float kk[N], norm = 0;
-        for (float &x : kk)
-          norm += (x = normal(rng)) * x;
+        for (float &x : kk) {
+          x = normal(rng);
+          norm += x * x;
+        }
         norm = std::sqrt(norm);
         for (int j = 0; j < N; ++j) {
           // r w k v a b dy, with a = -kk and b = kk * alpha as in the model.
@@ -1081,6 +1146,43 @@ int main() {
                                           d_norm_sq_groups.p, 2, d_bad.p);
       if (download(d_bad)[0] == 0)
         throw std::runtime_error("grouped grad norm missed NaN");
+
+      // Check both CE paths at rollout temperature with no reference pass.
+      // Ratio 1.24 must survive Clip-Higher. TIS caps the negative 2.5 row.
+      constexpr float temp = 0.6f;
+      const float ratios[rows] = {1.24f, 1.30f, 0.79f, 0.81f, 2.5f};
+      const double expected[rows] = {1.24, 0.0, 0.0, -0.81, -2.0};
+      h_weights = {1.0f, 1.0f, -1.0f, -1.0f, -1.0f};
+      double prob[rows];
+      for (int r = 0; r < rows; ++r) {
+        double denom = 0.0;
+        for (int v = 0; v < vocab; ++v)
+          denom += std::exp(double(to_float(h_logits[r * vocab + v])) / temp);
+        prob[r] = std::exp(double(to_float(h_logits[r * vocab + h_targets[r]])) /
+                           temp) / denom;
+        h_beh[r] = float(std::log(prob[r] / ratios[r]));
+      }
+      upload(d_weights, h_weights);
+      upload(d_beh, h_beh);
+      opts.behavior_logprobs = d_beh.p;
+      opts.ref_logprobs = nullptr;
+      opts.kl_beta = 0.0f;
+      d_metrics.zero("zero no-KL metrics");
+      cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                          d_targets.p, -1, d_loss.p, d_grad.p,
+                                          float(rows), d_weights.p, temp, false,
+                                          opts);
+      const auto grad = download(d_grad);
+      const auto stats = download(d_metrics);
+      for (int r = 0; r < rows; ++r)
+        near(to_float(grad[r * vocab + h_targets[r]]),
+             (prob[r] - 1.0) * expected[r] / temp, 2e-2,
+             "temperature-scaled PPO and TIS gradient without KL");
+      near(stats[1], 6.64, 1e-4, "raw IS ratio sum");
+      near(stats[2], 5.0, 1e-4, "IS tokens without KL");
+      near(stats[3], 0.0, 1e-4, "no reference tokens");
+      near(stats[4], 2.0, 1e-4, "asymmetric clipped tokens");
+      near(stats[5], 1.0, 1e-4, "TIS capped tokens");
     }
 
     // Regression test for BF16 sparse CMix FFN value down-projection parity

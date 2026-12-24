@@ -138,7 +138,7 @@ struct Executor::Impl {
   void forward(const FrozenModelView &m, const int *tokens, int T,
                LogitsMode mode, bool record_tape,
                const ForwardFeatures *features = nullptr,
-               const int *lane_offsets = nullptr);
+               const int *lane_offsets = nullptr, int skip_logits = 0);
 
   std::vector<float> last_logits();
   std::vector<float> score(const FrozenModelView &m,
@@ -183,7 +183,8 @@ struct Executor::Impl {
                           const std::vector<ChunkSpec> &chunks_vec);
   void checkpoint_windows(const FrozenModelView &m,
                           const std::vector<ChunkSpec> &chunks_vec,
-                          const std::vector<Window> &windows);
+                          const std::vector<Window> &windows,
+                          bool advance_last = false);
   void replay_window(
       const FrozenModelView &m, const std::vector<ChunkSpec> &chunks_vec,
       const WindowPlan &plan, int g, std::vector<size_t> &slot_row_off,
@@ -198,7 +199,8 @@ struct Executor::Impl {
                                   const std::vector<ChunkSpec> &chunks_vec,
                                   const float *initial, float temperature,
                                   const BackwardOptions &options,
-                                  RlBackwardStats *rl_stats);
+                                  RlBackwardStats *rl_stats,
+                                  bool continuation = false);
 };
 
 } // namespace rwkv_bf16_training
