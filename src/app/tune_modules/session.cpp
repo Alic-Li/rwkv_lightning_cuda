@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include <algorithm>
+#include <array>
 #include <future>
 #include <iostream>
 #include <filesystem>
@@ -219,8 +220,21 @@ void TrainingSession::run(const rwkv7_server::TrieTokenizer &tokenizer,
 #ifdef RWKV_NCCL_DP
   prepare_dp();
 #endif
-  if (!options.eval_data.empty())
+  if (!options.eval_data.empty()) {
     eval_buckets_ = load_eval_buckets(options.eval_data, tokenizer, options.ctx);
+#ifdef RWKV_NCCL_DP
+    std::array<std::uint64_t, 2> eval_sig{
+        static_cast<std::uint64_t>(eval_buckets_.size()),
+        eval_buckets_fingerprint(eval_buckets_)};
+    std::array<std::uint64_t, 2> ref_sig = eval_sig;
+    dp.broadcast_u64(ref_sig.data(), ref_sig.size(), stream.value);
+    const std::uint64_t mismatch =
+        (eval_sig[0] != ref_sig[0] || eval_sig[1] != ref_sig[1]) ? 1ULL : 0ULL;
+    if (dp.allreduce_max_u64(mismatch, stream.value) != 0ULL)
+      throw std::runtime_error(
+          "DP ranks loaded mismatched --eval-data snapshots");
+#endif
+  }
   std::array<std::uint64_t, 2> session_parts{0, 0};
   if (primary)
     session_parts = make_session_parts();

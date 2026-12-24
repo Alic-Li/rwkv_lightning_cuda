@@ -166,6 +166,21 @@ void TrainingSession::resume(std::size_t dataset_rows) {
         }
       }
       spike_guard_.pending_spike_norms.clear();
+      if (extra.isMember("pending_spike_norms") &&
+          extra["pending_spike_norms"].isArray()) {
+        for (const auto &v : extra["pending_spike_norms"]) {
+          const double d = v.asDouble();
+          if (std::isfinite(d) && d >= 0.0)
+            spike_guard_.pending_spike_norms.push_back(d);
+        }
+        if (spike_guard_.pending_spike_norms.size() >
+            SpikeGuardState::kMaxHist) {
+          spike_guard_.pending_spike_norms.erase(
+              spike_guard_.pending_spike_norms.begin(),
+              spike_guard_.pending_spike_norms.end() -
+                  SpikeGuardState::kMaxHist);
+        }
+      }
     }
     const char *reshape_env = std::getenv("RWKV_ALLOW_BATCH_RESHAPE");
     const bool allow_batch_reshape =
@@ -180,6 +195,8 @@ void TrainingSession::resume(std::size_t dataset_rows) {
           ((dataset_rows + options.batch_size - 1) / options.batch_size);
       planned = optimizer_step_ + rem_cur + rem_eps;
       miss.set_planned_steps(planned);
+    } else if (miss.planned_steps() > 0) {
+      planned = miss.planned_steps();
     }
   }
 #endif
@@ -203,6 +220,10 @@ void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
     for (double d : spike_guard_.gnorm_hist)
       hist.append(d);
     extra["gnorm_hist"] = hist;
+    Json::Value pending(Json::arrayValue);
+    for (double d : spike_guard_.pending_spike_norms)
+      pending.append(d);
+    extra["pending_spike_norms"] = pending;
     miss.checkpoint(path, global_step, epoch, data_row, buffers.time_state.p,
                     state_count, &extra);
 #else

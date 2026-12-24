@@ -66,22 +66,31 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   llm_infer::write_pth(dir + ".tmp/training.pth", ts,
                        Json::writeString(Json::StreamWriterBuilder{}, manifest),
                        nora_ ? "archive/nora.json" : "archive/miss.json");
-  Json::Value cfg = config_;
-  if (planned_steps_override_ > 0)
-    cfg["planned_steps"] = Json::UInt64(planned_steps_override_);
+  const bool has_reshaped_horizon =
+      planned_steps_override_ > 0 &&
+      (!config_.isMember("planned_steps") ||
+       !config_["planned_steps"].isUInt64() ||
+       config_["planned_steps"].asUInt64() != planned_steps_override_);
+  const bool has_diverged_opt_step =
+      extra_meta && extra_meta->isObject() &&
+      extra_meta->isMember("optimizer_step") &&
+      (*extra_meta)["optimizer_step"].isUInt64() &&
+      (*extra_meta)["optimizer_step"].asUInt64() != step;
   Json::Value m;
   m["kind"] = nora_ ? "nora_training_checkpoint" : "miss_training_checkpoint";
-  m["format_version"] = 1;
-  m["config"] = cfg;
+  m["format_version"] = (has_diverged_opt_step || has_reshaped_horizon) ? 2 : 1;
+  m["config"] = config_;
   m["step"] = Json::UInt64(step);
   m["epoch"] = epoch;
   m["row"] = Json::UInt64(row);
   m["tensor_digest"] = fingerprint_file(dir + ".tmp/training.pth");
-  std::mt19937_64 rng(cfg["seed"].asUInt64());
+  std::mt19937_64 rng(config_["seed"].asUInt64());
   std::ostringstream rng_state;
   rng_state << rng;
   m["rng"] = rng_state.str();
-  m["scheduler"] = cfg["planned_steps"];
+  m["scheduler"] = planned_steps_override_ > 0
+                       ? Json::UInt64(planned_steps_override_)
+                       : config_["planned_steps"];
   if (extra_meta && !extra_meta->isNull())
     m["session"] = *extra_meta;
   {
@@ -100,9 +109,12 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
   if (!f)
     throw std::runtime_error("resume requires a training checkpoint directory");
   f >> m;
+  const bool version_ok = m["format_version"].isInt() &&
+                          (m["format_version"].asInt() == 1 ||
+                           m["format_version"].asInt() == 2);
   if (m["kind"] !=
           (nora_ ? "nora_training_checkpoint" : "miss_training_checkpoint") ||
-      m["format_version"] != 1 || m["config"]["training_dtype"] != "bfloat16" ||
+      !version_ok || m["config"]["training_dtype"] != "bfloat16" ||
       !checkpoint_config_matches(m["config"], config_))
     throw std::runtime_error(
         "resume requires a matching BF16 training checkpoint/config");
@@ -174,6 +186,12 @@ void Trainer::resume(const std::string &dir, uint64_t &step, int &epoch,
     }
   }
   sync_forward_weights();
+  if (m.isMember("scheduler") && m["scheduler"].isUInt64() &&
+      m["scheduler"].asUInt64() > 0) {
+    planned_steps_override_ = m["scheduler"].asUInt64();
+  } else {
+    planned_steps_override_ = 0;
+  }
   step = m["step"].asUInt64();
   epoch = m["epoch"].asInt();
   row = m["row"].asUInt64();

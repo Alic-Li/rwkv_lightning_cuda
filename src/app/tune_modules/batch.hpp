@@ -91,6 +91,11 @@ std::vector<EvalBucket>
 load_eval_buckets(const std::string &path,
                   const rwkv7_server::TrieTokenizer &tokenizer, int ctx);
 
+// Deterministic 64-bit fingerprint over eval bucket names and sample
+// tokens/labels/weights so DP ranks can verify they loaded identical snapshots
+// before sharded scoring and reduction.
+std::uint64_t eval_buckets_fingerprint(const std::vector<EvalBucket> &buckets);
+
 using MicroGroups = std::vector<std::vector<std::size_t>>;
 MicroGroups state_groups(const std::vector<Sample> &batch, int micro_bsz);
 MicroGroups adapter_groups(const std::vector<Sample> &batch, int micro_bsz,

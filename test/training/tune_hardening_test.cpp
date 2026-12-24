@@ -6,6 +6,7 @@
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -189,6 +190,37 @@ void test_lr_schedules() {
       }
     }
     require(damp_escaped, "damp-mode Spike Guard must escape regime shift");
+
+    // Mid-skip-streak save/restore with pending_spike_norms must match
+    // uninterrupted Spike Guard history and subsequent decisions identically.
+    SpikeGuardState sg_unint;
+    for (std::uint64_t step = 1; step <= 20; ++step) {
+      const auto dec = sg_unint.decide(sg_opt, true, 1.0, med);
+      sg_unint.record_outcome(sg_opt, dec, true, 1.0, step);
+    }
+    for (int k = 0; k < 4; ++k) {
+      const auto dec = sg_unint.decide(sg_opt, true, 10.0, med);
+      require(dec == 1, "mid-streak spike skips");
+      sg_unint.record_outcome(sg_opt, dec, true, 10.0, 21);
+    }
+    SpikeGuardState sg_resumed;
+    sg_resumed.gnorm_hist = sg_unint.gnorm_hist;
+    sg_resumed.pending_spike_norms = sg_unint.pending_spike_norms;
+    sg_resumed.consecutive_spikes = sg_unint.consecutive_spikes;
+    sg_resumed.spikes_total = sg_unint.spikes_total;
+    for (int iter = 0; iter < 15; ++iter) {
+      double m1 = 0.0, m2 = 0.0;
+      const auto d1 = sg_unint.decide(sg_opt, true, 10.0, m1);
+      const auto d2 = sg_resumed.decide(sg_opt, true, 10.0, m2);
+      require(d1 == d2, "resumed pending_spike_norms decision mismatch");
+      near(m1, m2, 1e-12, "resumed pending_spike_norms median mismatch");
+      sg_unint.record_outcome(sg_opt, d1, true, 10.0, 21 + iter);
+      sg_resumed.record_outcome(sg_opt, d2, true, 10.0, 21 + iter);
+      require(sg_unint.gnorm_hist == sg_resumed.gnorm_hist &&
+                  sg_unint.pending_spike_norms ==
+                      sg_resumed.pending_spike_norms,
+              "resumed pending_spike_norms history mismatch");
+    }
   }
 }
 
@@ -394,14 +426,43 @@ void test_gpu_score_and_spike_guard() {
         fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_test";
     fs::remove_all(ckpt_dir);
     try {
+      Json::Value extra_clean(Json::objectValue);
+      extra_clean["optimizer_step"] = Json::UInt64(75);
+      const fs::path ckpt_dir_v1 =
+          fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_v1";
+      fs::remove_all(ckpt_dir_v1);
+      trainer.checkpoint(ckpt_dir_v1.string(), 75, 2, 150, state.p, state.n,
+                         &extra_clean);
+      Json::Value meta_v1;
+      {
+        std::ifstream mf(ckpt_dir_v1 / "checkpoint.json");
+        mf >> meta_v1;
+      }
+      require(meta_v1["format_version"].asInt() == 1 &&
+                  meta_v1["config"]["planned_steps"].asUInt64() == 10 &&
+                  meta_v1["scheduler"].asUInt64() == 10,
+              "unskipped/unreshaped checkpoint must keep format_version 1");
+      fs::remove_all(ckpt_dir_v1);
+
       Json::Value extra(Json::objectValue);
       extra["optimizer_step"] = Json::UInt64(72);
       extra["total_trained_tokens"] = Json::UInt64(750000);
       extra["decay_start_tokens"] = Json::UInt64(500000);
       extra["decay_start_recorded"] = true;
       extra["spikes_total"] = Json::UInt64(3);
+      Json::Value pending_arr(Json::arrayValue);
+      pending_arr.append(12.5);
+      pending_arr.append(14.0);
+      extra["pending_spike_norms"] = pending_arr;
       trainer.checkpoint(ckpt_dir.string(), 75, 2, 150, state.p, state.n,
                          &extra);
+      Json::Value meta_v2;
+      {
+        std::ifstream mf(ckpt_dir / "checkpoint.json");
+        mf >> meta_v2;
+      }
+      require(meta_v2["format_version"].asInt() == 2,
+              "diverged optimizer_step checkpoint must use format_version 2");
       std::uint64_t r_step = 0, r_row = 0;
       int r_epoch = 0;
       Json::Value loaded_extra;
@@ -413,12 +474,20 @@ void test_gpu_score_and_spike_guard() {
                   loaded_extra["total_trained_tokens"].asUInt64() == 750000 &&
                   loaded_extra["decay_start_tokens"].asUInt64() == 500000 &&
                   loaded_extra["decay_start_recorded"].asBool() &&
-                  loaded_extra["spikes_total"].asUInt64() == 3,
+                  loaded_extra["spikes_total"].asUInt64() == 3 &&
+                  loaded_extra["pending_spike_norms"].isArray() &&
+                  loaded_extra["pending_spike_norms"].size() == 2 &&
+                  loaded_extra["pending_spike_norms"][0].asDouble() == 12.5 &&
+                  loaded_extra["pending_spike_norms"][1].asDouble() == 14.0,
               "resume session extra_meta mismatch");
-      // Verify set_planned_steps updates subsequent checkpoint manifest cleanly.
+      // Verify set_planned_steps keeps launch config identity unchanged while
+      // storing the effective horizon in scheduler under format_version 2.
       const fs::path ckpt_dir2 =
           fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_test2";
+      const fs::path ckpt_dir3 =
+          fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_test3";
       fs::remove_all(ckpt_dir2);
+      fs::remove_all(ckpt_dir3);
       trainer.set_planned_steps(321);
       trainer.checkpoint(ckpt_dir2.string(), 76, 2, 152, state.p, state.n,
                          &extra);
@@ -427,10 +496,54 @@ void test_gpu_score_and_spike_guard() {
         std::ifstream mf(ckpt_dir2 / "checkpoint.json");
         mf >> meta2;
       }
-      require(meta2["config"]["planned_steps"].asUInt64() == 321 &&
+      require(meta2["format_version"].asInt() == 2 &&
+                  meta2["config"]["planned_steps"].asUInt64() == 10 &&
                   meta2["scheduler"].asUInt64() == 321,
-              "set_planned_steps must update saved planned_steps/scheduler");
+              "set_planned_steps must preserve config identity and record scheduler=321 in v2");
+
+      // Resume with unchanged launch config and NO RWKV_ALLOW_BATCH_RESHAPE=1:
+      // must succeed, restore planned_steps()==321, and preserve scheduler=321.
+#ifdef _WIN32
+      _putenv_s("RWKV_ALLOW_BATCH_RESHAPE", "");
+#else
+      unsetenv("RWKV_ALLOW_BATCH_RESHAPE");
+#endif
+      auto view_res = fix.view;
+      rwkv_bf16_miss::Trainer tr_res(view_res, 4, 4.0f, "all", 8, cfg, stream);
+      std::uint64_t r2_step = 0, r2_row = 0;
+      int r2_epoch = 0;
+      tr_res.resume(ckpt_dir2.string(), r2_step, r2_epoch, r2_row, state.p,
+                    state.n, &loaded_extra);
+      require(tr_res.planned_steps() == 321,
+              "resume without reshape waiver must restore saved scheduler horizon");
+      tr_res.checkpoint(ckpt_dir3.string(), 77, 2, 154, state.p, state.n,
+                        &extra);
+      Json::Value meta3;
+      {
+        std::ifstream mf(ckpt_dir3 / "checkpoint.json");
+        mf >> meta3;
+      }
+      require(meta3["format_version"].asInt() == 2 &&
+                  meta3["config"]["planned_steps"].asUInt64() == 10 &&
+                  meta3["scheduler"].asUInt64() == 321,
+              "subsequent checkpoint must keep config identity and scheduler=321");
+
+      // Unsupported format_version == 3 must be rejected.
+      meta3["format_version"] = 3;
+      {
+        std::ofstream mf(ckpt_dir3 / "checkpoint.json", std::ios::trunc);
+        mf << meta3;
+      }
+      bool rejected_v3 = false;
+      try {
+        tr_res.resume(ckpt_dir3.string(), r2_step, r2_epoch, r2_row, state.p,
+                      state.n, &loaded_extra);
+      } catch (const std::runtime_error &) {
+        rejected_v3 = true;
+      }
+      require(rejected_v3, "resume must reject unsupported format_version 3");
       fs::remove_all(ckpt_dir2);
+      fs::remove_all(ckpt_dir3);
     } catch (...) {
       fs::remove_all(ckpt_dir);
       throw;
@@ -769,9 +882,13 @@ void test_gpu_score_and_spike_guard() {
     require(cudaStreamSynchronize(stream) == cudaSuccess, "sync rkl packed");
     near(lp, l0 + l1, 1e-4, "packed cross-lane RKL loss parity");
     double max_err = 0.0;
-    for (std::size_t i = 0; i < state.n; ++i)
-      max_err = std::max(max_err, std::abs(double(sg_packed[i]) -
-                                           (double(sg0[i]) + double(sg1[i]))));
+    for (std::size_t i = 0; i < state.n; ++i) {
+      const double err = std::abs(double(sg_packed[i]) -
+                                  (double(sg0[i]) + double(sg1[i])));
+      require(std::isfinite(err),
+              "packed cross-lane RKL state gradient diff must be finite");
+      max_err = std::max(max_err, err);
+    }
     require(max_err < 1e-4,
             "packed cross-lane RKL state gradient must match single-sample sum");
   }

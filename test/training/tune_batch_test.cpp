@@ -219,6 +219,44 @@ void group_samples() {
   require(adapter_groups(batch, 2, 7, false) == MicroGroups{{1, 0}, {3, 2}},
           "LPT load balancing");
   require(adapter_groups({}, 2, 7, false).empty(), "empty rank");
+
+  // Eval snapshot fingerprint must match identical copies and distinguish
+  // bucket names, sample order, tokens, labels, and weights.
+  Sample sa{{1, 2, 3}, {1, 2, 3}, {0.0f, 1.0f, 1.0f}, {}, false};
+  Sample sb{{1, 4, 3}, {1, 4, 3}, {0.0f, 1.0f, 1.0f}, {}, false};
+  const std::vector<EvalBucket> ref{{"math", {sa, sb}}, {"code", {sb}}};
+  const auto fp_ref = eval_buckets_fingerprint(ref);
+  require(fp_ref == eval_buckets_fingerprint(ref), "eval fp deterministic");
+  {
+    auto d = ref;
+    d[0].name = "logic";
+    require(eval_buckets_fingerprint(d) != fp_ref, "eval fp bucket name");
+  }
+  {
+    auto d = ref;
+    std::swap(d[0].samples[0], d[0].samples[1]);
+    require(eval_buckets_fingerprint(d) != fp_ref, "eval fp sample order");
+  }
+  {
+    auto d = ref;
+    d[0].samples[0].tokens[1] = 9;
+    require(eval_buckets_fingerprint(d) != fp_ref, "eval fp token");
+  }
+  {
+    auto d = ref;
+    d[0].samples[0].labels[2] = 0;
+    require(eval_buckets_fingerprint(d) != fp_ref, "eval fp label");
+  }
+  {
+    auto d = ref;
+    d[0].samples[0].weights[1] = 0.5f;
+    require(eval_buckets_fingerprint(d) != fp_ref, "eval fp weight");
+  }
+  {
+    auto d = ref;
+    d[0].samples[0].weights[0] = -0.0f;
+    require(eval_buckets_fingerprint(d) == fp_ref, "eval fp normalizes -0.0f");
+  }
 }
 } // namespace
 

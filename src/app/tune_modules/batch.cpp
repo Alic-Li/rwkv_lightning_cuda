@@ -1,6 +1,7 @@
 #include "batch.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -35,7 +36,7 @@ std::vector<std::size_t>
 deterministic_epoch_permutation(std::size_t count, std::uint64_t seed,
                                 int epoch) {
   std::vector<std::size_t> order(count);
-  std::iota(order.begin(), order.end(), 0);
+  std::iota(order.begin(), order.end(), std::size_t{0});
   if (count <= 1)
     return order;
   // Mix both seed and epoch through the full SplitMix64 bijection so distinct
@@ -283,6 +284,51 @@ load_eval_buckets(const std::string &path,
   if (buckets.empty())
     throw std::runtime_error("eval-data yielded 0 valid samples: " + path);
   return buckets;
+}
+
+std::uint64_t eval_buckets_fingerprint(const std::vector<EvalBucket> &buckets) {
+  std::uint64_t h = 14695981039346656037ULL;
+  auto mix_byte = [&](unsigned char b) {
+    h ^= static_cast<std::uint64_t>(b);
+    h *= 1099511628211ULL;
+  };
+  auto mix_u64 = [&](std::uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      mix_byte(static_cast<unsigned char>((v >> (i * 8)) & 0xffULL));
+  };
+  auto mix_i32 = [&](int v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    for (int i = 0; i < 4; ++i)
+      mix_byte(static_cast<unsigned char>((u >> (i * 8)) & 0xffU));
+  };
+  auto mix_f32 = [&](float v) {
+    if (v == 0.0f)
+      v = 0.0f; // normalize -0.0f to +0.0f
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    for (int i = 0; i < 4; ++i)
+      mix_byte(static_cast<unsigned char>((u >> (i * 8)) & 0xffU));
+  };
+  mix_u64(static_cast<std::uint64_t>(buckets.size()));
+  for (const auto &bucket : buckets) {
+    mix_u64(static_cast<std::uint64_t>(bucket.name.size()));
+    for (char ch : bucket.name)
+      mix_byte(static_cast<unsigned char>(ch));
+    mix_u64(static_cast<std::uint64_t>(bucket.samples.size()));
+    for (const auto &s : bucket.samples) {
+      mix_u64(static_cast<std::uint64_t>(s.tokens.size()));
+      for (int tok : s.tokens)
+        mix_i32(tok);
+      mix_u64(static_cast<std::uint64_t>(s.labels.size()));
+      for (int lbl : s.labels)
+        mix_i32(lbl);
+      mix_u64(static_cast<std::uint64_t>(s.weights.size()));
+      for (float w : s.weights)
+        mix_f32(w);
+    }
+  }
+  return h;
 }
 
 } // namespace rwkv_tune

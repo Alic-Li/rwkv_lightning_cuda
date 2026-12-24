@@ -60,6 +60,14 @@ public:
   void set_planned_steps(std::uint64_t planned_steps) {
     planned_steps_override_ = planned_steps;
   }
+  std::uint64_t planned_steps() const {
+    if (planned_steps_override_ > 0)
+      return planned_steps_override_;
+    if (config_.isObject() && config_.isMember("planned_steps") &&
+        config_["planned_steps"].isUInt64())
+      return config_["planned_steps"].asUInt64();
+    return 0;
+  }
   void resume(const std::string &, std::uint64_t &step, int &epoch,
               std::uint64_t &row, float *initial, std::size_t states,
               Json::Value *out_extra_meta = nullptr);
