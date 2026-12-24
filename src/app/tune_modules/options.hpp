@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
+#include <vector>
 
 namespace rwkv_tune {
 
@@ -101,6 +103,84 @@ inline double compute_spike_threshold(float spike_factor, float spike_abs_max,
   return 0.0;
 }
 
+// Exposed for unit testing: stateful Spike Guard decision and rolling-median
+// history tracker. Isolated skipped spikes never pollute `gnorm_hist`, whereas
+// accepted damped steps (including forced-escape steps after `max_consecutive`
+// skips) feed the rolling history so genuine regime shifts cannot deadlock.
+struct SpikeGuardState {
+  static constexpr std::size_t kMinHist = 10;
+  static constexpr std::size_t kMaxHist = 50;
+
+  std::deque<double> gnorm_hist;
+  std::vector<double> pending_spike_norms;
+  std::uint64_t consecutive_spikes = 0;
+  std::uint64_t spikes_total = 0;
+
+  double rolling_median() const {
+    if (gnorm_hist.size() < kMinHist)
+      return 0.0;
+    std::vector<double> vals(gnorm_hist.begin(), gnorm_hist.end());
+    const std::size_t n = vals.size();
+    const std::size_t mid = n / 2;
+    std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+    double med = vals[mid];
+    if (n % 2 == 0) {
+      const double lo = *std::max_element(vals.begin(), vals.begin() + mid);
+      med = 0.5 * (lo + med);
+    }
+    return med;
+  }
+
+  // Returns 0 = normal, 1 = skip, 2 = damp.
+  std::uint64_t decide(const Options &o, bool grad_finite,
+                       double step_grad_norm, double &out_rolling_med) const {
+    out_rolling_med = rolling_median();
+    if (!grad_finite)
+      return 1;
+    const double thresh = compute_spike_threshold(
+        o.grad_spike_factor, o.grad_spike_abs_max, gnorm_hist.size(), kMinHist,
+        out_rolling_med);
+    if (thresh > 0.0 && step_grad_norm > thresh) {
+      if (o.grad_spike_mode == "skip" &&
+          consecutive_spikes < o.grad_spike_max_consecutive) {
+        return 1;
+      }
+      return 2;
+    }
+    return 0;
+  }
+
+  void record_outcome(const Options &o, std::uint64_t decision,
+                      bool grad_finite, double step_grad_norm,
+                      std::uint64_t next_step) {
+    const bool post_warmup =
+        (o.warmup_steps == 0 || next_step > o.warmup_steps);
+    if (decision == 1) {
+      ++consecutive_spikes;
+      ++spikes_total;
+      if (grad_finite && std::isfinite(step_grad_norm) && post_warmup) {
+        pending_spike_norms.push_back(step_grad_norm);
+        if (pending_spike_norms.size() > kMaxHist)
+          pending_spike_norms.erase(pending_spike_norms.begin());
+      }
+      return;
+    }
+    if (decision == 2)
+      ++spikes_total;
+    consecutive_spikes = 0;
+    if (grad_finite && std::isfinite(step_grad_norm) && post_warmup) {
+      if (decision == 2) {
+        for (double v : pending_spike_norms)
+          gnorm_hist.push_back(v);
+      }
+      gnorm_hist.push_back(step_grad_norm);
+      while (gnorm_hist.size() > kMaxHist)
+        gnorm_hist.pop_front();
+    }
+    pending_spike_norms.clear();
+  }
+};
+
 // Exposed for unit testing: computes scheduled learning rate for `next_step`
 // under exp (legacy), cosine, wsd (warmup -> stable -> cosine decay), or
 // wsd_1sqrt (warmup -> stable -> 1-sqrt decay), using exact token progress
@@ -117,7 +197,7 @@ inline float compute_scheduled_lr(const Options &o, std::uint64_t next_step,
     return o.lr;
 
   float progress = 0.0f;
-  if (o.target_tokens > 0 && o.lr_schedule != "exp") {
+  if (o.target_tokens > 0) {
     if (decay_start_tokens >= o.target_tokens) {
       progress = 1.0f;
     } else {

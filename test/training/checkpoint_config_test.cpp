@@ -1,4 +1,5 @@
 #include "rwkv/bf16_training/checkpoint_config.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
@@ -138,6 +139,48 @@ int main() {
             "lr_steps mismatch ignored");
     require(checkpoint_config_matches(with_lr_steps, with_lr_steps),
             "matching lr_steps rejected");
+#ifndef _WIN32
+    // Regression: RWKV_ALLOW_BATCH_RESHAPE=1 must work on single-GPU configs
+    // (without dp_world_size) as well as DP configs, including epochs/chunk/
+    // gemm_mode/dp_bf16_allreduce, while still rejecting rank/base changes.
+    {
+      Json::Value single_a = original;
+      single_a.removeMember("kind");
+      single_a["batch_size"] = 8;
+      single_a["epochs"] = 1;
+      single_a["planned_steps"] = Json::UInt64(100);
+      single_a["chunk"] = 64;
+      single_a["gemm_mode"] = "bf16";
+      single_a["lr"] = 1e-3f;
+      single_a["weight_decay"] = 0.01f;
+      Json::Value single_b = single_a;
+      single_b["batch_size"] = 16;
+      single_b["epochs"] = 2;
+      single_b["planned_steps"] = Json::UInt64(150);
+      single_b["chunk"] = 128;
+      single_b["gemm_mode"] = "auto";
+      single_b["lr"] = 2e-3f;
+      single_b["weight_decay"] = 0.02f;
+      unsetenv("RWKV_ALLOW_BATCH_RESHAPE");
+      require(!checkpoint_config_matches(single_a, single_b),
+              "single-GPU batch reshape accepted without opt-in env");
+      setenv("RWKV_ALLOW_BATCH_RESHAPE", "1", 1);
+      require(checkpoint_config_matches(single_a, single_b),
+              "single-GPU RWKV_ALLOW_BATCH_RESHAPE=1 rejected");
+      auto single_bad_rank = single_b;
+      single_bad_rank["rank"] = 16;
+      require(!checkpoint_config_matches(single_a, single_bad_rank),
+              "RWKV_ALLOW_BATCH_RESHAPE=1 allowed rank mismatch");
+      Json::Value dp_a = dp4;
+      dp_a["dp_bf16_allreduce"] = false;
+      Json::Value dp_b = dp2;
+      dp_b["batch_size"] = 32;
+      dp_b["dp_bf16_allreduce"] = true;
+      require(checkpoint_config_matches(dp_a, dp_b),
+              "DP RWKV_ALLOW_BATCH_RESHAPE=1 rejected dp_bf16_allreduce/batch change");
+      unsetenv("RWKV_ALLOW_BATCH_RESHAPE");
+    }
+#endif
     std::cout << "Checkpoint config regression passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

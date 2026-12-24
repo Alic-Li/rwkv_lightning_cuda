@@ -83,6 +83,7 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
       reduced_[l][i].resize(size_t(time) * rank, "adapter latent tape");
     }
   }
+  layer_offsets_[model.layers] = count;
   for (int l = 0; l < model.layers; ++l) {
     auto &w = model.blocks[l];
     auto append = [&](char tag, int r, const bf16 **u, const bf16 **v, float **grad) {
@@ -98,7 +99,6 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
     append('g', w.rank_g, &w.g1, &w.g2, &w.gate_g);
     if (l) append('v', w.rank_v, &w.v1, &w.v2, &w.gate_v);
   }
-  layer_offsets_[model.layers] = count;
   master_.resize(count, "adapter FP32 master");
   gradient_.resize(count, "adapter FP32 gradient");
   m_.resize(count, "adapter Adam m");
@@ -353,18 +353,26 @@ void Trainer::apply_update(float lr, uint64_t step, float max_grad_norm,
     throw std::invalid_argument("grad_norm must be finite and >= 0");
   if (!std::isfinite(extra_scale) || extra_scale <= 0.0f)
     throw std::invalid_argument("extra_scale must be finite and > 0");
+  const float eff_lr = lr * extra_scale;
+  if (!std::isfinite(eff_lr) || eff_lr <= 0.0f)
+    throw std::invalid_argument("effective learning rate must be finite and > 0");
   rwkv_bf16_training::AdamConfig adam;
-  adam.learning_rate = lr;
+  adam.learning_rate = eff_lr;
   adam.epsilon = adam_eps_;
   if (max_grad_norm > 0.0f && grad_norm > static_cast<double>(max_grad_norm))
     adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
                                          grad_norm);
+  // Damp both effective learning rate (for scale-invariant AdamW step &
+  // decoupled weight decay) and post-clip gradient (limiting moment pollution).
   adam.grad_scale *= extra_scale;
   auto apply = [&](size_t off, size_t n, float mult, float wd) {
     if (mult <= 0.0f || n == 0)
       return;
-    adam.learning_rate = lr * mult;
-    adam.weight_decay = wd;
+    adam.learning_rate = eff_lr * mult;
+    // Decouple AdamW shrinkage (1 - eff_lr * wd) from per-factor LR
+    // multipliers (e.g. Ortho-LoRA lr_a_mult=2.0) so A and B receive uniform
+    // weight decay while Spike Guard damping scales both step and decay.
+    adam.weight_decay = (wd > 0.0f) ? (wd / mult) : 0.0f;
     rwkv_bf16_training::adam_update_state_f32(
         stream_, master_.p + off, gradient_.p + off, m_.p + off, v_.p + off, n,
         step, adam, true);

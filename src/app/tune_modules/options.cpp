@@ -74,8 +74,9 @@ namespace {
 #ifdef RWKV_NORA_TUNE
       << "  --nora-fast-bf16      opt-in single-BF16 NoRA latent path (2x "
          "faster\n"
-         "                        NoRA GEMMs & lower VRAM; or "
-         "RWKV_NORA_FAST_BF16=1)\n"
+         "                        NoRA GEMMs & lower VRAM; requires --gemm-mode "
+         "auto;\n"
+         "                        or RWKV_NORA_FAST_BF16=1)\n"
       << "  --lora-init MODE      paper (default: legacy unit-column ||A[:,k]||_2=1),\n"
          "                        ortho (exact row-orthonormal AA^T=I_r), or\n"
          "                        scaled (||A[:,k]||_2=sqrt(r/d_in))\n"
@@ -134,17 +135,17 @@ std::string value(int &i, int argc, char **argv) {
 
 template <typename T> T integer(const std::string &text, const char *name) {
   if (text.empty() || text.front() == '-')
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   std::size_t used = 0;
   unsigned long long parsed = 0;
   try {
     parsed = std::stoull(text, &used);
   } catch (...) {
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   }
   if (used != text.size() ||
       parsed > static_cast<unsigned long long>(std::numeric_limits<T>::max()))
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   return static_cast<T>(parsed);
 }
 
@@ -154,10 +155,10 @@ float real(const std::string &text, const char *name) {
   try {
     parsed = std::stof(text, &used);
   } catch (...) {
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   }
   if (used != text.size() || !std::isfinite(parsed))
-    usage("rwkv_state_tune", std::string("invalid ") + name);
+    usage(program_name, std::string("invalid ") + name);
   return parsed;
 }
 } // namespace
@@ -303,6 +304,9 @@ Options parse(int argc, char **argv) {
   if (out.lr_schedule != "exp" && out.lr_schedule != "cosine" &&
       out.lr_schedule != "wsd" && out.lr_schedule != "wsd_1sqrt")
     usage(argv[0], "lr-schedule must be exp, cosine, wsd or wsd_1sqrt");
+  if (out.stable_steps > 0 && out.lr_schedule != "wsd" &&
+      out.lr_schedule != "wsd_1sqrt")
+    usage(argv[0], "--stable-steps requires --lr-schedule wsd or wsd_1sqrt");
   if (out.grad_spike_mode != "skip" && out.grad_spike_mode != "damp")
     usage(argv[0], "grad-spike-mode must be skip or damp");
   if (out.grad_spike_factor < 0.0f || out.grad_spike_abs_max < 0.0f ||
@@ -319,6 +323,8 @@ Options parse(int argc, char **argv) {
       out.weight_decay < 0)
     usage(argv[0], "ctx/chunk/epochs/batch/lr/rkl-clip must be positive and "
                    "max-grad-norm/weight-decay >= 0");
+  if (std::max(out.lr, out.lr_final) * out.weight_decay >= 1.0f)
+    usage(argv[0], "lr * weight-decay must be < 1.0");
   out.micro_bsz = std::min(out.micro_bsz, out.batch_size);
   if (static_cast<long long>(std::min(out.ctx, out.chunk)) * out.micro_bsz >
       65535)
@@ -342,6 +348,8 @@ Options parse(int argc, char **argv) {
     usage(argv[0], "lr-a-mult must be non-negative");
   if (out.adam_eps <= 0.0f)
     usage(argv[0], "adam-eps must be positive");
+  if (out.nora_fast_bf16 && out.gemm_mode != "auto")
+    usage(argv[0], "--nora-fast-bf16 requires --gemm-mode auto");
 #endif
 #endif
   return out;

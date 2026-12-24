@@ -65,12 +65,13 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
     needed_lanes = size_t(needed_chunks) * size_t(B);
   needed_lanes = std::max<size_t>(size_t(B), needed_lanes);
 
+  const size_t slots_s1 = size_t(std::max(1, L - 1));
   const size_t slots_s2 = size_t(std::max(1, (L - 1) / 2));
-  const size_t cur_max_rows = std::min(win_dout_cap, win_slot_rows / slots_s2);
+  const size_t cur_s1_rows = std::min(win_dout_cap, win_slot_rows / slots_s1);
   if (win_chunk_cap > 0 &&
       (win_pool_capped ||
        (needed_chunks <= win_chunk_cap && needed_lanes <= win_lane_cap &&
-        needed_rows <= cur_max_rows)))
+        needed_rows <= cur_s1_rows)))
     return;
 
   // Release any cached selective activations before re-querying VRAM so window
@@ -78,7 +79,6 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
   clear_selective_cache();
 
   const size_t dout_bytes_per_row = C * sizeof(bf16) + 1;
-  const size_t slots_s1 = size_t(std::max(1, L - 1));
   const size_t bytes_per_row_s1 =
       dout_bytes_per_row + slots_s1 * size_t(C) * sizeof(bf16);
   const size_t bytes_per_row_s2 =
@@ -197,10 +197,10 @@ void Executor::Impl::ensure_window_pool(int needed_chunks, size_t needed_rows,
   win_lane_cap = target_lanes;
   win_dout_cap = target_dout;
   win_slot_rows = target_slot_rows;
-  const size_t new_max_rows = std::min(win_dout_cap, win_slot_rows / slots_s2);
+  const size_t new_s1_rows = std::min(win_dout_cap, win_slot_rows / slots_s1);
   win_pool_capped = (win_chunk_cap < needed_chunks) ||
                     (win_lane_cap < needed_lanes) ||
-                    (new_max_rows < needed_rows);
+                    (new_s1_rows < needed_rows);
 }
 
 void Executor::Impl::assign_tape_activations(BlockTapeView &dst,

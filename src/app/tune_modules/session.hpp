@@ -90,9 +90,7 @@ private:
   std::uint64_t total_trained_tokens_ = 0;
   std::uint64_t decay_start_tokens_ = 0;
   bool decay_start_recorded_ = false;
-  std::deque<double> gnorm_hist_;
-  std::uint64_t consecutive_spikes_ = 0;
-  std::uint64_t spikes_total_ = 0;
+  SpikeGuardState spike_guard_;
   bool pending_nonfinite_ = false;
   std::uint64_t last_eval_step_ = ~std::uint64_t(0);
   std::vector<EvalBucket> eval_buckets_;

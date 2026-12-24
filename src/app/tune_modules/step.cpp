@@ -8,21 +8,6 @@
 
 namespace rwkv_tune {
 
-namespace {
-double compute_median(const std::deque<double> &hist) {
-  std::vector<double> vals(hist.begin(), hist.end());
-  const std::size_t n = vals.size();
-  const std::size_t mid = n / 2;
-  std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
-  double med = vals[mid];
-  if (n % 2 == 0) {
-    const double lo = *std::max_element(vals.begin(), vals.begin() + mid);
-    med = 0.5 * (lo + med);
-  }
-  return med;
-}
-} // namespace
-
 StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
   StepMetrics step;
   pending_nonfinite_ = false;
@@ -194,8 +179,7 @@ void TrainingSession::accumulate_state(std::size_t samples) {
       }
       accumulated[i] += g;
       if (!std::isfinite(accumulated[i]) ||
-          std::abs(accumulated[i]) >
-              std::sqrt(std::numeric_limits<float>::max())) {
+          std::abs(accumulated[i]) > 1.0e18f) {
         if (guard) {
           pending_nonfinite_ = true;
           return;
@@ -230,8 +214,7 @@ void TrainingSession::accumulate_state(std::size_t samples) {
         }
         accumulated[i] += g;
         if (!std::isfinite(accumulated[i]) ||
-            std::abs(accumulated[i]) >
-                std::sqrt(std::numeric_limits<float>::max())) {
+            std::abs(accumulated[i]) > 1.0e18f) {
           if (guard) {
             pending_nonfinite_ = true;
             return;
@@ -312,30 +295,13 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   if (dp.allreduce_max_u64(grad_finite ? 0ULL : 1ULL, stream.value) != 0ULL)
     grad_finite = false;
 #endif
-  constexpr std::size_t kMinHist = 10;
-  constexpr std::size_t kMaxHist = 50;
-  const double rolling_med =
-      gnorm_hist_.size() >= kMinHist ? compute_median(gnorm_hist_) : 0.0;
-  step.gnorm_median = rolling_med;
-
+  double rolling_med = 0.0;
   std::uint64_t decision = 0; // 0 = normal, 1 = skip, 2 = damp
   if (primary) {
-    const double thresh = compute_spike_threshold(
-        options.grad_spike_factor, options.grad_spike_abs_max,
-        gnorm_hist_.size(), kMinHist, rolling_med);
-    const bool is_spike =
-        grad_finite && thresh > 0.0 && step_grad_norm > thresh;
-    if (!grad_finite) {
-      decision = 1;
-    } else if (is_spike) {
-      if (options.grad_spike_mode == "skip" &&
-          consecutive_spikes_ < options.grad_spike_max_consecutive) {
-        decision = 1;
-      } else {
-        decision = 2;
-      }
-    }
+    decision = spike_guard_.decide(options, grad_finite, step_grad_norm,
+                                   rolling_med);
   }
+  step.gnorm_median = rolling_med;
 #ifdef RWKV_NCCL_DP
   {
     std::array<std::uint64_t, 2> pkt{decision, 0ULL};
@@ -358,18 +324,16 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
           "zero skipped state gradient");
 #endif
     check(cudaStreamSynchronize(stream.value), "skip optimizer update");
-    ++consecutive_spikes_;
-    ++spikes_total_;
+    spike_guard_.record_outcome(options, decision, grad_finite, step_grad_norm,
+                                next_step);
     step.spike_skipped = true;
-    step.spikes_total = spikes_total_;
+    step.spikes_total = spike_guard_.spikes_total;
     return grad_finite ? step_grad_norm : std::numeric_limits<double>::quiet_NaN();
   }
 
   const float extra_scale = (decision == 2) ? 0.25f : 1.0f;
   if (decision == 2) {
-    ++spikes_total_;
     step.spike_damped = true;
-    step.spikes_total = spikes_total_;
   }
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   miss.apply_update(lr, next_step, options.max_grad_norm, step_grad_norm,
@@ -382,9 +346,13 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
                                step_grad_norm)
           : 1.0f;
   state_grad_scale *= extra_scale;
+  // Scale both effective learning rate (for scale-invariant AdamW/Muon steps
+  // and decoupled weight decay) and post-clip gradients (limiting moment
+  // pollution from the spiked batch).
+  const float eff_lr = lr * extra_scale;
   if (options.optimizer == "muon") {
     rwkv_bf16_training::MuonConfig muon;
-    muon.learning_rate = lr;
+    muon.learning_rate = eff_lr;
     muon.weight_decay = options.weight_decay;
     muon.grad_scale = state_grad_scale;
     rwkv_bf16_training::muon_update_state_f32(
@@ -392,7 +360,7 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
         buffers.adam_m.p, state_count, muon, true);
   } else {
     rwkv_bf16_training::AdamConfig adam;
-    adam.learning_rate = lr;
+    adam.learning_rate = eff_lr;
     adam.weight_decay = options.weight_decay;
     adam.grad_scale = state_grad_scale;
     rwkv_bf16_training::adam_update_state_f32(
@@ -401,13 +369,9 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   }
 #endif
   check(cudaStreamSynchronize(stream.value), "optimizer update");
-  consecutive_spikes_ = 0;
-  if (decision == 0 && grad_finite &&
-      (options.warmup_steps == 0 || next_step > options.warmup_steps)) {
-    gnorm_hist_.push_back(step_grad_norm);
-    if (gnorm_hist_.size() > kMaxHist)
-      gnorm_hist_.pop_front();
-  }
+  spike_guard_.record_outcome(options, decision, grad_finite, step_grad_norm,
+                              next_step);
+  step.spikes_total = spike_guard_.spikes_total;
   return step_grad_norm;
 }
 

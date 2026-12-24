@@ -2,6 +2,8 @@
 #include "rwkv/bf16_training/opt_in.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -80,6 +82,9 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
   bool fast_nora = options.nora_fast_bf16;
   if (!fast_nora)
     fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
+  if (fast_nora && options.gemm_mode != "auto")
+    throw std::invalid_argument(
+        "--nora-fast-bf16 / RWKV_NORA_FAST_BF16 requires --gemm-mode auto");
   rwkv_bf16_nora::set_fast_bf16(fast_nora);
   if (fast_nora)
     config["nora_fast_bf16"] = true;
@@ -114,19 +119,24 @@ void TrainingSession::resume(std::size_t dataset_rows) {
       if (extra.isMember("decay_start_recorded"))
         decay_start_recorded_ = extra["decay_start_recorded"].asBool();
       if (extra.isMember("consecutive_spikes"))
-        consecutive_spikes_ = extra["consecutive_spikes"].asUInt64();
+        spike_guard_.consecutive_spikes =
+            extra["consecutive_spikes"].asUInt64();
       if (extra.isMember("spikes_total"))
-        spikes_total_ = extra["spikes_total"].asUInt64();
+        spike_guard_.spikes_total = extra["spikes_total"].asUInt64();
       if (extra.isMember("gnorm_hist") && extra["gnorm_hist"].isArray()) {
-        gnorm_hist_.clear();
+        spike_guard_.gnorm_hist.clear();
         for (const auto &v : extra["gnorm_hist"]) {
           const double d = v.asDouble();
           if (std::isfinite(d) && d >= 0.0)
-            gnorm_hist_.push_back(d);
+            spike_guard_.gnorm_hist.push_back(d);
         }
       }
+      spike_guard_.pending_spike_norms.clear();
     }
-    if (dataset_rows >= resume_row) {
+    const char *reshape_env = std::getenv("RWKV_ALLOW_BATCH_RESHAPE");
+    const bool allow_batch_reshape =
+        reshape_env && std::strcmp(reshape_env, "1") == 0;
+    if (allow_batch_reshape && dataset_rows >= resume_row) {
       const std::uint64_t rem_cur =
           (dataset_rows - resume_row + options.batch_size - 1) /
           options.batch_size;
@@ -134,7 +144,8 @@ void TrainingSession::resume(std::size_t dataset_rows) {
           static_cast<std::uint64_t>(
               std::max(0, options.epochs - resume_epoch)) *
           ((dataset_rows + options.batch_size - 1) / options.batch_size);
-      planned = global_step + rem_cur + rem_eps;
+      planned = optimizer_step_ + rem_cur + rem_eps;
+      miss.set_planned_steps(planned);
     }
   }
 #endif
@@ -151,10 +162,11 @@ void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
     extra["total_trained_tokens"] = Json::UInt64(total_trained_tokens_);
     extra["decay_start_tokens"] = Json::UInt64(decay_start_tokens_);
     extra["decay_start_recorded"] = decay_start_recorded_;
-    extra["consecutive_spikes"] = Json::UInt64(consecutive_spikes_);
-    extra["spikes_total"] = Json::UInt64(spikes_total_);
+    extra["consecutive_spikes"] =
+        Json::UInt64(spike_guard_.consecutive_spikes);
+    extra["spikes_total"] = Json::UInt64(spike_guard_.spikes_total);
     Json::Value hist(Json::arrayValue);
-    for (double d : gnorm_hist_)
+    for (double d : spike_guard_.gnorm_hist)
       hist.append(d);
     extra["gnorm_hist"] = hist;
     miss.checkpoint(path, global_step, epoch, data_row, buffers.time_state.p,

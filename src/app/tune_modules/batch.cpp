@@ -1,5 +1,6 @@
 #include "batch.hpp"
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <numeric>
@@ -36,9 +37,12 @@ deterministic_epoch_permutation(std::size_t count, std::uint64_t seed,
   std::iota(order.begin(), order.end(), 0);
   if (count <= 1)
     return order;
-  std::uint64_t state =
-      seed ^ (static_cast<std::uint64_t>(epoch) * 0x9e3779b97f4a7c15ULL);
-  (void)splitmix64_next(state);
+  // Mix both seed and epoch through the full SplitMix64 bijection so distinct
+  // epochs jump to independent non-overlapping points on the 2^64 stream.
+  std::uint64_t s = seed;
+  s = splitmix64_next(s);
+  s ^= static_cast<std::uint64_t>(epoch) * 0x9e3779b97f4a7c15ULL;
+  std::uint64_t state = splitmix64_next(s);
   for (std::size_t i = count - 1; i > 0; --i) {
     const std::size_t j =
         static_cast<std::size_t>(uniform_u64(state, static_cast<std::uint64_t>(i + 1)));
@@ -55,6 +59,7 @@ bool encode_segments_sample(
   // Reverse-KL boundaries align exactly.
   sample = Sample{};
   std::vector<std::pair<std::size_t, float>> eos_positions;
+  static std::atomic<std::uint64_t> next_rkl_span_id{1};
   const rwkv_bf16_training::TokenRklMeta no_rkl{};
   for (const auto &segment : segments) {
     const auto encoded = tokenizer.encode(segment.text);
@@ -63,10 +68,11 @@ bool encode_segments_sample(
     sample.weights.insert(sample.weights.end(), encoded.size(), seg_w);
     if (segment.train && seg_w != 0.0f && segment.has_teacher_logp &&
         !encoded.empty()) {
-      sample.has_rkl = true;
+      const std::uint64_t span_id =
+          next_rkl_span_id.fetch_add(1, std::memory_order_relaxed);
       const int span_len = static_cast<int>(encoded.size());
       for (int k = 0; k < span_len; ++k)
-        sample.rkl.push_back({segment.teacher_logp, span_len, k});
+        sample.rkl.push_back({segment.teacher_logp, span_len, k, span_id});
     } else {
       sample.rkl.insert(sample.rkl.end(), encoded.size(), no_rkl);
     }
@@ -96,6 +102,13 @@ bool encode_segments_sample(
   sample.tokens.resize(count);
   sample.labels.resize(count);
   sample.weights.resize(count);
+  sample.has_rkl = false;
+  for (std::size_t i = 1; i < count; ++i) {
+    if (sample.rkl[i].span_len > 0) {
+      sample.has_rkl = true;
+      break;
+    }
+  }
   if (sample.has_rkl)
     sample.rkl.resize(count);
   else
@@ -178,6 +191,10 @@ PrefetchedBatch BatchReader::next() {
 std::vector<EvalBucket>
 load_eval_buckets(const std::string &path,
                   const rwkv7_server::TrieTokenizer &tokenizer, int ctx) {
+  auto has_positive_target = [](const Sample &s) {
+    return std::any_of(s.weights.begin() + 1, s.weights.end(),
+                       [](float w) { return w > 0.0f; });
+  };
   namespace fs = std::filesystem;
   const fs::path p(path);
   if (!fs::exists(p))
@@ -202,7 +219,7 @@ load_eval_buckets(const std::string &path,
         Sample s;
         std::size_t trained = 0;
         if (encode_segments_sample(segments, tokenizer, ctx, s, trained) &&
-            trained > 0)
+            trained > 0 && has_positive_target(s))
           bucket.samples.push_back(std::move(s));
       }
       if (!bucket.samples.empty())
@@ -219,7 +236,7 @@ load_eval_buckets(const std::string &path,
       Sample s;
       std::size_t trained = 0;
       if (encode_segments_sample(segments, tokenizer, ctx, s, trained) &&
-          trained > 0) {
+          trained > 0 && has_positive_target(s)) {
         grouped[row_bucket.empty() ? std::string("eval") : row_bucket]
             .push_back(std::move(s));
       }

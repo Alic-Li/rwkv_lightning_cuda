@@ -1051,6 +1051,41 @@ int main() {
            (p0d - 1.0) * (-1.0) * std::exp(high_ratio_log), 0.1,
            "dual-clip disabled preserves unclipped negative-adv gradient");
 
+      // Regression: PPO + TIS consistency when rw < 0 and tis_cap < ratio < dual_clip.
+      // Both reported pg_loss and gradient pg_scale must use eff_ratio = tis_cap.
+      {
+        std::vector<float> rw_tis = {-1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const float mid_ratio_log = std::log(2.5f); // 2.0 (tis_cap) < 2.5 < 3.0 (dual_clip)
+        std::vector<float> beh_tis = {s_lp[0] - mid_ratio_log, qnan, qnan, qnan,
+                                      qnan};
+        upload(d_weights, rw_tis);
+        upload(d_beh, beh_tis);
+        upload(d_ref, ref_dual);
+        d_metrics.zero("zero rl ce metrics ppo tis");
+        CrossEntropyOptions opts_tis;
+        opts_tis.behavior_logprobs = d_beh.p;
+        opts_tis.ppo_clip_low = 0.2f;
+        opts_tis.ppo_clip_high = 0.2f;
+        opts_tis.ppo_dual_clip = 3.0f;
+        opts_tis.tis_cap = 2.0f;
+        opts_tis.rl_metrics_out = d_metrics.p;
+        cross_entropy_forward_backward_bf16(nullptr, rows, vocab, d_logits.p,
+                                            d_targets.p, -1, d_loss.p, d_grad.p,
+                                            float(rows), d_weights.p, 1.0f,
+                                            false, opts_tis);
+        const auto g_tis = download(d_grad);
+        const auto l_tis = download(d_loss);
+        const auto met_tis = download(d_metrics);
+        const double p0t = std::exp(double(s_lp[0]));
+        near(to_float(g_tis[0 * vocab + h_targets[0]]),
+             (p0t - 1.0) * (-1.0) * 2.0, 2e-2,
+             "PPO+TIS negative-adv grad uses eff_ratio=tis_cap");
+        near(l_tis[0], 2.0, 2e-2,
+             "PPO+TIS negative-adv loss must match eff_ratio=tis_cap (not raw ratio)");
+        near(met_tis[5], 1.0, 1e-4, "PPO+TIS tis_capped_tokens");
+        near(met_tis[4], 0.0, 1e-4, "PPO+TIS row within dual_clip not clipped");
+      }
+
       // Regression: grouped FP64 gradient norm check (used for NoRA A/B split).
       std::vector<float> h_seg_grad = {3.0f, 4.0f, 5.0f, 12.0f, 8.0f, 15.0f};
       DeviceBuffer<float> d_seg_grad;

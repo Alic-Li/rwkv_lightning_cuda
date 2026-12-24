@@ -13,7 +13,8 @@ public:
   // non-finite or overflows; otherwise stores the global L2 norm in `out_grad_norm`.
   bool check_gradient(double &out_grad_norm);
   // Applies AdamW update using pre-checked `grad_norm` and optional extra damping
-  // factor (applied on top of `max_grad_norm` clipping), then syncs BF16 weights.
+  // factor (damps both effective learning rate / weight decay and post-clip
+  // gradients), then syncs BF16 weights.
   void apply_update(float lr, std::uint64_t step, float max_grad_norm,
                     double grad_norm, float extra_scale = 1.0f);
   double update(float lr, std::uint64_t step, float max_grad_norm = 0.0f);
@@ -56,6 +57,9 @@ public:
   void checkpoint(const std::string &, std::uint64_t step, int epoch,
                   std::uint64_t row, const float *initial, std::size_t states,
                   const Json::Value *extra_meta = nullptr);
+  void set_planned_steps(std::uint64_t planned_steps) {
+    planned_steps_override_ = planned_steps;
+  }
   void resume(const std::string &, std::uint64_t &step, int &epoch,
               std::uint64_t &row, float *initial, std::size_t states,
               Json::Value *out_extra_meta = nullptr);
@@ -76,6 +80,7 @@ private:
   cudaStream_t stream_;
   // Missing optional-key reads must not change later checkpoint configs.
   const Json::Value config_;
+  std::uint64_t planned_steps_override_ = 0;
   bool nora_;
   int rank_;
   float alpha_;

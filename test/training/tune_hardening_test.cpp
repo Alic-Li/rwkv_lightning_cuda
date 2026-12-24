@@ -3,6 +3,7 @@
 #include "app/tune_modules/options.hpp"
 #include "bf16_model_fixture.hpp"
 #include "rwkv/bf16_training/executor.hpp"
+#include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include <cmath>
 #include <filesystem>
@@ -39,6 +40,15 @@ void test_lr_schedules() {
   near(compute_scheduled_lr(exp_opt, 55, 100),
        std::sqrt(1.0e-3 * 1.0e-4), 1e-6, "exp midpoint");
   near(compute_scheduled_lr(exp_opt, 100, 100), 1.0e-4f, 1e-7, "exp end");
+  // Exp schedule with explicit --target-tokens uses exact token-space decay.
+  Options exp_tok = exp_opt;
+  exp_tok.target_tokens = 10000;
+  near(compute_scheduled_lr(exp_tok, 11, 999, 4000, 4000), 1.0e-3f, 1e-7,
+       "exp tok decay start");
+  near(compute_scheduled_lr(exp_tok, 20, 999, 7000, 4000),
+       std::sqrt(1.0e-3 * 1.0e-4), 1e-6, "exp tok decay mid");
+  near(compute_scheduled_lr(exp_tok, 30, 999, 10000, 4000), 1.0e-4f, 1e-7,
+       "exp tok decay exact end");
 
   // 2. WSD step-space: warmup -> constant plateau -> cosine decay
   Options wsd_opt = exp_opt;
@@ -103,6 +113,83 @@ void test_lr_schedules() {
        "spike max(abs_max, factor*med) uses floor when factor*med < abs_max");
   near(compute_spike_threshold(5.0f, 60.0f, 10, 10, 20.0), 100.0, 1e-9,
        "spike max(abs_max, factor*med) uses relative when factor*med > abs_max");
+
+  // 6. SpikeGuardState: transient spike immunity + regime shift deadlock escape
+  {
+    Options sg_opt;
+    sg_opt.warmup_steps = 0;
+    sg_opt.grad_spike_factor = 5.0f;
+    sg_opt.grad_spike_abs_max = 0.0f;
+    sg_opt.grad_spike_mode = "skip";
+    sg_opt.grad_spike_max_consecutive = 8;
+
+    SpikeGuardState sg;
+    double med = 0.0;
+    for (std::uint64_t step = 1; step <= 50; ++step) {
+      const auto dec = sg.decide(sg_opt, true, 1.0, med);
+      require(dec == 0, "baseline steps must be normal");
+      sg.record_outcome(sg_opt, dec, true, 1.0, step);
+    }
+    near(sg.rolling_median(), 1.0, 1e-9, "baseline median");
+    // Transient 3-step burst followed by normal step must not pollute history.
+    for (int k = 0; k < 3; ++k) {
+      const auto dec = sg.decide(sg_opt, true, 100.0, med);
+      require(dec == 1, "transient spike must skip");
+      sg.record_outcome(sg_opt, dec, true, 100.0, 51);
+    }
+    require(sg.decide(sg_opt, true, 1.0, med) == 0, "recovery after burst");
+    sg.record_outcome(sg_opt, 0, true, 1.0, 51);
+    near(sg.rolling_median(), 1.0, 1e-9,
+         "transient skipped burst must not pollute rolling median");
+    // NaN skips must never enter history even before a forced escape.
+    for (int k = 0; k < 4; ++k) {
+      const auto dec = sg.decide(sg_opt, false,
+                                 std::numeric_limits<double>::quiet_NaN(), med);
+      require(dec == 1, "non-finite grad must skip");
+      sg.record_outcome(sg_opt, dec, false,
+                        std::numeric_limits<double>::quiet_NaN(), 52);
+    }
+    // Permanent regime shift from 1.0 -> 10.0 must adapt and exit skip/damp cycle.
+    bool escaped = false;
+    std::uint64_t opt_step = 52;
+    for (int iter = 0; iter < 50; ++iter) {
+      const auto dec = sg.decide(sg_opt, true, 10.0, med);
+      sg.record_outcome(sg_opt, dec, true, 10.0, opt_step);
+      if (dec != 1)
+        ++opt_step;
+      if (dec == 0) {
+        escaped = true;
+        break;
+      }
+    }
+    require(escaped, "skip-mode Spike Guard must escape regime-shift deadlock");
+    near(sg.rolling_median(), 10.0, 1e-9, "adapted skip-mode rolling median");
+
+    // Damp mode must also adapt cleanly to permanent regime shifts.
+    Options damp_opt = sg_opt;
+    damp_opt.grad_spike_mode = "damp";
+    SpikeGuardState sg_damp;
+    for (std::uint64_t step = 1; step <= 50; ++step) {
+      const auto dec = sg_damp.decide(damp_opt, true, 1.0, med);
+      require(dec == 0, "damp baseline normal");
+      sg_damp.record_outcome(damp_opt, dec, true, 1.0, step);
+    }
+    // Single transient spike in damp mode must not shift rolling median.
+    require(sg_damp.decide(damp_opt, true, 100.0, med) == 2, "damp transient");
+    sg_damp.record_outcome(damp_opt, 2, true, 100.0, 51);
+    near(sg_damp.rolling_median(), 1.0, 1e-9,
+         "single damped transient spike must not shift median");
+    bool damp_escaped = false;
+    for (int iter = 0; iter < 40; ++iter) {
+      const auto dec = sg_damp.decide(damp_opt, true, 10.0, med);
+      sg_damp.record_outcome(damp_opt, dec, true, 10.0, 52 + iter);
+      if (dec == 0) {
+        damp_escaped = true;
+        break;
+      }
+    }
+    require(damp_escaped, "damp-mode Spike Guard must escape regime shift");
+  }
 }
 
 void test_eval_buckets(const char *vocab) {
@@ -140,11 +227,13 @@ void test_eval_buckets(const char *vocab) {
       f << R"({"bucket":"pretrain","text":"Natural text anchor."})" << '\n';
       f << R"({"segments":[{"text":"User: hi","train":false},{"text":"ok","train":true}],"bucket":"chat_nothink"})"
         << '\n';
+      f << R"({"segments":[{"text":"User: no","train":false},{"text":"bad","train":true,"weight":-0.5}],"bucket":"ul_only"})"
+        << '\n';
       f << R"({"text":"Untagged fallback sample."})" << '\n';
     }
     const auto single_buckets = load_eval_buckets(multi.string(), tokenizer, 64);
     require(single_buckets.size() == 3,
-            "single-file multi-bucket eval must yield 3 sorted buckets");
+            "single-file multi-bucket eval must exclude negative-only UL buckets");
     require(single_buckets[0].name == "chat_nothink" &&
                 single_buckets[1].name == "eval" &&
                 single_buckets[2].name == "pretrain",
@@ -326,11 +415,201 @@ void test_gpu_score_and_spike_guard() {
                   loaded_extra["decay_start_recorded"].asBool() &&
                   loaded_extra["spikes_total"].asUInt64() == 3,
               "resume session extra_meta mismatch");
+      // Verify set_planned_steps updates subsequent checkpoint manifest cleanly.
+      const fs::path ckpt_dir2 =
+          fs::temp_directory_path() / "rwkv_tune_hardening_ckpt_test2";
+      fs::remove_all(ckpt_dir2);
+      trainer.set_planned_steps(321);
+      trainer.checkpoint(ckpt_dir2.string(), 76, 2, 152, state.p, state.n,
+                         &extra);
+      Json::Value meta2;
+      {
+        std::ifstream mf(ckpt_dir2 / "checkpoint.json");
+        mf >> meta2;
+      }
+      require(meta2["config"]["planned_steps"].asUInt64() == 321 &&
+                  meta2["scheduler"].asUInt64() == 321,
+              "set_planned_steps must update saved planned_steps/scheduler");
+      fs::remove_all(ckpt_dir2);
     } catch (...) {
       fs::remove_all(ckpt_dir);
       throw;
     }
     fs::remove_all(ckpt_dir);
+  }
+
+  // 3b. Spike Guard extra_scale=0.25 must genuinely damp step magnitude on
+  //     AdamW (cold start t=1 AND steady-state aligned/opposing spikes) and Muon,
+  //     and Adam/Muon kernels must reject lr * weight_decay >= 1.0.
+  {
+    auto download_f32 = [&](const float *p, std::size_t n) {
+      std::vector<float> h(n);
+      require(cudaMemcpyAsync(h.data(), p, n * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+              "download f32");
+      require(cudaStreamSynchronize(stream) == cudaSuccess, "sync f32");
+      return h;
+    };
+    auto download_bf16_f32 = [&](const bf16 *p, std::size_t n) {
+      std::vector<uint16_t> raw(n);
+      require(cudaMemcpyAsync(raw.data(), p, n * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+              "download bf16");
+      require(cudaStreamSynchronize(stream) == cudaSuccess, "sync bf16");
+      std::vector<float> out(n);
+      for (std::size_t i = 0; i < n; ++i)
+        out[i] = to_float(*reinterpret_cast<const bf16 *>(&raw[i]));
+      return out;
+    };
+
+    // Cold-start t=1 AdamW damping via Trainer::apply_update
+    auto view_u = fix.view, view_d = fix.view;
+    rwkv_bf16_miss::Trainer tr_u(view_u, 4, 4.0f, "all", 8, cfg, stream);
+    rwkv_bf16_miss::Trainer tr_d(view_d, 4, 4.0f, "all", 8, cfg, stream);
+    const auto w0 = download_bf16_f32(tr_u.forward_data(), tr_u.forward_size());
+    std::vector<float> g1(tr_u.gradient_size(), 0.0f);
+    for (std::size_t i = 0; i < 64 && i < g1.size(); ++i)
+      g1[i] = 0.5f;
+    require(cudaMemcpyAsync(tr_u.gradient_data(), g1.data(),
+                            g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            stream) == cudaSuccess,
+            "upload g1 u");
+    require(cudaMemcpyAsync(tr_d.gradient_data(), g1.data(),
+                            g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            stream) == cudaSuccess,
+            "upload g1 d");
+    double gn_u = 0.0, gn_d = 0.0;
+    require(tr_u.check_gradient(gn_u) && tr_d.check_gradient(gn_d), "check g1");
+    tr_u.apply_update(0.08f, 1, 100.0f, gn_u, 1.0f);
+    tr_d.apply_update(0.08f, 1, 100.0f, gn_d, 0.25f);
+    const auto wu1 = download_bf16_f32(tr_u.forward_data(), tr_u.forward_size());
+    const auto wd1 = download_bf16_f32(tr_d.forward_data(), tr_d.forward_size());
+    double du1 = 0.0, dd1 = 0.0;
+    for (std::size_t i = 0; i < 64 && i < w0.size(); ++i) {
+      du1 += std::pow(double(wu1[i] - w0[i]), 2);
+      dd1 += std::pow(double(wd1[i] - w0[i]), 2);
+    }
+    near(std::sqrt(dd1) / std::sqrt(du1), 0.25, 0.03,
+         "t=1 AdamW Spike Guard damp ratio");
+
+    // Steady-state AdamW (t=6) under opposing spike must also be damped ~0.25x.
+    for (std::uint64_t s = 2; s <= 5; ++s) {
+      require(cudaMemcpyAsync(tr_u.gradient_data(), g1.data(),
+                              g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                              stream) == cudaSuccess,
+              "upload steady u");
+      require(cudaMemcpyAsync(tr_d.gradient_data(), g1.data(),
+                              g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                              stream) == cudaSuccess,
+              "upload steady d");
+      tr_u.apply_update(0.08f, s, 100.0f, gn_u, 1.0f);
+      tr_d.apply_update(0.08f, s, 100.0f, gn_d, 1.0f);
+    }
+    // Reset tr_d to identical state as tr_u via separate pair for clean A/B.
+    auto view_s1 = fix.view, view_s2 = fix.view;
+    rwkv_bf16_miss::Trainer ts_u(view_s1, 4, 4.0f, "all", 8, cfg, stream);
+    rwkv_bf16_miss::Trainer ts_d(view_s2, 4, 4.0f, "all", 8, cfg, stream);
+    for (std::uint64_t s = 1; s <= 5; ++s) {
+      require(cudaMemcpyAsync(ts_u.gradient_data(), g1.data(),
+                              g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                              stream) == cudaSuccess,
+              "upload ts_u");
+      require(cudaMemcpyAsync(ts_d.gradient_data(), g1.data(),
+                              g1.size() * sizeof(float), cudaMemcpyHostToDevice,
+                              stream) == cudaSuccess,
+              "upload ts_d");
+      ts_u.apply_update(0.08f, s, 100.0f, gn_u, 1.0f);
+      ts_d.apply_update(0.08f, s, 100.0f, gn_d, 1.0f);
+    }
+    const auto w_pre = download_bf16_f32(ts_u.forward_data(), ts_u.forward_size());
+    std::vector<float> g_opp(ts_u.gradient_size(), 0.0f);
+    for (std::size_t i = 0; i < 64 && i < g_opp.size(); ++i)
+      g_opp[i] = -0.5f;
+    require(cudaMemcpyAsync(ts_u.gradient_data(), g_opp.data(),
+                            g_opp.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "upload opp u");
+    require(cudaMemcpyAsync(ts_d.gradient_data(), g_opp.data(),
+                            g_opp.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "upload opp d");
+    ts_u.apply_update(0.08f, 6, 100.0f, gn_u, 1.0f);
+    ts_d.apply_update(0.08f, 6, 100.0f, gn_d, 0.25f);
+    const auto w_post_u = download_bf16_f32(ts_u.forward_data(), ts_u.forward_size());
+    const auto w_post_d = download_bf16_f32(ts_d.forward_data(), ts_d.forward_size());
+    double du6 = 0.0, dd6 = 0.0;
+    for (std::size_t i = 0; i < 64 && i < w_pre.size(); ++i) {
+      du6 += std::pow(double(w_post_u[i] - w_pre[i]), 2);
+      dd6 += std::pow(double(w_post_d[i] - w_pre[i]), 2);
+    }
+    const double ratio6 = std::sqrt(dd6) / std::sqrt(du6);
+    require(ratio6 > 0.15 && ratio6 < 0.35,
+            "steady-state opposing AdamW Spike Guard damp must shrink step ~4x");
+
+    // Muon damping check + lr * weight_decay >= 1.0 rejection on Adam & Muon.
+    rwkv_bf16_training::DeviceBuffer<float> mp1, mg1, mm1, mp2, mg2, mm2, mv2;
+    mp1.resize(4096, "mp1");
+    mg1.resize(4096, "mg1");
+    mm1.resize(4096, "mm1");
+    mp2.resize(4096, "mp2");
+    mg2.resize(4096, "mg2");
+    mm2.resize(4096, "mm2");
+    mv2.resize(4096, "mv2");
+    std::vector<float> h_zero(4096, 0.0f), h_g(4096);
+    for (int i = 0; i < 4096; ++i)
+      h_g[i] = std::sin(0.13f * i) + 0.25f;
+    for (auto *buf : {mp1.p, mm1.p, mp2.p, mm2.p, mv2.p})
+      require(cudaMemcpyAsync(buf, h_zero.data(), 4096 * sizeof(float),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess,
+              "zero muon buf");
+    require(cudaMemcpyAsync(mg1.p, h_g.data(), 4096 * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "upload mg1");
+    require(cudaMemcpyAsync(mg2.p, h_g.data(), 4096 * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "upload mg2");
+    rwkv_bf16_training::MuonConfig mc_u;
+    mc_u.learning_rate = 0.04f;
+    mc_u.grad_scale = 1.0f;
+    rwkv_bf16_training::MuonConfig mc_d = mc_u;
+    mc_d.learning_rate = 0.04f * 0.25f;
+    mc_d.grad_scale = 0.25f;
+    rwkv_bf16_training::muon_update_state_f32(stream, mp1.p, mg1.p, mm1.p, 4096,
+                                              mc_u, true);
+    rwkv_bf16_training::muon_update_state_f32(stream, mp2.p, mg2.p, mm2.p, 4096,
+                                              mc_d, true);
+    const auto p_mu_u = download_f32(mp1.p, 4096);
+    const auto p_mu_d = download_f32(mp2.p, 4096);
+    double mu_nu = 0.0, mu_nd = 0.0;
+    for (int i = 0; i < 4096; ++i) {
+      mu_nu += double(p_mu_u[i]) * p_mu_u[i];
+      mu_nd += double(p_mu_d[i]) * p_mu_d[i];
+    }
+    near(std::sqrt(mu_nd) / std::sqrt(mu_nu), 0.25, 1e-4,
+         "Muon damped step norm must be exact 0.25x");
+
+    bool adam_rejected = false;
+    try {
+      rwkv_bf16_training::AdamConfig bad_adam;
+      bad_adam.learning_rate = 1.0f;
+      bad_adam.weight_decay = 1.0f;
+      rwkv_bf16_training::adam_update_state_f32(stream, mp2.p, mg2.p, mm2.p,
+                                                mv2.p, 4096, 1, bad_adam, true);
+    } catch (const std::invalid_argument &) {
+      adam_rejected = true;
+    }
+    require(adam_rejected, "adam_update_state_f32 must reject lr * wd >= 1.0");
+    bool muon_rejected = false;
+    try {
+      rwkv_bf16_training::MuonConfig bad_muon;
+      bad_muon.learning_rate = 1.0f;
+      bad_muon.weight_decay = 1.5f;
+      rwkv_bf16_training::muon_update_state_f32(stream, mp2.p, mg2.p, mm2.p,
+                                                4096, bad_muon, true);
+    } catch (const std::invalid_argument &) {
+      muon_rejected = true;
+    }
+    require(muon_rejected, "muon_update_state_f32 must reject lr * wd >= 1.0");
   }
 
   // 4. Decoupled AdamW weight_decay decays adapter factors under zero gradient,
@@ -379,10 +658,122 @@ void test_gpu_score_and_spike_guard() {
     const std::size_t native_begin =
         tlast.a_offset + static_cast<std::size_t>(tlast.rank) * tlast.in;
     require(native_begin < before.size(), "expected native gate weights");
+    // layer_grad_range(L - 1) must stop at adapter_end (not leak native gates).
+    const auto last_range = wd_trainer.layer_grad_range(view_wd.layers - 1);
+    require(last_range.first + last_range.second == native_begin,
+            "layer_grad_range(L-1) must not overlap native gate gradients");
     for (std::size_t i = native_begin; i < before.size(); ++i) {
       require(before[i] == after[i],
               "pretrained native gates must not be decayed by adapter weight_decay");
     }
+
+    // Ortho-LoRA with lr_a_mult=2.0 must apply identical (1 - lr * wd) decay
+    // to A (NOT 2x decay), and Spike Guard damp (extra_scale=0.25) must damp
+    // weight decay to (1 - 0.25 * lr * wd).
+    auto view_ortho = fix.view;
+    Json::Value ortho_wd = cfg;
+    ortho_wd["lora_init"] = "ortho";
+    ortho_wd["lr_a_mult"] = 2.0f;
+    ortho_wd["weight_decay"] = 0.5f;
+    rwkv_bf16_miss::Trainer ortho_tr(view_ortho, 4, 4.0f, "all", 8, ortho_wd,
+                                     stream);
+    std::vector<uint16_t> ob0(ortho_tr.forward_size()),
+        ob1(ortho_tr.forward_size()), ob2(ortho_tr.forward_size());
+    require(cudaMemcpyAsync(ob0.data(), ortho_tr.forward_data(),
+                            ob0.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+            "download ortho before");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync ob0");
+    ortho_tr.zero_gradient();
+    ortho_tr.apply_update(/*lr=*/0.1f, /*step=*/1, /*max_grad_norm=*/1.0f,
+                          /*grad_norm=*/0.0, /*extra_scale=*/1.0f);
+    require(cudaMemcpyAsync(ob1.data(), ortho_tr.forward_data(),
+                            ob1.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+            "download ortho after 1");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync ob1");
+    ortho_tr.apply_update(/*lr=*/0.1f, /*step=*/2, /*max_grad_norm=*/1.0f,
+                          /*grad_norm=*/0.0, /*extra_scale=*/0.25f);
+    require(cudaMemcpyAsync(ob2.data(), ortho_tr.forward_data(),
+                            ob2.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+            "download ortho after 2");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync ob2");
+    const auto &ot0 = ortho_tr.targets().front();
+    const std::size_t oa_begin = ot0.a_offset;
+    const std::size_t oa_end =
+        oa_begin + static_cast<std::size_t>(ot0.rank) * ot0.in;
+    double n0 = 0.0, n1 = 0.0, n2 = 0.0;
+    for (std::size_t i = oa_begin; i < oa_end; ++i) {
+      const float f0 = to_float(*reinterpret_cast<const bf16 *>(&ob0[i]));
+      const float f1 = to_float(*reinterpret_cast<const bf16 *>(&ob1[i]));
+      const float f2 = to_float(*reinterpret_cast<const bf16 *>(&ob2[i]));
+      n0 += double(f0) * f0;
+      n1 += double(f1) * f1;
+      n2 += double(f2) * f2;
+    }
+    near(std::sqrt(n1 / n0), 0.95, 1e-2,
+         "Ortho-LoRA A must decay by (1 - lr*wd)=0.95, not 2x");
+    near(std::sqrt(n2 / n1), 0.9875, 1e-2,
+         "Spike Guard damp must also damp weight_decay to (1 - 0.25*lr*wd)");
+  }
+
+  // 5. End-to-end GPU packed RKL anti-splicing: Lane 0 ends chunk 0 with
+  //    (len=2, off=0), Lane 1 starts chunk 0 with (len=2, off=1) — even with
+  //    span_id=0 and distinct teacher_logp, backward_packed MUST match the sum
+  //    of running the two samples individually via single-lane backward.
+  {
+    rwkv_bf16_training::set_consistent_forward(true, true);
+    auto view_rkl = fix.view;
+    rwkv_bf16_training::Executor ex_single(view_rkl, /*chunk=*/2, stream, /*lanes=*/1);
+    rwkv_bf16_training::Executor ex_packed(view_rkl, /*chunk=*/2, stream, /*lanes=*/2);
+    const std::vector<int> t0 = {1, 2, 3, 4}; // 3 targets: chunk0=[2,3], chunk1=[4]
+    const std::vector<int> t1 = {5, 6, 7};    // 2 targets: chunk0=[6,7]
+    const std::vector<float> w0 = {0.0f, 1.0f, 1.0f, 1.0f};
+    const std::vector<float> w1 = {0.0f, 1.0f, 1.0f};
+    const rwkv_bf16_training::TokenRklMeta no_rkl{};
+    // Sample 0 has a 2-token RKL span crossing chunk boundary (target idx 2=off0, 3=off1).
+    const std::vector<rwkv_bf16_training::TokenRklMeta> r0 = {
+        no_rkl, no_rkl, {-0.6f, 2, 0, 0}, {-0.6f, 2, 1, 0}};
+    // Sample 1 starts at target idx 1 with off=1 (e.g. token-0 dropped span) and
+    // a wildly different teacher_logp (-8.0f). Old buggy code spliced r0[2] and r1[1]!
+    const std::vector<rwkv_bf16_training::TokenRklMeta> r1 = {
+        {-8.0f, 2, 0, 0}, {-8.0f, 2, 1, 0}, no_rkl};
+    rwkv_bf16_training::BackwardOptions rkl_bwd;
+    rkl_bwd.soft_unlikelihood = true;
+    rkl_bwd.rkl_clip = 2.0f;
+    const std::size_t norm_toks = 5;
+    const float l0 = ex_single.backward(view_rkl, t0, w0, state.p, norm_toks,
+                                        1.0f, nullptr, &r0, rkl_bwd);
+    std::vector<float> sg0(state.n), sg1(state.n), sg_packed(state.n);
+    require(cudaMemcpyAsync(sg0.data(), ex_single.state_gradient(),
+                            state.n * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream) == cudaSuccess,
+            "copy sg0");
+    const float l1 = ex_single.backward(view_rkl, t1, w1, state.p, norm_toks,
+                                        1.0f, nullptr, &r1, rkl_bwd);
+    require(cudaMemcpyAsync(sg1.data(), ex_single.state_gradient(),
+                            state.n * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream) == cudaSuccess,
+            "copy sg1");
+    const std::vector<std::vector<int>> pt = {t0, t1};
+    const std::vector<std::vector<float>> pw = {w0, w1};
+    const std::vector<std::vector<rwkv_bf16_training::TokenRklMeta>> pr = {r0, r1};
+    const float lp = ex_packed.backward_packed(view_rkl, pt, pw, state.p,
+                                               norm_toks, 1.0f, nullptr, &pr,
+                                               rkl_bwd);
+    require(cudaMemcpyAsync(sg_packed.data(), ex_packed.state_gradient(),
+                            state.n * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream) == cudaSuccess,
+            "copy sg_packed");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync rkl packed");
+    near(lp, l0 + l1, 1e-4, "packed cross-lane RKL loss parity");
+    double max_err = 0.0;
+    for (std::size_t i = 0; i < state.n; ++i)
+      max_err = std::max(max_err, std::abs(double(sg_packed[i]) -
+                                           (double(sg0[i]) + double(sg1[i]))));
+    require(max_err < 1e-4,
+            "packed cross-lane RKL state gradient must match single-sample sum");
   }
   (void)cudaStreamDestroy(stream);
 }

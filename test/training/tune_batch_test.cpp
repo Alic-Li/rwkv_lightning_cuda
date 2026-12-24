@@ -29,8 +29,35 @@ void read_batches(const char *vocab, const char *path) {
               s.tokens.at(3) == tokenizer.encode("e").at(0),
           "EOS label and masked tail");
   require(s.has_rkl && s.rkl.size() == 4 && s.rkl[2].teacher_logp == -2.5f &&
-              s.rkl[2].span_len == 1 && s.rkl[3].span_len == 0,
-          "RKL alignment");
+              s.rkl[2].span_len == 1 && s.rkl[2].span_id != 0 &&
+              s.rkl[3].span_len == 0,
+          "RKL alignment and unique span_id");
+
+  // Two distinct RKL segments must receive distinct non-zero span_ids, and a
+  // token-0-only RKL segment must not leave a phantom has_rkl=true flag.
+  {
+    std::vector<rwkv7_state_tuning::TextSegment> two_rkl = {
+        {"a", false, -1, 1.0f, false, 0.0f},
+        {"b", true, -1, 1.0f, true, -1.0f},
+        {"c", true, -1, 1.0f, true, -1.0f},
+    };
+    Sample sr;
+    std::size_t trained = 0;
+    require(encode_segments_sample(two_rkl, tokenizer, 16, sr, trained) &&
+                sr.has_rkl && sr.rkl.size() == 3 &&
+                sr.rkl[1].span_id != 0 && sr.rkl[2].span_id != 0 &&
+                sr.rkl[1].span_id != sr.rkl[2].span_id,
+            "distinct RKL segments must receive distinct non-zero span_ids");
+
+    std::vector<rwkv7_state_tuning::TextSegment> tok0_rkl = {
+        {"a", true, -1, 1.0f, true, -1.0f},
+        {"b", true, -1, 1.0f, false, 0.0f},
+    };
+    Sample s0;
+    require(encode_segments_sample(tok0_rkl, tokenizer, 16, s0, trained) &&
+                !s0.has_rkl && s0.rkl.empty(),
+            "token-0-only RKL segment must not set phantom has_rkl");
+  }
 
   BatchReader resumed(path, tokenizer, 2, 4, first.end_row);
   const auto last = resumed.next();
@@ -80,6 +107,31 @@ void read_batches(const char *vocab, const char *path) {
     std::sort(sorted.begin(), sorted.end());
     for (std::size_t i = 0; i < sorted.size(); ++i)
       require(sorted[i] == i, "epoch permutation must be a bijection");
+  }
+  // Regression for SplitMix64 shifted-stream collision (previously hit exact
+  // shifted-stream collisions for seed=0 e=1 vs 2, seed=1 e=1 vs 3, and
+  // default seed=1234 e=1 vs 13).
+  for (std::uint64_t seed : {0ULL, 1ULL, 1234ULL}) {
+    constexpr std::size_t N = 64;
+    std::vector<std::vector<std::size_t>> perms;
+    for (int ep = 1; ep <= 20; ++ep)
+      perms.push_back(deterministic_epoch_permutation(N, seed, ep));
+    for (std::size_t a = 0; a < perms.size(); ++a) {
+      for (std::size_t b = a + 1; b < perms.size(); ++b) {
+        require(perms[a] != perms[b], "epochs must not collide");
+        // Under the broken shifted-stream bug, tail swaps collided with shifted
+        // indices so >= N/3 elements landed in identical or 1-shifted positions.
+        std::size_t same = 0, shift1 = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+          if (perms[a][i] == perms[b][i])
+            ++same;
+          if (i + 1 < N && perms[a][i] == perms[b][i + 1])
+            ++shift1;
+        }
+        require(same < 12 && shift1 < 12,
+                "epochs must not exhibit shifted SplitMix64 stream collision");
+      }
+    }
   }
 
   const auto shuf_path =

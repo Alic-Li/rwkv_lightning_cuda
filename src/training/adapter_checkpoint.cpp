@@ -66,19 +66,22 @@ void Trainer::checkpoint(const std::string &dir, uint64_t step, int epoch,
   llm_infer::write_pth(dir + ".tmp/training.pth", ts,
                        Json::writeString(Json::StreamWriterBuilder{}, manifest),
                        nora_ ? "archive/nora.json" : "archive/miss.json");
+  Json::Value cfg = config_;
+  if (planned_steps_override_ > 0)
+    cfg["planned_steps"] = Json::UInt64(planned_steps_override_);
   Json::Value m;
   m["kind"] = nora_ ? "nora_training_checkpoint" : "miss_training_checkpoint";
   m["format_version"] = 1;
-  m["config"] = config_;
+  m["config"] = cfg;
   m["step"] = Json::UInt64(step);
   m["epoch"] = epoch;
   m["row"] = Json::UInt64(row);
   m["tensor_digest"] = fingerprint_file(dir + ".tmp/training.pth");
-  std::mt19937_64 rng(config_["seed"].asUInt64());
+  std::mt19937_64 rng(cfg["seed"].asUInt64());
   std::ostringstream rng_state;
   rng_state << rng;
   m["rng"] = rng_state.str();
-  m["scheduler"] = config_["planned_steps"];
+  m["scheduler"] = cfg["planned_steps"];
   if (extra_meta && !extra_meta->isNull())
     m["session"] = *extra_meta;
   {
