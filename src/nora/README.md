@@ -50,6 +50,50 @@ initialization. Rank 1–1024 is supported, including nonmultiples of input widt
 The example above is a launch configuration, not a measured memory/throughput
 result. Training an existing model does not require running a conversion script.
 
+### TOML configuration and command-line overrides
+
+Both `rwkv_nora_tune` and `rwkv_nora_tune_dp` accept `--config`. Existing
+command lines work without a file. Save this example as `train.toml`:
+
+```toml
+schema_version = 1
+
+[nora]
+model = "base.pth"
+data = "train.jsonl"
+output = "run-01"
+rank = 16
+batch_size = 8
+ctx = 16384
+chunk = 8192
+lr = 2e-5
+lr_final = 2e-6
+epochs = 2
+```
+
+```bash
+./build/rwkv_nora_tune --config train.toml --check-config
+./build/rwkv_nora_tune --config train.toml --rank 32 --print-effective-config=json
+./build/rwkv_nora_tune --config train.toml --rank 32
+```
+
+The first two commands exit before launching workers or initializing a GPU.
+The checks validate settings without reading the model or dataset. JSON includes
+the resolved options and their sources. Paths in TOML are relative to the
+configuration file. Command-line paths are relative to the working directory.
+
+Use canonical long options from `--help` as keys, converting hyphens to
+underscores. Use TOML booleans for flags. Unknown keys and duplicate settings
+within a source are errors. Explicit CLI settings take priority over TOML,
+then `RWKV_MAX_GRAD_NORM` and `RWKV_NORA_FAST_BF16`, then built-in defaults.
+For example, `--no-nora-fast-bf16` overrides both a true file setting and
+an environment opt-in. Omitted alpha follows the final rank. Initialization
+defaults below are derived after overrides.
+
+See the [multi-GPU example](../../configs/training/nora-mi250.toml) and
+[CPU-only checks and offline dependency setup](../../test/nora_config/README.md).
+DP-only options, including `devices`, require the DP binary.
+
 ### Initialization and optimizer options
 
 Three `--lora-init` modes are supported on `rwkv_nora_tune` / `rwkv_nora_tune_dp`:

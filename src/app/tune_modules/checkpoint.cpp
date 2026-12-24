@@ -1,5 +1,4 @@
 #include "session.hpp"
-#include "rwkv/bf16_training/opt_in.hpp"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -71,9 +70,7 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
     config["lr_b_mult"] = options.lr_b_mult;
   if (options.adam_eps != 1.0e-8f)
     config["adam_eps"] = options.adam_eps;
-  bool fast_nora = options.nora_fast_bf16;
-  if (!fast_nora)
-    fast_nora = rwkv_training_opt_in("RWKV_NORA_FAST_BF16");
+  const bool fast_nora = options.nora_fast_bf16;
   rwkv_bf16_nora::set_fast_bf16(fast_nora);
   if (fast_nora)
     config["nora_fast_bf16"] = true;

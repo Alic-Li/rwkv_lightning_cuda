@@ -5,28 +5,20 @@
 #include <iostream>
 #include <limits>
 #include <algorithm>
+#include <stdexcept>
 
 namespace rwkv_tune {
 
+#ifndef RWKV_NORA_TUNE
 namespace {
 [[noreturn]] void usage(const char *program, const std::string &error = {}) {
   if (!error.empty())
     std::cerr << "error: " << error << "\n\n";
-#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-#ifdef RWKV_NORA_TUNE
-  std::cerr << "NoRA-init: --rank 16 --alpha RANK --targets "
-               "all|comma-separated-weight-names\n"
-            << "  --native-gates wagv --lr-gate-mult N --lr-a-mult N --lr-b-mult N (0 freezes factor)\n"
-            << "  Random column-normalized A, zero B; Adam trains A and B. "
-               "alpha must equal rank.\n"
-            << "  --state initial.pth --resume checkpoint-directory\n"
-            << "  default lr=0.001 lr-final=0.0001\n";
-#else
+#ifdef RWKV_MISS_TUNE
   std::cerr << "MiSS: --rank 16 --alpha RANK --targets "
                "all|comma-separated-weight-names\n"
             << "      --state initial.pth --resume checkpoint-directory\n"
             << "      default lr=0.001 lr-final=0.0001; Adam updates only D\n";
-#endif
 #endif
   std::cerr
       << "Usage: " << program << " --model MODEL.pth --data TRAIN.jsonl "
@@ -62,7 +54,7 @@ namespace {
          "balanced_tokens_v1, or balanced_count_v1\n"
 #endif
       << "  --max-steps N         stop after N optimizer updates\n"
-#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+#ifdef RWKV_MISS_TUNE
       << "  --optimizer adam      adapter optimizer\n"
       << "  --lr FLOAT            initial learning rate (default 0.001)\n"
       << "  --lr-final FLOAT      final learning rate (default 0.0001)\n"
@@ -70,19 +62,6 @@ namespace {
       << "  --optimizer adam|muon optimizer (default adam)\n"
       << "  --lr FLOAT            initial learning rate (default 1.0)\n"
       << "  --lr-final FLOAT      final learning rate (default 0.01)\n"
-#endif
-#ifdef RWKV_NORA_TUNE
-      << "  --nora-fast-bf16      opt-in single-BF16 NoRA latent path (2x "
-         "faster\n"
-         "                        NoRA GEMMs & lower VRAM; or "
-         "RWKV_NORA_FAST_BF16=1)\n"
-      << "  --lora-init MODE      paper (default: legacy unit-column ||A[:,k]||_2=1),\n"
-         "                        ortho (exact row-orthonormal AA^T=I_r), or\n"
-         "                        scaled (||A[:,k]||_2=sqrt(r/d_in))\n"
-      << "  --lr-a-mult FLOAT     learning-rate multiplier for A vs B (0 freezes A;\n"
-         "                        default 1.0 for paper, 2.0 for ortho/scaled)\n"
-      << "  --adam-eps FLOAT      Adam epsilon (default 1e-8 for paper,\n"
-         "                        1e-10 for ortho/scaled)\n"
 #endif
       << "  --gemm-mode MODE      bf16 (default): one pinned GEMM kernel per "
          "shape,\n"
@@ -156,6 +135,8 @@ float real(const std::string &text, const char *name) {
 }
 } // namespace
 
+void validate_tune_options(Options &, const char *);
+
 Options parse(int argc, char **argv) {
   Options out;
   if (const char *env = std::getenv("RWKV_MAX_GRAD_NORM"); env && *env)
@@ -176,7 +157,7 @@ Options parse(int argc, char **argv) {
     else if (arg == "--dp-profile")
       out.dp_profile = true;
 #endif
-#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+#ifdef RWKV_MISS_TUNE
     else if (arg == "--state")
       out.state = value(i, argc, argv);
     else if (arg == "--resume")
@@ -221,25 +202,6 @@ Options parse(int argc, char **argv) {
       out.optimizer = value(i, argc, argv);
     else if (arg == "--gemm-mode")
       out.gemm_mode = value(i, argc, argv);
-#ifdef RWKV_NORA_TUNE
-    else if (arg == "--native-gates")
-      out.native_gates = value(i, argc, argv);
-    else if (arg == "--lr-b-mult")
-      out.lr_b_mult = real(value(i, argc, argv), "lr-b-mult");
-    else if (arg == "--lr-gate-mult")
-      out.lr_gate_mult = real(value(i, argc, argv), "lr-gate-mult");
-    else if (arg == "--nora-fast-bf16")
-      out.nora_fast_bf16 = true;
-    else if (arg == "--lora-init")
-      out.lora_init = value(i, argc, argv);
-    else if (arg == "--lr-a-mult") {
-      out.lr_a_mult = real(value(i, argc, argv), "lr-a-mult");
-      out.lr_a_mult_set = true;
-    } else if (arg == "--adam-eps") {
-      out.adam_eps = real(value(i, argc, argv), "adam-eps");
-      out.adam_eps_set = true;
-    }
-#endif
     else if (arg == "--lr")
       out.lr = real(value(i, argc, argv), "lr");
     else if (arg == "--lr-final")
@@ -283,55 +245,66 @@ Options parse(int argc, char **argv) {
     else
       usage(argv[0], "unknown option: " + arg);
   }
+  validate_tune_options(out, argv[0]);
+  return out;
+}
+#else
+namespace {
+[[noreturn]] void usage(const char *, const std::string &error) {
+  throw std::invalid_argument(error);
+}
+} // namespace
+#endif
+
+void validate_tune_options(Options &out, const char *program) {
   if (out.optimizer != "adam" && out.optimizer != "muon")
-    usage(argv[0], "optimizer must be adam or muon");
+    usage(program, "optimizer must be adam or muon");
   if (out.gemm_mode != "bf16" && out.gemm_mode != "strict" &&
       out.gemm_mode != "auto")
-    usage(argv[0], "gemm-mode must be bf16, strict or auto");
+    usage(program, "gemm-mode must be bf16, strict or auto");
   if (out.lr_schedule != "exp" && out.lr_schedule != "cosine" &&
       out.lr_schedule != "wsd")
-    usage(argv[0], "lr-schedule must be exp, cosine or wsd");
+    usage(program, "lr-schedule must be exp, cosine or wsd");
   if (out.grad_spike_mode != "skip" && out.grad_spike_mode != "damp")
-    usage(argv[0], "grad-spike-mode must be skip or damp");
+    usage(program, "grad-spike-mode must be skip or damp");
   if (out.grad_spike_factor < 0.0f || out.grad_spike_abs_max < 0.0f ||
       out.grad_spike_max_consecutive == 0)
-    usage(argv[0], "grad-spike-factor/abs-max must be >= 0 and "
+    usage(program, "grad-spike-factor/abs-max must be >= 0 and "
                    "grad-spike-max-consecutive >= 1");
   if ((out.eval_every > 0 || out.eval_at_start) && out.eval_data.empty())
-    usage(argv[0], "--eval-every/--eval-at-start requires --eval-data");
+    usage(program, "--eval-every/--eval-at-start requires --eval-data");
   if (out.model.empty() || out.data.empty() || out.output.empty())
-    usage(argv[0], "--model, --data and --output are required");
+    usage(program, "--model, --data and --output are required");
   if (out.ctx <= 0 || out.chunk <= 0 || out.epochs <= 0 ||
       out.batch_size <= 0 || out.micro_bsz <= 0 || out.lr <= 0 ||
       out.lr_final <= 0 || out.rkl_clip <= 0 || out.max_grad_norm < 0)
-    usage(argv[0], "ctx/chunk/epochs/batch/lr/rkl-clip must be positive and "
+    usage(program, "ctx/chunk/epochs/batch/lr/rkl-clip must be positive and "
                    "max-grad-norm >= 0");
   out.micro_bsz = std::min(out.micro_bsz, out.batch_size);
   if (static_cast<long long>(std::min(out.ctx, out.chunk)) * out.micro_bsz >
       65535)
-    usage(argv[0], "micro-bsz * chunk must not exceed 65535 rows");
+    usage(program, "micro-bsz * chunk must not exceed 65535 rows");
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   if (out.rank < 1 || out.rank > 1024 || out.optimizer != "adam")
-    usage(argv[0], "adapter tuning requires rank 1..1024 and Adam");
+    usage(program, "adapter tuning requires rank 1..1024 and Adam");
   if (out.alpha == -1)
     out.alpha = out.rank;
 #ifdef RWKV_NORA_TUNE
   if (out.alpha != out.rank)
-    usage(argv[0], "NoRA requires alpha/rank = 1");
+    usage(program, "NoRA requires alpha/rank = 1");
   if (out.lora_init != "ortho" && out.lora_init != "scaled" &&
       out.lora_init != "paper")
-    usage(argv[0], "lora-init must be paper, scaled or ortho");
+    usage(program, "lora-init must be paper, scaled or ortho");
   if (!out.lr_a_mult_set)
     out.lr_a_mult = (out.lora_init == "paper") ? 1.0f : 2.0f;
   if (!out.adam_eps_set)
     out.adam_eps = (out.lora_init == "paper") ? 1.0e-8f : 1.0e-10f;
   if (out.lr_a_mult < 0.0f)
-    usage(argv[0], "lr-a-mult must be non-negative");
+    usage(program, "lr-a-mult must be non-negative");
   if (out.adam_eps <= 0.0f)
-    usage(argv[0], "adam-eps must be positive");
+    usage(program, "adam-eps must be positive");
 #endif
 #endif
-  return out;
 }
 
 } // namespace rwkv_tune

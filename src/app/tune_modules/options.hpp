@@ -42,6 +42,7 @@ struct Options {
   float lr_b_mult = 1.0f, lr_gate_mult = 1.0f;
   bool nora_fast_bf16 = false;
 #ifdef RWKV_NORA_TUNE
+  bool config_only = false;
   std::string lora_init = "paper";
   float lr_a_mult = 1.0f;
   bool lr_a_mult_set = false;
@@ -79,6 +80,9 @@ struct Options {
 };
 
 Options parse(int argc, char **argv);
+#ifdef RWKV_NORA_TUNE
+void validate_tune_options(Options &options, const char *program);
+#endif
 void train(const Options &options);
 // Exposed for unit testing: computes scheduled learning rate for `next_step`
 // under exp (legacy), cosine, or WSD (warmup -> stable -> cosine decay), using

@@ -8,6 +8,10 @@
 int main(int argc, char **argv) {
   try {
     const auto options = rwkv_tune::parse(argc, argv);
+#ifdef RWKV_NORA_TUNE
+    if (options.config_only)
+      return 0;
+#endif
 #ifdef RWKV_NCCL_DP
     // Spawn ranks before any GPU resources are created.
     const int launch_status = rwkv_dp::launch(options.devices);
