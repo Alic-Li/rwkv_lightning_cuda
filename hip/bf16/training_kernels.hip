@@ -1348,10 +1348,13 @@ void adam_update_state_f32(hipStream_t stream, float *time_state,
       !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f) {
     throw std::invalid_argument("invalid state Adam arguments");
   }
+  const double b1 = static_cast<double>(config.beta1);
+  const double b2 = static_cast<double>(config.beta2);
+  const double s = static_cast<double>(step);
   const float inv_bias1 =
-      1.0f / (1.0f - std::pow(config.beta1, static_cast<float>(step)));
+      static_cast<float>(1.0 / (1.0 - std::pow(b1, s)));
   const float inv_bias2 =
-      1.0f / (1.0f - std::pow(config.beta2, static_cast<float>(step)));
+      static_cast<float>(1.0 / (1.0 - std::pow(b2, s)));
   if ((elements & 3) == 0 && aligned16_tk(time_state) &&
       aligned16_tk(gradient) && aligned16_tk(moment1) &&
       aligned16_tk(moment2)) {

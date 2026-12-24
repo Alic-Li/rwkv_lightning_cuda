@@ -120,6 +120,24 @@ int main() {
     ortho_diff_eps["adam_eps"] = 1.0e-8f;
     require(!checkpoint_config_matches(ortho_nora, ortho_diff_eps),
             "adam_eps mismatch ignored");
+    auto with_wd = ortho_nora;
+    with_wd["weight_decay"] = 0.01f;
+    require(!checkpoint_config_matches(ortho_nora, with_wd),
+            "weight_decay mismatch ignored");
+    require(checkpoint_config_matches(with_wd, with_wd),
+            "matching weight_decay rejected");
+    auto with_shuffle = ortho_nora;
+    with_shuffle["shuffle"] = true;
+    require(!checkpoint_config_matches(ortho_nora, with_shuffle),
+            "shuffle mismatch ignored");
+    require(checkpoint_config_matches(with_shuffle, with_shuffle),
+            "matching shuffle rejected");
+    auto with_lr_steps = ortho_nora;
+    with_lr_steps["lr_steps"] = Json::UInt64(500);
+    require(!checkpoint_config_matches(ortho_nora, with_lr_steps),
+            "lr_steps mismatch ignored");
+    require(checkpoint_config_matches(with_lr_steps, with_lr_steps),
+            "matching lr_steps rejected");
     std::cout << "Checkpoint config regression passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

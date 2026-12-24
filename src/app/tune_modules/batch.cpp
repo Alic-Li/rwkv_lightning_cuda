@@ -1,10 +1,51 @@
 #include "batch.hpp"
 #include <algorithm>
 #include <filesystem>
+#include <map>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
 namespace rwkv_tune {
+
+namespace {
+std::uint64_t splitmix64_next(std::uint64_t &state) {
+  std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+// Unbiased uniform integer in [0, bound) using rejection sampling.
+std::uint64_t uniform_u64(std::uint64_t &state, std::uint64_t bound) {
+  if (bound <= 1)
+    return 0;
+  const std::uint64_t threshold = (0ULL - bound) % bound;
+  while (true) {
+    const std::uint64_t r = splitmix64_next(state);
+    if (r >= threshold)
+      return r % bound;
+  }
+}
+} // namespace
+
+std::vector<std::size_t>
+deterministic_epoch_permutation(std::size_t count, std::uint64_t seed,
+                                int epoch) {
+  std::vector<std::size_t> order(count);
+  std::iota(order.begin(), order.end(), 0);
+  if (count <= 1)
+    return order;
+  std::uint64_t state =
+      seed ^ (static_cast<std::uint64_t>(epoch) * 0x9e3779b97f4a7c15ULL);
+  (void)splitmix64_next(state);
+  for (std::size_t i = count - 1; i > 0; --i) {
+    const std::size_t j =
+        static_cast<std::size_t>(uniform_u64(state, static_cast<std::uint64_t>(i + 1)));
+    std::swap(order[i], order[j]);
+  }
+  return order;
+}
 
 bool encode_segments_sample(
     const std::vector<rwkv7_state_tuning::TextSegment> &segments,
@@ -67,21 +108,54 @@ bool encode_segments_sample(
 
 BatchReader::BatchReader(const std::string &path,
                          const rwkv7_server::TrieTokenizer &tokenizer,
-                         int batch_size, int ctx, std::uint64_t resume_row)
-    : dataset(path), tokenizer(tokenizer), batch_size(batch_size), ctx(ctx) {
+                         int batch_size, int ctx, std::uint64_t resume_row,
+                         bool shuffle, std::uint64_t seed, int epoch)
+    : path_(path), shuffle_(shuffle), tokenizer(tokenizer),
+      batch_size(batch_size), ctx(ctx) {
+  if (shuffle_) {
+    row_offsets_ = rwkv7_state_tuning::index_jsonl_rows(path_);
+    if (resume_row > row_offsets_.size())
+      throw std::runtime_error("resume data progress exceeds dataset");
+    row_order_ =
+        deterministic_epoch_permutation(row_offsets_.size(), seed, epoch);
+    shuffle_input_.open(path_, std::ios::binary);
+    if (!shuffle_input_)
+      throw std::runtime_error("failed to open dataset: " + path_);
+    reader_row = resume_row;
+    return;
+  }
+  dataset = std::make_unique<rwkv7_state_tuning::JsonlTextReader>(path_);
   std::vector<rwkv7_state_tuning::TextSegment> skipped_row;
   while (reader_row < resume_row) {
-    if (!dataset.next(skipped_row))
+    if (!dataset->next(skipped_row))
       throw std::runtime_error("resume data progress exceeds dataset");
     ++reader_row;
   }
+}
+
+bool BatchReader::read_next_row(
+    std::vector<rwkv7_state_tuning::TextSegment> &segments) {
+  if (!shuffle_)
+    return dataset->next(segments);
+  if (reader_row >= row_order_.size())
+    return false;
+  const auto &loc = row_offsets_[row_order_[static_cast<std::size_t>(reader_row)]];
+  shuffle_input_.clear();
+  shuffle_input_.seekg(static_cast<std::streamoff>(loc.offset), std::ios::beg);
+  std::string line;
+  if (!shuffle_input_ || !std::getline(shuffle_input_, line))
+    throw std::runtime_error("failed to seek/read dataset row in " + path_);
+  if (!line.empty() && line.back() == '\r')
+    line.pop_back();
+  segments = rwkv7_state_tuning::parse_jsonl_row(line, path_, loc.line_number);
+  return true;
 }
 
 PrefetchedBatch BatchReader::next() {
   PrefetchedBatch out;
   while (out.batch.size() < static_cast<std::size_t>(batch_size)) {
     std::vector<rwkv7_state_tuning::TextSegment> segments;
-    if (!dataset.next(segments)) {
+    if (!read_next_row(segments)) {
       out.exhausted = true;
       break;
     }
@@ -108,8 +182,9 @@ load_eval_buckets(const std::string &path,
   const fs::path p(path);
   if (!fs::exists(p))
     throw std::runtime_error("eval-data path does not exist: " + path);
-  std::vector<std::pair<std::string, fs::path>> files;
+  std::vector<EvalBucket> buckets;
   if (fs::is_directory(p)) {
+    std::vector<std::pair<std::string, fs::path>> files;
     for (const auto &ent : fs::directory_iterator(p)) {
       if (ent.is_regular_file() && ent.path().extension() == ".jsonl")
         files.push_back({ent.path().stem().string(), ent.path()});
@@ -118,24 +193,41 @@ load_eval_buckets(const std::string &path,
               [](const auto &a, const auto &b) { return a.first < b.first; });
     if (files.empty())
       throw std::runtime_error("no *.jsonl eval files in directory: " + path);
+    for (const auto &[name, fp] : files) {
+      rwkv7_state_tuning::JsonlTextReader reader(fp.string());
+      EvalBucket bucket;
+      bucket.name = name;
+      std::vector<rwkv7_state_tuning::TextSegment> segments;
+      while (reader.next(segments)) {
+        Sample s;
+        std::size_t trained = 0;
+        if (encode_segments_sample(segments, tokenizer, ctx, s, trained) &&
+            trained > 0)
+          bucket.samples.push_back(std::move(s));
+      }
+      if (!bucket.samples.empty())
+        buckets.push_back(std::move(bucket));
+    }
   } else {
-    files.push_back({"eval", p});
-  }
-  std::vector<EvalBucket> buckets;
-  for (const auto &[name, fp] : files) {
-    rwkv7_state_tuning::JsonlTextReader reader(fp.string());
-    EvalBucket bucket;
-    bucket.name = name;
+    // Single JSONL file: group by optional per-row `"bucket"` tag (defaulting
+    // untagged rows to `"eval"`), emitted in deterministic alphabetical order.
+    rwkv7_state_tuning::JsonlTextReader reader(p.string());
+    std::map<std::string, std::vector<Sample>> grouped;
     std::vector<rwkv7_state_tuning::TextSegment> segments;
-    while (reader.next(segments)) {
+    std::string row_bucket;
+    while (reader.next(segments, &row_bucket)) {
       Sample s;
       std::size_t trained = 0;
       if (encode_segments_sample(segments, tokenizer, ctx, s, trained) &&
-          trained > 0)
-        bucket.samples.push_back(std::move(s));
+          trained > 0) {
+        grouped[row_bucket.empty() ? std::string("eval") : row_bucket]
+            .push_back(std::move(s));
+      }
     }
-    if (!bucket.samples.empty())
-      buckets.push_back(std::move(bucket));
+    for (auto &[name, samples] : grouped) {
+      if (!samples.empty())
+        buckets.push_back({name, std::move(samples)});
+    }
   }
   if (buckets.empty())
     throw std::runtime_error("eval-data yielded 0 valid samples: " + path);

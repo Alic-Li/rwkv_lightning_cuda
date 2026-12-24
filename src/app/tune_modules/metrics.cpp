@@ -157,6 +157,8 @@ void Metrics::record(const Options &options, bool primary,
         is_resumed ? Json::Value(static_cast<Json::UInt64>(start_step))
                    : Json::nullValue;
     rec["step"] = static_cast<Json::UInt64>(global_step);
+    if (step.optimizer_step != global_step)
+      rec["optimizer_step"] = static_cast<Json::UInt64>(step.optimizer_step);
     rec["epoch"] = epoch;
     rec["lr"] = finite_json_number(step.lr, had_nonfinite);
     rec["loss"] = finite_json_number(step.batch_loss, had_nonfinite);

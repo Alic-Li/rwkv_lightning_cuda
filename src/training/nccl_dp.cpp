@@ -95,6 +95,29 @@ void parse_master_addr(const std::string &spec, std::string &host, int &port) {
     throw std::invalid_argument("invalid RWKV_DP_MASTER_ADDR port");
 }
 
+// Returns parsed MemTotal in kB from `/sys/devices/system/node/node<N>/meminfo`,
+// or -1 if unavailable. Used to detect memoryless NUMA sockets (e.g. hosts with
+// kernel `memmap=` masking faulty DIMMs) before pinning CPU affinity.
+long long query_numa_node_memtotal_kb(int numa_node) {
+  if (numa_node < 0)
+    return -1;
+  std::ifstream mf("/sys/devices/system/node/node" + std::to_string(numa_node) +
+                   "/meminfo");
+  if (!mf)
+    return -1;
+  std::string line;
+  while (std::getline(mf, line)) {
+    const auto pos = line.find("MemTotal:");
+    if (pos == std::string::npos)
+      continue;
+    std::istringstream iss(line.substr(pos + 9));
+    long long kb = -1;
+    if (iss >> kb)
+      return kb;
+  }
+  return -1;
+}
+
 // Pin each DP worker to the NUMA-local CPU cores of its PCIe root complex
 // BEFORE model weights or cudaHostAlloc staging buffers are first-touched.
 void bind_numa_cpu_affinity(int cuda_dev) {
@@ -103,7 +126,28 @@ void bind_numa_cpu_affinity(int cuda_dev) {
     return;
   for (char &ch : bdf)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  std::ifstream f(std::string("/sys/bus/pci/devices/") + bdf + "/local_cpulist");
+  const std::string sys_dev = std::string("/sys/bus/pci/devices/") + bdf;
+  {
+    std::ifstream nf(sys_dev + "/numa_node");
+    int numa_node = -1;
+    if (nf && (nf >> numa_node) && numa_node >= 0) {
+      const long long mem_kb = query_numa_node_memtotal_kb(numa_node);
+      if (mem_kb == 0) {
+        const char *shm_dis = std::getenv("NCCL_SHM_DISABLE");
+        std::fprintf(
+            stderr,
+            "DP rank=%d device=%d: PCIe NUMA node %d has 0 kB online RAM; "
+            "skipping local CPU affinity binding%s\n",
+            worker_rank, cuda_dev, numa_node,
+            (shm_dis && std::strcmp(shm_dis, "1") == 0)
+                ? ""
+                : " (if NCCL SHM fails on a memoryless NUMA node, set "
+                  "NCCL_SHM_DISABLE=1 NCCL_P2P_LEVEL=SYS)");
+        return;
+      }
+    }
+  }
+  std::ifstream f(sys_dev + "/local_cpulist");
   std::string spec;
   if (!f || !std::getline(f, spec) || spec.empty())
     return;

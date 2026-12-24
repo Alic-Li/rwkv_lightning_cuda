@@ -33,6 +33,7 @@ struct StepMetrics {
   float lr = 0, batch_loss = 0;
   double step_grad_norm = 0;
   std::size_t batch_tokens = 0, batch_positions = 0, global_batch_size = 0;
+  std::uint64_t optimizer_step = 0;
   std::uint64_t total_trained_tokens = 0;
   bool nonfinite_detected = false;
   bool spike_skipped = false;

@@ -5,6 +5,8 @@
 #include "rwkv/inference/rwkv_tokenizer.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,17 +35,32 @@ struct PrefetchedBatch {
   bool exhausted = false;
 };
 
+// Cross-platform deterministic Fisher-Yates permutation of [0, count) keyed by
+// (seed, epoch). Guarantees identical epoch order across compilers and exact
+// zero-duplication resume cursors.
+std::vector<std::size_t>
+deterministic_epoch_permutation(std::size_t count, std::uint64_t seed,
+                                int epoch);
+
 // One reader per epoch. Only the prefetch task advances reader_row.
 // Checkpoints always use the consumed batch's end_row.
 class BatchReader {
 public:
   BatchReader(const std::string &path,
               const rwkv7_server::TrieTokenizer &tokenizer, int batch_size,
-              int ctx, std::uint64_t resume_row);
+              int ctx, std::uint64_t resume_row, bool shuffle = false,
+              std::uint64_t seed = 0, int epoch = 1);
   PrefetchedBatch next();
 
 private:
-  rwkv7_state_tuning::JsonlTextReader dataset;
+  bool read_next_row(std::vector<rwkv7_state_tuning::TextSegment> &segments);
+
+  std::unique_ptr<rwkv7_state_tuning::JsonlTextReader> dataset;
+  std::string path_;
+  std::ifstream shuffle_input_;
+  std::vector<rwkv7_state_tuning::JsonlRowOffset> row_offsets_;
+  std::vector<std::size_t> row_order_;
+  bool shuffle_ = false;
   const rwkv7_server::TrieTokenizer &tokenizer;
   int batch_size, ctx;
   std::uint64_t reader_row = 0;
@@ -62,8 +79,9 @@ bool encode_segments_sample(
     const rwkv7_server::TrieTokenizer &tokenizer, int ctx, Sample &out_sample,
     std::size_t &out_trained_tokens);
 
-// Loads held-out validation buckets from either a single JSONL file (bucket
-// name "eval") or a directory of sorted *.jsonl files (each stem = one bucket).
+// Loads held-out validation buckets from either a single JSONL file (optionally
+// split by per-row `"bucket"` tags, defaulting untagged rows to `"eval"`) or a
+// directory of sorted *.jsonl files (each stem = one bucket).
 std::vector<EvalBucket>
 load_eval_buckets(const std::string &path,
                   const rwkv7_server::TrieTokenizer &tokenizer, int ctx);

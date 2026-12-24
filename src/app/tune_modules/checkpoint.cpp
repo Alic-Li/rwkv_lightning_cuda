@@ -36,8 +36,14 @@ TrainingSession::adapter_config(const rwkv_bf16_training::Model &model) {
     config["lr_schedule"] = options.lr_schedule;
   if (options.stable_steps > 0)
     config["stable_steps"] = Json::UInt64(options.stable_steps);
+  if (options.lr_steps > 0)
+    config["lr_steps"] = Json::UInt64(options.lr_steps);
   if (options.target_tokens > 0)
     config["target_tokens"] = Json::UInt64(options.target_tokens);
+  if (options.weight_decay > 0.0f)
+    config["weight_decay"] = options.weight_decay;
+  if (options.shuffle)
+    config["shuffle"] = true;
   config["planned_steps"] = Json::UInt64(planned);
   config["seed"] = Json::UInt64(options.seed);
   config["training_dtype"] = "bfloat16";
@@ -97,7 +103,10 @@ void TrainingSession::resume(std::size_t dataset_rows) {
     Json::Value extra;
     miss.resume(options.resume, global_step, resume_epoch, resume_row,
                 buffers.time_state.p, state_count, &extra);
+    optimizer_step_ = global_step;
     if (extra.isObject()) {
+      if (extra.isMember("optimizer_step"))
+        optimizer_step_ = extra["optimizer_step"].asUInt64();
       if (extra.isMember("total_trained_tokens"))
         total_trained_tokens_ = extra["total_trained_tokens"].asUInt64();
       if (extra.isMember("decay_start_tokens"))
@@ -138,6 +147,7 @@ void TrainingSession::save_checkpoint(int epoch, std::uint64_t data_row) {
                        ("checkpoint-" + std::to_string(global_step)))
                           .string();
     Json::Value extra(Json::objectValue);
+    extra["optimizer_step"] = Json::UInt64(optimizer_step_);
     extra["total_trained_tokens"] = Json::UInt64(total_trained_tokens_);
     extra["decay_start_tokens"] = Json::UInt64(decay_start_tokens_);
     extra["decay_start_recorded"] = decay_start_recorded_;

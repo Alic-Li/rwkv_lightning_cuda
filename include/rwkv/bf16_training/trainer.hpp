@@ -82,6 +82,7 @@ private:
   std::string lora_init_ = "paper";
   float lr_a_mult_ = 1.0f;
   float adam_eps_ = 1.0e-8f;
+  float weight_decay_ = 0.0f;
   double last_grad_norm_b_ = 0.0;
   double last_grad_norm_a_ = 0.0;
   int a_init_sample_layer_ = -1;

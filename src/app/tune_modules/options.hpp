@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -63,10 +64,13 @@ struct Options {
 #endif
   std::uint64_t warmup_steps = 10;
   std::uint64_t stable_steps = 0;
+  std::uint64_t lr_steps = 0;
   std::string lr_schedule = "exp";
   std::uint64_t target_tokens = 0;
+  float weight_decay = 0.0f;
   std::uint64_t save_every = 0;
   std::uint64_t seed = 1234;
+  bool shuffle = false;
   float rkl_clip = 2.0f;
   float max_grad_norm = 1.0f;
   float grad_spike_factor = 0.0f;
@@ -80,42 +84,66 @@ struct Options {
 
 Options parse(int argc, char **argv);
 void train(const Options &options);
+
+// Exposed for unit testing: returns the active Spike Guard threshold (> 0 when
+// active). Keeps `spike_abs_max` active during warmup and the first `min_hist`
+// steps even when `spike_factor > 0`.
+inline double compute_spike_threshold(float spike_factor, float spike_abs_max,
+                                      std::size_t hist_size,
+                                      std::size_t min_hist,
+                                      double rolling_med) {
+  if (spike_factor > 0.0f && hist_size >= min_hist) {
+    return std::max(static_cast<double>(spike_abs_max),
+                    static_cast<double>(spike_factor) * rolling_med);
+  }
+  if (spike_abs_max > 0.0f)
+    return static_cast<double>(spike_abs_max);
+  return 0.0;
+}
+
 // Exposed for unit testing: computes scheduled learning rate for `next_step`
-// under exp (legacy), cosine, or WSD (warmup -> stable -> cosine decay), using
-// exact token progress when `options.target_tokens > 0`.
+// under exp (legacy), cosine, wsd (warmup -> stable -> cosine decay), or
+// wsd_1sqrt (warmup -> stable -> 1-sqrt decay), using exact token progress
+// when `options.target_tokens > 0`.
 inline float compute_scheduled_lr(const Options &o, std::uint64_t next_step,
                                   std::uint64_t planned_steps,
                                   std::uint64_t done_tokens = 0,
                                   std::uint64_t decay_start_tokens = 0) {
+  const bool is_wsd = (o.lr_schedule == "wsd" || o.lr_schedule == "wsd_1sqrt");
   if (o.warmup_steps && next_step <= o.warmup_steps)
     return o.lr * static_cast<float>(next_step) /
            static_cast<float>(o.warmup_steps);
-  if (o.lr_schedule == "wsd" && o.stable_steps &&
-      next_step <= o.warmup_steps + o.stable_steps)
+  if (is_wsd && o.stable_steps && next_step <= o.warmup_steps + o.stable_steps)
     return o.lr;
 
   float progress = 0.0f;
   if (o.target_tokens > 0 && o.lr_schedule != "exp") {
-    const std::uint64_t base_tok =
-        decay_start_tokens < o.target_tokens ? decay_start_tokens : 0;
-    const std::uint64_t span =
-        o.target_tokens > base_tok ? (o.target_tokens - base_tok) : 1;
-    const std::uint64_t pos =
-        done_tokens > base_tok ? (done_tokens - base_tok) : 0;
-    progress = std::min(1.0f, static_cast<float>(pos) /
-                                  static_cast<float>(span));
+    if (decay_start_tokens >= o.target_tokens) {
+      progress = 1.0f;
+    } else {
+      const std::uint64_t span = o.target_tokens - decay_start_tokens;
+      const std::uint64_t pos =
+          done_tokens > decay_start_tokens ? (done_tokens - decay_start_tokens)
+                                           : 0;
+      progress = std::min(1.0f, static_cast<float>(pos) /
+                                    static_cast<float>(span));
+    }
   } else {
+    const std::uint64_t schedule_steps = o.lr_steps ? o.lr_steps : planned_steps;
     const std::uint64_t decay_start_step =
-        o.warmup_steps + (o.lr_schedule == "wsd" ? o.stable_steps : 0);
+        o.warmup_steps + (is_wsd ? o.stable_steps : 0);
     const std::uint64_t after_start =
-        planned_steps > decay_start_step ? (planned_steps - decay_start_step)
-                                         : 1;
+        schedule_steps > decay_start_step ? (schedule_steps - decay_start_step)
+                                          : 1;
     const std::uint64_t position =
         next_step > decay_start_step ? (next_step - decay_start_step) : 0;
     progress = std::min(1.0f, static_cast<float>(position) /
                                   static_cast<float>(after_start));
   }
 
+  if (o.lr_schedule == "wsd_1sqrt") {
+    return o.lr_final + (o.lr - o.lr_final) * (1.0f - std::sqrt(progress));
+  }
   if (o.lr_schedule == "cosine" || o.lr_schedule == "wsd") {
     constexpr float kPi = 3.14159265358979323846f;
     return o.lr_final +

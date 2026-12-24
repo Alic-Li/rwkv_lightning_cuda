@@ -86,6 +86,7 @@ private:
   rwkv_bf16_training::Executor executor;
   Metrics metrics;
   std::uint64_t global_step = 0;
+  std::uint64_t optimizer_step_ = 0;
   std::uint64_t total_trained_tokens_ = 0;
   std::uint64_t decay_start_tokens_ = 0;
   bool decay_start_recorded_ = false;
@@ -99,6 +100,9 @@ private:
   int resume_epoch = 1;
   std::uint64_t resume_row = 0;
 
+  std::uint64_t lr_planned() const {
+    return options.lr_steps ? options.lr_steps : planned;
+  }
   bool spike_guard_enabled() const {
     return options.grad_spike_factor > 0.0f || options.grad_spike_abs_max > 0.0f;
   }

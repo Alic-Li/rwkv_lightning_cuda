@@ -61,6 +61,48 @@ void test_lr_schedules() {
        0.5f * (1.0e-3f + 1.0e-4f), 1e-6, "wsd tok decay mid");
   near(compute_scheduled_lr(tok_opt, 70, 999, 10000, 4000), 1.0e-4f, 1e-7,
        "wsd tok decay exact end");
+  near(compute_scheduled_lr(tok_opt, 70, 999, 9000, 10000), 1.0e-4f, 1e-7,
+       "wsd tok decay_start >= target clamps to lr_final");
+
+  // 4. WSD 1-sqrt schedule (warmup -> stable -> 1 - sqrt(progress)) + --lr-steps
+  Options sqrt_opt = wsd_opt;
+  sqrt_opt.lr_schedule = "wsd_1sqrt";
+  sqrt_opt.lr_steps = 90; // decay spans steps 50..90 (40 steps)
+  near(compute_scheduled_lr(sqrt_opt, 5, 9999), 5.0e-4f, 1e-7,
+       "wsd_1sqrt warmup");
+  near(compute_scheduled_lr(sqrt_opt, 50, 9999), 1.0e-3f, 1e-7,
+       "wsd_1sqrt stable end");
+  // progress = (60 - 50) / (90 - 50) = 0.25 -> 1 - sqrt(0.25) = 0.5
+  near(compute_scheduled_lr(sqrt_opt, 60, 9999), 0.5f * (1.0e-3f + 1.0e-4f),
+       1e-6, "wsd_1sqrt quarter-step midpoint with lr_steps");
+  near(compute_scheduled_lr(sqrt_opt, 90, 9999), 1.0e-4f, 1e-7,
+       "wsd_1sqrt lr_steps exact end");
+  Options sqrt_tok = sqrt_opt;
+  sqrt_tok.lr_steps = 0;
+  sqrt_tok.target_tokens = 12000;
+  // progress = (6000 - 4000) / (12000 - 4000) = 0.25 -> 1 - sqrt(0.25) = 0.5
+  near(compute_scheduled_lr(sqrt_tok, 55, 9999, 6000, 4000),
+       0.5f * (1.0e-3f + 1.0e-4f), 1e-6, "wsd_1sqrt token midpoint");
+  near(compute_scheduled_lr(sqrt_tok, 70, 9999, 12000, 4000), 1.0e-4f, 1e-7,
+       "wsd_1sqrt token exact end");
+
+  // 5. Spike Guard threshold protects warmup / pre-history steps when abs_max > 0
+  near(compute_spike_threshold(0.0f, 0.0f, 0, 10, 0.0), 0.0, 1e-9,
+       "spike guard disabled");
+  near(compute_spike_threshold(0.0f, 60.0f, 0, 10, 0.0), 60.0, 1e-9,
+       "spike abs-only active from step 1");
+  near(compute_spike_threshold(5.0f, 0.0f, 3, 10, 0.0), 0.0, 1e-9,
+       "spike factor-only waits for min_hist");
+  near(compute_spike_threshold(5.0f, 0.0f, 10, 10, 8.0), 40.0, 1e-9,
+       "spike factor-only active once min_hist reached");
+  near(compute_spike_threshold(5.0f, 60.0f, 0, 10, 0.0), 60.0, 1e-9,
+       "spike abs_max must still guard warmup/pre-min-hist when factor > 0");
+  near(compute_spike_threshold(5.0f, 60.0f, 9, 10, 4.0), 60.0, 1e-9,
+       "spike abs_max active at hist_size = min_hist - 1");
+  near(compute_spike_threshold(5.0f, 60.0f, 10, 10, 4.0), 60.0, 1e-9,
+       "spike max(abs_max, factor*med) uses floor when factor*med < abs_max");
+  near(compute_spike_threshold(5.0f, 60.0f, 10, 10, 20.0), 100.0, 1e-9,
+       "spike max(abs_max, factor*med) uses relative when factor*med > abs_max");
 }
 
 void test_eval_buckets(const char *vocab) {
@@ -90,6 +132,35 @@ void test_eval_buckets(const char *vocab) {
     require(buckets[1].samples.size() == 1 &&
                 buckets[1].samples[0].tokens.size() >= 2,
             "pretrain bucket loaded");
+
+    // Single-file multi-bucket eval JSONL with optional per-row `"bucket"` tag
+    const fs::path multi = dir / "combined_eval.jsonl";
+    {
+      std::ofstream f(multi);
+      f << R"({"bucket":"pretrain","text":"Natural text anchor."})" << '\n';
+      f << R"({"segments":[{"text":"User: hi","train":false},{"text":"ok","train":true}],"bucket":"chat_nothink"})"
+        << '\n';
+      f << R"({"text":"Untagged fallback sample."})" << '\n';
+    }
+    const auto single_buckets = load_eval_buckets(multi.string(), tokenizer, 64);
+    require(single_buckets.size() == 3,
+            "single-file multi-bucket eval must yield 3 sorted buckets");
+    require(single_buckets[0].name == "chat_nothink" &&
+                single_buckets[1].name == "eval" &&
+                single_buckets[2].name == "pretrain",
+            "single-file eval buckets must be sorted with 'eval' default");
+
+    // Strict training reader (out_bucket == nullptr) must still reject extra fields.
+    bool strict_rejected = false;
+    try {
+      rwkv7_state_tuning::JsonlTextReader strict_reader(multi.string());
+      std::vector<rwkv7_state_tuning::TextSegment> segs;
+      (void)strict_reader.next(segs);
+    } catch (const std::runtime_error &) {
+      strict_rejected = true;
+    }
+    require(strict_rejected,
+            "training JsonlTextReader must still reject unknown 'bucket' key");
   } catch (...) {
     fs::remove_all(dir);
     throw;
@@ -227,7 +298,7 @@ void test_gpu_score_and_spike_guard() {
   trainer.apply_update(1e-3f, 1, 1.0f, gnorm, 0.25f);
   require(cudaStreamSynchronize(stream) == cudaSuccess, "sync");
 
-  // 3. Checkpoint extra_meta round-trip (WSD token budget & Spike Guard state)
+  // 3. Checkpoint extra_meta round-trip (optimizer_step, WSD token budget, Spike Guard)
   {
     namespace fs = std::filesystem;
     const fs::path ckpt_dir =
@@ -235,6 +306,7 @@ void test_gpu_score_and_spike_guard() {
     fs::remove_all(ckpt_dir);
     try {
       Json::Value extra(Json::objectValue);
+      extra["optimizer_step"] = Json::UInt64(72);
       extra["total_trained_tokens"] = Json::UInt64(750000);
       extra["decay_start_tokens"] = Json::UInt64(500000);
       extra["decay_start_recorded"] = true;
@@ -248,7 +320,8 @@ void test_gpu_score_and_spike_guard() {
                      state.n, &loaded_extra);
       require(r_step == 75 && r_epoch == 2 && r_row == 150,
               "resume core progress mismatch");
-      require(loaded_extra["total_trained_tokens"].asUInt64() == 750000 &&
+      require(loaded_extra["optimizer_step"].asUInt64() == 72 &&
+                  loaded_extra["total_trained_tokens"].asUInt64() == 750000 &&
                   loaded_extra["decay_start_tokens"].asUInt64() == 500000 &&
                   loaded_extra["decay_start_recorded"].asBool() &&
                   loaded_extra["spikes_total"].asUInt64() == 3,
@@ -258,6 +331,58 @@ void test_gpu_score_and_spike_guard() {
       throw;
     }
     fs::remove_all(ckpt_dir);
+  }
+
+  // 4. Decoupled AdamW weight_decay decays adapter factors under zero gradient,
+  //    while keeping pretrained native gates strictly un-decayed (wd = 0).
+  {
+    auto view_wd = fix.view;
+    Json::Value wd_cfg = cfg;
+    wd_cfg["native_gates"] = "w";
+    wd_cfg["lr_gate_mult"] = 1.0f;
+    wd_cfg["weight_decay"] = 0.5f;
+    rwkv_bf16_miss::Trainer wd_trainer(view_wd, /*rank=*/4, /*alpha=*/4.0f,
+                                       "all", /*time=*/8, wd_cfg, stream);
+    std::vector<uint16_t> before(wd_trainer.forward_size());
+    require(cudaMemcpyAsync(before.data(), wd_trainer.forward_data(),
+                            before.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+            "download wd before");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync wd before");
+    wd_trainer.zero_gradient();
+    wd_trainer.apply_update(/*lr=*/0.1f, /*step=*/1, /*max_grad_norm=*/1.0f,
+                            /*grad_norm=*/0.0, /*extra_scale=*/1.0f);
+    std::vector<uint16_t> after(wd_trainer.forward_size());
+    require(cudaMemcpyAsync(after.data(), wd_trainer.forward_data(),
+                            after.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+            "download wd after");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "sync wd after");
+
+    // Adapter A slice is non-zero at init and must shrink by ~(1 - 0.1 * 0.5) = 0.95.
+    const auto &t0 = wd_trainer.targets().front();
+    const std::size_t a_begin = t0.a_offset;
+    const std::size_t a_end = a_begin + static_cast<std::size_t>(t0.rank) * t0.in;
+    double norm_before = 0.0, norm_after = 0.0;
+    for (std::size_t i = a_begin; i < a_end; ++i) {
+      const float fb = to_float(*reinterpret_cast<const bf16 *>(&before[i]));
+      const float fa = to_float(*reinterpret_cast<const bf16 *>(&after[i]));
+      norm_before += double(fb) * fb;
+      norm_after += double(fa) * fa;
+    }
+    require(norm_before > 0.0, "adapter A init norm must be positive");
+    near(std::sqrt(norm_after / norm_before), 0.95, 1e-2,
+         "decoupled AdamW weight_decay ratio on adapter A");
+
+    // Pretrained native gate tail (after all adapter targets) must stay exact.
+    const auto &tlast = wd_trainer.targets().back();
+    const std::size_t native_begin =
+        tlast.a_offset + static_cast<std::size_t>(tlast.rank) * tlast.in;
+    require(native_begin < before.size(), "expected native gate weights");
+    for (std::size_t i = native_begin; i < before.size(); ++i) {
+      require(before[i] == after[i],
+              "pretrained native gates must not be decayed by adapter weight_decay");
+    }
   }
   (void)cudaStreamDestroy(stream);
 }

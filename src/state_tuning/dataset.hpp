@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -23,10 +24,28 @@ struct TextSegment {
   float teacher_logp = 0.0f;
 };
 
+struct JsonlRowOffset {
+  std::uint64_t offset = 0;
+  std::size_t line_number = 0;
+};
+
+// Parses one JSONL row into segments. When `out_bucket` is non-null, an
+// optional string `"bucket"` field is accepted and written to `*out_bucket`
+// (cleared when absent); when null, any extra top-level field is rejected.
+std::vector<TextSegment> parse_jsonl_row(const std::string &line,
+                                         const std::string &path = {},
+                                         std::size_t line_number = 0,
+                                         std::string *out_bucket = nullptr);
+
+// Scans byte offsets of all non-empty lines in a JSONL file (binary mode) for
+// deterministic shuffled O(1) random-access reading and exact cursor resume.
+std::vector<JsonlRowOffset> index_jsonl_rows(const std::string &path);
+
 class JsonlTextReader {
 public:
   explicit JsonlTextReader(const std::string &path);
-  bool next(std::vector<TextSegment> &segments);
+  bool next(std::vector<TextSegment> &segments,
+            std::string *out_bucket = nullptr);
   // Plain {"text": ...} rows only; throws on rows with masked segments.
   bool next(std::string &text);
   std::size_t line_number() const { return line_number_; }

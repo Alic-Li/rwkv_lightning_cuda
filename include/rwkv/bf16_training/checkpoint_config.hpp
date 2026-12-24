@@ -49,7 +49,8 @@ inline bool checkpoint_config_matches(Json::Value saved,
     if (allow_batch_reshape) {
       for (const char *key :
            {"batch_size", "planned_steps", "lr", "lr_final", "warmup_steps",
-            "lr_schedule", "stable_steps", "target_tokens"}) {
+            "lr_schedule", "stable_steps", "lr_steps", "target_tokens",
+            "weight_decay"}) {
         saved.removeMember(key);
         want.removeMember(key);
       }

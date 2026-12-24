@@ -49,6 +49,9 @@ Trainer::Trainer(rwkv_bf16_training::FrozenModelView &model, int rank,
   lr_a_mult_ = config_.get("lr_a_mult", 1.0f).asFloat();
   mult_b_ = config_.get("lr_b_mult", 1.0f).asFloat();
   mult_gate_ = config_.get("lr_gate_mult", 1.0f).asFloat();
+  weight_decay_ = config_.get("weight_decay", 0.0f).asFloat();
+  if (!std::isfinite(weight_decay_) || weight_decay_ < 0.0f)
+    throw std::invalid_argument("weight_decay must be finite and >= 0");
   if (gates.find_first_not_of("wagv") != std::string::npos ||
       std::set<char>(gates.begin(), gates.end()).size() != gates.size() ||
       (!gates.empty() && (!nora_ || targets != "all")) ||
@@ -357,10 +360,11 @@ void Trainer::apply_update(float lr, uint64_t step, float max_grad_norm,
     adam.grad_scale = static_cast<float>(static_cast<double>(max_grad_norm) /
                                          grad_norm);
   adam.grad_scale *= extra_scale;
-  auto apply = [&](size_t off, size_t n, float mult) {
+  auto apply = [&](size_t off, size_t n, float mult, float wd) {
     if (mult <= 0.0f || n == 0)
       return;
     adam.learning_rate = lr * mult;
+    adam.weight_decay = wd;
     rwkv_bf16_training::adam_update_state_f32(
         stream_, master_.p + off, gradient_.p + off, m_.p + off, v_.p + off, n,
         step, adam, true);
@@ -369,15 +373,17 @@ void Trainer::apply_update(float lr, uint64_t step, float max_grad_norm,
   if (!nora_ ||
       (std::abs(lr_a_mult_ - 1.0f) <= 1.0e-6f &&
        std::abs(mult_b_ - 1.0f) <= 1.0e-6f)) {
-    apply(0, end, 1.0f);
+    apply(0, end, 1.0f, weight_decay_);
   } else {
     for (const auto &t : targets_) {
-      apply(t.offset, size_t(t.out) * rank_, mult_b_);
-      apply(t.a_offset, size_t(t.in) * rank_, lr_a_mult_);
+      apply(t.offset, size_t(t.out) * rank_, mult_b_, weight_decay_);
+      apply(t.a_offset, size_t(t.in) * rank_, lr_a_mult_, weight_decay_);
     }
   }
+  // Pretrained native RWKV gates are initialized from the base checkpoint; keep
+  // weight decay at 0.0 on them to avoid shrinking pretrained decay/gate scales.
   if (end < master_.n)
-    apply(end, master_.n - end, mult_gate_);
+    apply(end, master_.n - end, mult_gate_, 0.0f);
   sync_forward_weights();
 }
 double Trainer::update(float lr, uint64_t step, float max_grad_norm) {

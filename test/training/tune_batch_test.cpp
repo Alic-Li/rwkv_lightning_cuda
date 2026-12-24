@@ -1,4 +1,5 @@
 #include "app/tune_modules/batch.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -67,6 +68,92 @@ void read_batches(const char *vocab, const char *path) {
         std::string(error.what()).find("exceeds ctx") != std::string::npos;
   }
   require(rejected, "enforce ctx before trimming masked positions");
+
+  // Deterministic epoch shuffling + exact zero-duplication resume cursor
+  const auto p1a = deterministic_epoch_permutation(16, 42, 1);
+  const auto p1b = deterministic_epoch_permutation(16, 42, 1);
+  const auto p2 = deterministic_epoch_permutation(16, 42, 2);
+  require(p1a == p1b, "epoch permutation must be deterministic");
+  require(p1a != p2, "distinct epochs must produce distinct permutations");
+  {
+    auto sorted = p1a;
+    std::sort(sorted.begin(), sorted.end());
+    for (std::size_t i = 0; i < sorted.size(); ++i)
+      require(sorted[i] == i, "epoch permutation must be a bijection");
+  }
+
+  const auto shuf_path =
+      std::filesystem::temp_directory_path() / "rwkv_tune_shuffle_test.jsonl";
+  {
+    std::ofstream f(shuf_path, std::ios::binary | std::ios::trunc);
+    // Mix LF and CRLF + blank lines to test cross-platform offset indexing.
+    f << R"({"text":"alpha one"})" << "\n";
+    f << "\r\n";
+    f << R"({"text":"bravo two"})" << "\r\n";
+    f << R"({"text":"charlie three"})" << "\n";
+    f << R"({"text":"delta four"})" << "\r\n";
+    f << R"({"text":"echo five"})" << "\n";
+    f << R"({"text":"foxtrot six"})" << "\n";
+  }
+  try {
+    BatchReader full_reader(shuf_path.string(), tokenizer, 2, 32, 0, true, 999,
+                            1);
+    std::vector<std::vector<int>> full_order;
+    std::uint64_t mid_cursor = 0;
+    int batch_idx = 0;
+    while (true) {
+      auto b = full_reader.next();
+      if (b.batch.empty())
+        break;
+      for (const auto &s : b.batch)
+        full_order.push_back(s.tokens);
+      if (batch_idx == 1)
+        mid_cursor = b.end_row;
+      ++batch_idx;
+      if (b.exhausted)
+        break;
+    }
+    require(full_order.size() == 6 && mid_cursor == 4,
+            "shuffled pass must visit all 6 rows once");
+
+    // Resume mid-epoch from mid_cursor and confirm exact remaining rows
+    BatchReader resumed_shuf(shuf_path.string(), tokenizer, 2, 32, mid_cursor,
+                             true, 999, 1);
+    std::vector<std::vector<int>> tail_order;
+    while (true) {
+      auto b = resumed_shuf.next();
+      if (b.batch.empty())
+        break;
+      for (const auto &s : b.batch)
+        tail_order.push_back(s.tokens);
+      if (b.exhausted)
+        break;
+    }
+    require(tail_order.size() == 2 && tail_order[0] == full_order[4] &&
+                tail_order[1] == full_order[5],
+            "shuffled resume must yield exact remaining rows with zero dupes");
+
+    // Boundary: resume_row == dataset_rows returns exhausted empty batch cleanly.
+    BatchReader end_shuf(shuf_path.string(), tokenizer, 2, 32, 6, true, 999, 1);
+    const auto end_b = end_shuf.next();
+    require(end_b.exhausted && end_b.batch.empty() && end_b.end_row == 6,
+            "shuffled resume at exact EOF must be exhausted");
+
+    // Out-of-bounds resume_row must throw.
+    bool oob_threw = false;
+    try {
+      BatchReader bad_shuf(shuf_path.string(), tokenizer, 2, 32, 7, true, 999,
+                           1);
+      (void)bad_shuf;
+    } catch (const std::runtime_error &) {
+      oob_threw = true;
+    }
+    require(oob_threw, "shuffled resume past EOF must throw");
+  } catch (...) {
+    std::filesystem::remove(shuf_path);
+    throw;
+  }
+  std::filesystem::remove(shuf_path);
 }
 
 void group_samples() {
