@@ -30,6 +30,7 @@ struct Options {
         tis_cap = 0.0f;
   float kl_beta = 0.0f, kl_exp_cap = 10.0f;
   AnchorOpdConfig opd;
+  AdvantageEquilibriumConfig adv_eq;
 };
 Options parse(int argc, char **argv, bool miss, bool nora);
 

@@ -1062,6 +1062,20 @@ def main():
                    help="optional TIS importance-ratio cap sent to /v1/train (default: 0.0)")
     p.add_argument("--adv-clip", type=float, default=0.0,
                    help="optional symmetric clip bound on advantages before /v1/train (0 disables; default: 0.0)")
+    p.add_argument("--adv-length-norm", choices=("none", "seq", "sqrt"), default="none",
+                   help="server-side Advantage Equilibrium episode length normalization (default: none)")
+    p.add_argument("--adv-length-min-scale", type=float, default=0.1,
+                   help="lower clamp for Advantage Equilibrium length scale (default: 0.1)")
+    p.add_argument("--adv-length-max-scale", type=float, default=1.5,
+                   help="upper clamp for Advantage Equilibrium length scale (default: 1.5)")
+    p.add_argument("--adv-neg-scale", type=float, default=1.0,
+                   help="Advantage Equilibrium negative advantage multiplier, 0.0=Online RFT (default: 1.0)")
+    p.add_argument("--adv-max-neg-pos-ratio", type=float, default=0.0,
+                   help="Advantage Equilibrium global neg_mass <= ratio * pos_mass cap, 0 disables (default: 0.0)")
+    p.add_argument("--adv-neg-damp-floor", type=float, default=0.35,
+                   help="Advantage Equilibrium safety floor on negative damping factor (default: 0.35)")
+    p.add_argument("--adv-no-l1-cap", action="store_true",
+                   help="disable Advantage Equilibrium scale-preserving L1 mass cap")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--judge", default="auto",
                    help="built-in verifiable judge (auto, exact, answer, math, tool_call, json) "
@@ -1097,6 +1111,18 @@ def main():
         p.error("tis-cap must be finite and >= 0")
     if not math.isfinite(args.adv_clip) or args.adv_clip < 0.0:
         p.error("adv-clip must be finite and >= 0")
+    if not math.isfinite(args.adv_length_min_scale) or not 0.0 < args.adv_length_min_scale <= 1.0:
+        p.error("adv-length-min-scale must be finite and in (0, 1]")
+    if not math.isfinite(args.adv_length_max_scale) or not 1.0 <= args.adv_length_max_scale <= 100.0:
+        p.error("adv-length-max-scale must be finite and in [1, 100]")
+    if args.adv_length_min_scale > args.adv_length_max_scale:
+        p.error("adv-length-min-scale must be <= adv-length-max-scale")
+    if not math.isfinite(args.adv_neg_scale) or not 0.0 <= args.adv_neg_scale <= 2.0:
+        p.error("adv-neg-scale must be finite and in [0, 2]")
+    if not math.isfinite(args.adv_max_neg_pos_ratio) or not 0.0 <= args.adv_max_neg_pos_ratio <= 10.0:
+        p.error("adv-max-neg-pos-ratio must be finite and in [0, 10]")
+    if not math.isfinite(args.adv_neg_damp_floor) or not 0.0 <= args.adv_neg_damp_floor <= 1.0:
+        p.error("adv-neg-damp-floor must be finite and in [0, 1]")
 
     try:
         judge, _, judge_label = resolve_judge(args.judge)
@@ -1116,6 +1142,17 @@ def main():
         p.error("group-size exceeds server max_batch")
     if args.kl_beta > 0.0 and not health.get("reference_version"):
         p.error("server /health did not expose reference_version required for --kl-beta > 0")
+    send_adv_eq = (
+        args.adv_length_norm != "none"
+        or args.adv_neg_scale != 1.0
+        or args.adv_max_neg_pos_ratio > 0.0
+        or args.adv_no_l1_cap
+        or args.adv_length_min_scale != 0.1
+        or args.adv_length_max_scale != 1.5
+        or args.adv_neg_damp_floor != 0.35
+    )
+    if send_adv_eq and not (health.get("advantage_equilibrium") or {}).get("supported"):
+        p.error("server /health did not advertise advantage_equilibrium.supported=true; rebuild/restart the RL server")
 
     version = health["policy_version"]
     reference_version = health.get("reference_version")
@@ -1256,6 +1293,16 @@ def main():
                     train_body["ppo_dual_clip"] = args.ppo_dual_clip
                 if args.tis_cap > 0.0:
                     train_body["tis_cap"] = args.tis_cap
+                if send_adv_eq:
+                    train_body["advantage_equilibrium"] = {
+                        "length_norm": args.adv_length_norm,
+                        "length_min_scale": args.adv_length_min_scale,
+                        "length_max_scale": args.adv_length_max_scale,
+                        "neg_scale": args.adv_neg_scale,
+                        "max_neg_pos_ratio": args.adv_max_neg_pos_ratio,
+                        "neg_damp_floor": args.adv_neg_damp_floor,
+                        "preserve_l1_cap": not args.adv_no_l1_cap,
+                    }
 
                 train = api.call("/v1/train", train_body)
                 step_num = train["step"]
@@ -1316,6 +1363,8 @@ def main():
             if "grad_norm_b" in train and "grad_norm_a" in train:
                 report["grad_norm_b"] = train["grad_norm_b"]
                 report["grad_norm_a"] = train["grad_norm_a"]
+            if "advantage_equilibrium" in train:
+                report["advantage_equilibrium"] = train["advantage_equilibrium"]
             metrics.write(json.dumps(report, allow_nan=False) + "\n")
             metrics.flush()
             bar.set_postfix(

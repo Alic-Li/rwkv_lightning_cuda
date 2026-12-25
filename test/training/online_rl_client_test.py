@@ -502,6 +502,155 @@ class EndToEndLoopTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_main_forwards_advantage_equilibrium_and_requires_health_support(self):
+        calls = []
+
+        def make_server(supported):
+            state = {"step": 0, "published_step": 0, "version": "v0"}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def _send(self, code, payload):
+                    data = json.dumps(payload).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def do_GET(self):
+                    if self.path == "/health":
+                        payload = {
+                            "default_stop": ["</answer>"],
+                            "default_max_tokens": 16,
+                            "step": state["step"],
+                            "published_step": state["published_step"],
+                            "max_batch": 8,
+                            "ctx": 128,
+                            "policy_version": state["version"],
+                            "reference_version": "v0",
+                        }
+                        if supported:
+                            payload["advantage_equilibrium"] = {"supported": True}
+                        self._send(200, payload)
+                    else:
+                        self._send(404, {"error": "not found"})
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode())
+                    calls.append((self.path, body))
+                    if self.path == "/v1/tokenize":
+                        self._send(200, {"tokens": [1, 2, 3]})
+                    elif self.path == "/v1/completions":
+                        self._send(200, {
+                            "policy_version": state["version"],
+                            "completions": [
+                                completion([4, 5], matched="</answer>", text=">ok</think><answer>42</answer>"),
+                                completion([6, 7], matched="</answer>", text=">no</think><answer>99</answer>"),
+                            ],
+                            "cached_prompt_tokens": 0,
+                            "prefill_tokens": 6,
+                            "generated_tokens": 4,
+                            "seconds": 0.1,
+                        })
+                    elif self.path == "/v1/train":
+                        state["step"] += 1
+                        self._send(200, {
+                            "loss": 0.1,
+                            "grad_norm": 0.2,
+                            "learning_rate": body["learning_rate"],
+                            "step": state["step"],
+                            "trained_tokens": 4,
+                            "total_tokens": 10,
+                            "seconds": 0.1,
+                            "updated": True,
+                            "advantage_equilibrium": {
+                                "enabled": True,
+                                "eff_neg_pos_ratio": 1.0,
+                                "neg_damp_applied": 1.0,
+                                "l1_rescale_applied": 1.0,
+                            },
+                        })
+                    elif self.path == "/v1/publish":
+                        state["published_step"] = body["expected_step"]
+                        state["version"] = f"v{state['published_step']}"
+                        self._send(200, {"policy_version": state["version"], "step": state["published_step"]})
+                    else:
+                        self._send(404, {"error": "not found"})
+
+            httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            return httpd
+
+        # 1. Server lacking advantage_equilibrium.supported must fail fast.
+        httpd_old = make_server(supported=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_path = Path(tmp) / "data.jsonl"
+                data_path.write_text(json.dumps({"prompt": "User: 21+21?\n\nAssistant: <think", "answer": "42"}) + "\n")
+                old_argv = sys.argv
+                sys.argv = [
+                    "online_rl.py",
+                    "--url", f"http://127.0.0.1:{httpd_old.server_address[1]}",
+                    "--data", str(data_path),
+                    "--steps", "1",
+                    "--group-size", "2",
+                    "--lr", "1e-5",
+                    "--adv-length-norm", "seq",
+                    "--adv-max-neg-pos-ratio", "1.35",
+                ]
+                try:
+                    with self.assertRaises(SystemExit) as cm:
+                        online_rl.main()
+                    self.assertNotEqual(cm.exception.code, 0)
+                finally:
+                    sys.argv = old_argv
+        finally:
+            httpd_old.shutdown()
+            httpd_old.server_close()
+
+        # 2. Server advertising support receives advantage_equilibrium config and metrics persist telemetry.
+        calls.clear()
+        httpd_new = make_server(supported=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                data_path = Path(tmp) / "data.jsonl"
+                metrics_path = Path(tmp) / "metrics.jsonl"
+                data_path.write_text(json.dumps({"prompt": "User: 21+21?\n\nAssistant: <think", "answer": "42"}) + "\n")
+                old_argv = sys.argv
+                sys.argv = [
+                    "online_rl.py",
+                    "--url", f"http://127.0.0.1:{httpd_new.server_address[1]}",
+                    "--data", str(data_path),
+                    "--steps", "1",
+                    "--group-size", "2",
+                    "--lr", "1e-5",
+                    "--adv-length-norm", "seq",
+                    "--adv-max-neg-pos-ratio", "1.35",
+                    "--adv-neg-damp-floor", "0.35",
+                    "--metrics", str(metrics_path),
+                ]
+                try:
+                    online_rl.main()
+                finally:
+                    sys.argv = old_argv
+                train_calls = [body for path, body in calls if path == "/v1/train"]
+                self.assertEqual(len(train_calls), 1)
+                eq = train_calls[0]["advantage_equilibrium"]
+                self.assertEqual(eq["length_norm"], "seq")
+                self.assertEqual(eq["max_neg_pos_ratio"], 1.35)
+                self.assertEqual(eq["neg_damp_floor"], 0.35)
+                self.assertTrue(eq["preserve_l1_cap"])
+                rec = json.loads(metrics_path.read_text().splitlines()[0])
+                self.assertTrue(rec["advantage_equilibrium"]["enabled"])
+        finally:
+            httpd_new.shutdown()
+            httpd_new.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

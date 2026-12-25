@@ -531,6 +531,95 @@ def main():
                 assert ao_ep["episodes"] == 2, ao_ep
                 assert ao_ep["active_tokens"] == 14 and ao_ep["neutral_tokens"] == 6, ao_ep
                 assert ao_ep["sign_violations"] == 0 and ao_ep["max_zero_mean_residual"] < 1e-12, ao_ep
+            # Advantage Equilibrium HTTP acceptance:
+            # 1. /health advertises advantage_equilibrium defaults and CLI overrides.
+            # 2. Inactive override matches baseline bit-identically.
+            # 3. seq length norm + max_neg_pos_ratio=1.35 + neg_damp_floor=0.35 caps
+            #    asymmetric short-pass vs long-fail gradient mass cleanly and composes
+            #    with AnchorOPD.
+            # 4. Online RFT (neg_scale=0.0) with enforce_rl_metrics=True updates
+            #    expected_is_tokens cleanly without triggering false 409 gate failures.
+            short_pass = [98, 99, 100]
+            long_fail = [98, 104, 105, 106, 107, 108, 109, 110, 111]
+            with server(args, "nora", "nora-adv-eq-base", state=args.state) as api_eq_base:
+                hq = api_eq_base.call("/health")
+                assert hq["advantage_equilibrium"]["supported"] is True, hq["advantage_equilibrium"]
+                assert hq["advantage_equilibrium"]["length_norm"] == "none", hq["advantage_equilibrium"]
+                r_eq_base = api_eq_base.call("/v1/train", dict(
+                    policy_version=hq["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0),
+                        dict(tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-1.0),
+                    ],
+                ))
+            with server(args, "nora", "nora-adv-eq-off", state=args.state) as api_eq_off:
+                hq = api_eq_off.call("/health")
+                r_eq_off = api_eq_off.call("/v1/train", dict(
+                    policy_version=hq["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    advantage_equilibrium={"length_norm": "none", "neg_scale": 1.0, "max_neg_pos_ratio": 0.0},
+                    samples=[
+                        dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0),
+                        dict(tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-1.0),
+                    ],
+                ))
+                assert math.isclose(r_eq_off["grad_norm"], r_eq_base["grad_norm"], rel_tol=1e-5, abs_tol=1e-6), (r_eq_off, r_eq_base)
+                assert r_eq_off["advantage_equilibrium"]["enabled"] is False, r_eq_off["advantage_equilibrium"]
+            with server(args, "nora", "nora-adv-eq-on", state=args.state,
+                        extra_args=["--adv-length-norm", "seq", "--adv-max-neg-pos-ratio", "1.35", "--adv-neg-damp-floor", "0.35"]) as api_eq_on:
+                hq = api_eq_on.call("/health")
+                assert hq["advantage_equilibrium"]["length_norm"] == "seq", hq["advantage_equilibrium"]
+                assert math.isclose(hq["advantage_equilibrium"]["max_neg_pos_ratio"], 1.35, rel_tol=1e-6), hq["advantage_equilibrium"]
+                # Bad override must return HTTP 400 before any update.
+                api_eq_on.call("/v1/train", dict(
+                    policy_version=hq["policy_version"], learning_rate=1e-3,
+                    advantage_equilibrium={"length_norm": "bogus"},
+                    samples=[dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0)],
+                ), status=400)
+                r_eq_on = api_eq_on.call("/v1/train", dict(
+                    policy_version=hq["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    samples=[
+                        dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0),
+                        dict(tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-1.0),
+                    ],
+                ))
+                eqm = r_eq_on["advantage_equilibrium"]
+                assert eqm["enabled"] is True and eqm["active_episodes"] == 2, eqm
+                assert math.isclose(eqm["eff_neg_pos_ratio"], 1.35, rel_tol=1e-4), eqm
+                assert math.isclose(eqm["neg_damp_applied"], 0.81, rel_tol=1e-3), eqm
+                assert not math.isclose(r_eq_on["grad_norm"], r_eq_base["grad_norm"], rel_tol=1e-4), (r_eq_on["grad_norm"], r_eq_base["grad_norm"])
+            with server(args, "nora", "nora-adv-eq-rft", state=args.state) as api_rft:
+                hr = api_rft.call("/health")
+                lp_pass = api_rft.call("/v1/logprobs", dict(policy_version=hr["policy_version"], sequences=[short_pass], temperature=1.0))["logprobs"][0]
+                lp_fail = api_rft.call("/v1/logprobs", dict(policy_version=hr["policy_version"], sequences=[long_fail], temperature=1.0))["logprobs"][0]
+                r_rft = api_rft.call("/v1/train", dict(
+                    policy_version=hr["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    enforce_rl_metrics=True,
+                    advantage_equilibrium={"neg_scale": 0.0},
+                    samples=[
+                        dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0, behavior_logprobs=[None] + lp_pass),
+                        dict(tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-1.0, behavior_logprobs=[None] + lp_fail),
+                    ],
+                ))
+                assert r_rft["updated"] is True and r_rft["expected_is_tokens"] == 2 and r_rft["is_tokens"] == 2, r_rft
+                assert r_rft["advantage_equilibrium"]["neg_tokens"] == 0, r_rft["advantage_equilibrium"]
+            # Composition: AnchorOPD + Advantage Equilibrium run together cleanly
+            # with zero sign violations and capped global neg/pos ratio.
+            with server(args, "nora", "nora-opd-plus-adv-eq", state=args.state) as api_comp:
+                hc = api_comp.call("/health")
+                r_comp = api_comp.call("/v1/train", dict(
+                    policy_version=hc["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    anchor_opd={"lambda": 0.35, "min_class_tokens": 2},
+                    advantage_equilibrium={"length_norm": "seq", "max_neg_pos_ratio": 1.35, "neg_damp_floor": 0.35},
+                    samples=[
+                        dict(episode_id="ep-pos", tokens=seq_a, loss_mask=[0, 1, 1, 1, 1, 1], advantages=0.5,
+                             teacher_priv_logprobs=priv_a, teacher_blind_logprobs=blind_a, token_classes=cls_seq),
+                        dict(episode_id="ep-neg", tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-0.5,
+                             teacher_pmi=[None, -1.0, 0.5, -0.8, 0.6, -0.4, 0.2, 0.5, 0.4]),
+                    ],
+                ))
+                assert r_comp["anchor_opd"]["enabled"] is True and r_comp["anchor_opd"]["sign_violations"] == 0, r_comp["anchor_opd"]
+                assert r_comp["advantage_equilibrium"]["enabled"] is True, r_comp["advantage_equilibrium"]
+                assert r_comp["advantage_equilibrium"]["eff_neg_pos_ratio"] <= 1.35 + 1e-4, r_comp["advantage_equilibrium"]
             # Verify ortho produces strictly smaller initial grad_norm than legacy paper
             # AND verify legacy paper checkpoints resume cleanly without CLI flags.
             seq = [98, 99, 100, 101, 102, 103]
