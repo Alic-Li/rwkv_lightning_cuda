@@ -1,21 +1,21 @@
 // OpenMOSE RWKV7-G1l-7.2B sidecar v1. Architecture and commit protocol:
 // https://github.com/OpenMOSE/RWKV-Infer-Next/blob/b22a905/docs/mtp.md
 #include "drafter.hip.hpp"
+#include "mtp_kernels.hip.hpp"
 #include "rwkv7_fast_v4_kernels.hip.hpp"
 #include "rwkv_asym_a16.hip.hpp"
 #include "rwkv/io/mtp_sidecar.hpp"
+#include <cstdlib>
 #include <iostream>
 
 namespace rwkv7_server::modeling {
 namespace {
 using namespace mtp;
 
-// HIP stores signed W8A16 rows in NK order with one scale per vocabulary ID.
-__global__ void gather_head(const int32_t* ids, const int8_t* bytes, const half* scale, half* out) {
-  const int row = ids[blockIdx.x];
-  const float factor = __half2float(scale[row]);
-  for (int c = threadIdx.x; c < C; c += blockDim.x)
-    out[blockIdx.x * C + c] = __float2half(bytes[row * C + c] * factor);
+void quantize_nk(const MtpWeights::Buffer& src, MtpWeights::W8Matrix& dst, int N, int K) {
+  dst.scale.resize(N, "MTP W8 scale");
+  dst.i8.resize(static_cast<std::size_t>(N) * K, "MTP W8 nk");
+  quantize_f16_to_i8_nk_launch(nullptr, N, K, src.p, dst.i8.p, dst.scale.p);
 }
 
 }  // namespace
@@ -26,8 +26,15 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights
       main.dims.head_size != HeadSize || !main.gpu_emb_ln0_f16.p)
     throw std::runtime_error("MTP requires RWKV7 7.2B dimensions and RWKV_HIP_GPU_EMB=1");
   auto m = std::make_shared<MtpWeights>();
-  m->depth = options.depth;
+  m->depth = options.max_proposals();
+  m->draft = options.depth;
+  m->min_confidence = options.min_confidence;
+  m->copy_match = options.copy_match;
   m->stats = options.stats;
+  const char* sp_env = std::getenv("RWKV_MTP_SPARSE");
+  m->use_sparse_value = main.gfx90a && !(sp_env && *sp_env == '0');
+  const char* w8_env = std::getenv("RWKV_MTP_W8");
+  m->use_w8 = w8_env ? (*w8_env != '0') : main.gfx90a;
   rwkv::mtp_io::Sidecar file(path);
   auto ids = rwkv::mtp_io::read_vocab(file, V);
 
@@ -35,7 +42,7 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights
   m->ids.resize(DraftVocab, "MTP vocab");
   std::vector<int32_t> shortlist(ids.begin(), ids.begin() + DraftVocab);
   check_hip(hipMemcpy(m->ids.p, shortlist.data(), DraftVocab * sizeof(int32_t), hipMemcpyHostToDevice),
-             "MTP vocab");
+            "MTP vocab");
   m->head.resize(DraftVocab * C, "MTP head");
   if (!head.is_quantized()) {
     rwkv7_v4_gather_emb_f16_launch(nullptr, DraftVocab, C, m->ids.p, hp(&head), m->head.p);
@@ -49,8 +56,8 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights
   } else {
     if (!head.is_int8() || head.i8_transposed || head.i8_packed || head.scale.n != V)
       throw std::runtime_error("invalid W8A16 main head for MTP");
-    gather_head<<<DraftVocab, 256>>>(m->ids.p, head.i8.p,
-                                     reinterpret_cast<const half*>(head.scale.p), m->head.p);
+    gather_head_f16_launch(nullptr, m->ids.p, head.i8.p,
+                           reinterpret_cast<const half*>(head.scale.p), m->head.p);
   }
   check_hip(hipGetLastError(), "gather MTP head");
   DeviceBuffer<uint16_t> staging;
@@ -58,7 +65,7 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights
     auto data = file.read<uint16_t>(key, shape);
     staging.resize(data.size(), "stage MTP weights");
     check_hip(hipMemcpy(staging.p, data.data(), data.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
-               "upload MTP weights");
+              "upload MTP weights");
     w.resize(data.size(), "MTP weights");
     rwkv7_v4_bf16_to_f16_launch(nullptr, staging.p, reinterpret_cast<uint16_t*>(w.p), data.size());
   };
@@ -88,8 +95,38 @@ std::shared_ptr<MtpWeights> load_mtp(const MtpOptions& options, const HipWeights
   load(m->mix, "blk.ffn.x_k", {1, 1, C});
   load(m->key, "blk.ffn.key.weight", {4 * C, C});
   load(m->value, "blk.ffn.value.weight", {C, 4 * C});
+  if (m->use_sparse_value) {
+    m->value_kn.resize(static_cast<std::size_t>(4 * C) * C, "MTP value KN");
+    transpose_f16_launch(nullptr, C, 4 * C, m->value.p, m->value_kn.p);
+  }
+  if (m->use_w8) {
+    quantize_nk(m->fusion, m->fusion_w8, C, 3 * C);
+    quantize_nk(m->projection, m->projection_w8, C, 2 * C);
+    quantize_nk(m->q, m->q_w8, H * D, C);
+    quantize_nk(m->k, m->k_w8, KV * D, C);
+    quantize_nk(m->v, m->v_w8, KV * D, C);
+    quantize_nk(m->gate, m->gate_w8, H * D, C);
+    quantize_nk(m->out, m->out_w8, C, H * D);
+    quantize_nk(m->key, m->key_w8, 4 * C, C);
+    quantize_nk(m->value, m->value_w8, C, 4 * C);
+    m->head_w8.scale.resize(DraftVocab, "MTP head W8 scale");
+    m->head_w8.i8.resize(static_cast<std::size_t>(DraftVocab) * C, "MTP head W8 nk");
+    if (head.is_int8() && !head.i8_transposed && !head.i8_packed && head.scale.n == V) {
+      gather_head_i8_nk_launch(nullptr, m->ids.p, head.i8.p,
+                               reinterpret_cast<const half*>(head.scale.p),
+                               m->head_w8.i8.p, m->head_w8.scale.p);
+    } else {
+      quantize_f16_to_i8_nk_launch(nullptr, DraftVocab, C, m->head.p,
+                                   m->head_w8.i8.p, m->head_w8.scale.p);
+    }
+    m->fusion = {}; m->projection = {}; m->q = {}; m->k = {}; m->v = {};
+    m->gate = {}; m->out = {}; m->key = {}; m->value = {}; m->head = {};
+  }
   check_hip(hipDeviceSynchronize(), "initialize MTP");
-  std::cerr << "[mtp] " << path << " K=" << m->depth << " taps=" << FirstTap << ',' << SecondTap
+  std::cerr << "[mtp] " << path << " K=" << m->draft << " min_confidence=" << m->min_confidence
+            << " copy_match=" << m->copy_match << " w8=" << (m->use_w8 ? "on" : "off")
+            << " sparse=" << (m->use_sparse_value ? "on" : "off")
+            << " taps=" << FirstTap << ',' << SecondTap
             << " head=" << (head.is_asym() ? (head.quant_bits == 4 ? "SB6-W4" : "SB6-W6")
                                             : (head.is_int8() ? "W8A16" : "FP16")) << '\n';
   return m;

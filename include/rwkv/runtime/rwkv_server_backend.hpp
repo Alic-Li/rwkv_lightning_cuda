@@ -83,6 +83,8 @@ struct GenerateOptions {
   int force_reasoning_token_offset = 0;
   std::shared_ptr<TokenScores> scores;
   std::shared_ptr<TokenConstraint> constraint;
+  // Prompt tokens of a single-row request, for copying speculation.
+  std::shared_ptr<const std::vector<int64_t>> history;
 };
 
 // Adapter selection for a packed continuous-decode batch. Rows are independent
@@ -228,6 +230,9 @@ struct SpeculativeDecoder {
                             GenerationState&, DeviceLogits&) {
     throw std::logic_error("batched speculation unavailable");
   }
+  // Prompt of a single row, before the first advance. When contiguous is false,
+  // some reply tokens between the prompt and the next one are unknown.
+  virtual void history(const std::vector<int64_t>& prompt, bool contiguous) {}
   // Returns true if the sampled token matched a previously verified draft.
   virtual bool advance(int token, int slot, GenerationState&, DeviceLogits&) = 0;
 };
@@ -236,6 +241,7 @@ class IModelBackend {
  public:
   virtual ~IModelBackend() = default;
   virtual std::unique_ptr<SpeculativeDecoder> speculative_decoder(int = 1) const { return {}; }
+  virtual bool wants_history() const { return false; }
 
   virtual GenerationState create_state(int batch_size) const = 0;
   // Simple backends store a contiguous state per row.
@@ -389,6 +395,7 @@ class ModelBackend final : public IModelBackend {
   void sync_decode(const DeviceLogits& logits) const override;
   cudaStream_t decode_stream(const DeviceLogits& logits) const override;
   std::unique_ptr<SpeculativeDecoder> speculative_decoder(int batch_size = 1) const override;
+  bool wants_history() const override;
   bool supports_varlen_forward() const override;
   void forward_decode_indexed_async(
       const std::vector<int64_t>& token_batch,

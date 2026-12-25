@@ -35,6 +35,7 @@ struct ModelBackend::Impl {
   std::string tune_cache_directory;
   modeling::CudaWeights weights;
   int mtp_max_batch_size;
+  int mtp_copy_match;
   std::shared_ptr<modeling::MtpWeights> mtp;
   std::mutex copy_mutex;
   cudaStream_t copy_stream = nullptr;

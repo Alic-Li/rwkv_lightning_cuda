@@ -107,7 +107,10 @@ std::string InferenceEngine::generate_one(const std::string& prompt, GenerationS
   }
 
   std::string result;
-  const auto decode = scheduler().generate(state, logits, options, chunk_size,
+  auto decode_options = options;
+  if (model_->wants_history())
+    decode_options.history = std::make_shared<const std::vector<int64_t>>(encode_prompt(prompt));
+  const auto decode = scheduler().generate(state, logits, decode_options, chunk_size,
                                            [&](int, const std::string& text) {
                                              result += text;
                                              return !emit || (*emit)(stream_index, text);
@@ -227,8 +230,11 @@ InferenceEngine::GenerationStats InferenceEngine::batch_generate_stream_with_sta
     decoded.prefill_seconds = stats.prefill_seconds;
     return decoded;
   };
+  auto decode_options = options;
+  if (batch_size == 1 && model_->wants_history())
+    decode_options.history = std::make_shared<const std::vector<int64_t>>(sorted_prompt_ids.front());
   auto decoded = scheduler().generate(
-      state, logits, options, chunk_size,
+      state, logits, decode_options, chunk_size,
       [&](int row, const std::string& text) { return emit(int(sorted_to_original[row]), text); }, should_stop,
       [&](const GenerationStats& row_decoded) {
         if (on_row_stop) on_row_stop(remap(row_decoded));

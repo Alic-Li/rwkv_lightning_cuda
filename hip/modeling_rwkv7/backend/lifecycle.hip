@@ -15,7 +15,8 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
       use_wkv32(use_wkv32_), chunk_load(chunk_load_),
       cmix_sparse(std::move(cmix_sparse_)),
       weights(load_backend_weights(model_path, chunk_load)),
-      mtp_max_batch_size(options.max_batch_size) {
+      mtp_max_batch_size(options.max_batch_size),
+      mtp_copy_match(options.copy_match) {
   check_hip(hipGetDevice(&device), "query backend device");
   options.validate(use_wkv32);
   if (!options.path.empty()) mtp = load_mtp(options, weights);
@@ -28,6 +29,8 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
     }
   });
 }
+
+bool ModelBackend::wants_history() const { return impl_->mtp && impl_->mtp_copy_match > 0; }
 
 std::unique_ptr<SpeculativeDecoder> ModelBackend::speculative_decoder(int batch_size) const {
   if (batch_size < 1 || batch_size > impl_->mtp_max_batch_size) return {};

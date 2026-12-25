@@ -107,6 +107,10 @@ InferenceEngine::Scheduler::PrefillPassResult InferenceEngine::Scheduler::step_h
     if (!any_row_adapter && !group.draft_checked) {
       group.draft = model->speculative_decoder(static_cast<int>(group.rows.size()));
       group.draft_checked = true;
+      if (group.draft && group.rows.size() == 1) {
+        const auto& row = *group.rows.front();
+        if (const auto& prompt = row.request->options.history) group.draft->history(*prompt, row.step == 1);
+      }
     }
     if (group.draft && group.rows.size() > 1)
       group.draft->verify_batch(decode, group.active_slots, group.state, group.logits);

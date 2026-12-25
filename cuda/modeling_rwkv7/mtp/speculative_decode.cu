@@ -1,12 +1,16 @@
 #include "drafter.cuh"
 #include "copy_slice.cuh"
+#include "rwkv/runtime/mtp_adaptive.hpp"
 #include "wkv.cuh"
-#include <array>
-#include <numeric>
 
 namespace rwkv7_server::modeling {
 namespace {
 using namespace mtp;
+using rwkv7_server::mtp::CopySource;
+using rwkv7_server::mtp::TraceStats;
+using rwkv7_server::mtp::acquire_single_row_decoder;
+using rwkv7_server::mtp::batch_draft_depth;
+using rwkv7_server::mtp::env_flag;
 
 constexpr int WkvHeads = C / HeadSize;
 constexpr int ReplayThreads = 256;
@@ -43,7 +47,7 @@ __global__ void publish_prefix(int batch, int width, int row, int cursor, int st
     for (int j = 0; j < RowsPerThread; ++j) {
       const int k = first_k + j * RowsPerBlock;
       s[j] = rwkv7_apply_delta(s[j], __half2half2(delta.w[k]), __half2half2(delta.k[k]),
-                              v, __half2half2(delta.b[k]), sa);
+                               v, __half2half2(delta.b[k]), sa);
     }
   }
 #pragma unroll
@@ -70,12 +74,14 @@ class Decoder final : public SpeculativeDecoder {
   Drafter drafter;
   GenerationState work;
   DeviceLogits verified;
-  const int batch, depth;
-  const bool stats;
+  const int batch, depth, draft;
+  const float min_confidence;
+  const bool stats, ingest, trace;
+  std::unique_ptr<CopySource> source;
+  TraceStats counters{};
+  bool copying = false;
   std::vector<std::vector<int64_t>> drafts;
   std::vector<int> cursor;
-  int sweeps = 0;
-  std::array<int, MaxDepth> hits{};
   cudaStream_t stream = nullptr;  // Borrow the verification workspace stream after warmup.
 
   void copy_row(const GenerationState& src, int i, GenerationState& dst, int j) {
@@ -112,15 +118,39 @@ class Decoder final : public SpeculativeDecoder {
           const std::string& sparse_, int count)
       : main(main_), sparse(sparse_), drafter(main_, weights, count),
         work(backend.create_state(count)),
-        batch(count), depth(weights.depth), stats(weights.stats), drafts(count), cursor(count) {}
+        batch(count), depth(weights.effective_depth(count)),
+        draft(batch_draft_depth(count, weights.draft, weights.min_confidence)),
+        min_confidence(weights.min_confidence), stats(weights.stats),
+        ingest(env_flag("RWKV_MTP_COPY_INGEST")),
+        trace(env_flag("RWKV_MTP_TRACE")),
+        drafts(count), cursor(count) {
+    if (weights.copy_match && batch == 1) source = std::make_unique<CopySource>(weights.copy_match);
+  }
 
-  ~Decoder() override {
-    if (!stats) return;
-    int accepted = std::accumulate(hits.begin(), hits.end(), 0);
-    std::fprintf(stderr, "[mtp] sweeps=%d accepted=%d tokens=%d hits_by_depth=", sweeps, accepted,
-                 sweeps * batch + accepted);
-    for (int i = 0; i < depth; ++i) std::fprintf(stderr, "%s%d", i ? "," : "", hits[i]);
-    std::fprintf(stderr, " batch=%d\n", batch);
+  void finish() {
+    report();
+    counters.reset();
+    copying = false;
+    std::fill(cursor.begin(), cursor.end(), 0);
+    for (auto& d : drafts) d.clear();
+  }
+
+  void begin(int copy_match) {
+    drafter.reset();
+    if (source) source = std::make_unique<CopySource>(copy_match);
+  }
+
+  void history(const std::vector<int64_t>& prompt, bool contiguous) override {
+    if (!source) return;
+    source->reserve(prompt.size() + 1024);
+    for (int64_t token : prompt) source->append(token);
+    if (!contiguous) source->append(-1);
+  }
+
+  ~Decoder() override { report(); }
+
+  void report() const {
+    if (stats) counters.report(batch, depth, bool(source), min_confidence, trace);
   }
 
   void verify_batch(const std::vector<int64_t>& tokens, const std::vector<int>& slots,
@@ -128,7 +158,26 @@ class Decoder final : public SpeculativeDecoder {
     if (tokens.size() != drafts.size() || slots.size() != drafts.size())
       throw std::invalid_argument("invalid MTP batch size");
     for (int b = 0; b < batch; ++b) validate(b, tokens[b], slots[b], pool, logits);
-    if (sweeps) drafter.propose(stream, verified.rows / batch, cursor, tokens, drafts);
+    const double t0 = trace ? TraceStats::now_ms() : 0;
+    std::vector<int64_t> copy;
+    if (source) source->append(tokens[0]);
+    copying = source && source->propose(depth, copy);
+    if (counters.sweeps && (!copying || ingest)) {
+      drafter.propose(stream, verified.rows / batch, cursor, tokens, drafts,
+                      copying ? 1 : draft, min_confidence);
+      if (!copying) counters.drafted += int(drafts[0].size());
+      if (trace) {
+        const int n = int(drafts[0].size());
+        ++counters.draft_count[n];
+        counters.draft_ms[n] += TraceStats::now_ms() - t0;
+      }
+    }
+    if (copying) {
+      drafts[0] = std::move(copy);
+      ++counters.copy_sweeps;
+      counters.copied += int(drafts[0].size());
+    }
+    const double t1 = trace ? TraceStats::now_ms() : 0;
     std::vector<std::vector<int64_t>> input(batch);
     for (int b = 0; b < batch; ++b) {
       cursor[b] = 0;
@@ -136,21 +185,27 @@ class Decoder final : public SpeculativeDecoder {
       input[b].insert(input[b].end(), drafts[b].begin(), drafts[b].end());
       copy_row(pool, slots[b], work, b);
     }
-    if (!sweeps) {
+    if (!counters.sweeps)
       check_cuda(cudaStreamSynchronize(stream), "prepare first MTP verification");
-    }
     run_backend_forward(main, input, false, sparse, work, verified, false, nullptr,
                         &drafter.verification_outputs());
     stream = backend_workspace_stream(verified);
-    ++sweeps;
+    ++counters.sweeps;
     for (int b = 0; b < batch; ++b) publish(b, slots[b], pool, logits);
     check_cuda(cudaStreamSynchronize(stream), "publish MTP batch");
+    if (trace) {
+      const int width = int(input[0].size());
+      ++counters.verify_count[width];
+      counters.verify_ms[width] += TraceStats::now_ms() - t1;
+    }
   }
 
   bool accept(int b, int token, int slot, GenerationState& pool, DeviceLogits& logits) override {
     validate(b, token, slot, pool, logits);
     if (cursor[b] >= int(drafts[b].size()) || drafts[b][cursor[b]] != token) return false;
-    ++hits[cursor[b]++];
+    ++counters.hits[cursor[b]++];
+    if (source) source->append(token);
+    if (copying) ++counters.copy_hits;
     publish(b, slot, pool, logits);
     return true;
   }
@@ -169,10 +224,13 @@ class Decoder final : public SpeculativeDecoder {
     return false;
   }
 };
+
 }  // namespace
 
 std::unique_ptr<SpeculativeDecoder> make_decoder(const ModelBackend& backend, const CudaWeights& main,
                                                  const MtpWeights& m, const std::string& sparse, int batch) {
+  if (batch == 1) return acquire_single_row_decoder<Decoder>(backend, main, m, sparse);
   return std::make_unique<Decoder>(backend, main, m, sparse, batch);
 }
+
 }  // namespace rwkv7_server::modeling

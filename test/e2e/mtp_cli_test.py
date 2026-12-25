@@ -47,7 +47,9 @@ def exercise(args, root, name, limit, sizes):
             startup = log.read_text(errors="replace")
             status = "enabled" if limit else "off"
             stats = "on" if limit else "off"
-            assert f"mtp={status} mtp_max_batch_size={limit or 32} mtp_k=3 mtp_stats={stats}" in startup
+            expected_k = 3 if dynamic else 6
+            assert (f"mtp={status} mtp_max_batch_size={limit or 32} mtp_k={expected_k} "
+                    f"mtp_min_confidence=0.4 mtp_copy_match=4 mtp_stats={stats}" in startup), startup
             assert "cmix_sparse=off" in startup
             for b in sizes:
                 pos = log.stat().st_size

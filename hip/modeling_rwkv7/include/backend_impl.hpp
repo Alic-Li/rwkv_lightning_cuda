@@ -28,6 +28,7 @@ struct ModelBackend::Impl {
   std::string cmix_sparse = "no-fc";
   modeling::HipWeights weights;
   int mtp_max_batch_size;
+  int mtp_copy_match;
   std::shared_ptr<modeling::MtpWeights> mtp;
   modeling::DecodeWorkspaceCache decode_workspace;
   std::mutex copy_mutex;

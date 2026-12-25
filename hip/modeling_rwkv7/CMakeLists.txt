@@ -15,6 +15,7 @@ target_sources(rwkv7_fast_backend_core PRIVATE
   linear/dispatch.hip
   mtp/attention.hip
   mtp/drafter.hip
+  mtp/kernels.hip
   mtp/speculative_decode.hip
   mtp/weights.hip
   state/generation_state.hip

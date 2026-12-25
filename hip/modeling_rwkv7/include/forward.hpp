@@ -160,6 +160,7 @@ struct ForwardWorkspace {
   // Decode graphs captured for this workspace; bounded like the CUDA backend.
   std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> decode_graphs;
   std::unordered_map<DecodeGraphKey, hipGraphExec_t, DecodeGraphKeyHash> indexed_decode_graphs;
+  std::unordered_map<DecodeGraphKey, int, DecodeGraphKeyHash> seen_verify;
   DecodeGraphKey last_eager_key;
   std::thread::id last_eager_thread{};
   bool has_last_eager = false;
@@ -215,6 +216,7 @@ struct VerifyOutputs {
   half* features;  // [3, B, T, C]: ln_out, block 9 and block 19
   half* shifts;    // [2 * layers, B, T, C]
   half* wkv;       // [layers, B, T, C, head_size]
+  int max_width = 0;  // K+1, keeping workspace pointers stable across variable T
 };
 
 struct ForwardEmbedInput {

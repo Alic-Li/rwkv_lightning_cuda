@@ -49,7 +49,9 @@ void print_usage(const char* program) {
       << "  --decode-batch-size <rows> Maximum active continuous decode rows. Default: 64.\n"
       << "  --mtp-path <path>       Enable MTP with an OpenMOSE .safetensors file. Default: off.\n"
       << "  --mtp-max-batch-size <rows> MTP active row limit, inclusive (1-128). Default: 32.\n"
-      << "  --mtp-k <depth>         Draft tokens per MTP sweep (1-8). Default: 3.\n"
+      << "  --mtp-k <depth>         Draft tokens per MTP sweep (1-8). Default: 6.\n"
+      << "  --mtp-min-confidence <p> One row: stop drafting when the joint confidence is below p. Default: 0.4 (0 = off).\n"
+      << "  --mtp-copy-match <n>    One row: copy up to 8 tokens after an n-token match in the text so far. Default: 4 (0 = off).\n"
       << "  --mtp-stats             Log MTP acceptance for each decode segment.\n"
       << "  --chunk-size <tokens>   Prefill chunk size. Default: 128.\n"
       << "  --prefix-cache-capacity vram:XG,ram:XG (default vram:0G,ram:2G)\n"
@@ -185,6 +187,10 @@ int run_server(int argc, char* argv[]) {
       mtp.max_batch_size = parse_positive_int(arg, require_value(arg));
     } else if (arg == "--mtp-k") {
       mtp.depth = parse_positive_int(arg, require_value(arg));
+    } else if (arg == "--mtp-min-confidence") {
+      mtp.min_confidence = std::stof(require_value(arg));
+    } else if (arg == "--mtp-copy-match") {
+      mtp.copy_match = std::stoi(require_value(arg));
     } else if (arg == "--mtp-stats") {
       mtp.stats = true;
     } else if (arg == "--vocab-path") {
@@ -293,6 +299,8 @@ int run_server(int argc, char* argv[]) {
             << " mtp=" << (mtp.path.empty() ? "off" : "enabled")
             << " mtp_max_batch_size=" << mtp.max_batch_size
             << " mtp_k=" << mtp.depth
+            << " mtp_min_confidence=" << mtp.min_confidence
+            << " mtp_copy_match=" << mtp.copy_match
             << " mtp_stats=" << (mtp.stats ? "on" : "off")
             << " prefill_chunk_size=" << prefill_chunk_size
             << " wkv=" << (use_wkv32 ? "fp32io16" : "fp16")

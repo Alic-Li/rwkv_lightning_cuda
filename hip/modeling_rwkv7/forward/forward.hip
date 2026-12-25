@@ -181,9 +181,11 @@ void run_backend_forward(
   if (verify && (B > mtp::MaxBatch || S != B || T > mtp::MaxVerifyRows || use_wkv32 || embed_in))
     throw std::invalid_argument("invalid MTP verification shape");
   const int output_rows = verify ? rows : B;
-  const bool graph_verify = verify && weights.gfx90a && T == 4 && C == mtp::C &&
-                       dims.ffn == 4 * mtp::C && dims.vocab == mtp::V && !weights.head_w->is_quantized();
-  const bool verify4 = graph_verify && B == 1;
+  const int row_capacity = verify ? B * std::max(verify->max_width, T) : rows;
+  const int output_capacity = verify ? row_capacity : output_rows;
+  const bool graph_verify = verify && weights.gfx90a && C == mtp::C &&
+                            dims.ffn == 4 * mtp::C && dims.vocab == mtp::V;
+  const bool verify4 = graph_verify && B == 1 && T == 4 && !weights.head_w->is_quantized();
   const int H = dims.heads;
   const int N = dims.head_size;
   const int V = dims.vocab;
@@ -216,9 +218,11 @@ void run_backend_forward(
     workspace = prefill_ws.get();
   }
   auto& arena = workspace->arena;
-  arena.allocate(static_cast<std::size_t>(rows) * C * 31 + static_cast<std::size_t>(output_rows) * C +
-                 static_cast<std::size_t>(rows) * F +
-                 static_cast<std::size_t>(rows) * kLowrankMax * 4 + static_cast<std::size_t>(output_rows) * V);
+  arena.allocate(static_cast<std::size_t>(row_capacity) * C * 31 +
+                 static_cast<std::size_t>(output_capacity) * C +
+                 static_cast<std::size_t>(row_capacity) * F +
+                 static_cast<std::size_t>(row_capacity) * kLowrankMax * 4 +
+                 static_cast<std::size_t>(output_capacity) * V);
 
   // Adapter scratch lives in the workspace, not in this call frame: a captured
   // graph keeps the pointer it recorded, so the buffer must survive the call.
@@ -240,9 +244,9 @@ void run_backend_forward(
   std::int32_t* host_ids_ptr = nullptr;
   if (embed_in == nullptr) {
     if (use_gpu_emb) {
-      const std::size_t id_bytes = static_cast<std::size_t>(rows) * sizeof(std::int32_t);
+      const std::size_t id_bytes = static_cast<std::size_t>(row_capacity) * sizeof(std::int32_t);
       workspace->host_token_ids.resize(id_bytes);
-      workspace->dev_token_ids.resize(static_cast<std::size_t>(rows), "alloc backend token ids");
+      workspace->dev_token_ids.resize(static_cast<std::size_t>(row_capacity), "alloc backend token ids");
       host_ids_ptr = reinterpret_cast<std::int32_t*>(workspace->host_token_ids.p);
       for (int b = 0; b < B; ++b) {
         for (int t = 0; t < T; ++t) {
@@ -377,7 +381,7 @@ void run_backend_forward(
   // reallocated inside a capture.
   out.rows = output_rows;
   out.vocab_size = V;
-  out.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc backend logits f32");
+  out.values.resize(static_cast<std::size_t>(output_capacity) * V, "alloc backend logits f32");
 
   if (embed_in != nullptr) {
     if (embed_in->apply_ln0) {
@@ -411,7 +415,7 @@ void run_backend_forward(
                        sparse_ffn && C == 4096 && F == 16384;
   const bool sparse_row1_partials = sparse_ffn && rows == 1 && !adapter_present && weights.gfx90a &&
                                     (C % 512 == 0) && (F % 256 == 0);
-  half* partials = sparse_scratch(*workspace, weights, rows,
+  half* partials = sparse_scratch(*workspace, weights, row_capacity,
                                   ordered || sparse_row1_partials || (sparse_ffn && rows > 1));
   // One forward body, shared by the eager path and by graph capture. Capturing
   // turns launch errors into deferred ones, so they are only checked eagerly.
@@ -941,9 +945,11 @@ void run_backend_forward(
       graph_launched = true;
     } else {
       const std::thread::id cur_tid = std::this_thread::get_id();
-      if (workspace->has_last_eager &&
-          workspace->last_eager_thread == cur_tid &&
-          workspace->last_eager_key == key) {
+      if (workspace->seen_verify.size() > 1024) workspace->seen_verify.clear();
+      if ((verify && workspace->seen_verify[key]++ > 0) ||
+          (workspace->has_last_eager &&
+           workspace->last_eager_thread == cur_tid &&
+           workspace->last_eager_key == key)) {
         // Legacy-stream state creation must not run between the sync and the
         // end of capture. Hold the process-wide guard for the whole window.
         [[maybe_unused]] rwkv7_server::HipCaptureWriteGuard capture_guard;

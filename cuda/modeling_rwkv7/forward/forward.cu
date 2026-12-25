@@ -208,6 +208,9 @@ W8BLayout tensor_w8_layout(const GpuTensor* tensor) {
 struct GraphCache {
   std::unordered_map<DecodeGraphKey, cudaGraphExec_t, DecodeGraphKeyHash> graphs;
   DecodeGraphKey last_eager_key{};
+  // Verification alternates between a few lengths, so its keys are recorded the
+  // second time they appear, not only when they appear twice in a row.
+  std::unordered_map<DecodeGraphKey, int, DecodeGraphKeyHash> seen;
   std::thread::id last_eager_thread{};
   bool has_last_eager = false;
   bool capture_failed = false;
@@ -240,9 +243,11 @@ bool try_run_cached_graph(
   }
 
   const std::thread::id cur_tid = std::this_thread::get_id();
-  if (cache.has_last_eager &&
-      cache.last_eager_thread == cur_tid &&
-      cache.last_eager_key == key) {
+  if (cache.seen.size() > 1024) cache.seen.clear();
+  if ((key.verify.features != nullptr && cache.seen[key]++ > 0) ||
+      (cache.has_last_eager &&
+       cache.last_eager_thread == cur_tid &&
+       cache.last_eager_key == key)) {
     check_cuda(cudaStreamSynchronize(stream), "pre-capture forward sync");
     const cudaError_t cap_err =
         cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);

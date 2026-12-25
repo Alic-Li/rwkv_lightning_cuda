@@ -4,6 +4,7 @@ target_sources(rwkv7_fast_backend_core PRIVATE
   forward/forward.cu
   mtp/attention.cu
   mtp/drafter.cu
+  mtp/kernels.cu
   mtp/speculative_decode.cu
   mtp/weights.cu
   kernels/linear/projection.cu

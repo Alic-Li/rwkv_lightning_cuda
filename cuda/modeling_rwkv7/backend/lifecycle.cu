@@ -22,7 +22,8 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_, st
       retune(retune_),
       tune_cache_directory(std::move(tune_cache_directory_)),
       weights(load_backend_weights(model_path, chunk_load)),
-      mtp_max_batch_size(options.max_batch_size) {
+      mtp_max_batch_size(options.max_batch_size),
+      mtp_copy_match(options.copy_match) {
   configure_w8a16_tuning(weights, model_path, tune_cache, tune_cache_directory, retune);
   check_cuda(cudaGetDevice(&device), "query backend device");
   options.validate(use_wkv32);
@@ -42,6 +43,8 @@ std::unique_ptr<SpeculativeDecoder> ModelBackend::speculative_decoder(int batch_
   if (impl_->mtp) return make_decoder(*this, impl_->weights, *impl_->mtp, impl_->cmix_sparse, batch_size);
   return {};
 }
+
+bool ModelBackend::wants_history() const { return impl_->mtp && impl_->mtp_copy_match > 0; }
 
 ModelBackend::Impl::~Impl() {
   if (copy_stream != nullptr) cudaStreamDestroy(copy_stream);
