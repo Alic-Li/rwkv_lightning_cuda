@@ -154,8 +154,12 @@ void InferenceEngine::Scheduler::complete(Row& row) {
 
 bool InferenceEngine::Scheduler::backpressured(Request& req) {
   // The mutex also protects the event queue from the HTTP consumer.
+  // A multi-row batch request legitimately enqueues up to rows events per
+  // flush step, so scale the limit with row count to avoid self-backpressure.
+  const std::size_t rows = std::max<std::size_t>(1, req.stats.finish_reasons.size());
+  const std::size_t limit = std::max<std::size_t>(128, rows * 8);
   std::lock_guard<std::mutex> lock(req.mutex);
-  return req.events.size() >= 128;
+  return req.events.size() >= limit;
 }
 
 }  // namespace rwkv7_server

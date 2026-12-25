@@ -2,6 +2,7 @@
 #include "rwkv/runtime/graph_capture_guard.hpp"
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
 #include <algorithm>
+#include <unordered_map>
 
 namespace rwkv7_server {
 
@@ -137,6 +138,14 @@ void InferenceEngine::Scheduler::rebuild_indexed(Group& group, bool allow_pause)
   std::vector<std::shared_ptr<Row>> kept_rows, leaving, paused, arrivals;
   std::vector<int> freed_slots;
   std::vector<DeviceCopy> exports, appends;
+  std::unordered_map<Request*, bool> bp_cache;
+  auto is_paused = [&](Request& req) {
+    auto it = bp_cache.find(&req);
+    if (it != bp_cache.end()) return it->second;
+    const bool bp = backpressured(req);
+    bp_cache.emplace(&req, bp);
+    return bp;
+  };
   bool changed = false;
   kept_rows.reserve(group.rows.size() + group.incoming.size());
   for (auto& row_ptr : group.rows) {
@@ -155,7 +164,7 @@ void InferenceEngine::Scheduler::rebuild_indexed(Group& group, bool allow_pause)
       freed_slots.push_back(row.slot);
       row.slot = -1;
       leaving.push_back(row_ptr);
-    } else if (allow_pause && backpressured(*row.request)) {
+    } else if (allow_pause && is_paused(*row.request)) {
       queue_export_row(group, row, row.slot, exports);
       row.saved_sampler = std::make_unique<SamplerPenaltyState>(make_sampler_penalties(model->vocab_size()));
       append_sampler_row_copies(group.sampler, row.slot, *row.saved_sampler, 0, exports);
@@ -254,6 +263,14 @@ void InferenceEngine::Scheduler::rebuild(Group& group, bool allow_pause) {
   std::vector<std::shared_ptr<Row>> leaving, paused, arrivals;
   std::vector<char> keep(group.rows.size(), 0);
   std::vector<DeviceCopy> exports, moves, appends;
+  std::unordered_map<Request*, bool> bp_cache;
+  auto is_paused = [&](Request& req) {
+    auto it = bp_cache.find(&req);
+    if (it != bp_cache.end()) return it->second;
+    const bool bp = backpressured(req);
+    bp_cache.emplace(&req, bp);
+    return bp;
+  };
   bool changed = false;
   for (std::size_t i = 0; i < group.rows.size(); ++i) {
     auto& row = *group.rows[i];
@@ -265,7 +282,7 @@ void InferenceEngine::Scheduler::rebuild(Group& group, bool allow_pause) {
     if (row.finished) {
       queue_export(group, int(i), exports);
       leaving.push_back(group.rows[i]);
-    } else if (allow_pause && backpressured(*row.request)) {
+    } else if (allow_pause && is_paused(*row.request)) {
       queue_export(group, int(i), exports);
       row.saved_sampler = std::make_unique<SamplerPenaltyState>(make_sampler_penalties(model->vocab_size()));
       append_sampler_row_copies(group.sampler, int(i), *row.saved_sampler, 0, exports);

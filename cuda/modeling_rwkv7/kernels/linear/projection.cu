@@ -2620,30 +2620,38 @@ void linear_f16_lt_best_impl(
       // Safe because beta=0 overwrites y unconditionally and happens once per (M,K,N).
       const float alpha = 1.0f;
       const float beta = 0.0f;
+      auto run_ex_once = [&]() {
+        if (trans_a) {
+          rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight, y);
+        } else {
+          rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight, y);
+        }
+      };
+      // Warm up GPU clocks before timing so cublasGemmEx is never measured cold.
+      for (int w = 0; w < 8; ++w) run_ex_once();
+      (void)cudaStreamSynchronize(stream);
+
       cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
       cudaEventCreate(&ev_start);
       cudaEventCreate(&ev_stop);
       auto time_gemm_ex = [&]() -> float {
-        auto run_once = [&]() {
-          if (trans_a) {
-            rwkv7_v3a_linear_f16_orig_launch(stream, M, K, N, x, weight, y);
-          } else {
-            rwkv7_v3a_linear_f16_launch(stream, M, K, N, x, weight, y);
-          }
-        };
-        run_once();
-        run_once();
-        cudaEventRecord(ev_start, stream);
-        for (int it_b = 0; it_b < 6; ++it_b) run_once();
-        cudaEventRecord(ev_stop, stream);
-        if (cudaEventSynchronize(ev_stop) != cudaSuccess) return 1e30f;
-        float ms = 1e30f;
-        cudaEventElapsedTime(&ms, ev_start, ev_stop);
-        return ms;
+        run_ex_once();
+        run_ex_once();
+        float min_ms = 1e30f;
+        for (int burst = 0; burst < 3; ++burst) {
+          cudaEventRecord(ev_start, stream);
+          for (int it_b = 0; it_b < 8; ++it_b) run_ex_once();
+          cudaEventRecord(ev_stop, stream);
+          if (cudaEventSynchronize(ev_stop) != cudaSuccess) return 1e30f;
+          float ms = 1e30f;
+          cudaEventElapsedTime(&ms, ev_start, ev_stop);
+          if (ms < min_ms) min_ms = ms;
+        }
+        return min_ms;
       };
 
-      const float ex_ms = time_gemm_ex();
-      float best_ms = ex_ms * 0.98f;  // Require >=2% margin over cublasGemmEx to avoid L2 noise.
+      const float ex_ms_before = time_gemm_ex();
+      float best_ms = 1e30f;
       int best_idx = -1;  // -1 => cublasGemmEx
       const int n_eval = std::min(returned, 12);
       for (int i = 0; i < n_eval; ++i) {
@@ -2657,25 +2665,35 @@ void linear_f16_lt_best_impl(
         };
         if (run_lt() != CUBLAS_STATUS_SUCCESS) continue;
         if (run_lt() != CUBLAS_STATUS_SUCCESS) continue;
-        cudaEventRecord(ev_start, stream);
+        float min_ms = 1e30f;
         cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-        for (int it_b = 0; it_b < 6 && st == CUBLAS_STATUS_SUCCESS; ++it_b) st = run_lt();
-        cudaEventRecord(ev_stop, stream);
-        if (st != CUBLAS_STATUS_SUCCESS || cudaEventSynchronize(ev_stop) != cudaSuccess) {
-          (void)cudaGetLastError();
-          continue;
+        for (int burst = 0; burst < 3 && st == CUBLAS_STATUS_SUCCESS; ++burst) {
+          cudaEventRecord(ev_start, stream);
+          for (int it_b = 0; it_b < 8 && st == CUBLAS_STATUS_SUCCESS; ++it_b) st = run_lt();
+          cudaEventRecord(ev_stop, stream);
+          if (st != CUBLAS_STATUS_SUCCESS || cudaEventSynchronize(ev_stop) != cudaSuccess) {
+            (void)cudaGetLastError();
+            min_ms = 1e30f;
+            break;
+          }
+          float ms = 1e30f;
+          cudaEventElapsedTime(&ms, ev_start, ev_stop);
+          if (ms < min_ms) min_ms = ms;
         }
-        float ms = 1e30f;
-        cudaEventElapsedTime(&ms, ev_start, ev_stop);
-        if (ms < best_ms) {
-          best_ms = ms;
+        if (min_ms < best_ms) {
+          best_ms = min_ms;
           best_idx = i;
         }
       }
+      // Measure cublasGemmEx again under warm clock/L2 conditions after heuristics.
+      const float ex_ms_after = time_gemm_ex();
+      const float ex_ms = std::min(ex_ms_before, ex_ms_after);
       cudaEventDestroy(ev_start);
       cudaEventDestroy(ev_stop);
 
-      if (best_idx < 0) {
+      // Require >=1% margin over cublasGemmEx (warm clocks + 3x8 min + before/after ex_ms).
+      if (best_idx < 0 || !(best_ms < ex_ms * 0.99f)) {
+        best_idx = -1;
         ThreadBlasHandles::destroy_plan(plan);
         plan = LtPlan{};
         plan.use_gemm_ex = true;
@@ -2683,6 +2701,14 @@ void linear_f16_lt_best_impl(
         plan.algo = heuristics[best_idx].algo;
         plan.required_workspace = heuristics[best_idx].workspaceSize;
         plan.use_gemm_ex = false;
+      }
+      static const bool lt_debug = []() {
+        const char* env = std::getenv("RWKV_LT_DEBUG");
+        return env && env[0] == '1' && env[1] == '\0';
+      }();
+      if (lt_debug) {
+        fprintf(stderr, "[lt_best] M=%d K=%d N=%d trans_a=%d ex_ms=%.6f best_idx=%d best_ms=%.6f\n",
+                M, K, N, trans_a ? 1 : 0, ex_ms, best_idx, best_idx < 0 ? ex_ms : best_ms);
       }
       it = handles.lt_best_plans.emplace(key, plan).first;
     }
