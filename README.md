@@ -17,7 +17,7 @@ RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. 
 
 - **Serving** — FP16, W8A16 and SB6 W4/W6 inference on CUDA and HIP. The scheduler combines concurrent requests, interleaves chunked prefill with decode, and uses available GPU memory for prefill admission. Base-model and MiSS/NoRA adapter rows can share a decode batch. [Scheduler details](docs/continuous-batching.md)
 - **CUDA Graph** — the current CUDA backend enables graph capture by default for eligible single-token CUDA forwards. Set `RWKV_CUDA_GRAPH=0` to disable capture and replay. Capture requires a reusable shape and buffers and is skipped during profiling or active adapter execution. [CUDA backend](cuda/modeling_rwkv7/forward/forward.cu)
-- **OpenMOSE MTP** supports batched decode (1–128 active rows) on CUDA and [ROCm/HIP](docs/run.md#mtp-hip) for the shared G1l, G1m and G1n 7.2B architecture. Pair PTH, W4, W6 or W8 with draft weights trained on the matching base checkpoint. Enable with `--mtp-path`. Defaults are `--mtp-max-batch-size 32 --mtp-k 3`. [Run and benchmark](docs/run.md#mtp) · [Architecture and implementation](docs/mtp.md)
+- **OpenMOSE MTP** supports batched decode (1–128 active rows) on CUDA and [ROCm/HIP](docs/run.md#mtp-hip) for the shared G1l, G1m and G1n 7.2B architecture. Pair PTH, W4, W6 or W8 with draft weights trained on the matching base checkpoint. Enable with `--mtp-path`. Defaults are `--mtp-max-batch-size 32 --mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4` (packed multi-batch clamps to `min(k, 3)`), with W8A16 drafter quantization, sparse FFN and variable-width CUDA/HIP Graphs enabled by default on CUDA SM≥80 and HIP `gfx90a`. [Run and benchmark](docs/run.md#mtp) · [Architecture and implementation](docs/mtp.md)
 - **[MTP fine-tuning on CUDA](src/mtp_train/README.md)** loads existing draft weights with `--mtp-init` and freezes the main model. A starting point for fine-tuning is `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10`.
 - **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles target CUDA. [HIP build and validation](hip/doc/README.md)
 
@@ -48,21 +48,35 @@ Full tables, TTFT/latency charts, test conditions and raw data: [benchmark](docs
 
 ### CUDA MTP speedup on long generations
 
-RWKV-7 G1l 7.2B ran on an RTX PRO 6000 Blackwell with FP16 inference, FP16 WKV and MTP K=3. Each mode generated 1,024 tokens per row twice. Throughput is total tokens divided by total decode time, including the tail as rows finish and excluding warmup and prefill.
+RWKV-7 G1n 7.2B ran on an RTX PRO 6000 Blackwell with FP16 inference, FP16 WKV, `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors`, and default adaptive W8/sparse MTP (`--mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`, multi-batch clamped to `min(k, 3)`). Each mode generated 1,024 tokens per row twice. Throughput is total tokens divided by total decode time, including the tail as rows finish and excluding warmup and prefill.
 
 | Initial batch | Plain (tok/s) | MTP (tok/s) | Speedup | Change |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 141.9 | 227.9 | 1.606× | +60.59% |
-| 2 | 268.6 | 417.3 | 1.554× | +55.36% |
-| 4 | 489.6 | 662.4 | 1.353× | +35.30% |
-| 8 | 915.7 | 1,249.3 | 1.364× | +36.43% |
-| 16 | 1,556.0 | 2,181.0 | 1.402× | +40.17% |
-| 24 | 2,284.1 | 2,883.8 | 1.263× | +26.26% |
-| 32 | 3,009.3 | 3,623.6 | 1.204× | +20.41% |
+| 1 | 145.3 | 248.5 | 1.710× | +71.04% |
+| 2 | 274.6 | 453.1 | 1.650× | +65.01% |
+| 4 | 520.7 | 758.6 | 1.457× | +45.69% |
+| 8 | 981.2 | 1,358.8 | 1.385× | +38.48% |
+| 16 | 1,639.0 | 2,304.4 | 1.406× | +40.60% |
+| 24 | 2,349.1 | 3,167.5 | 1.348× | +34.84% |
+| 32 | 3,082.0 | 3,948.3 | 1.281× | +28.11% |
 
-MTP improved throughput at every batch size tested with these prompts. The gain was **60.59%** at batch 1 and **20.41%** at batch 32.
+MTP improved throughput at every batch size tested with these prompts. The gain was **71.04%** at batch 1 and **28.11%** at batch 32 (**4,456.9 tok/s** in full-batch steady-state windows). With a **W8A16** base model, MTP reached **424.1 tok/s (+80.2%)** at batch 1 and **3,466.7 tok/s (+18.7%)** at batch 16, while plain W8A16 was faster at batch ≥24 (4,111–5,226 tok/s); see [raw data](test/benchmark/result/mtp_cuda_w8a16.jsonl).
 
-[Method and reproduction](docs/benchmark.md#mtp-decode) · [Raw data](test/benchmark/result/mtp_cuda.jsonl)
+[Method and reproduction](docs/benchmark.md#mtp-decode) · [FP16 raw data](test/benchmark/result/mtp_cuda.jsonl) · [W8A16 raw data](test/benchmark/result/mtp_cuda_w8a16.jsonl)
+
+#### Adaptive speculation and W8/sparse drafter speedup (CUDA & ROCm/HIP)
+
+With confidence early-stopping, 4-gram prompt/reply copying, W8A16 drafter weights, sparse FFN down-projection and variable-width verify/draft Graphs, per-call draft latency dropped by more than **2×** on both backends (RTX PRO 6000 **2.08×**, MI250X **2.14×**).
+
+![Adaptive and W8/sparse MTP speedup on CUDA and ROCm/HIP](assets/mtp_speedup.svg)
+
+| Backend & GPU | Model & dataset | MTP off | K=3 FP16 | Optimized | vs off | vs K=3 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CUDA (RTX PRO 6000) | G1n 7.2B W8A16 · `agent` (120) | 235.3 tok/s | 432.5 tok/s | **569.1 tok/s** | **2.42×** | **+31.6%** |
+| CUDA (RTX PRO 6000) | G1n 7.2B W8A16 · `zh` (40) | 235.9 tok/s | 420.2 tok/s | **476.3 tok/s** | **2.02×** | **+13.4%** |
+| ROCm/HIP (MI250X) | G1l 7.2B FP16 · `agent40` (40) | 96.8 tok/s | 136.2 tok/s | **188.2 tok/s** | **1.94×** | **+38.2%** |
+
+[Full tables, trace breakdown and reproduction](docs/benchmark.md#mtp-adaptive)
 
 ### Ecosystem Comparison
 

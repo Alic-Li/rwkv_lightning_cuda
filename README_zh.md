@@ -15,7 +15,7 @@
 
 - **推理服务**支持 CUDA 和 HIP 上的 FP16、W8A16 和 SB6 W4/W6。调度器合并并发请求，交错执行分块 prefill 和 decode，并按可用显存控制 prefill 准入。基模与挂载 MiSS/NoRA 的请求可共用一个 decode batch。[调度说明](docs/continuous-batching.zh-CN.md)
 - **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](cuda/modeling_rwkv7/forward/forward.cu)
-- **OpenMOSE MTP** 在 CUDA 和 [ROCm/HIP](docs/run.zh-CN.md#mtp-hip) 上支持 G1l、G1m、G1n 7.2B 架构的批量推测解码（1–128 行）。PTH、W4、W6 和 W8 均需搭配对应基模训练的草稿权重。启动传 `--mtp-path` 启用，`--mtp-max-batch-size` 默认 32，`--mtp-k` 默认 3。[启动与测速](docs/run.zh-CN.md#mtp) · [模型架构与实现](docs/mtp.zh-CN.md)
+- **OpenMOSE MTP** 在 CUDA 和 [ROCm/HIP](docs/run.zh-CN.md#mtp-hip) 上支持 G1l、G1m、G1n 7.2B 架构的批量推测解码（1–128 行）。PTH、W4、W6 和 W8 均需搭配对应基模训练的草稿权重。启动传 `--mtp-path` 启用，默认 `--mtp-max-batch-size 32 --mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`（多并发自动收紧到 `min(k, 3)`），并在 CUDA SM≥80 与 HIP `gfx90a` 上默认启用 W8A16 草稿量化、稀疏 FFN 与变长 CUDA/HIP Graph。[启动与测速](docs/run.zh-CN.md#mtp) · [模型架构与实现](docs/mtp.zh-CN.md)
 - **[CUDA 独立 MTP 续训](src/mtp_train/README.md)** 通过 `--mtp-init` 加载已有草稿权重，冻结主模型。微调可从 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` 开始。
 - **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/doc/README.zh-CN.md)
 
@@ -46,21 +46,35 @@ MiSS 和 NoRA 的训练 CLI 与在线 RL 服务均提供 `--rank` 和 `--alpha`�
 
 ### CUDA 长序列解码的 MTP 加速效果
 
-在 RTX PRO 6000 Blackwell 上，RWKV-7 G1l 7.2B 使用 FP16 计算和 FP16 WKV，MTP 取 K=3。每组测两轮，每行每轮生成 1,024 个 token。吞吐按总生成量除以两轮解码总时间计算，包含缩批尾段，排除预热和预填充。
+在 RTX PRO 6000 Blackwell 上，RWKV-7 G1n 7.2B 使用 FP16 计算和 FP16 WKV，搭配 `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors` 与默认自适应 W8/稀疏 MTP 参数（`--mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`，多并发自动收紧至 `min(k, 3)`）。每组测两轮，每行每轮生成 1,024 个 token。吞吐按总生成量除以两轮解码总时间计算，包含缩批尾段，排除预热和预填充。
 
 | 初始批量 | 普通解码 (tok/s) | MTP (tok/s) | 加速比 | 吞吐变化 |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 141.9 | 227.9 | 1.606× | +60.59% |
-| 2 | 268.6 | 417.3 | 1.554× | +55.36% |
-| 4 | 489.6 | 662.4 | 1.353× | +35.30% |
-| 8 | 915.7 | 1,249.3 | 1.364× | +36.43% |
-| 16 | 1,556.0 | 2,181.0 | 1.402× | +40.17% |
-| 24 | 2,284.1 | 2,883.8 | 1.263× | +26.26% |
-| 32 | 3,009.3 | 3,623.6 | 1.204× | +20.41% |
+| 1 | 145.3 | 248.5 | 1.710× | +71.04% |
+| 2 | 274.6 | 453.1 | 1.650× | +65.01% |
+| 4 | 520.7 | 758.6 | 1.457× | +45.69% |
+| 8 | 981.2 | 1,358.8 | 1.385× | +38.48% |
+| 16 | 1,639.0 | 2,304.4 | 1.406× | +40.60% |
+| 24 | 2,349.1 | 3,167.5 | 1.348× | +34.84% |
+| 32 | 3,082.0 | 3,948.3 | 1.281× | +28.11% |
 
-这组提示下，MTP 在所有实测批量都提高了吞吐。BS=1 提升 **60.59%**，BS=32 仍提升 **20.41%**。
+这组提示下，MTP 在所有实测批量都提高了吞吐。BS=1 提升 **71.04%**，BS=32 仍提升 **28.11%**（满批稳态窗口达 **4,456.9 tok/s**）。若基模换用 **W8A16**，BS=1 可达 **424.1 tok/s (+80.2%)**、BS=16 达 **3,466.7 tok/s (+18.7%)**；BS≥24 时关闭 MTP 的 W8A16 普通解码更快（4,111–5,226 tok/s），详见[原始数据](test/benchmark/result/mtp_cuda_w8a16.jsonl)。
 
-[测试条件和复测命令](docs/benchmark.zh-CN.md#mtp-decode) · [逐次测量](test/benchmark/result/mtp_cuda.jsonl)
+[测试条件和复测命令](docs/benchmark.zh-CN.md#mtp-decode) · [FP16 逐次测量](test/benchmark/result/mtp_cuda.jsonl) · [W8A16 逐次测量](test/benchmark/result/mtp_cuda_w8a16.jsonl)
+
+#### 自适应推测与 W8/稀疏草稿优化（CUDA & ROCm/HIP）
+
+启用自适应置信度早停、4-gram 上文复制、W8A16 草稿权重、草稿稀疏 FFN 与单路/变长 verify Graph 后，单路草稿延迟在两端均压缩了 **2× 以上**（RTX PRO 6000 **2.08×**，MI250X **2.14×**）。
+
+![自适应与 W8/稀疏 MTP 在 CUDA 和 ROCm/HIP 上的加速效果](assets/mtp_speedup.svg)
+
+| 后端与设备 | 基模与测试集 | 关闭 MTP | 原版 K=3 FP16 | 优化后 | 相对关闭 | 相对 K=3 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CUDA (RTX PRO 6000) | G1n 7.2B W8A16 · `agent` (120 题) | 235.3 tok/s | 432.5 tok/s | **569.1 tok/s** | **2.42×** | **+31.6%** |
+| CUDA (RTX PRO 6000) | G1n 7.2B W8A16 · `zh` (40 题) | 235.9 tok/s | 420.2 tok/s | **476.3 tok/s** | **2.02×** | **+13.4%** |
+| ROCm/HIP (MI250X) | G1l 7.2B FP16 · `agent40` (40 题) | 96.8 tok/s | 136.2 tok/s | **188.2 tok/s** | **1.94×** | **+38.2%** |
+
+[完整数据、trace 拆解与复测命令](docs/benchmark.zh-CN.md#mtp-adaptive)
 
 ### 生态对比
 

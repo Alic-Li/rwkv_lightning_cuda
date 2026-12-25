@@ -10,7 +10,7 @@ MTP 用一个共享的草稿块连续预测 K 个候选。主模型一次处理�
 
 ## 1. 权重和张量布局
 
-[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)适用于 G1l、G1m 和 G1n 7.2B 的共同架构。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。K 是运行时展开深度，范围 1–8，默认 3。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。 启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，只有传入 `--mtp-path` 才启用。
+[配置](../cuda/modeling_rwkv7/include/mtp_config.hpp)适用于 G1l、G1m 和 G1n 7.2B 的共同架构。基模有 32 层，通道数 C=4096，WKV 头宽 64，词表 V=65536。草稿注意力有独立的头配置。运行时深度 `--mtp-k` 范围 1–8，默认 6（搭配 `--mtp-min-confidence 0.4` 和 `--mtp-copy-match 4`；多并发自动收紧到 `min(k, 3)` 且按 `effective_depth()` 分配缓冲）。8 行深度偏置共用同一套块参数，只有前三个深度经过训练。启动参数由 [MtpOptions](../include/rwkv/runtime/mtp_options.hpp) 保存，公共自适应/复制/统计/Lease 逻辑位于 [mtp_adaptive.hpp](../include/rwkv/runtime/mtp_adaptive.hpp)，只有传入 `--mtp-path` 才启用。
 
 [加载器](../cuda/modeling_rwkv7/mtp/weights.cu)直接读取 safetensors，校验所需张量的类型、形状、偏移和字节数。除 I64 的 `draft_vocab` 外，下表权重均由 BF16 转为 GPU FP16。线性层形状按 `[输出, 输入]` 列出。单文件不一定带基模标识，形状检查无法区分相同架构的不同版本。
 
@@ -77,7 +77,9 @@ d > 0     u = lhd(previous_draft_hidden)
 
 ## ROCm 实现与 CUDA 的区别
 
-[HIP 构建](../hip/modeling_rwkv7/CMakeLists.txt)直接编译 [HIP 权重加载器](../hip/modeling_rwkv7/mtp/weights.hip)、[草稿块](../hip/modeling_rwkv7/mtp/drafter.hip)、[滑窗注意力](../hip/modeling_rwkv7/mtp/attention.hip)和[验证器](../hip/modeling_rwkv7/mtp/speculative_decode.hip)。源码和头文件独立存放在 `hip/modeling_rwkv7/`，构建无需 `cuda/` 目录。参阅 [MI250 构建与验证](run.zh-CN.md#mtp-hip)。
+[HIP 构建](../hip/modeling_rwkv7/CMakeLists.txt)直接编译 [HIP 权重加载器](../hip/modeling_rwkv7/mtp/weights.hip)、[草稿块](../hip/modeling_rwkv7/mtp/drafter.hip)、[独立 HIP 内核](../hip/modeling_rwkv7/mtp/kernels.hip)、[滑窗注意力](../hip/modeling_rwkv7/mtp/attention.hip)和[验证器](../hip/modeling_rwkv7/mtp/speculative_decode.hip)。CUDA 对应的内核拆分为 [mtp/kernels.cu](../cuda/modeling_rwkv7/mtp/kernels.cu)。源码和头文件独立存放在 `hip/modeling_rwkv7/`，构建无需 `cuda/` 目录。参阅 [MI250 构建与验证](run.zh-CN.md#mtp-hip)。
+
+- **默认优化**：CUDA SM≥80 与 HIP `gfx90a` 默认启用 W8A16 草稿权重量化（`RWKV_MTP_W8=0` 关闭；HIP 走 `W8BLayout::NK`，CUDA 走 `PackedNK` + `KN` value）、单路草稿 FFN 稀疏 down-projection（`RWKV_MTP_SPARSE=0` 关闭）及单路草稿 CUDA/HIP Graph（`RWKV_MTP_DRAFT_GRAPHS=0` 关闭）；单路 `Decoder` 通过 `Lease` 跨请求复用。HIP `gfx90a` 预分配到 `row_capacity` 并通过 `seen_verify` 为全部 `verify_rows=1..9` 捕获 HIP Graph（`copy_prefix` 使用 `verified.rows` 作为层间步长覆盖）。实测数据见[自适应 + W8/稀疏 MTP 基准](benchmark.zh-CN.md#mtp-adaptive)。
 
 - [模型加载](../hip/modeling_rwkv7/backend/lifecycle.hip)要求 FP16 WKV 和 GPU embedding。使用 `RWKV_HIP_GPU_EMB=1`，检查实际的 `gpu_emb_mib`。显存不足时 embedding 可能无法驻留。
 - HIP 的 W8A16 输出头按 [N,K] 存储有符号 INT8 数据，提取候选行时乘对应的 FP16 缩放因子。SB6 W4/W6 的主模型投影与草稿头取行共用 [HIP 解包逻辑](../hip/quant/rwkv_asym_a16.hip)。验证器的 `copy_prefix` 内核在同一条 HIP 流上按 16 字节复制每层的两路 shift 与 WKV，单独更新当前槽的 elapsed。

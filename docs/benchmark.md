@@ -38,23 +38,39 @@ At batch 256 the selected non-streaming CUDA request reached **11,492.1 tok/s** 
 
 ## CUDA decode with MTP on long generations
 
-[Per-request data](../test/benchmark/result/mtp_cuda.jsonl) · [README table](../README.md#mtp-benchmark) · [Runner and prompts](../test/benchmark/src/benchmark_mtp.py)
+[FP16 per-request data](../test/benchmark/result/mtp_cuda.jsonl) · [W8A16 per-request data](../test/benchmark/result/mtp_cuda_w8a16.jsonl) · [README table](../README.md#mtp-benchmark) · [Runner and prompts](../test/benchmark/src/benchmark_mtp.py)
 
-Both modes used the [same CUDA build](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/5c949082cd257bc666723b89613c696aa64af463) on an NVIDIA RTX PRO 6000 Blackwell 96 GB on 2026-12-15. The Release build targeted SM 120 with CUDA 13.5, driver 620.73.04 and a 600 W power limit. We reran all batch sizes after the other inference service exited and monitored GPU activity every second with `nvidia-smi pmon`. Both modes used G1l 7.2B 20261031 with FP16 inference and FP16 WKV, the default fast path, GPU embeddings, `--cmix-sparse no-fc` and no prefix cache.
+Measured on 2026-12-25 on an idle NVIDIA RTX PRO 6000 Blackwell 96 GB (`nvidia-smi pmon` confirmed `infernix-serve` SM/MEM=0%). Both modes used G1n 7.2B 20261212 with FP16 WKV, GPU embeddings, `--cmix-sparse no-fc` and no prefix cache.
 
-- Two local processes served plain and speculative decode. The runner submitted non-streaming batch requests serially. The MTP server used `7.2B_mtp.safetensors` with `--mtp-k 3 --mtp-max-batch-size 128 --mtp-stats`. All reported batches fit within the default MTP limit of 32.
+- Two local processes served plain and speculative decode. The runner submitted non-streaming batch requests serially. The MTP server used `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors` with the default adaptive W8/sparse MTP settings (`--mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`, multi-batch clamped to `min(k, 3)`) plus `--mtp-max-batch-size 128 --mtp-stats`. All reported batches fit within the default MTP limit of 32.
 - Each mode warmed up for 48 tokens per row at each batch size. Two measured rounds generated 1,024 tokens per row with `top_k=1`, no stop tokens and zero repetition penalties. Each pair used the same prompts, cycling through eight English and Chinese writing, coding and technical tasks. Round two advanced the prompt offset by one and reversed the mode order. Small batches covered a subset of the prompts.
 - For each mode, divide total generated tokens by total `[decode-request]` seconds across both rounds. Timing includes scheduling, shrinking batches and state export. It excludes prefill, HTTP transfer and warmup. Speedup is MTP throughput divided by plain throughput. The fast paths can generate different text. Prompt mix and draft acceptance affect the result.
 - Each row records initial batch size (`batch`), prompt index (`offset`), MTP switch (`mtp`, 0 or 1), total generated `tokens`, decode `seconds`, HTTP wall time in seconds (`wall`) and draft tokens accepted across all segments (`accepted`).
-- `full_tokens` and `full_seconds` sum steady-state `[decode-window]` records at the initial batch size. Use them to calculate full-batch throughput separately. The README uses the entire decode request. At batch 32, for example, MTP reached 4,100.9 tok/s in full-batch windows and averaged 3,623.6 tok/s over the entire decode.
+- `full_tokens` and `full_seconds` sum steady-state `[decode-window]` records at the initial batch size. Use them to calculate full-batch throughput separately. The README and main chart use the entire decode request. On FP16 at batch 32, for example, MTP reached **4,456.9 tok/s** in full-batch windows and averaged **3,948.3 tok/s** over the entire decode.
 
-Run from the repository root with a fresh output directory and enough VRAM for both servers. The default sweep covers batches 1, 2, 4, 8, 16, 24 and 32.
+### G1n 7.2B W8A16 + Agent-MTP (Batch 1–32)
+
+Paired idle-GPU W8A16 comparison using the same script ([raw data](../test/benchmark/result/mtp_cuda_w8a16.jsonl)):
+
+| Initial batch | Plain (tok/s) | MTP (tok/s) | Speedup | Change | MTP full-batch (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 235.3 | **424.1** | 1.802× | +80.22% | 425.5 |
+| 2 | 441.5 | **749.9** | 1.698× | +69.84% | 788.3 |
+| 4 | 834.2 | **1,332.2** | 1.597× | +59.71% | 1,472.2 |
+| 8 | 1,552.4 | **2,157.4** | 1.390× | +38.97% | 2,471.8 |
+| 16 | 2,920.0 | **3,466.7** | 1.187× | +18.72% | 3,979.3 |
+| 24 | **4,111.4** | 3,876.0 | 0.943× | -5.73% | 4,275.6 |
+| 32 | **5,226.2** | 4,544.4 | 0.870× | -13.05% | 5,078.5 |
+
+At `batch ≤ 16`, W8A16 + Agent-MTP delivers the highest absolute throughput (**424.1 tok/s** at batch 1, **3,466.7 tok/s** at batch 16). At `batch ≥ 24`, fixed `K=3` multi-batch verification runs `4×B` rows (96 / 128 rows, past `sparse_max_rows=32`), so plain W8A16 is faster (**5,226.2 tok/s** at batch 32).
+
+Run from the repository root with a fresh output directory and enough VRAM for both servers. The default sweep covers batches 1, 2, 4, 8, 16, 24 and 32 (omitting `--mtp-k` uses the engine's adaptive defaults).
 
 ```bash
 python3 test/benchmark/src/benchmark_mtp.py \
   --server build/rwkv_lighting_cuda --vocab assets/rwkv_vocab_v20230424.txt \
-  --model /path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth \
-  --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
+  --model /path/to/rwkv7-g1n-7.2b-20261212-ctx65536.pth \
+  --mtp /path/to/RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors --out /tmp/rwkv-mtp-run
 ```
 
 <a id="mtp-g1n"></a>
@@ -72,6 +88,66 @@ Measured on 2026-12-16 with an RTX PRO 6000 Blackwell and CUDA 13.5. All three a
 Each configuration started in a fresh process and warmed up for 128 tokens. Three sequential prompts on science in Chinese, an English field guide and Python programming generated 1024 tokens each. Throughput divides 3072 by the sum of the three `[decode-request]` times, excluding warmup and prefill. Settings were batch 1, chunk 128, GPU embeddings, FP16 WKV, `--cmix-sparse off`, prefix caching disabled, `top_k=1`, `alpha_presence=alpha_frequency=0.2` and an empty stop list. W8 reused the tuning cache.
 
 On these prompts W4 peaked at K=1 and W6 and W8 at K=2. Hardware, batch size and prompts affect acceptance and throughput. Follow the [run guide](run.md#mtp) to vary the archive and K. For ROCm, start with the [quantized MTP tests](../hip/doc/quantization/w8a16.md#mtp-quant).
+
+<a id="mtp-adaptive"></a>
+
+## Adaptive speculation and W8/sparse drafter (CUDA & ROCm/HIP)
+
+Measured on 2026-12-25 with confidence early-stopping (`--mtp-min-confidence 0.4`), 4-gram copying (`--mtp-copy-match 4`), cross-request single-row `Lease` reuse, draft and variable-width verification CUDA/HIP Graphs, W8A16 drafter weights (`RWKV_MTP_W8`, default on) and sparse FFN down-projection (`RWKV_MTP_SPARSE`, default on).
+
+![Adaptive and W8/sparse MTP speedup on CUDA and ROCm/HIP](../assets/mtp_speedup.svg)
+
+### CUDA: NVIDIA RTX PRO 6000 Blackwell (`speed160.jsonl`, G1n 7.2B W8A16 + Agent-MTP)
+
+Single-stream greedy decode (`RWKV_GPU_EMBEDDING=1`, `--cmix-sparse no-fc`, FP16 WKV, prefill excluded) using `RWKV-Agent-Lab/rwkv7-g1n-mtp-speed-eval` (`speed160.jsonl`: 120 coding-agent prompts + 40 Chinese multi-turn chats) and `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors`:
+
+| Subset | Arm | tok/s | vs `off` | vs K=3 | tokens/pass | same text |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `agent` (120) | `off` | 235.3 | 1.00× | — | 1.00 | 120/120 |
+| `agent` (120) | `ours` (K=3 FP16) | 432.5 | 1.84× | 1.00× | 2.62 | 106/120 |
+| `agent` (120) | `ours_adaptive` (patch only) | 482.4 | 2.05× | +11.5% | 3.16 | 101/120 |
+| `agent` (120) | `ours_k3_opt` (K=3 + W8 + sparse + Graph) | 476.4 | 2.02× | +10.2% | 2.62 | 101/120 |
+| `agent` (120) | **`ours_opt` (adaptive + W8 + sparse + Graph)** | **569.1** | **2.42×** | **+31.6%** | **3.16** | **102/120** |
+| `zh` (40) | `off` | 235.9 | 1.00× | — | 1.00 | 40/40 |
+| `zh` (40) | `ours` (K=3 FP16) | 420.2 | 1.78× | 1.00× | 2.54 | 13/40 |
+| `zh` (40) | `ours_adaptive` (patch only) | 427.5 | 1.81× | +1.7% | 2.59 | 14/40 |
+| `zh` (40) | **`ours_opt` (adaptive + W8 + sparse + Graph)** | **476.3** | **2.02×** | **+13.4%** | **2.56** | **19/40** |
+
+> Note: the last 6 `zh` rows of `ours_k3_opt` hit brief GPU throttling (150/160 cumulative was 470.7 tok/s) and are omitted from `zh` comparison. On `public.jsonl`, the baseline `ours` arm also measured Spec-Bench **1.50×** (471 clean prompts; 1.54× raw) and SPEED-Bench **1.59×** (240 clean prompts; 1.63× raw). Greedy exact-match differences come from `T=1` GEMV vs `T>1` MMA FP16 rounding and sparse FFN `atomicAdd` order, matching the upstream RTX 4090 reference (`110/120`, `14/40`).
+
+**`[mtp-trace]` draft latency (RTX PRO 6000, total draft `17,155.5 ms (16.6%) -> 8,239.0 ms (8.8%)`, 2.08× faster)**:
+
+| Depth | `ours_adaptive` (FP16 dense) | `ours_opt` (W8 + sparse) | `ours_opt_dense20` (W8 dense) |
+| --- | ---: | ---: | ---: |
+| `d=1` | 0.518 ms | **0.265 ms** | 0.307 ms |
+| `d=2` | 0.951 ms | **0.448 ms** | 0.498 ms |
+| `d=3` | 1.340 ms | **0.634 ms** | 0.714 ms |
+| `d=4` | 1.838 ms | **0.872 ms** | 1.426 ms |
+| `d=5` | 2.197 ms | **1.017 ms** | 1.139 ms |
+| `d=6` | 2.554 ms | **1.212 ms** | 1.328 ms |
+
+Verification scaled smoothly on RTX PRO 6000 (`v1=4.12 / v2=4.49 / v3=4.65 / v4=4.76 / v5=4.91 / v6=5.03 / v7=5.17 / v9=5.30 ms`) with no 5-row step.
+
+### ROCm/HIP: AMD Instinct MI250X `gfx90a` (first 40 `agent` prompts, G1l 7.2B FP16 + OpenMOSE MTP)
+
+ROCm/HIP 7.16, `HIP_VISIBLE_DEVICES=0`, `RWKV_HIP_GPU_EMB=1`, `RWKV_HIP_GRAPH_LOG=1`:
+
+| Arm | tok/s | vs `off` | tokens/pass | Draft share | `d=1` / `d=2` / `d=3` | same text |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` | 96.8 | 1.00× | 1.00 | — | — | 40/40 |
+| `k3_opt` (K=3 + sparse + Graph) | 136.2 | 1.41× | 1.91 | 13.2% | — / — / 1.846 ms | 36/40 |
+| `adaptive_opt` (FP16 draft, K=6) | 177.6 | 1.83× | 2.71 | 7.8% (`3,382.5 ms`) | 0.904 / 1.424 / 1.947 ms | 34/40 |
+| **`adaptive_w8` (W8 draft + sparse)\*** | **188.2** | **1.94×** | **2.63** | **4.3% (`1,577.6 ms`)** | **0.462 / 0.824 / 1.171 ms** | **34/40** |
+
+> \*`adaptive_w8` used `bench.py`'s default `--k 3` (with `min_confidence=0.4`, `copy_match=4`), avoiding the MI250X `verify_rows=5..7` step (`v4=11.97 ms -> v5=15.97 ms`). All `verify_rows=1..9` graphs captured cleanly with `disabled=0`. W8 drafting cut draft latency by **2.14×**.
+
+### Regression tests (default `K=6 min_confidence=0.4 copy_match=4 w8=on sparse=on`)
+
+| Backend & base model | `rwkv_mtp_attention_test` | `rwkv_mtp_test` | `rwkv_mtp_batch_test` |
+| --- | --- | --- | --- |
+| CUDA · G1n W8A16 | `4.53e-4` PASS | `55 accepted, 2.36e-3` PASS | `172 accepted, 1.79e-3` PASS |
+| CUDA · G1n FP16 | `4.53e-4` PASS | `61 accepted, 1.96e-3` PASS | `160 accepted, 2.21e-3` PASS |
+| ROCm/HIP · G1l FP16 | `4.53e-4` PASS | `31 accepted, 3.58e-3` PASS | `119 accepted, 4.58e-3` PASS |
 
 ## RTX 4060 Ti 16 GB (mainstream card reference)
 

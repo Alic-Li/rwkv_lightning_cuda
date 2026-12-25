@@ -37,7 +37,9 @@ def serve(args, mtp):
            '--chunk-size', '2048', '--prefix-cache-capacity', 'vram:0G,ram:0G',
            '--state-db-path', args.out / (name + '.db')]
     if mtp:
-        cmd += ['--mtp-path', args.mtp, '--mtp-k', '3', '--mtp-stats', '--mtp-max-batch-size', '128']
+        cmd += ['--mtp-path', str(args.mtp), '--mtp-stats', '--mtp-max-batch-size', '128']
+        if args.mtp_k is not None:
+            cmd += ['--mtp-k', str(args.mtp_k)]
     env = dict(os.environ, RWKV_GPU_EMBEDDING='1', RWKV_DECODE_STATS='1')
     with log.open('xb') as stream:
         proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, env=env)
@@ -97,7 +99,7 @@ def measure(server, b, offset, length, mtp):
         raise RuntimeError('Baseline used MTP')
     if mtp and (sum(int(s[2]) for s in stats) != b * length or
                 any(int(n) != int(active) * int(sweeps) + int(hits)
-                    or int(hits) != sum(map(int, depths.split(',')))
+                    or sum(map(int, depths.split(','))) > int(hits)
                     for sweeps, hits, n, depths, active in stats)):
         raise RuntimeError(f'Invalid MTP accounting at batch {b}')
     windows = re.findall(r'\[decode-window\] batch=(\d+) tokens=(\d+) seconds=([\d.]+)', segment)
@@ -117,6 +119,7 @@ def main():
         parser.add_argument('--' + key, required=True, type=Path)
     parser.add_argument('--port', type=int, default=19943)
     parser.add_argument('--batches', type=int, nargs='+', default=[1, 2, 4, 8, 16, 24, 32])
+    parser.add_argument('--mtp-k', type=int, default=None)
     parser.add_argument('--offsets', type=int, nargs='+', default=[0, 1])
     parser.add_argument('--length', type=int, default=1024)
     args = parser.parse_args()

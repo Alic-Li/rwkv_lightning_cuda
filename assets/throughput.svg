@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="942" viewBox="0 0 1120 942" role="img" aria-labelledby="title desc">
 <title id="title">RWKV-7 7.2B · Throughput  /  tokens per second on an RTX PRO 6000 Blackwell</title>
-<desc id="desc">Each group uses a linear throughput axis starting at zero. Read the scale above each group. HTTP end to end. 64 tokens per row   ·   CUDA vs. published irwkv baseline. CUDA decode. 1,024 tokens per row   ·   FP16   ·   MTP (K = 3) vs. plain.</desc>
+<desc id="desc">Each group uses a linear throughput axis starting at zero. Read the scale above each group. HTTP end to end. 64 tokens per row   ·   CUDA vs. published irwkv baseline. CUDA decode. 1,024 tokens per row   ·   FP16   ·   Adaptive W8 MTP vs. plain.</desc>
 <style>text { font-family: "Liberation Sans", Arial, sans-serif; font-variant-numeric: tabular-nums; }</style>
 <rect x="0" y="0" width="1120" height="942" rx="16" fill="white"/>
 <text x="28" y="38" text-anchor="start" font-weight="700" font-size="27" fill="#11243d">RWKV Lightning CUDA   /   RWKV-7 7.2B</text>
@@ -115,7 +115,7 @@
 <text x="1085" y="482" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+35.8%</text>
 <rect x="16" y="516" width="1088" height="44" rx="8" fill="#edf3fc"/>
 <text x="32" y="545" text-anchor="start" font-weight="700" font-size="22" fill="#11243d">CUDA decode</text>
-<text x="1088" y="545" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">1,024 tokens per row   ·   FP16   ·   MTP (K = 3) vs. plain</text>
+<text x="1088" y="545" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">1,024 tokens per row   ·   FP16   ·   Adaptive W8 MTP vs. plain</text>
 <text x="72" y="584" text-anchor="end" font-weight="700" font-size="15" fill="#455c77">Batch</text>
 <text x="108.0" y="584" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0</text>
 <text x="220.0" y="584" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">100</text>
@@ -136,17 +136,17 @@
 <rect x="556.0" y="596" width="1" height="72" rx="0" fill="#d7e1ea"/>
 <rect x="668.0" y="596" width="1" height="72" rx="0" fill="#d7e1ea"/>
 <text x="72" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">1</text>
-<rect x="108.0" y="602" width="158.92" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="615" width="255.22" height="10" rx="2" fill="#008577"/>
-<text x="822" y="620" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">141.9</text>
-<text x="951" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#008577">227.9</text>
-<text x="1085" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+60.6%</text>
+<rect x="108.0" y="602" width="162.7" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="615" width="278.28" height="10" rx="2" fill="#008577"/>
+<text x="822" y="620" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">145.3</text>
+<text x="951" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#008577">248.5</text>
+<text x="1085" y="620" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+71.0%</text>
 <text x="72" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">2</text>
-<rect x="108.0" y="638" width="300.81" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="651" width="467.35" height="10" rx="2" fill="#008577"/>
-<text x="822" y="656" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">268.6</text>
-<text x="951" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#008577">417.3</text>
-<text x="1085" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+55.4%</text>
+<rect x="108.0" y="638" width="307.55" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="651" width="507.49" height="10" rx="2" fill="#008577"/>
+<text x="822" y="656" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">274.6</text>
+<text x="951" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#008577">453.1</text>
+<text x="1085" y="656" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+65.0%</text>
 <text x="72" y="692" text-anchor="end" font-weight="700" font-size="15" fill="#455c77">Batch</text>
 <text x="108.0" y="692" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0</text>
 <text x="220.0" y="692" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">300</text>
@@ -167,17 +167,17 @@
 <rect x="556.0" y="704" width="1" height="72" rx="0" fill="#d7e1ea"/>
 <rect x="668.0" y="704" width="1" height="72" rx="0" fill="#d7e1ea"/>
 <text x="72" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">4</text>
-<rect x="108.0" y="710" width="182.78" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="723" width="247.31" height="10" rx="2" fill="#008577"/>
-<text x="822" y="728" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">489.6</text>
-<text x="951" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#008577">662.4</text>
-<text x="1085" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+35.3%</text>
+<rect x="108.0" y="710" width="194.4" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="723" width="283.22" height="10" rx="2" fill="#008577"/>
+<text x="822" y="728" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">520.7</text>
+<text x="951" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#008577">758.6</text>
+<text x="1085" y="728" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+45.7%</text>
 <text x="72" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">8</text>
-<rect x="108.0" y="746" width="341.85" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="759" width="466.39" height="10" rx="2" fill="#008577"/>
-<text x="822" y="764" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">915.7</text>
-<text x="951" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#008577">1,249.3</text>
-<text x="1085" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+36.4%</text>
+<rect x="108.0" y="746" width="366.31" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="759" width="507.28" height="10" rx="2" fill="#008577"/>
+<text x="822" y="764" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">981.2</text>
+<text x="951" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#008577">1,358.8</text>
+<text x="1085" y="764" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+38.5%</text>
 <text x="72" y="800" text-anchor="end" font-weight="700" font-size="15" fill="#455c77">Batch</text>
 <text x="108.0" y="800" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">0</text>
 <text x="220.0" y="800" text-anchor="middle" font-weight="400" font-size="15" fill="#455c77">800</text>
@@ -199,21 +199,21 @@
 <rect x="556.0" y="812" width="1" height="108" rx="0" fill="#d7e1ea"/>
 <rect x="668.0" y="812" width="1" height="108" rx="0" fill="#d7e1ea"/>
 <text x="72" y="836" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">16</text>
-<rect x="108.0" y="818" width="217.84" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="831" width="305.34" height="10" rx="2" fill="#008577"/>
-<text x="822" y="836" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">1,556.0</text>
-<text x="951" y="836" text-anchor="end" font-weight="700" font-size="18" fill="#008577">2,181.0</text>
-<text x="1085" y="836" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+40.2%</text>
+<rect x="108.0" y="818" width="229.47" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="831" width="322.62" height="10" rx="2" fill="#008577"/>
+<text x="822" y="836" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">1,639.0</text>
+<text x="951" y="836" text-anchor="end" font-weight="700" font-size="18" fill="#008577">2,304.4</text>
+<text x="1085" y="836" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+40.6%</text>
 <text x="72" y="872" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">24</text>
-<rect x="108.0" y="854" width="319.77" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="867" width="403.73" height="10" rx="2" fill="#008577"/>
-<text x="822" y="872" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">2,284.1</text>
-<text x="951" y="872" text-anchor="end" font-weight="700" font-size="18" fill="#008577">2,883.8</text>
-<text x="1085" y="872" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+26.3%</text>
+<rect x="108.0" y="854" width="328.88" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="867" width="443.45" height="10" rx="2" fill="#008577"/>
+<text x="822" y="872" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">2,349.1</text>
+<text x="951" y="872" text-anchor="end" font-weight="700" font-size="18" fill="#008577">3,167.5</text>
+<text x="1085" y="872" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+34.8%</text>
 <text x="72" y="908" text-anchor="end" font-weight="700" font-size="18" fill="#11243d">32</text>
-<rect x="108.0" y="890" width="421.31" height="10" rx="2" fill="#165ad8"/>
-<rect x="108.0" y="903" width="507.31" height="10" rx="2" fill="#008577"/>
-<text x="822" y="908" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">3,009.3</text>
-<text x="951" y="908" text-anchor="end" font-weight="700" font-size="18" fill="#008577">3,623.6</text>
-<text x="1085" y="908" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+20.4%</text>
+<rect x="108.0" y="890" width="431.47" height="10" rx="2" fill="#165ad8"/>
+<rect x="108.0" y="903" width="552.76" height="10" rx="2" fill="#008577"/>
+<text x="822" y="908" text-anchor="end" font-weight="400" font-size="18" fill="#165ad8">3,082.0</text>
+<text x="951" y="908" text-anchor="end" font-weight="700" font-size="18" fill="#008577">3,948.3</text>
+<text x="1085" y="908" text-anchor="end" font-weight="700" font-size="18" fill="#007467">+28.1%</text>
 </svg>

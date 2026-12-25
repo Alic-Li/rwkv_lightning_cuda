@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="866" viewBox="0 0 1120 866" role="img" aria-labelledby="title desc">
+<title id="title">RWKV-7 7.2B · Adaptive &amp; W8/Sparse MTP Speedup (CUDA &amp; ROCm/HIP)</title>
+<desc id="desc">Single-stream decode throughput (tokens per second) and per-call draft latency (ms) comparing MTP off, fixed K=3 FP16 baseline, adaptive MTP, and adaptive W8/sparse MTP across NVIDIA RTX PRO 6000 Blackwell (CUDA) and AMD Instinct MI250X gfx90a (ROCm/HIP).</desc>
+<style>text { font-family: "Liberation Sans", Arial, sans-serif; font-variant-numeric: tabular-nums; }</style>
+<rect x="0" y="0" width="1120" height="866" rx="16" fill="white"/>
+
+<!-- Header -->
+<text x="28" y="38" text-anchor="start" font-weight="700" font-size="27" fill="#11243d">RWKV Lightning CUDA   /   OpenMOSE MTP Optimization</text>
+<text x="28" y="65" text-anchor="start" font-weight="400" font-size="17" fill="#455c77">Adaptive speculation · W8A16 &amp; sparse FFN drafter · Variable-width Graphs</text>
+<text x="1092" y="38" text-anchor="end" font-weight="700" font-size="22" fill="#11243d">CUDA &amp; ROCm/HIP</text>
+<text x="1092" y="65" text-anchor="end" font-weight="400" font-size="17" fill="#455c77">Single-stream greedy · Linear axes from 0</text>
+
+<!-- Section 1: CUDA RTX PRO 6000 -->
+<rect x="16" y="90" width="1088" height="44" rx="8" fill="#edf3fc"/>
+<text x="32" y="119" text-anchor="start" font-weight="700" font-size="21" fill="#11243d">CUDA · RTX PRO 6000 Blackwell (G1n 7.2B W8A16)</text>
+<text x="1088" y="119" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">speed160 · tokens/s (higher is better)</text>
+
+<!-- Axis 0..600 TPS across x=220..760 (scale = 540/600 = 0.9 px per TPS) -->
+<text x="210" y="158" text-anchor="end" font-weight="700" font-size="14" fill="#455c77">Workload / Arm</text>
+<text x="220" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">0</text>
+<text x="310" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">100</text>
+<text x="400" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">200</text>
+<text x="490" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">300</text>
+<text x="580" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">400</text>
+<text x="670" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">500</text>
+<text x="760" y="158" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">600 TPS</text>
+<text x="860" y="158" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">tok/s</text>
+<text x="965" y="158" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">vs off</text>
+<text x="1085" y="158" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">vs K=3</text>
+
+<!-- Row backgrounds: Agent (4 rows: y=170..306) -->
+<rect x="16" y="170" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="238" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+<!-- Gridlines -->
+<rect x="220" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="310" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="400" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="490" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="580" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="670" y="170" width="1" height="278" fill="#d7e1ea"/>
+<rect x="760" y="170" width="1" height="278" fill="#d7e1ea"/>
+
+<text x="30" y="192" text-anchor="start" font-weight="700" font-size="15" fill="#11243d">Agent (120)</text>
+<text x="210" y="192" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">off</text>
+<rect x="220" y="179" width="211.77" height="16" rx="3" fill="#98abc4"/>
+<text x="860" y="192" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">235.3</text>
+<text x="965" y="192" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+<text x="1085" y="192" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">—</text>
+
+<text x="210" y="226" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">K=3 FP16 (ours)</text>
+<rect x="220" y="213" width="389.25" height="16" rx="3" fill="#6b93d6"/>
+<text x="860" y="226" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">432.5</text>
+<text x="965" y="226" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">1.84×</text>
+<text x="1085" y="226" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+
+<text x="210" y="260" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">Adaptive patch only</text>
+<rect x="220" y="247" width="434.16" height="16" rx="3" fill="#3a75db"/>
+<text x="860" y="260" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">482.4</text>
+<text x="965" y="260" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">2.05×</text>
+<text x="1085" y="260" text-anchor="end" font-weight="600" font-size="16" fill="#007467">+11.5%</text>
+
+<text x="210" y="294" text-anchor="end" font-weight="700" font-size="14" fill="#165ad8">Adaptive+W8+Sparse</text>
+<rect x="220" y="281" width="512.19" height="16" rx="3" fill="#165ad8"/>
+<text x="860" y="294" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">569.1</text>
+<text x="965" y="294" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">2.42×</text>
+<text x="1085" y="294" text-anchor="end" font-weight="700" font-size="16" fill="#007467">+31.6%</text>
+
+<!-- Separator -->
+<rect x="16" y="310" width="1088" height="1" fill="#d7e1ea"/>
+
+<!-- Row backgrounds: Chinese Chat (4 rows: y=312..448) -->
+<rect x="16" y="312" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="380" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+
+<text x="30" y="334" text-anchor="start" font-weight="700" font-size="15" fill="#11243d">ZH Chat (40)</text>
+<text x="210" y="334" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">off</text>
+<rect x="220" y="321" width="212.31" height="16" rx="3" fill="#98abc4"/>
+<text x="860" y="334" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">235.9</text>
+<text x="965" y="334" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+<text x="1085" y="334" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">—</text>
+
+<text x="210" y="368" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">K=3 FP16 (ours)</text>
+<rect x="220" y="355" width="378.18" height="16" rx="3" fill="#6b93d6"/>
+<text x="860" y="368" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">420.2</text>
+<text x="965" y="368" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">1.78×</text>
+<text x="1085" y="368" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+
+<text x="210" y="402" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">Adaptive patch only</text>
+<rect x="220" y="389" width="384.75" height="16" rx="3" fill="#3a75db"/>
+<text x="860" y="402" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">427.5</text>
+<text x="965" y="402" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">1.81×</text>
+<text x="1085" y="402" text-anchor="end" font-weight="600" font-size="16" fill="#007467">+1.7%</text>
+
+<text x="210" y="436" text-anchor="end" font-weight="700" font-size="14" fill="#165ad8">Adaptive+W8+Sparse</text>
+<rect x="220" y="423" width="428.67" height="16" rx="3" fill="#165ad8"/>
+<text x="860" y="436" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">476.3</text>
+<text x="965" y="436" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">2.02×</text>
+<text x="1085" y="436" text-anchor="end" font-weight="700" font-size="16" fill="#007467">+13.4%</text>
+
+<!-- Section 2: ROCm/HIP MI250X -->
+<rect x="16" y="466" width="1088" height="44" rx="8" fill="#edf3fc"/>
+<text x="32" y="495" text-anchor="start" font-weight="700" font-size="21" fill="#11243d">ROCm/HIP · AMD Instinct MI250X gfx90a (G1l 7.2B FP16)</text>
+<text x="1088" y="495" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">agent40 · tokens/s (higher is better)</text>
+
+<!-- Axis 0..200 TPS across x=220..760 (scale = 540/200 = 2.7 px per TPS) -->
+<text x="210" y="534" text-anchor="end" font-weight="700" font-size="14" fill="#455c77">Workload / Arm</text>
+<text x="220" y="534" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">0</text>
+<text x="355" y="534" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">50</text>
+<text x="490" y="534" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">100</text>
+<text x="625" y="534" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">150</text>
+<text x="760" y="534" text-anchor="middle" font-weight="400" font-size="14" fill="#455c77">200 TPS</text>
+<text x="860" y="534" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">tok/s</text>
+<text x="965" y="534" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">vs off</text>
+<text x="1085" y="534" text-anchor="end" font-weight="700" font-size="15" fill="#11243d">vs K=3</text>
+
+<rect x="16" y="546" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+<rect x="16" y="614" width="1088" height="34" rx="4" fill="#f5f8fc"/>
+<rect x="220" y="546" width="1" height="136" fill="#d7e1ea"/>
+<rect x="355" y="546" width="1" height="136" fill="#d7e1ea"/>
+<rect x="490" y="546" width="1" height="136" fill="#d7e1ea"/>
+<rect x="625" y="546" width="1" height="136" fill="#d7e1ea"/>
+<rect x="760" y="546" width="1" height="136" fill="#d7e1ea"/>
+
+<text x="30" y="568" text-anchor="start" font-weight="700" font-size="15" fill="#11243d">Agent (40)</text>
+<text x="210" y="568" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">off</text>
+<rect x="220" y="555" width="261.36" height="16" rx="3" fill="#98abc4"/>
+<text x="860" y="568" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">96.8</text>
+<text x="965" y="568" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+<text x="1085" y="568" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">—</text>
+
+<text x="210" y="602" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">K=3+Sparse (k3_opt)</text>
+<rect x="220" y="589" width="367.74" height="16" rx="3" fill="#6b93d6"/>
+<text x="860" y="602" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">136.2</text>
+<text x="965" y="602" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">1.41×</text>
+<text x="1085" y="602" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">1.00×</text>
+
+<text x="210" y="636" text-anchor="end" font-weight="400" font-size="14" fill="#455c77">Adaptive FP16 (K=6)</text>
+<rect x="220" y="623" width="479.52" height="16" rx="3" fill="#3a75db"/>
+<text x="860" y="636" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">177.6</text>
+<text x="965" y="636" text-anchor="end" font-weight="400" font-size="16" fill="#11243d">1.83×</text>
+<text x="1085" y="636" text-anchor="end" font-weight="600" font-size="16" fill="#007467">+30.4%</text>
+
+<text x="210" y="670" text-anchor="end" font-weight="700" font-size="14" fill="#165ad8">Adaptive W8+Sparse*</text>
+<rect x="220" y="657" width="508.14" height="16" rx="3" fill="#165ad8"/>
+<text x="860" y="670" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">188.2</text>
+<text x="965" y="670" text-anchor="end" font-weight="700" font-size="16" fill="#165ad8">1.94×</text>
+<text x="1085" y="670" text-anchor="end" font-weight="700" font-size="16" fill="#007467">+38.2%</text>
+
+<!-- Section 3: Draft Latency Reduction -->
+<rect x="16" y="700" width="1088" height="44" rx="8" fill="#edf3fc"/>
+<text x="32" y="729" text-anchor="start" font-weight="700" font-size="21" fill="#11243d">Drafter Latency ([mtp-trace] · ms / call)</text>
+<text x="1088" y="729" text-anchor="end" font-weight="400" font-size="16" fill="#455c77">FP16 dense vs. W8A16 + sparse FFN (lower is better)</text>
+
+<!-- Two summary panels -->
+<rect x="28" y="758" width="516" height="68" rx="8" fill="#f5f8fc" stroke="#d7e1ea" stroke-width="1"/>
+<text x="48" y="782" text-anchor="start" font-weight="700" font-size="16" fill="#11243d">CUDA · RTX PRO 6000 (17.16 s → 8.24 s)</text>
+<text x="48" y="809" text-anchor="start" font-weight="400" font-size="15" fill="#455c77">d1: 0.518 → 0.265 ms   ·   d3: 1.340 → 0.634 ms   ·   d6: 2.554 → 1.212 ms</text>
+<text x="524" y="782" text-anchor="end" font-weight="700" font-size="16" fill="#007467">2.08× faster</text>
+
+<rect x="576" y="758" width="516" height="68" rx="8" fill="#f5f8fc" stroke="#d7e1ea" stroke-width="1"/>
+<text x="596" y="782" text-anchor="start" font-weight="700" font-size="16" fill="#11243d">ROCm/HIP · MI250X (3.38 s → 1.58 s)</text>
+<text x="596" y="809" text-anchor="start" font-weight="400" font-size="15" fill="#455c77">d1: 0.904 → 0.462 ms   ·   d2: 1.424 → 0.824 ms   ·   d3: 1.947 → 1.171 ms</text>
+<text x="1072" y="782" text-anchor="end" font-weight="700" font-size="16" fill="#007467">2.14× faster</text>
+
+<!-- Footer -->
+<text x="28" y="848" text-anchor="start" font-weight="400" font-size="13" fill="#455c77">*MI250X adaptive_w8 used bench.py default --k 3 (min_confidence=0.4, copy_match=4). All HIP verify_rows graphs captured (0 fallbacks).</text>
+<text x="1092" y="848" text-anchor="end" font-weight="400" font-size="13" fill="#455c77">2026-12-25</text>
+</svg>

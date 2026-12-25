@@ -38,23 +38,39 @@ BS=256 时，入选的非流式 CUDA 请求端到端吞吐为 **11,492.1 tok/s**
 
 ## CUDA 长序列解码与 MTP
 
-[逐次测量](../test/benchmark/result/mtp_cuda.jsonl) · [README 表格](../README_zh.md#mtp-benchmark) · [复测脚本和提示](../test/benchmark/src/benchmark_mtp.py)
+[FP16 逐次测量](../test/benchmark/result/mtp_cuda.jsonl) · [W8A16 逐次测量](../test/benchmark/result/mtp_cuda_w8a16.jsonl) · [README 表格](../README_zh.md#mtp-benchmark) · [复测脚本和提示](../test/benchmark/src/benchmark_mtp.py)
 
-2026-12-15 在 NVIDIA RTX PRO 6000 Blackwell 96 GB 上使用同一份 [CUDA 构建源码](https://github.com/Alic-Li/rwkv_lightning_cuda/commit/5c949082cd257bc666723b89613c696aa64af463) 测量。Release 构建面向 SM 120，CUDA 13.5，驱动 620.73.04，功率上限 600 W。清理同卡其他推理服务后，重新测量全部批量，并用 `nvidia-smi pmon` 每秒检查 GPU 活动。两组均使用 G1l 7.2B 20261031、FP16 计算和 FP16 WKV，采用默认快速路径、GPU embedding 和 `--cmix-sparse no-fc`，关闭前缀缓存。
+2026-12-25 在 NVIDIA RTX PRO 6000 Blackwell 96 GB（空闲 GPU、`nvidia-smi pmon` 确认 `infernix-serve` SM/MEM=0%）上测量。两组均使用 G1n 7.2B 20261212、FP16 WKV、GPU embedding 和 `--cmix-sparse no-fc`，关闭前缀缓存。
 
-- 两个本地进程分别运行普通解码和 MTP，串行发送非流式批量请求。MTP 使用 `7.2B_mtp.safetensors`，设置 `--mtp-k 3 --mtp-max-batch-size 128 --mtp-stats`。表中所有批量均在 MTP 的默认上限 32 以内。
+- 两个本地进程分别运行普通解码和 MTP，串行发送非流式批量请求。MTP 使用 `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors` 与默认自适应 W8/稀疏参数（`--mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`，多并发自动收紧至 `min(k, 3)`），并设置 `--mtp-max-batch-size 128 --mtp-stats`。表中所有批量均在 MTP 的默认上限 32 以内。
 - 每个批量先分别预热 48 个 token，再测两轮，每行生成 1,024 个 token。`top_k=1`，不设停止 token，重复惩罚为零。每轮两组使用相同提示，依次轮换 8 条中英文写作、编程和技术解释提示，第二轮起点后移一条，并反转两组执行顺序。小批量只覆盖部分提示。
 - 每组吞吐为两轮生成 token 总数除以 `[decode-request]` 累计秒数，包含调度、缩批和最终状态导出，排除预填充、HTTP 传输和预热。加速比为 MTP 吞吐除以普通解码吞吐。快速路径的生成文本可能不同，提示和命中率会影响结果。
 - 每条记录中的 `batch` 是初始行数，`offset` 是提示起点，`mtp` 为 0 或 1，`tokens` 是总生成数，`seconds` 是解码时间，`wall` 是请求总秒数，`accepted` 是所有解码阶段接受的草稿 token 数。
-- `full_tokens` 和 `full_seconds` 仅累计与初始批量相同的稳态 `[decode-window]` 窗口，可用于单独计算满批速度。README 使用整个请求的解码统计。例如 BS=32 时，MTP 在满批窗口达到 4,100.9 tok/s，整轮平均为 3,623.6 tok/s。
+- `full_tokens` 和 `full_seconds` 仅累计与初始批量相同的稳态 `[decode-window]` 窗口，可用于单独计算满批速度。README 与主图使用整个请求的解码统计。例如 FP16 BS=32 时，MTP 在满批窗口达到 **4,456.9 tok/s**，整轮平均为 **3,948.3 tok/s**。
 
-从仓库根目录运行，指定新输出目录。两个服务同时驻留 GPU，需要足够显存。默认测试批量为 1、2、4、8、16、24 和 32。
+### G1n 7.2B W8A16 + Agent-MTP（Batch 1–32 对比）
+
+同卡同脚本、空闲 GPU 下测得的 W8A16 基模对比（[原始数据](../test/benchmark/result/mtp_cuda_w8a16.jsonl)）：
+
+| 初始批量 | 普通解码 (tok/s) | MTP (tok/s) | 加速比 | 吞吐变化 | MTP 满批稳态 (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 235.3 | **424.1** | 1.802× | +80.22% | 425.5 |
+| 2 | 441.5 | **749.9** | 1.698× | +69.84% | 788.3 |
+| 4 | 834.2 | **1,332.2** | 1.597× | +59.71% | 1,472.2 |
+| 8 | 1,552.4 | **2,157.4** | 1.390× | +38.97% | 2,471.8 |
+| 16 | 2,920.0 | **3,466.7** | 1.187× | +18.72% | 3,979.3 |
+| 24 | **4,111.4** | 3,876.0 | 0.943× | -5.73% | 4,275.6 |
+| 32 | **5,226.2** | 4,544.4 | 0.870× | -13.05% | 5,078.5 |
+
+`BS≤16` 时 W8A16 + Agent-MTP 是绝对吞吐最高组合（BS=1 **424.1 tok/s**、BS=16 **3,466.7 tok/s**）。`BS≥24` 时，多并发固定 `K=3` 需一次验证 `4×B` 行（96 / 128 行，超过 `sparse_max_rows=32`），因此关闭 MTP 的 W8A16 普通解码反而更快（BS=32 **5,226.2 tok/s**）。
+
+从仓库根目录运行，指定新输出目录。两个服务同时驻留 GPU，需要足够显存。默认测试批量为 1、2、4、8、16、24 和 32（不传 `--mtp-k` 即采用引擎默认自适应参数）。
 
 ```bash
 python3 test/benchmark/src/benchmark_mtp.py \
   --server build/rwkv_lighting_cuda --vocab assets/rwkv_vocab_v20230424.txt \
-  --model /path/to/rwkv7-g1l-7.2b-20261031-ctx34304.pth \
-  --mtp /path/to/7.2B_mtp.safetensors --out /tmp/rwkv-mtp-run
+  --model /path/to/rwkv7-g1n-7.2b-20261212-ctx65536.pth \
+  --mtp /path/to/RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors --out /tmp/rwkv-mtp-run
 ```
 
 <a id="mtp-g1n"></a>
@@ -72,6 +88,66 @@ python3 test/benchmark/src/benchmark_mtp.py \
 每个配置单独启动，预热 128 token，再依次对中文科普、英文指南和 Python 编程三条提示各生成 1024 token。吞吐为 3072 除以三次 `[decode-request]` 的总秒数，排除预热和预填充。固定 batch=1、chunk=128、GPU embedding、FP16 WKV、`--cmix-sparse off`，关闭前缀缓存。使用 `top_k=1`、`alpha_presence=alpha_frequency=0.2` 和空停止列表。W8 复用调优缓存。
 
 这组提示下 W4 在 K=1 最快，W6 和 W8 在 K=2 最快。不同硬件、批量或提示会影响命中率和吞吐。复测时按[运行指南](run.zh-CN.md#mtp)逐个切换归档和 K，ROCm 可先做[量化 MTP 回归](../hip/doc/quantization/w8a16.zh-CN.md#mtp-quant)。
+
+<a id="mtp-adaptive"></a>
+
+## 自适应推测与 W8/稀疏草稿单路实测（CUDA & ROCm/HIP）
+
+2026-12-25 测量。整合置信度早停（`--mtp-min-confidence 0.4`）、4-gram 上文复制（`--mtp-copy-match 4`）、单路 `Lease` 跨请求复用、草稿与变长验证 CUDA/HIP Graph、W8A16 草稿权重（`RWKV_MTP_W8` 默认开）以及草稿 FFN 稀疏 down-projection（`RWKV_MTP_SPARSE` 默认开）。
+
+![自适应与 W8/稀疏 MTP 在 CUDA 和 ROCm/HIP 上的加速效果](../assets/mtp_speedup.svg)
+
+### CUDA：NVIDIA RTX PRO 6000 Blackwell（`speed160.jsonl`，G1n 7.2B W8A16 + Agent-MTP）
+
+单路贪婪解码（`RWKV_GPU_EMBEDDING=1`、`--cmix-sparse no-fc`、FP16 WKV、排除 prefill），使用 `RWKV-Agent-Lab/rwkv7-g1n-mtp-speed-eval` 的 `speed160.jsonl`（120 道编程 Agent 题 + 40 道中文多轮对话）与 `RWKV7-G1n-7.2B-MTP-Agent/mtp.safetensors`：
+
+| 测试集 | Arm | 吞吐 (tok/s) | 相对 `off` | 相对原版 K=3 | tokens/pass | 文本一致率 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `agent` (120 题) | `off` | 235.3 | 1.00× | — | 1.00 | 120/120 |
+| `agent` (120 题) | `ours`（原版 K=3 FP16） | 432.5 | 1.84× | 1.00× | 2.62 | 106/120 |
+| `agent` (120 题) | `ours_adaptive`（仅补丁） | 482.4 | 2.05× | +11.5% | 3.16 | 101/120 |
+| `agent` (120 题) | `ours_k3_opt`（K=3 + W8 + 稀疏 + Graph） | 476.4 | 2.02× | +10.2% | 2.62 | 101/120 |
+| `agent` (120 题) | **`ours_opt`（adaptive + W8 + 稀疏 + Graph）** | **569.1** | **2.42×** | **+31.6%** | **3.16** | **102/120** |
+| `zh` (40 题) | `off` | 235.9 | 1.00× | — | 1.00 | 40/40 |
+| `zh` (40 题) | `ours`（原版 K=3 FP16） | 420.2 | 1.78× | 1.00× | 2.54 | 13/40 |
+| `zh` (40 题) | `ours_adaptive`（仅补丁） | 427.5 | 1.81× | +1.7% | 2.59 | 14/40 |
+| `zh` (40 题) | **`ours_opt`（adaptive + W8 + 稀疏 + Graph）** | **476.3** | **2.02×** | **+13.4%** | **2.56** | **19/40** |
+
+> 注：`ours_k3_opt` 最后 6 条 `zh` 受短暂 GPU 降频/争用影响（150/160 累计 470.7 tok/s），未纳入 `zh` 对比。原版 `ours` 在同卡公开基线 `public.jsonl` 上另测得 Spec-Bench **1.50×**（去抖动 471 题，原始 1.54×）、SPEED-Bench **1.59×**（去抖动 240 题，原始 1.63×）。贪婪长文一致率分歧来自 `T=1` GEMV 与 `T>1` MMA 的 FP16 累加顺序及稀疏 FFN `atomicAdd` 抖动，与上游 4090 参考报告一致（`110/120`、`14/40`）。
+
+**`[mtp-trace]` 单次草稿延迟（RTX PRO 6000，总草稿耗时 `17,155.5 ms (16.6%) -> 8,239.0 ms (8.8%)`，快 2.08×）**：
+
+| 深度 | `ours_adaptive` (FP16 稠密) | `ours_opt` (W8 + 稀疏) | `ours_opt_dense20` (W8 稠密) |
+| --- | ---: | ---: | ---: |
+| `d=1` | 0.518 ms | **0.265 ms** | 0.307 ms |
+| `d=2` | 0.951 ms | **0.448 ms** | 0.498 ms |
+| `d=3` | 1.340 ms | **0.634 ms** | 0.714 ms |
+| `d=4` | 1.838 ms | **0.872 ms** | 1.426 ms |
+| `d=5` | 2.197 ms | **1.017 ms** | 1.139 ms |
+| `d=6` | 2.554 ms | **1.212 ms** | 1.328 ms |
+
+RTX PRO 6000 上 verify 延迟平滑上升（`v1=4.12 / v2=4.49 / v3=4.65 / v4=4.76 / v5=4.91 / v6=5.03 / v7=5.17 / v9=5.30 ms`），无 5 行阶跃。
+
+### ROCm/HIP：AMD Instinct MI250X `gfx90a`（`agent` 前 40 题，G1l 7.2B FP16 + OpenMOSE MTP）
+
+ROCm/HIP 7.16、`HIP_VISIBLE_DEVICES=0`、`RWKV_HIP_GPU_EMB=1`、`RWKV_HIP_GRAPH_LOG=1`：
+
+| Arm | 吞吐 (tok/s) | 相对 `off` | tokens/pass | 草稿总耗时占比 | `d=1` / `d=2` / `d=3` | same text |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` | 96.8 | 1.00× | 1.00 | — | — | 40/40 |
+| `k3_opt`（K=3 + 稀疏 + Graph） | 136.2 | 1.41× | 1.91 | 13.2% | — / — / 1.846 ms | 36/40 |
+| `adaptive_opt`（FP16 草稿, K=6） | 177.6 | 1.83× | 2.71 | 7.8% (`3,382.5 ms`) | 0.904 / 1.424 / 1.947 ms | 34/40 |
+| **`adaptive_w8`（W8 草稿 + 稀疏）\*** | **188.2** | **1.94×** | **2.63** | **4.3% (`1,577.6 ms`)** | **0.462 / 0.824 / 1.171 ms** | **34/40** |
+
+> \*`adaptive_w8` 使用 `bench.py` 默认 `--k 3`（配合 `min_confidence=0.4`、`copy_match=4`），恰好避开了 MI250X 上 `verify_rows=5..7` 的跳变（`v4=11.97 ms -> v5=15.97 ms`）；所有验证宽度 `verify_rows=1..9` 均成功捕获 HIP Graph（`disabled=0`）。W8 草稿将草稿耗时压缩了 **2.14×**。
+
+### 回归测试（默认 `K=6 min_confidence=0.4 copy_match=4 w8=on sparse=on`）
+
+| 后端与基模 | `rwkv_mtp_attention_test` | `rwkv_mtp_test` | `rwkv_mtp_batch_test` |
+| --- | --- | --- | --- |
+| CUDA · G1n W8A16 | `4.53e-4` PASS | `55 accepted, 2.36e-3` PASS | `172 accepted, 1.79e-3` PASS |
+| CUDA · G1n FP16 | `4.53e-4` PASS | `61 accepted, 1.96e-3` PASS | `160 accepted, 2.21e-3` PASS |
+| ROCm/HIP · G1l FP16 | `4.53e-4` PASS | `31 accepted, 3.58e-3` PASS | `119 accepted, 4.58e-3` PASS |
 
 ## RTX 4060 Ti 16 GB（甜品卡参考）
 
