@@ -18,7 +18,7 @@ StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
 #ifdef RWKV_NCCL_DP
   const auto rank_step = partition(batch, step);
 #endif
-#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE)
+#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE) && !defined(RWKV_FULL_TUNE)
 #ifdef RWKV_NCCL_DP
   check(cudaMemsetAsync(buffers.state_gradient.p, 0,
                         state_count * sizeof(float), stream.value),
@@ -26,8 +26,10 @@ StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
 #else
   std::fill(accumulated.begin(), accumulated.end(), 0.0f);
 #endif
+#elif defined(RWKV_FULL_TUNE) && !defined(RWKV_NCCL_DP)
+  full.zero_gradient();
 #endif
-#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE) || defined(RWKV_FULL_TUNE)
   const auto groups =
       adapter_groups(batch, micro_bsz, executor.stride1_row_capacity(),
                      rwkv_bf16_training::consistent_forward_enabled());
@@ -36,7 +38,7 @@ StepMetrics TrainingSession::train_step(PrefetchedBatch &cur) {
 #endif
   step.batch_loss = backward(batch, groups, cur.batch_tokens);
 #if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE) &&                    \
-    !defined(RWKV_NCCL_DP)
+    !defined(RWKV_FULL_TUNE) && !defined(RWKV_NCCL_DP)
   check(cudaMemcpyAsync(buffers.state_gradient.p, accumulated.data(),
                         state_count * sizeof(float), cudaMemcpyHostToDevice,
                         stream.value),
@@ -81,13 +83,15 @@ float TrainingSession::backward(const std::vector<Sample> &batch,
   bwd_opts.rkl_clip = options.rkl_clip;
   bwd_opts.allow_nonfinite_loss = spike_guard_enabled();
 #if defined(RWKV_NCCL_DP) &&                                                   \
-    (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+    (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE) ||                     \
+     defined(RWKV_FULL_TUNE))
   next_bucket = 0;
 #endif
   for (std::size_t mg_idx = 0; mg_idx < micro_groups.size(); ++mg_idx) {
     const auto &grp = micro_groups[mg_idx];
 #if defined(RWKV_NCCL_DP) &&                                                   \
-    (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE))
+    (defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE) ||                     \
+     defined(RWKV_FULL_TUNE))
     if (use_async_ar && mg_idx + 1 == micro_groups.size()) {
       executor.set_layer_backward_hook(
           [this](int layer) { enqueue_buckets(layer); });
@@ -128,14 +132,14 @@ float TrainingSession::backward(const std::vector<Sample> &batch,
           frozen, tokens, weights, buffers.time_state.p, batch_tokens, 1.0f,
           &labels, any_rkl ? &rkl_batch : nullptr, bwd_opts);
     }
-#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE)
+#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE) && !defined(RWKV_FULL_TUNE)
     accumulate_state(grp.size());
 #endif
   }
   return batch_loss;
 }
 
-#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE)
+#if !defined(RWKV_MISS_TUNE) && !defined(RWKV_NORA_TUNE) && !defined(RWKV_FULL_TUNE)
 void TrainingSession::accumulate_state(std::size_t samples) {
   const bool use_reduced_state_grad =
       micro_bsz == 1 || !rwkv_bf16_training::consistent_forward_enabled();
@@ -233,19 +237,66 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   double step_grad_norm = 0.0;
   bool grad_finite = !pending_nonfinite_ && !step.nonfinite_detected;
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
-  if (!guard) {
-    if (!grad_finite)
-      throw std::runtime_error(
-          "nonfinite/overflow loss or adapter gradient; optimizer not executed");
-    step_grad_norm = miss.update(lr, next_step, options.max_grad_norm);
-    check(cudaStreamSynchronize(stream.value), "optimizer update");
-    return step_grad_norm;
-  }
   double checked_norm = 0.0;
   if (!miss.check_gradient(checked_norm))
     grad_finite = false;
   else
     step_grad_norm = checked_norm;
+  if (!guard) {
+#ifdef RWKV_NCCL_DP
+    if (dp.allreduce_max_u64(grad_finite ? 0ULL : 1ULL, stream.value) != 0ULL)
+      grad_finite = false;
+    std::uint64_t norm_bits = 0ULL;
+    if (primary && grad_finite)
+      std::memcpy(&norm_bits, &step_grad_norm, sizeof(double));
+    dp.broadcast_u64(&norm_bits, 1, stream.value);
+    std::memcpy(&step_grad_norm, &norm_bits, sizeof(double));
+#endif
+    if (!grad_finite)
+      throw std::runtime_error(
+          "nonfinite/overflow loss or adapter gradient; optimizer not executed");
+    miss.apply_update(lr, next_step, options.max_grad_norm, step_grad_norm,
+                      1.0f);
+    check(cudaStreamSynchronize(stream.value), "optimizer update");
+    return step_grad_norm;
+  }
+#elif defined(RWKV_FULL_TUNE)
+  double local_norm_sq = 0.0;
+  if (!full.check_local_gradient(local_norm_sq))
+    grad_finite = false;
+#ifdef RWKV_NCCL_DP
+  if (dp.allreduce_max_u64(grad_finite ? 0ULL : 1ULL, stream.value) != 0ULL)
+    grad_finite = false;
+  if (grad_finite) {
+    dp.sum_doubles(&local_norm_sq, 1, stream.value);
+    step_grad_norm = std::sqrt(local_norm_sq);
+    if (!std::isfinite(step_grad_norm))
+      grad_finite = false;
+  }
+#else
+  if (grad_finite) {
+    step_grad_norm = std::sqrt(local_norm_sq);
+    if (!std::isfinite(step_grad_norm))
+      grad_finite = false;
+  }
+#endif
+  if (!guard) {
+    if (!grad_finite)
+      throw std::runtime_error(
+          "nonfinite/overflow loss or full gradient; optimizer not executed");
+    const float gscale =
+        (options.max_grad_norm > 0.0f &&
+         step_grad_norm > static_cast<double>(options.max_grad_norm))
+            ? static_cast<float>(static_cast<double>(options.max_grad_norm) /
+                                 step_grad_norm)
+            : 1.0f;
+    full.apply_update(lr, next_step, gscale);
+#ifdef RWKV_NCCL_DP
+    all_gather_full_weights();
+#endif
+    check(cudaStreamSynchronize(stream.value), "full optimizer update");
+    return step_grad_norm;
+  }
 #else
   if (grad_finite) {
     double state_grad_norm_sq = 0.0;
@@ -318,6 +369,8 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
   if (decision == 1) {
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
     miss.zero_gradient();
+#elif defined(RWKV_FULL_TUNE)
+    full.zero_gradient();
 #else
     check(cudaMemsetAsync(buffers.state_gradient.p, 0,
                           state_count * sizeof(float), stream.value),
@@ -338,6 +391,20 @@ double TrainingSession::update(float lr, std::uint64_t next_step,
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   miss.apply_update(lr, next_step, options.max_grad_norm, step_grad_norm,
                     extra_scale);
+#elif defined(RWKV_FULL_TUNE)
+  {
+    float gscale =
+        (options.max_grad_norm > 0.0f &&
+         step_grad_norm > static_cast<double>(options.max_grad_norm))
+            ? static_cast<float>(static_cast<double>(options.max_grad_norm) /
+                                 step_grad_norm)
+            : 1.0f;
+    gscale *= extra_scale;
+    full.apply_update(lr * extra_scale, next_step, gscale);
+#ifdef RWKV_NCCL_DP
+    all_gather_full_weights();
+#endif
+  }
 #else
   float state_grad_scale =
       (options.max_grad_norm > 0.0f &&

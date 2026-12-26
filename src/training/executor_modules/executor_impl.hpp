@@ -22,7 +22,7 @@ struct Executor::Impl {
       replay_shifts;
   DeviceBuffer<float> nora_ds;
   DeviceBuffer<int> targets, offsets, active_rows_dev, span_start_dev,
-      span_len_dev;
+      span_len_dev, input_tokens_dev;
   DeviceBuffer<uint8_t> doc_start_dev, win_doc_start;
   DeviceBuffer<float> state_gradient, per_batch_gradient, doc_state_grad,
       doc_init_dev, state_batch, state_final, loss, chunk_losses, shared_tape,
@@ -65,6 +65,7 @@ struct Executor::Impl {
   std::vector<float> host_losses;
   struct PinnedSlot {
     uint16_t *input = nullptr;
+    int *tokens_in = nullptr;
     int *offsets = nullptr;
     uint8_t *doc_start = nullptr;
     int *targets = nullptr;
@@ -160,7 +161,8 @@ struct Executor::Impl {
       float *rl_metrics_ptr);
 
   // Windowed backward and replay.
-  void carry_shift_gradient();
+  void upload_input_tokens(const int *toks, int rows);
+  void carry_shift_gradient(bool carry_layer0_att = false);
   void compute_layer0_v_first(const FrozenBlockWeights &w0, int B_arg,
                               int T_arg, int rows, const bf16 *x0,
                               const bf16 *att_shift0, const int *dev_offs,

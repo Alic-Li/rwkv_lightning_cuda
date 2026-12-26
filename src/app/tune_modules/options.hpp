@@ -16,6 +16,8 @@ inline constexpr const char *program_name =
     "rwkv_nora_tune"
 #elif defined(RWKV_MISS_TUNE)
     "rwkv_miss_tune"
+#elif defined(RWKV_FULL_TUNE)
+    "rwkv_full_tune"
 #else
     "rwkv_state_tune"
 #endif
@@ -34,13 +36,25 @@ struct Options {
   std::string state, resume, targets = "all";
   int rank = 16;
   float alpha = -1;
+#elif defined(RWKV_FULL_TUNE)
+  std::string state, resume;
+  float w0_lr_scale = 1.0f;
+  float ln0_lr_scale = 0.5f;
+  float l2wrap = 1.0e-4f;
+  float adam_beta1 = 0.9f;
+  float adam_beta2 = 0.99f;
+  float adam_eps = 1.0e-18f;
 #endif
   std::string model;
   std::string data;
   std::string output;
   std::string vocab = RWKV_STATE_TUNE_DEFAULT_VOCAB;
   std::string optimizer = "adam";
+#ifdef RWKV_FULL_TUNE
+  std::string gemm_mode = "auto";
+#else
   std::string gemm_mode = "bf16";
+#endif
   bool chunk_load = false;
   std::string native_gates;
   float lr_b_mult = 1.0f, lr_gate_mult = 1.0f;
@@ -63,6 +77,9 @@ struct Options {
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   float lr = 1.0e-3f;
   float lr_final = 1.0e-4f;
+#elif defined(RWKV_FULL_TUNE)
+  float lr = 1.0e-5f;
+  float lr_final = 1.0e-6f;
 #else
   float lr = 1.0f;
   float lr_final = 0.01f;
@@ -70,9 +87,17 @@ struct Options {
   std::uint64_t warmup_steps = 10;
   std::uint64_t stable_steps = 0;
   std::uint64_t lr_steps = 0;
+#ifdef RWKV_FULL_TUNE
+  std::string lr_schedule = "wsd";
+#else
   std::string lr_schedule = "exp";
+#endif
   std::uint64_t target_tokens = 0;
+#ifdef RWKV_FULL_TUNE
+  float weight_decay = 0.01f;
+#else
   float weight_decay = 0.0f;
+#endif
   std::uint64_t save_every = 0;
   std::uint64_t seed = 1234;
   bool shuffle = false;

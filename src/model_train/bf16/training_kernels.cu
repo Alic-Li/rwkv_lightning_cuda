@@ -236,7 +236,8 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
                                const float *teacher_logprobs,
                                const int *span_start, const int *span_len,
                                const float *student_logprobs_scratch,
-                               float rkl_clip, RlKernelConfig rl) {
+                               float rkl_clip, float l2wrap_factor,
+                               RlKernelConfig rl) {
   const int row = blockIdx.x;
   const int target = targets[row];
   const float rw = row_weights ? row_weights[row] : 1.0f;
@@ -271,6 +272,7 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
 
   // Pass 1 (Single 128-bit HBM sweep): fused online max + exp-sum
   float local_m = -FLT_MAX;
+  int local_m_idx = 0;
   float local_s = 0.0f;
   for (int v = threadIdx.x; v < vocab8; v += blockDim.x) {
     const uint4 pack = l4[v];
@@ -286,8 +288,17 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
       vals[2 * k] = f.x * inv_temp;
       vals[2 * k + 1] = f.y * inv_temp;
     }
-    float bm = fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
-                     fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7])));
+    float bm = vals[0];
+    int b_lane = 0;
+#pragma unroll
+    for (int k = 1; k < 8; ++k) {
+      if (vals[k] > bm) {
+        bm = vals[k];
+        b_lane = k;
+      }
+    }
+    if (bm > local_m)
+      local_m_idx = (v << 3) + b_lane;
     const float nm = fmaxf(local_m, bm);
     local_s = (local_m > -FLT_MAX) ? (local_s * expf(local_m - nm)) : 0.0f;
 #pragma unroll
@@ -295,10 +306,21 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
       local_s += expf(vals[k] - nm);
     local_m = nm;
   }
+  const float thread_max = local_m;
   __shared__ float sm[8], ss[8];
   block_reduce_online_softmax(local_m, local_s, sm, ss);
   const float max_logit = local_m;
   const float sum = local_s;
+  __shared__ int s_max_idx;
+  if (l2wrap_factor > 0.0f) {
+    if (threadIdx.x == 0)
+      s_max_idx = vocab;
+    __syncthreads();
+    if (thread_max == max_logit)
+      atomicMin(&s_max_idx, local_m_idx);
+    __syncthreads();
+  }
+  const int max_idx = (l2wrap_factor > 0.0f) ? s_max_idx : -1;
   const float inv_sum = 1.0f / sum;
   const long long base = static_cast<long long>(row) * vocab;
   const float target_logit = to_float(logits[base + target]);
@@ -339,6 +361,12 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
   if (d_logits == logits)
     __syncthreads();
   const float grad_mul = eff_scale * inv_temp;
+  const float l2w_grad =
+      (l2wrap_factor > 0.0f && !rkl_mode && rw > 0.0f)
+          ? (l2wrap_factor * (max_logit * temperature) * (base_scale * rw))
+          : 0.0f;
+  const int max_vec = max_idx >> 3;
+  const int max_lane = max_idx & 7;
   const int target_vec = target >> 3;
   const int target_lane = target & 7;
   // Pass 2 (128-bit vectorized load + store)
@@ -362,7 +390,15 @@ __global__ void xent_kernel_v8(int vocab, const bf16 *__restrict__ logits,
         if (2 * k + 1 == target_lane)
           g1 -= 1.0f;
       }
-      out_h[k] = __floats2bfloat162_rn(g0 * grad_mul, g1 * grad_mul);
+      float dg0 = g0 * grad_mul;
+      float dg1 = g1 * grad_mul;
+      if (l2w_grad != 0.0f && v == max_vec) {
+        if (2 * k == max_lane)
+          dg0 += l2w_grad;
+        if (2 * k + 1 == max_lane)
+          dg1 += l2w_grad;
+      }
+      out_h[k] = __floats2bfloat162_rn(dg0, dg1);
     }
     out_pack.x = *reinterpret_cast<const unsigned int *>(&out_h[0]);
     out_pack.y = *reinterpret_cast<const unsigned int *>(&out_h[1]);
@@ -731,7 +767,8 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
                             const float *teacher_logprobs,
                             const int *span_start, const int *span_len,
                             const float *student_logprobs_scratch,
-                            float rkl_clip, RlKernelConfig rl) {
+                            float rkl_clip, float l2wrap_factor,
+                            RlKernelConfig rl) {
   const int row = blockIdx.x;
   const int target = targets[row];
   const float rw = row_weights ? row_weights[row] : 1.0f;
@@ -747,10 +784,25 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
   const long long base = static_cast<long long>(row) * vocab;
   __shared__ float scratch[8];
   float local_max = -FLT_MAX;
+  int local_max_idx = 0;
   for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
-    local_max = fmaxf(local_max, (to_float(logits[base + token]) / temperature));
+    const float v = to_float(logits[base + token]) / temperature;
+    if (v > local_max) {
+      local_max = v;
+      local_max_idx = token;
+    }
   }
   const float max_logit = block_reduce(local_max, scratch, true);
+  __shared__ int s_max_idx;
+  if (l2wrap_factor > 0.0f) {
+    if (threadIdx.x == 0)
+      s_max_idx = vocab;
+    __syncthreads();
+    if (local_max == max_logit)
+      atomicMin(&s_max_idx, local_max_idx);
+    __syncthreads();
+  }
+  const int max_idx = (l2wrap_factor > 0.0f) ? s_max_idx : -1;
   float local_sum = 0.0f;
   for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
     local_sum += expf((to_float(logits[base + token]) / temperature) - max_logit);
@@ -795,13 +847,19 @@ __global__ void xent_kernel(int vocab, const bf16 *__restrict__ logits,
   }
   if (d_logits == logits)
     __syncthreads();
+  const float l2w_grad =
+      (!ignored && l2wrap_factor > 0.0f && !rkl_mode && rw > 0.0f)
+          ? (l2wrap_factor * (max_logit * temperature) * (base_scale * rw))
+          : 0.0f;
   for (int token = threadIdx.x; token < vocab; token += blockDim.x) {
     const float probability =
         expf((to_float(logits[base + token]) / temperature) - max_logit) / sum;
-    const float gradient =
+    float gradient =
         ignored ? 0.0f
                 : (probability - (token == target ? 1.0f : 0.0f)) * eff_scale /
                       temperature;
+    if (l2w_grad != 0.0f && token == max_idx)
+      gradient += l2w_grad;
     d_logits[base + token] = to_bf16(gradient);
   }
   if (threadIdx.x == 0) {
@@ -979,31 +1037,6 @@ __global__ void reduce_state_kernel(int B, std::size_t lane,
   destination[i] = value;
 }
 
-__global__ void adam_kernel(float *__restrict__ parameter,
-                            float *__restrict__ gradient,
-                            float *__restrict__ moment1,
-                            float *__restrict__ moment2, std::size_t elements,
-                            float lr, float beta1, float beta2, float inv_bias1,
-                            float inv_bias2, float epsilon, float weight_decay,
-                            float grad_scale, bool zero_gradient) {
-  const std::size_t i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= elements)
-    return;
-  const float g = gradient[i] * grad_scale;
-  const float m = beta1 * moment1[i] + (1.0f - beta1) * g;
-  const float v = beta2 * moment2[i] + (1.0f - beta2) * g * g;
-  moment1[i] = m;
-  moment2[i] = v;
-  // Decoupled AdamW weight decay (does not pollute first/second moments).
-  float p = parameter[i];
-  if (weight_decay != 0.0f)
-    p *= (1.0f - lr * weight_decay);
-  parameter[i] = p - lr * (m * inv_bias1) / (sqrtf(v * inv_bias2) + epsilon);
-  if (zero_gradient)
-    gradient[i] = 0.0f;
-}
-
 // FP32 implementation of KellerJordan/Muon's momentum and quintic
 // Newton-Schulz update: https://github.com/KellerJordan/Muon.
 // One block per square state matrix; square matrices need no aspect scaling.
@@ -1143,7 +1176,7 @@ void cross_entropy_forward_backward_bf16(
         options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
-        options.rkl_clip, rl_cfg);
+        options.rkl_clip, options.l2wrap_factor, rl_cfg);
   } else {
     xent_kernel<<<rows, kThreads, 0, stream>>>(
         vocab, logits, targets, ignore_index, gradient_scale / rows, loss,
@@ -1152,7 +1185,7 @@ void cross_entropy_forward_backward_bf16(
         options.span_len,
         options.has_multi_token_rkl_spans ? options.student_logprobs_scratch
                                           : nullptr,
-        options.rkl_clip, rl_cfg);
+        options.rkl_clip, options.l2wrap_factor, rl_cfg);
   }
   if (row_losses != nullptr) {
     reduce_row_losses_kernel<<<1, kThreads, 0, stream>>>(
@@ -1286,33 +1319,6 @@ void muon_update_state_f32(cudaStream_t stream, float *time_state,
   const cudaError_t error = cudaGetLastError();
   if (error != cudaSuccess)
     throw std::runtime_error(cudaGetErrorString(error));
-}
-
-void adam_update_state_f32(cudaStream_t stream, float *time_state,
-                           float *gradient, float *moment1, float *moment2,
-                           std::size_t elements, std::uint64_t step,
-                           const AdamConfig &config, bool zero_gradient) {
-  if (!time_state || !gradient || !moment1 || !moment2 || elements == 0 ||
-      step == 0 || !std::isfinite(config.learning_rate) ||
-      config.learning_rate <= 0.0f || config.beta1 < 0.0f ||
-      config.beta1 >= 1.0f || config.beta2 < 0.0f || config.beta2 >= 1.0f ||
-      !std::isfinite(config.epsilon) || config.epsilon <= 0.0f ||
-      !std::isfinite(config.weight_decay) || config.weight_decay < 0.0f ||
-      config.learning_rate * config.weight_decay >= 1.0f ||
-      !std::isfinite(config.grad_scale) || config.grad_scale <= 0.0f) {
-    throw std::invalid_argument("invalid state Adam arguments");
-  }
-  const double b1 = static_cast<double>(config.beta1);
-  const double b2 = static_cast<double>(config.beta2);
-  const double s = static_cast<double>(step);
-  const float inv_bias1 =
-      static_cast<float>(1.0 / (1.0 - std::pow(b1, s)));
-  const float inv_bias2 =
-      static_cast<float>(1.0 / (1.0 - std::pow(b2, s)));
-  adam_kernel<<<blocks(elements), kThreads, 0, stream>>>(
-      time_state, gradient, moment1, moment2, elements, config.learning_rate,
-      config.beta1, config.beta2, inv_bias1, inv_bias2, config.epsilon,
-      config.weight_decay, config.grad_scale, zero_gradient);
 }
 
 } // namespace rwkv_bf16_training

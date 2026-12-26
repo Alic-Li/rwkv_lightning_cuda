@@ -44,7 +44,9 @@ __global__ __launch_bounds__(kThreads) void post_group_norm_64_backward_kernel(
     const bf16 *__restrict__ v, const bf16 *__restrict__ r_k,
     const bf16 *__restrict__ gate, const bf16 *__restrict__ dz,
     bf16 *__restrict__ d_wkv_y, bf16 *__restrict__ dr, bf16 *__restrict__ dk,
-    bf16 *__restrict__ dv, bf16 *__restrict__ d_gate) {
+    bf16 *__restrict__ dv, bf16 *__restrict__ d_gate,
+    float *__restrict__ d_r_k, float *__restrict__ d_gn_w,
+    float *__restrict__ d_gn_b) {
   const std::size_t bth =
       (static_cast<std::size_t>(blockIdx.x) * (kThreads >> 5)) +
       (threadIdx.x >> 5);
@@ -97,6 +99,18 @@ __global__ __launch_bounds__(kThreads) void post_group_norm_64_backward_kernel(
   const float mean_dxh = warp_all_sum(sdy0 * xhat0 + sdy1 * xhat1) * kInvN;
   d_wkv_y[idx0] = to_bf16(rstd * (sdy0 - mean_d - xhat0 * mean_dxh));
   d_wkv_y[idx1] = to_bf16(rstd * (sdy1 - mean_d - xhat1 * mean_dxh));
+  if (d_r_k) {
+    atomicAdd(d_r_k + c0, dq * r0 * k0);
+    atomicAdd(d_r_k + c1, dq * r1 * k1);
+  }
+  if (d_gn_w) {
+    atomicAdd(d_gn_w + c0, (dz0 * g0) * xhat0);
+    atomicAdd(d_gn_w + c1, (dz1 * g1) * xhat1);
+  }
+  if (d_gn_b) {
+    atomicAdd(d_gn_b + c0, dz0 * g0);
+    atomicAdd(d_gn_b + c1, dz1 * g1);
+  }
 }
 
 // Single-warp kk_backward kernel (2 elements/thread, 8 warps/block, 0 SMEM,
@@ -107,7 +121,8 @@ __global__ __launch_bounds__(kThreads) void kk_backward_kernel(
     const bf16 *__restrict__ k_k, const bf16 *__restrict__ k_a,
     const bf16 *__restrict__ dk_direct, const bf16 *__restrict__ d_new_k,
     const bf16 *__restrict__ d_neg_kk, const bf16 *__restrict__ d_kka,
-    bf16 *__restrict__ dk, bf16 *__restrict__ d_a12) {
+    bf16 *__restrict__ dk, bf16 *__restrict__ d_a12,
+    float *__restrict__ d_k_k, float *__restrict__ d_k_a) {
   const std::size_t bth =
       (static_cast<std::size_t>(blockIdx.x) * (kThreads >> 5)) +
       (threadIdx.x >> 5);
@@ -123,8 +138,16 @@ __global__ __launch_bounds__(kThreads) void kk_backward_kernel(
   const float kv0 = to_float(original_k[idx0]), kv1 = to_float(original_k[idx1]);
   const float sk0 = to_float(k_k[c0]), sk1 = to_float(k_k[c1]);
   const float u0 = kv0 * sk0, u1 = kv1 * sk1;
-  const float kk0 = -to_float(neg_kk[idx0]), kk1 = -to_float(neg_kk[idx1]);
-  const float av0 = to_float(alpha[idx0]), av1 = to_float(alpha[idx1]);
+  const float norm = sqrtf(
+      __shfl_sync(0xffffffffu, warp_sum(u0 * u0) + warp_sum(u1 * u1), 0));
+  const float inv = 1.0f / fmaxf(norm, 1.0e-12f);
+  const float kk0 = u0 * inv, kk1 = u1 * inv;
+  const float ax0 = fmaxf(-40.0f, fminf(40.0f, to_float(alpha[idx0])));
+  const float ax1 = fmaxf(-40.0f, fminf(40.0f, to_float(alpha[idx1])));
+  const float av0 = 1.0f / (1.0f + expf(-ax0));
+  const float av1 = 1.0f / (1.0f + expf(-ax1));
+  const float one_minus_av0 = 1.0f / (1.0f + expf(ax0));
+  const float one_minus_av1 = 1.0f / (1.0f + expf(ax1));
   const float ka0 = to_float(k_a[c0]), ka1 = to_float(k_a[c1]);
 
   const float dnew0 = to_float(dk_direct[idx0]) + to_float(d_new_k[idx0]);
@@ -133,9 +156,6 @@ __global__ __launch_bounds__(kThreads) void kk_backward_kernel(
   const float dkk0 = -to_float(d_neg_kk[idx0]) + dkka0 * av0;
   const float dkk1 = -to_float(d_neg_kk[idx1]) + dkka1 * av1;
 
-  const float norm = sqrtf(
-      __shfl_sync(0xffffffffu, warp_sum(u0 * u0) + warp_sum(u1 * u1), 0));
-  const float inv = 1.0f / fmaxf(norm, 1.0e-12f);
   const float dot =
       __shfl_sync(0xffffffffu, warp_sum(dkk0 * kk0) + warp_sum(dkk1 * kk1), 0);
 
@@ -148,8 +168,16 @@ __global__ __launch_bounds__(kThreads) void kk_backward_kernel(
 
   dk[idx0] = to_bf16(dnew0 * ms0 + du0 * sk0);
   dk[idx1] = to_bf16(dnew1 * ms1 + du1 * sk1);
-  d_a12[idx0] = to_bf16(da0 * av0 * (1.0f - av0));
-  d_a12[idx1] = to_bf16(da1 * av1 * (1.0f - av1));
+  d_a12[idx0] = to_bf16(da0 * av0 * one_minus_av0);
+  d_a12[idx1] = to_bf16(da1 * av1 * one_minus_av1);
+  if (d_k_k) {
+    atomicAdd(d_k_k + c0, du0 * kv0);
+    atomicAdd(d_k_k + c1, du1 * kv1);
+  }
+  if (d_k_a) {
+    atomicAdd(d_k_a + c0, dnew0 * kv0 * (av0 - 1.0f));
+    atomicAdd(d_k_a + c1, dnew1 * kv1 * (av1 - 1.0f));
+  }
 }
 
 __global__ void vres_backward_fused_kernel(
@@ -162,13 +190,15 @@ __global__ void vres_backward_fused_kernel(
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= elements)
     return;
-  const float g = to_float(gate[i]);
+  const float gx = fmaxf(-40.0f, fminf(40.0f, to_float(gate[i])));
+  const float g = 1.0f / (1.0f + expf(-gx));
+  const float one_minus_g = 1.0f / (1.0f + expf(gx));
   const float upstream =
       to_float(to_bf16(to_float(wkv_dv[i]) + to_float(post_dv[i])));
   const float base = to_float(v_base[i]);
   const float first = to_float(v_first[i]);
-  dv_base[i] = to_bf16(upstream * (1.0f - g));
-  dv12[i] = to_bf16(upstream * (first - base) * g * (1.0f - g));
+  dv_base[i] = to_bf16(upstream * one_minus_g);
+  dv12[i] = to_bf16(upstream * (first - base) * g * one_minus_g);
   if (dv_first) {
     dv_first[i] = to_bf16(to_float(dv_first[i]) + upstream * g);
   }
@@ -203,13 +233,15 @@ __global__ void vres_backward_fused_vec8_kernel(
   bf16 *of = reinterpret_cast<bf16 *>(&of_u);
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    const float g = to_float(gp[k]);
+    const float gx = fmaxf(-40.0f, fminf(40.0f, to_float(gp[k])));
+    const float g = 1.0f / (1.0f + expf(-gx));
+    const float one_minus_g = 1.0f / (1.0f + expf(gx));
     const float upstream =
         to_float(to_bf16(to_float(wv[k]) + to_float(pv[k])));
     const float base = to_float(vb[k]);
     const float first = to_float(vf[k]);
-    ob[k] = to_bf16(upstream * (1.0f - g));
-    o12[k] = to_bf16(upstream * (first - base) * g * (1.0f - g));
+    ob[k] = to_bf16(upstream * one_minus_g);
+    o12[k] = to_bf16(upstream * (first - base) * g * one_minus_g);
     if (dv_first)
       of[k] = to_bf16(to_float(df[k]) + upstream * g);
   }
@@ -433,26 +465,52 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
   bf16 *temp1 = arena.take(R);
 
   // ChannelMix/FFN, followed by the residual into x_after_att.
+  if (w.full_grad && w.full_grad->ffn_value) {
+    const bf16 *ffn_act_in = full_resolve_target_input_bf16(stream, w, tape, 5);
+    full_gemm_grad_w_bf16_to_f32(stream, w.ffn, C, rows, ffn_act_in, grad_out,
+                                 w.full_grad->ffn_value);
+  }
   linear_runtime_backward_input_bf16(stream, rows, w.ffn, C, grad_out,
                                      w.ffn_value, d_act);
   rwkv_bf16_nora::backward_target(stream, w, tape, 5, grad_out, d_act);
   relu_square_backward_input_bf16(stream, tape.ffn_hid, d_act, d_hid, F);
+  if (w.full_grad && w.full_grad->ffn_key) {
+    const bf16 *ffn_mix_in = full_resolve_target_input_bf16(stream, w, tape, 4);
+    full_gemm_grad_w_bf16_to_f32(stream, w.ffn, C, rows, d_hid, ffn_mix_in,
+                                 w.full_grad->ffn_key);
+  }
   linear_orig_backward_input_bf16(stream, rows, C, w.ffn, d_hid, w.ffn_key,
                                   d_mixed);
   rwkv_bf16_nora::backward_target(stream, w, tape, 4, d_hid, d_mixed);
   const bf16 *ffn_grads[] = {d_mixed};
   const bf16 *ffn_mixes[] = {w.ffn_mix};
+  if (w.full_grad && w.full_grad->ffn_mix) {
+    float *ffn_dmix[] = {w.full_grad->ffn_mix};
+    full_time_mix_param_grad_bf16(stream, tape.batch, tape.time, C,
+                                  tape.offsets, tape.doc_start, tape.ln2,
+                                  tape.nora_ffn_shift, 1, ffn_grads, ffn_dmix);
+  }
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 1, ffn_grads,
                                ffn_mixes, d_ln2, state_grad.ffn_shift_grad,
                                tape.offsets, tape.doc_start,
                                state_grad.final_ffn_shift_grad);
   add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln2,
                           state_grad.final_ffn_shift_grad, tape.offsets);
+  if (w.full_grad && (w.full_grad->ln2_weight || w.full_grad->ln2_bias)) {
+    full_layer_norm_param_grad_bf16(stream, rows, C, tape.x_after_att, d_ln2,
+                                    w.full_grad->ln2_weight,
+                                    w.full_grad->ln2_bias, kLnEps);
+  }
   layer_norm_backward_input_bf16(stream, rows, C, tape.x_after_att,
                                  w.ln2_weight, d_ln2, grad_x_after, kLnEps,
                                  grad_out);
 
   // Attention output projection and fused post-WKV GroupNorm/rkv/gate backward.
+  if (w.full_grad && w.full_grad->output) {
+    const bf16 *att_post_in = full_resolve_target_input_bf16(stream, w, tape, 3);
+    full_gemm_grad_w_bf16_to_f32(stream, C, C, rows, grad_x_after, att_post_in,
+                                 w.full_grad->output);
+  }
   linear_orig_backward_input_bf16(stream, rows, C, C, grad_x_after, w.output,
                                   d_post);
   rwkv_bf16_nora::backward_target(stream, w, tape, 3, grad_x_after, d_post);
@@ -461,7 +519,10 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                        stream>>>(
       w.heads, total_groups, tape.wkv_y, w.att_group_norm_weight,
       tape.att_group_norm, tape.r, tape.wkv_k, tape.v, w.r_k, tape.att_gate,
-      d_post, d_wkv_y, post_dr, post_dk, post_dv, d_gate);
+      d_post, d_wkv_y, post_dr, post_dk, post_dv, d_gate,
+      w.full_grad ? w.full_grad->r_k : nullptr,
+      w.full_grad ? w.full_grad->att_group_norm_weight : nullptr,
+      w.full_grad ? w.full_grad->att_group_norm_bias : nullptr);
   (void)d_gn;
 
   // Exact WKV reverse recurrence. The only persistent result is ds_initial.
@@ -485,7 +546,7 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
     }
   };
   if (layer_zero && !grad_in && !state_grad.att_shift_grad && !w.gate_w &&
-      !w.gate_a && !w.gate_g) {
+      !w.gate_a && !w.gate_g && !w.full_grad) {
     // The frozen-embedding executor explicitly opts out of these outputs.
     // Keep all state and adapter gradients, including the v_first edge from
     // later layers, without computing or reading unused input adjoints.
@@ -499,7 +560,7 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
     if (need_k) {
       kk_backward_kernel<<<warp_blocks(total_groups), kThreads, 0, stream>>>(
           w.heads, total_groups, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a,
-          post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+          post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12, nullptr, nullptr);
       rwkv_bf16_nora::backward_target(stream, w, tape, 1, d_k, nullptr);
     }
     if (need_v) {
@@ -512,7 +573,9 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
 
   kk_backward_kernel<<<warp_blocks(total_groups), kThreads, 0, stream>>>(
       w.heads, total_groups, tape.k, tape.alpha, tape.neg_kk, w.k_k, w.k_a,
-      post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12);
+      post_dk, d_wkv_k, d_neg_kk, d_kka, d_k, d_a12,
+      w.full_grad ? w.full_grad->k_k : nullptr,
+      w.full_grad ? w.full_grad->k_a : nullptr);
 
   // v_first is a cross-layer edge. Reverse layers accumulate it until layer 0.
   if (layer_zero) {
@@ -534,6 +597,12 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
   }
 
   // Accumulate selected gate gradients before reusing the adjoint buffers.
+  if (w.full_grad && w.full_grad->w0)
+    full_row_sum_bf16_to_f32(stream, rows, C, d_w, w.full_grad->w0);
+  if (w.full_grad && w.full_grad->a0)
+    full_row_sum_bf16_to_f32(stream, rows, C, d_a12, w.full_grad->a0);
+  if (!layer_zero && w.full_grad && w.full_grad->v0)
+    full_row_sum_bf16_to_f32(stream, rows, C, d_v12, w.full_grad->v0);
   bf16 *d_w_tanh = arena.take(static_cast<std::size_t>(rows) * w.rank_w);
   bf16 *d_w1 = arena.take(static_cast<std::size_t>(rows) * w.rank_w);
   linear_runtime_backward_input_bf16(stream, rows, w.rank_w, C, d_w, w.w2,
@@ -568,11 +637,26 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                      dx_g);
 
   // Base r/k/v projections.
+  if (w.full_grad && w.full_grad->receptance) {
+    const bf16 *xr_in = full_resolve_target_input_bf16(stream, w, tape, 0);
+    full_gemm_grad_w_bf16_to_f32(stream, C, C, rows, wkv_dr, xr_in,
+                                 w.full_grad->receptance);
+  }
   linear_orig_backward_input_bf16(stream, rows, C, C, wkv_dr, w.receptance,
                                   dx_r);
   rwkv_bf16_nora::backward_target(stream, w, tape, 0, wkv_dr, dx_r);
+  if (w.full_grad && w.full_grad->key) {
+    const bf16 *xk_in = full_resolve_target_input_bf16(stream, w, tape, 1);
+    full_gemm_grad_w_bf16_to_f32(stream, C, C, rows, d_k, xk_in,
+                                 w.full_grad->key);
+  }
   linear_orig_backward_input_bf16(stream, rows, C, C, d_k, w.key, dx_k);
   rwkv_bf16_nora::backward_target(stream, w, tape, 1, d_k, dx_k);
+  if (w.full_grad && w.full_grad->value) {
+    const bf16 *xv_in = full_resolve_target_input_bf16(stream, w, tape, 2);
+    full_gemm_grad_w_bf16_to_f32(stream, C, C, rows, d_v_base, xv_in,
+                                 w.full_grad->value);
+  }
   linear_orig_backward_input_bf16(stream, rows, C, C, d_v_base, w.value, dx_v);
   rwkv_bf16_nora::backward_target(stream, w, tape, 2, d_v_base, dx_v);
   if (!layer_zero) {
@@ -586,22 +670,39 @@ void block_backward_state_only(cudaStream_t stream, const bf16 *grad_out,
                                                   d_v1, w.v1, dx_v);
   }
 
-  if (layer_zero && !grad_in && !state_grad.att_shift_grad) return;
+  if (layer_zero && !grad_in && !state_grad.att_shift_grad && !w.full_grad)
+    return;
   const bf16 *tmix_grads[] = {dx_r, dx_w, dx_k, dx_v, dx_a, dx_g};
   const bf16 *tmix_weights[] = {w.mix_r, w.mix_w, w.mix_k,
                                 w.mix_v, w.mix_a, w.mix_g};
   for (int i = 0; i < 6; ++i) {
     require_pointer(tmix_weights[i], "time-mix weight");
   }
+  if (w.full_grad) {
+    float *tmix_dmix[] = {w.full_grad->mix_r, w.full_grad->mix_w,
+                          w.full_grad->mix_k, w.full_grad->mix_v,
+                          w.full_grad->mix_a, w.full_grad->mix_g};
+    full_time_mix_param_grad_bf16(stream, tape.batch, tape.time, C,
+                                  tape.offsets, tape.doc_start, tape.ln1,
+                                  tape.nora_att_shift, 6, tmix_grads,
+                                  tmix_dmix);
+  }
   time_mix_backward_input_bf16(stream, tape.batch, tape.time, C, 6, tmix_grads,
                                tmix_weights, d_ln1, state_grad.att_shift_grad,
                                tape.offsets, tape.doc_start,
                                state_grad.final_att_shift_grad);
-  if (grad_in) {
+  if (grad_in || (w.full_grad && (w.full_grad->ln1_weight || w.full_grad->ln1_bias))) {
     add_last_shift_gradient(stream, tape.batch, tape.time, C, d_ln1,
                             state_grad.final_att_shift_grad, tape.offsets);
-    layer_norm_backward_input_bf16(stream, rows, C, tape.x, w.ln1_weight, d_ln1,
-                                   grad_in, kLnEps, grad_x_after);
+    if (w.full_grad && (w.full_grad->ln1_weight || w.full_grad->ln1_bias)) {
+      full_layer_norm_param_grad_bf16(stream, rows, C, tape.x, d_ln1,
+                                      w.full_grad->ln1_weight,
+                                      w.full_grad->ln1_bias, kLnEps);
+    }
+    if (grad_in) {
+      layer_norm_backward_input_bf16(stream, rows, C, tape.x, w.ln1_weight,
+                                     d_ln1, grad_in, kLnEps, grad_x_after);
+    }
   }
 }
 

@@ -222,6 +222,23 @@ int launch(const std::string &list) {
     parse_master_addr(ma, master_host, master_port);
   }
 
+  // Auto-detect memoryless NUMA nodes (e.g. dual-socket EPYC with RAM only on node 0)
+  // BEFORE fork() so all NCCL ranks inherit consistent SHM/P2P transport settings
+  // and zero `/dev/shm/nccl-*` temp files are created.
+  for (int nid = 0; nid < 16; ++nid) {
+    if (query_numa_node_memtotal_kb(nid) == 0) {
+      if (!std::getenv("NCCL_SHM_DISABLE"))
+        ::setenv("NCCL_SHM_DISABLE", "1", 0);
+      if (!std::getenv("NCCL_P2P_LEVEL"))
+        ::setenv("NCCL_P2P_LEVEL", "SYS", 0);
+      std::fprintf(stderr,
+                   "DP: detected memoryless NUMA node %d; auto-enabled "
+                   "NCCL_SHM_DISABLE=1 NCCL_P2P_LEVEL=SYS\n",
+                   nid);
+      break;
+    }
+  }
+
   world = local_world;
   int channel[2];
   if (pipe(channel))
@@ -607,6 +624,78 @@ void Group::wait_async_grads(cudaStream_t compute_stream) {
       cudaStreamWaitEvent(compute_stream, comm_done_event_, 0),
       "DP wait comm done on compute stream");
 }
+void Group::reduce_scatter_grads(const float *send_f32, float *recv_shard_f32,
+                                 size_t shard_elems, cudaStream_t stream) {
+  if (!shard_elems)
+    return;
+  if (!bf16_allreduce_ || shard_elems * size_t(world) < 1024) {
+    check(ncclReduceScatter(send_f32, recv_shard_f32, shard_elems, ncclFloat,
+                            ncclSum, comm_, stream));
+    return;
+  }
+  constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch
+  const size_t total = shard_elems * size_t(world);
+  const size_t max_chunk_shard = std::max<size_t>(1, kChunk / size_t(world));
+  const size_t chunk_shard = std::min(shard_elems, max_chunk_shard);
+  const size_t need_buf = chunk_shard * size_t(world);
+  if (bf16_buf_.n < need_buf) {
+    rwkv_bf16_training::gpu_check(cudaStreamSynchronize(stream),
+                                  "DP sync stream before bf16 rs grow");
+    bf16_buf_.resize(need_buf, "DP BF16 reduce_scatter scratch");
+  }
+  for (size_t off = 0; off < shard_elems; off += chunk_shard) {
+    const size_t n = std::min(chunk_shard, shard_elems - off);
+    if (off == 0 && n == shard_elems) {
+      rwkv_bf16_training::cast_f32_to_bf16(stream, send_f32, bf16_buf_.p, total);
+    } else {
+      for (int r = 0; r < world; ++r) {
+        rwkv_bf16_training::cast_f32_to_bf16(
+            stream, send_f32 + size_t(r) * shard_elems + off,
+            bf16_buf_.p + size_t(r) * n, n);
+      }
+    }
+    bf16 *recv_bf16 = bf16_buf_.p + size_t(worker_rank) * n;
+    check(ncclReduceScatter(bf16_buf_.p, recv_bf16, n, ncclBfloat16, ncclSum,
+                            comm_, stream));
+    rwkv_bf16_training::cast_bf16_to_f32(stream, recv_bf16,
+                                         recv_shard_f32 + off, n);
+  }
+}
+void Group::reduce_scatter_grads_async(const float *send_f32,
+                                       float *recv_shard_f32,
+                                       size_t shard_elems,
+                                       cudaStream_t compute_stream,
+                                       int bucket_idx) {
+  if (!shard_elems)
+    return;
+  if (bucket_idx < 0)
+    throw std::invalid_argument("invalid DP bucket index");
+  if (static_cast<size_t>(bucket_idx) >= bucket_events_.size()) {
+    const size_t old_sz = bucket_events_.size();
+    bucket_events_.resize(static_cast<size_t>(bucket_idx) + 1, nullptr);
+    for (size_t i = old_sz; i < bucket_events_.size(); ++i) {
+      rwkv_bf16_training::gpu_check(
+          cudaEventCreateWithFlags(&bucket_events_[i], cudaEventDisableTiming),
+          "DP create bucket event");
+    }
+  }
+  rwkv_bf16_training::gpu_check(
+      cudaEventRecord(bucket_events_[bucket_idx], compute_stream),
+      "DP record rs bucket ready");
+  rwkv_bf16_training::gpu_check(
+      cudaStreamWaitEvent(comm_stream_, bucket_events_[bucket_idx], 0),
+      "DP wait rs bucket ready on comm stream");
+  reduce_scatter_grads(send_f32, recv_shard_f32, shard_elems, comm_stream_);
+}
+void Group::all_gather_bf16(const bf16 *send_shard, bf16 *recv_full,
+                            size_t shard_elems, cudaStream_t stream) {
+  if (!shard_elems)
+    return;
+  check(ncclAllGather(send_shard, recv_full, shard_elems, ncclBfloat16, comm_,
+                      stream));
+}
+void Group::begin_group() { check(ncclGroupStart()); }
+void Group::end_group() { check(ncclGroupEnd()); }
 float Group::sum_loss(float value, cudaStream_t stream) {
   using rwkv_bf16_training::gpu_check;
   gpu_check(cudaMemcpyAsync(scalar_.p, &value, sizeof(value),

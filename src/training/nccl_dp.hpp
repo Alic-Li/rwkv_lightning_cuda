@@ -28,6 +28,15 @@ public:
   void sum_grads_async(float *values, size_t count, cudaStream_t compute_stream,
                        int bucket_idx);
   void wait_async_grads(cudaStream_t compute_stream);
+  void reduce_scatter_grads(const float *send_f32, float *recv_shard_f32,
+                            size_t shard_elems, cudaStream_t stream);
+  void reduce_scatter_grads_async(const float *send_f32, float *recv_shard_f32,
+                                  size_t shard_elems,
+                                  cudaStream_t compute_stream, int bucket_idx);
+  void all_gather_bf16(const bf16 *send_shard, bf16 *recv_full,
+                       size_t shard_elems, cudaStream_t stream);
+  void begin_group();
+  void end_group();
   bool bf16_allreduce() const { return bf16_allreduce_; }
   bool async_allreduce() const { return async_allreduce_; }
   float sum_loss(float value, cudaStream_t stream);

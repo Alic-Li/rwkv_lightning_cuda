@@ -182,6 +182,7 @@ void Executor::Impl::compute_output_head_grad(
     ce_opts.kl_beta = options.kl_beta;
     ce_opts.kl_exp_cap = options.kl_exp_cap;
     ce_opts.rl_metrics_out = rl_metrics_ptr;
+    ce_opts.l2wrap_factor = m.full_grad ? m.full_grad->l2wrap_factor : 0.0f;
     return ce_opts;
   };
   if (active == rows) {
@@ -204,8 +205,28 @@ void Executor::Impl::compute_output_head_grad(
           stream, cnt, V, logits.p, targets.p + off, -1, chunk_loss_out,
           logits.p, float(cnt) * inv_normalizer, weights.p + off, temperature,
           off > 0, make_ce_opts(tile_idx, off));
+      if (m.full_grad && m.full_grad->head_weight) {
+#ifdef RWKV_USE_HIP
+        throw std::runtime_error(
+            "full-parameter head gradient requires CUDA backend");
+#else
+        full_gemm_grad_w_bf16_to_f32(stream, V, C, cnt, logits.p, norm.p,
+                                     m.full_grad->head_weight);
+#endif
+      }
       linear_orig_backward_input_bf16(stream, cnt, C, V, logits.p,
                                       m.head_weight_orig, gping.p);
+      if (m.full_grad &&
+          (m.full_grad->ln_out_weight || m.full_grad->ln_out_bias)) {
+#ifdef RWKV_USE_HIP
+        throw std::runtime_error(
+            "full-parameter ln_out gradient requires CUDA backend");
+#else
+        full_layer_norm_param_grad_bf16(stream, cnt, C, x_tile, gping.p,
+                                        m.full_grad->ln_out_weight,
+                                        m.full_grad->ln_out_bias, 1.0e-5f);
+#endif
+      }
       layer_norm_backward_input_bf16(stream, cnt, C, x_tile, m.ln_out_weight,
                                      gping.p, d_out_dst + size_t(off) * C,
                                      1.0e-5f);
@@ -238,8 +259,28 @@ void Executor::Impl::compute_output_head_grad(
         stream, cnt, V, logits.p, targets.p + off, -1, chunk_loss_out, logits.p,
         float(cnt) * inv_normalizer, weights.p + off, temperature, off > 0,
         make_ce_opts(tile_idx, off));
+    if (m.full_grad && m.full_grad->head_weight) {
+#ifdef RWKV_USE_HIP
+      throw std::runtime_error(
+          "full-parameter head gradient requires CUDA backend");
+#else
+      full_gemm_grad_w_bf16_to_f32(stream, V, C, cnt, logits.p, norm_tile,
+                                   m.full_grad->head_weight);
+#endif
+    }
     linear_orig_backward_input_bf16(stream, cnt, C, V, logits.p,
                                     m.head_weight_orig, gpong.p);
+    if (m.full_grad &&
+        (m.full_grad->ln_out_weight || m.full_grad->ln_out_bias)) {
+#ifdef RWKV_USE_HIP
+      throw std::runtime_error(
+          "full-parameter ln_out gradient requires CUDA backend");
+#else
+      full_layer_norm_param_grad_bf16(stream, cnt, C, x_tile, gpong.p,
+                                      m.full_grad->ln_out_weight,
+                                      m.full_grad->ln_out_bias, 1.0e-5f);
+#endif
+    }
     layer_norm_backward_input_bf16(stream, cnt, C, x_tile, m.ln_out_weight,
                                    gpong.p, norm_tile, 1.0e-5f);
   }

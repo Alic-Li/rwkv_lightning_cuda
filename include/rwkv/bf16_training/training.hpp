@@ -70,6 +70,28 @@ void add_bf16(cudaStream_t stream, const bf16 *a, const bf16 *b, bf16 *out,
 void add_inplace_bf16(cudaStream_t stream, bf16 *destination,
                       const bf16 *source, std::size_t elements);
 
+struct FullBlockGrads {
+  float *ln1_weight = nullptr, *ln1_bias = nullptr;
+  float *ln2_weight = nullptr, *ln2_bias = nullptr;
+  float *mix_r = nullptr, *mix_w = nullptr, *mix_k = nullptr;
+  float *mix_v = nullptr, *mix_a = nullptr, *mix_g = nullptr;
+  float *receptance = nullptr, *key = nullptr, *value = nullptr, *output = nullptr;
+  float *w0 = nullptr, *a0 = nullptr, *v0 = nullptr;
+  float *k_k = nullptr, *k_a = nullptr, *r_k = nullptr;
+  float *att_group_norm_weight = nullptr, *att_group_norm_bias = nullptr;
+  float *ffn_mix = nullptr, *ffn_key = nullptr, *ffn_value = nullptr;
+};
+
+struct FullModelGrads {
+  float *emb_weight = nullptr;    // [V, C] FP32
+  float *ln0_weight = nullptr;    // [C] FP32
+  float *ln0_bias = nullptr;      // [C] FP32
+  float *ln_out_weight = nullptr; // [C] FP32
+  float *ln_out_bias = nullptr;   // [C] FP32
+  float *head_weight = nullptr;   // [V, C] FP32
+  float l2wrap_factor = 0.0f;
+};
+
 // Non-owning views used by the state-only block executor. All matrices are in
 // the same runtime layouts as rwkv7_fast_v4: the four attention projections
 // and FFN key are original [N,K]; low-rank and FFN value matrices are runtime
@@ -82,6 +104,8 @@ struct FrozenBlockWeights {
   int ffn = 0;
   // Paired FP32 parameter gradients in runtime [in, out] order.
   float *gate_w = nullptr, *gate_a = nullptr, *gate_g = nullptr, *gate_v = nullptr;
+  // Optional full-parameter FP32 gradient destinations (null for PEFT/State).
+  const FullBlockGrads *full_grad = nullptr;
   int rank_w = 0;
   int rank_a = 0;
   int rank_g = 0;
@@ -128,9 +152,13 @@ struct FrozenModelView {
   int vocab = 0;
   const std::uint16_t *cpu_emb_ln0_bf16 = nullptr;
   std::size_t cpu_emb_ln0_elements = 0;
+  const bf16 *gpu_emb_weight = nullptr; // optional GPU raw [V, C] BF16
+  const bf16 *gpu_ln0_weight = nullptr; // optional GPU [C] BF16
+  const bf16 *gpu_ln0_bias = nullptr;   // optional GPU [C] BF16
   const bf16 *ln_out_weight = nullptr;
   const bf16 *ln_out_bias = nullptr;
   const bf16 *head_weight_orig = nullptr;
+  const FullModelGrads *full_grad = nullptr;
   std::vector<FrozenBlockWeights> blocks;
 };
 
@@ -270,6 +298,8 @@ struct CrossEntropyOptions {
   // [0]=kl_k3_sum, [1]=is_ratio_sum, [2]=is_tokens, [3]=kl_tokens,
   // [4]=clipped_tokens, [5]=tis_capped_tokens.
   float *rl_metrics_out = nullptr;
+  // Optional BlinkDL L2Wrap regularization on max logit (0 = disabled).
+  float l2wrap_factor = 0.0f;
 };
 
 // Cross entropy over rows. loss must point to one FP32 device scalar and is
@@ -425,5 +455,48 @@ void save_state_checkpoint_pth(const std::string &path, cudaStream_t stream,
 void save_state_checkpoint_pth_host(
     const std::string &path, int layers, int heads, int head_size,
     const std::vector<float> &runtime_time_state);
+
+// Full-parameter BF16 training gradient kernels (FP32 accumulation).
+void full_gather_emb_ln0_bf16(cudaStream_t stream, int rows, int channels,
+                              int vocab, const int *tokens_dev,
+                              const bf16 *emb_w, const bf16 *ln0_w,
+                              const bf16 *ln0_b, bf16 *out_ln0,
+                              bf16 *out_raw_opt = nullptr);
+
+void full_emb_ln0_backward_bf16(cudaStream_t stream, int rows, int channels,
+                                int vocab, const int *tokens_dev,
+                                const bf16 *emb_w, const bf16 *ln0_w,
+                                const bf16 *d_ln0_out, float *d_ln0_w_f32,
+                                float *d_ln0_b_f32, float *d_emb_f32,
+                                bf16 *scratch_raw_emb, bf16 *scratch_d_raw);
+
+// Accumulates C_mn_f32[M, N] += A_km^T[M, K] * B_kn[K, N] in FP32.
+void full_gemm_grad_w_bf16_to_f32(cudaStream_t stream, int M, int N, int K,
+                                  const bf16 *A_km, const bf16 *B_kn,
+                                  float *C_mn_f32);
+
+void full_layer_norm_param_grad_bf16(cudaStream_t stream, int rows,
+                                     int channels, const bf16 *x,
+                                     const bf16 *dy, float *d_weight_f32,
+                                     float *d_bias_f32, float eps);
+
+void full_row_sum_bf16_to_f32(cudaStream_t stream, int rows, int channels,
+                              const bf16 *src, float *dst_f32);
+
+void full_time_mix_param_grad_bf16(cudaStream_t stream, int batch, int time,
+                                   int channels, const int *offsets,
+                                   const std::uint8_t *doc_start,
+                                   const bf16 *x, const bf16 *shift,
+                                   int branches,
+                                   const bf16 *const *branch_grads,
+                                   float *const *d_mix_f32);
+
+const bf16 *full_resolve_target_input_bf16(cudaStream_t stream,
+                                           const FrozenBlockWeights &w,
+                                           const BlockTapeView &tape,
+                                           int target);
+
+void full_add_f32_to_bf16_and_zero(cudaStream_t stream, float *src_f32,
+                                   bf16 *dst_bf16, std::size_t elements);
 
 } // namespace rwkv_bf16_training

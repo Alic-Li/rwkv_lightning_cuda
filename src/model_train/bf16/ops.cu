@@ -393,13 +393,13 @@ __global__ __launch_bounds__(256) void kk_warp_kernel(
       fmaxf(sqrtf(warp_sum_bcast(
                 __fadd_rn(__fmul_rn(u0, u0), __fmul_rn(u1, u1)))),
             1e-12f);
-  const float av0 =
-      1.0f / (1.0f + expf(-(to_float(a0[c0]) + to_float(a12[i0]))));
-  const float av1 =
-      1.0f / (1.0f + expf(-(to_float(a0[c1]) + to_float(a12[i1]))));
+  const float a_pre0 = to_float(a0[c0]) + to_float(a12[i0]);
+  const float a_pre1 = to_float(a0[c1]) + to_float(a12[i1]);
+  const float av0 = 1.0f / (1.0f + expf(-a_pre0));
+  const float av1 = 1.0f / (1.0f + expf(-a_pre1));
   if (alpha_out) {
-    alpha_out[i0] = to_bf16(av0);
-    alpha_out[i1] = to_bf16(av1);
+    alpha_out[i0] = to_bf16(a_pre0);
+    alpha_out[i1] = to_bf16(a_pre1);
   }
   const float b0 = to_float(ka[c0]);
   const float b1 = to_float(ka[c1]);

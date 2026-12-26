@@ -103,8 +103,16 @@ template <class T> struct DeviceBuffer {
       rwkv_gpu::check_cleanup(cudaFree(old), "cudaFree");
   }
   void zero(const char *name) {
-    if (n)
+    if (n) {
       gpu_check(cudaMemset(p, 0, n * sizeof(T)), name);
+      // Synchronize the legacy default stream so subsequent work on
+      // cudaStreamNonBlocking streams never races with this memset.
+      gpu_check(cudaStreamSynchronize(nullptr), name);
+    }
+  }
+  void zero_async(cudaStream_t stream, const char *name) {
+    if (n)
+      gpu_check(cudaMemsetAsync(p, 0, n * sizeof(T), stream), name);
   }
 };
 } // namespace rwkv_bf16_training

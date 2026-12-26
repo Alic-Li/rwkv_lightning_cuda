@@ -27,7 +27,7 @@ vres_forward_kernel(int C, const bf16 *__restrict__ base,
   const float x = to_float(v0[c]) + to_float(v12[i]);
   const float g = 1.0f / (1.0f + expf(-x));
   const float b = to_float(base[i]);
-  gate[i] = to_bf16(g);
+  gate[i] = to_bf16(x);
   out[i] = to_bf16(b + (to_float(first[i]) - b) * g);
 }
 
@@ -60,7 +60,7 @@ __global__ void vres_forward_vec8_kernel(
       const float x = to_float(v0p[k]) + to_float(v12p[k]);
       const float g = 1.0f / (1.0f + expf(-x));
       const float b = to_float(bp[k]);
-      gp[k] = to_bf16(g);
+      gp[k] = to_bf16(x);
       op[k] = to_bf16(b + (to_float(fp[k]) - b) * g);
     }
     g_4[c] = gu;

@@ -7,11 +7,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <json/json.h>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace rwkv_tune {
+
+// Returns true if `path` is a JSON multi-bucket mix manifest (`.json` file with
+// `"buckets"` array) rather than a single JSONL dataset file.
+bool is_mix_manifest_path(const std::string &path);
+
+// Fast row count helper: for single JSONL calls count_jsonl_rows(); for a mix
+// manifest reads `target_rows` (or returns a large sentinel when --target-tokens
+// / --max-steps controls stopping) without scanning 100 GB of shards on startup.
+std::size_t count_dataset_rows(const std::string &path);
 
 // Target i of a sample predicts tokens[i + 1]; weights[i + 1] gives its signed
 // supervision weight (0 = masked, >0 = SFT / weighted RKL, <0 = soft-damped
@@ -34,6 +44,7 @@ struct PrefetchedBatch {
   std::uint64_t end_row = 0;
   std::size_t skipped_rows = 0;
   bool exhausted = false;
+  Json::Value mix_state;
 };
 
 // Cross-platform deterministic Fisher-Yates permutation of [0, count) keyed by
@@ -51,12 +62,19 @@ public:
               const rwkv7_server::TrieTokenizer &tokenizer, int batch_size,
               int ctx, std::uint64_t resume_row, bool shuffle = false,
               std::uint64_t seed = 0, int epoch = 1,
-              const rwkv_bf16_training::AnchorOpdConfig &opd = {});
+              const rwkv_bf16_training::AnchorOpdConfig &opd = {},
+              const Json::Value *mix_resume_state = nullptr);
+  ~BatchReader();
   PrefetchedBatch next();
+  // Exact O(1)-resume state for mix manifests (null JSON for single JSONL).
+  Json::Value mix_state() const;
+  bool is_mix() const { return mix_ != nullptr; }
 
 private:
   bool read_next_row(std::vector<rwkv7_state_tuning::TextSegment> &segments);
 
+  struct MixImpl;
+  std::unique_ptr<MixImpl> mix_;
   std::unique_ptr<rwkv7_state_tuning::JsonlTextReader> dataset;
   std::string path_;
   std::ifstream shuffle_input_;

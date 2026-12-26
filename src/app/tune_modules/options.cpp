@@ -19,6 +19,12 @@ namespace {
                "all|comma-separated-weight-names\n"
             << "      --state initial.pth --resume checkpoint-directory\n"
             << "      default lr=0.001 lr-final=0.0001; Adam updates only D\n";
+#elif defined(RWKV_FULL_TUNE)
+  std::cerr << "Full: ZeRO-1 full-parameter BF16 + FP32-master AdamW WSD trainer\n"
+            << "      --state initial.pth --resume checkpoint-directory\n"
+            << "      --w0-lr-scale 0.1 --ln0-lr-scale 0.2 --l2wrap 1e-4\n"
+            << "      --adam-beta1 0.9 --adam-beta2 0.99 --adam-eps 1e-8\n"
+            << "      default lr=1e-5 lr-final=1e-6 weight-decay=0.01 (2D only)\n";
 #endif
   std::cerr
       << "Usage: " << program << " --model MODEL.pth --data TRAIN.jsonl "
@@ -58,6 +64,10 @@ namespace {
       << "  --optimizer adam      adapter optimizer\n"
       << "  --lr FLOAT            initial learning rate (default 0.001)\n"
       << "  --lr-final FLOAT      final learning rate (default 0.0001)\n"
+#elif defined(RWKV_FULL_TUNE)
+      << "  --optimizer adam      ZeRO-1 FP32-master AdamW optimizer\n"
+      << "  --lr FLOAT            initial learning rate (default 1e-5)\n"
+      << "  --lr-final FLOAT      final learning rate (default 1e-6)\n"
 #else
       << "  --optimizer adam|muon optimizer (default adam)\n"
       << "  --lr FLOAT            initial learning rate (default 1.0)\n"
@@ -183,6 +193,23 @@ Options parse(int argc, char **argv) {
       out.rank = integer<int>(value(i, argc, argv), "rank");
     else if (arg == "--alpha")
       out.alpha = real(value(i, argc, argv), "alpha");
+#elif defined(RWKV_FULL_TUNE)
+    else if (arg == "--state")
+      out.state = value(i, argc, argv);
+    else if (arg == "--resume")
+      out.resume = value(i, argc, argv);
+    else if (arg == "--w0-lr-scale")
+      out.w0_lr_scale = real(value(i, argc, argv), "w0-lr-scale");
+    else if (arg == "--ln0-lr-scale")
+      out.ln0_lr_scale = real(value(i, argc, argv), "ln0-lr-scale");
+    else if (arg == "--l2wrap")
+      out.l2wrap = real(value(i, argc, argv), "l2wrap");
+    else if (arg == "--adam-beta1")
+      out.adam_beta1 = real(value(i, argc, argv), "adam-beta1");
+    else if (arg == "--adam-beta2")
+      out.adam_beta2 = real(value(i, argc, argv), "adam-beta2");
+    else if (arg == "--adam-eps")
+      out.adam_eps = real(value(i, argc, argv), "adam-eps");
 #endif
     else if (arg == "--model")
       out.model = value(i, argc, argv);
@@ -362,6 +389,14 @@ void validate_tune_options(Options &out, const char *program) {
   if (out.nora_fast_bf16 && out.gemm_mode != "auto")
     usage(program, "--nora-fast-bf16 requires --gemm-mode auto");
 #endif
+#elif defined(RWKV_FULL_TUNE)
+  if (out.optimizer != "adam")
+    usage(program, "full-parameter training requires --optimizer adam");
+  if (out.w0_lr_scale < 0.0f || out.ln0_lr_scale < 0.0f || out.l2wrap < 0.0f)
+    usage(program, "w0-lr-scale, ln0-lr-scale, and l2wrap must be >= 0");
+  if (out.adam_beta1 < 0.0f || out.adam_beta1 >= 1.0f ||
+      out.adam_beta2 < 0.0f || out.adam_beta2 >= 1.0f || out.adam_eps <= 0.0f)
+    usage(program, "invalid Adam beta1/beta2/eps");
 #endif
 }
 

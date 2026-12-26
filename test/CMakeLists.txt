@@ -272,4 +272,13 @@ if(RWKV7_STATE_TUNING)
   target_compile_definitions(rwkv_actor_decode_test PRIVATE RWKV_TEST_REPO_ROOT="${PROJECT_SOURCE_DIR}")
   add_test(NAME rwkv_actor_decode_test COMMAND rwkv_actor_decode_test)
   set_tests_properties(rwkv_actor_decode_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  if(RWKV_GPU_BACKEND STREQUAL "CUDA")
+    add_executable(rwkv_full_tune_test training/full_tune_test.cpp)
+    target_link_libraries(rwkv_full_tune_test PRIVATE rwkv_bf16_training rwkv_tune_data)
+    target_include_directories(rwkv_full_tune_test PRIVATE
+      ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/app ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME rwkv_full_tune_test COMMAND rwkv_full_tune_test)
+    set_tests_properties(rwkv_full_tune_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()

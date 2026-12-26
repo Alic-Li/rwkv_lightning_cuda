@@ -8,8 +8,8 @@
 
 namespace rwkv_bf16_training {
 
-void Executor::Impl::carry_shift_gradient() {
-  const size_t first_off = size_t(B) * C;
+void Executor::Impl::carry_shift_gradient(bool carry_layer0_att) {
+  const size_t first_off = carry_layer0_att ? 0 : size_t(B) * C;
   copy(terminal_shift.p + first_off, shift_grad.p + first_off,
        (shift_count - first_off) * sizeof(bf16));
 }
@@ -331,7 +331,7 @@ void Executor::Impl::replay_window(
     // forward. When layer 0 is cached in selective_tapes, v_first is directly
     // available in selective_tapes[0].v_base and layer 0 backward never reads
     // frozen input embeddings, skipping both H2D upload and v_first replay.
-    if (j != c_end - 1 && !layer0_cached) {
+    if (j != c_end - 1 && (!layer0_cached || m.full_grad)) {
       upload_embeddings_and_offsets(m, ch.inputs.data(), ch.rows, nullptr, 0,
                                     nullptr);
     }
@@ -373,6 +373,24 @@ void Executor::Impl::replay_window(
         restore_shared_layer(l);
       tapes_need_shared_restore = false;
     }
+    const bool want_emb_grad =
+        (m.full_grad != nullptr && m.gpu_emb_weight != nullptr &&
+         m.gpu_ln0_weight != nullptr);
+    auto finish_layer0_emb_backward = [&](const bf16 *d_x0) {
+      if (!want_emb_grad || !d_x0)
+        return;
+#ifdef RWKV_USE_HIP
+      throw std::runtime_error(
+          "full-parameter embedding backward requires CUDA backend");
+#else
+      full_emb_ln0_backward_bf16(stream, ch.rows, C, V, input_tokens_dev.p,
+                                 m.gpu_emb_weight, m.gpu_ln0_weight, d_x0,
+                                 m.full_grad->ln0_weight, m.full_grad->ln0_bias,
+                                 m.full_grad->emb_weight, ping.p, pong.p);
+      if (g == 0 && j == 0 && layer_bwd_hook)
+        layer_bwd_hook(-1);
+#endif
+    };
     if (x_stride == 1) {
       const int eff_first_cached = chunk_cached ? first_cached : L;
       for (int l = L - 1; l >= 0; --l) {
@@ -391,14 +409,15 @@ void Executor::Impl::replay_window(
           tapes[l].doc_start = dev_doc;
           tapes_need_shared_restore = true;
         }
-        bf16 *grad_in = (l == 0) ? nullptr : nxt_grad;
-        if (L > 1)
-          gradients[l].v_first_grad = first_grad.p;
+        bf16 *grad_in = (l == 0 && !want_emb_grad) ? nullptr : nxt_grad;
+        gradients[l].v_first_grad = (L > 1) ? first_grad.p : nullptr;
         block_backward_state_only(stream, cur_grad, grad_in, gradients[l],
                                   tapes[l], m.blocks[l], workspace.p,
                                   workspace.n, l == 0);
         if (g == 0 && j == 0 && layer_bwd_hook)
           layer_bwd_hook(l);
+        if (l == 0)
+          finish_layer0_emb_backward(grad_in);
         cur_grad = grad_in;
         nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
       }
@@ -408,14 +427,15 @@ void Executor::Impl::replay_window(
         bf16 *x_l =
             (l_top == 0) ? input.p : win_x_ptr(2, eff_row_cap, l_top, r_off);
         recompute_layer(l_top, x_l, nullptr);
-        bf16 *grad_in = (l_top == 0) ? nullptr : nxt_grad;
-        if (L > 1)
-          gradients[l_top].v_first_grad = first_grad.p;
+        bf16 *grad_in = (l_top == 0 && !want_emb_grad) ? nullptr : nxt_grad;
+        gradients[l_top].v_first_grad = (L > 1) ? first_grad.p : nullptr;
         block_backward_state_only(stream, cur_grad, grad_in, gradients[l_top],
                                   tapes[l_top], m.blocks[l_top], workspace.p,
                                   workspace.n, l_top == 0);
         if (g == 0 && j == 0 && layer_bwd_hook)
           layer_bwd_hook(l_top);
+        if (l_top == 0)
+          finish_layer0_emb_backward(grad_in);
         cur_grad = grad_in;
         nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
         --l_top;
@@ -436,19 +456,21 @@ void Executor::Impl::replay_window(
           layer_bwd_hook(l1);
         cur_grad = nxt_grad;
         nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
-        bf16 *grad_in0 = (l0 == 0) ? nullptr : nxt_grad;
+        bf16 *grad_in0 = (l0 == 0 && !want_emb_grad) ? nullptr : nxt_grad;
         block_backward_state_only(stream, cur_grad, grad_in0, gradients[l0],
                                   tapes[l0], m.blocks[l0], workspace.p,
                                   workspace.n, l0 == 0);
         if (g == 0 && j == 0 && layer_bwd_hook)
           layer_bwd_hook(l0);
+        if (l0 == 0)
+          finish_layer0_emb_backward(grad_in0);
         cur_grad = grad_in0;
         nxt_grad = (nxt_grad == gping.p) ? gpong.p : gping.p;
       }
     }
     copy(state_gradient.p, per_batch_gradient.p, states * sizeof(float));
     if (j > 0)
-      carry_shift_gradient();
+      carry_shift_gradient(m.full_grad != nullptr);
   }
 }
 

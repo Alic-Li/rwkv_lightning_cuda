@@ -301,4 +301,229 @@ void write_pth(const std::string &path, const std::vector<WriteTensor> &tensors,
     throw std::runtime_error("PTH self-check count");
   std::filesystem::rename(temp, path);
 }
+
+void write_pth_streaming(
+    const std::string &path, const std::vector<StreamingTensorMeta> &metas,
+    const std::function<void(std::size_t, std::vector<std::uint8_t> &)>
+        &fill_tensor,
+    const std::string &adapter_manifest, const std::string &manifest_entry) {
+  constexpr std::uint64_t kMaxU32 = 0xffffffffull;
+  constexpr std::uint64_t kMaxU16 = 0xffffull;
+
+  std::vector<std::uint8_t> p{0x80, 2, '}', '('};
+  std::vector<std::size_t> expected_bytes(metas.size(), 0);
+  for (std::size_t i = 0; i < metas.size(); ++i) {
+    const auto &t = metas[i];
+    if (t.fp16 && t.bf16)
+      throw std::invalid_argument("ambiguous PTH dtype");
+    std::size_t n = 1;
+    for (int d : t.shape) {
+      if (d <= 0 || n > static_cast<std::size_t>(INT32_MAX) / d)
+        throw std::invalid_argument("invalid PTH shape: " + t.name);
+      n *= static_cast<std::size_t>(d);
+    }
+    expected_bytes[i] = n * ((t.fp16 || t.bf16) ? 2u : 4u);
+    pickle_string(p, t.name);
+    pickle_global(p, "torch._utils", "_rebuild_tensor_v2");
+    p.push_back('(');
+    p.push_back('(');
+    pickle_string(p, "storage");
+    pickle_global(p, "torch",
+                  t.bf16 ? "BFloat16Storage"
+                         : (t.fp16 ? "HalfStorage" : "FloatStorage"));
+    pickle_string(p, std::to_string(i));
+    pickle_string(p, "cpu");
+    pickle_int(p, static_cast<std::int32_t>(n));
+    p.push_back('t');
+    p.push_back('Q');
+    pickle_int(p, 0);
+    p.push_back('(');
+    for (int d : t.shape)
+      pickle_int(p, d);
+    p.push_back('t');
+    std::vector<int> stride(t.shape.size());
+    int step = 1;
+    for (int j = static_cast<int>(stride.size()) - 1; j >= 0; --j) {
+      stride[j] = step;
+      step *= t.shape[j];
+    }
+    p.push_back('(');
+    for (int d : stride)
+      pickle_int(p, d);
+    p.push_back('t');
+    p.push_back(0x89);
+    p.push_back('}');
+    p.push_back('t');
+    p.push_back('R');
+  }
+  p.push_back('u');
+  p.push_back('.');
+
+  const std::filesystem::path temp(path + ".tmp");
+  std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+  if (!file)
+    throw std::runtime_error("failed to create " + temp.string());
+
+  struct CdRecord {
+    std::string name;
+    std::uint64_t size = 0;
+    std::uint32_t crc = 0;
+    std::uint64_t offset = 0;
+  };
+  std::vector<CdRecord> records;
+  records.reserve(metas.size() + 4);
+  std::uint64_t written = 0;
+  std::vector<std::uint8_t> hdr;
+
+  auto write_entry = [&](const std::string &name,
+                         const std::vector<std::uint8_t> &buf) {
+    if (name.size() > kMaxU16)
+      throw std::runtime_error("checkpoint entry name exceeds ZIP limit");
+    const std::uint64_t sz = buf.size();
+    const bool need_sz64 = sz >= kMaxU32;
+    const std::uint32_t c = crc32(buf);
+    const std::uint64_t off = written;
+    hdr.clear();
+    u32(hdr, 0x04034b50u);
+    u16(hdr, need_sz64 ? 45 : 20);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u16(hdr, 0);
+    u32(hdr, c);
+    u32(hdr, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u32(hdr, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(sz));
+    u16(hdr, static_cast<std::uint16_t>(name.size()));
+    u16(hdr, need_sz64 ? 20 : 0);
+    string_bytes(hdr, name);
+    if (need_sz64) {
+      u16(hdr, 0x0001u);
+      u16(hdr, 16);
+      u64(hdr, sz);
+      u64(hdr, sz);
+    }
+    write_all(file, hdr.data(), hdr.size(), temp);
+    write_all(file, buf.data(), buf.size(), temp);
+    written += hdr.size() + sz;
+    records.push_back({name, sz, c, off});
+  };
+
+  std::vector<std::uint8_t> scratch;
+  for (std::size_t i = 0; i < metas.size(); ++i) {
+    scratch.resize(expected_bytes[i]);
+    fill_tensor(i, scratch);
+    if (scratch.size() != expected_bytes[i])
+      throw std::runtime_error("streaming PTH tensor size mismatch: " +
+                               metas[i].name);
+    write_entry("archive/data/" + std::to_string(i), scratch);
+  }
+  scratch.clear();
+  scratch.shrink_to_fit();
+
+  write_entry("archive/data.pkl", p);
+  write_entry("archive/byteorder", data_of("little"));
+  write_entry("archive/version", data_of("3\n"));
+  if (!adapter_manifest.empty())
+    write_entry(manifest_entry, data_of(adapter_manifest));
+
+  const std::uint64_t central_offset = written;
+  bool need_zip64_archive =
+      records.size() >= kMaxU16 || central_offset >= kMaxU32;
+  std::vector<std::uint8_t> cd;
+  std::vector<std::uint8_t> extra;
+  for (const auto &entry : records) {
+    const bool need_sz64 = entry.size >= kMaxU32;
+    const bool need_off64 = entry.offset >= kMaxU32;
+    extra.clear();
+    if (need_sz64 || need_off64) {
+      need_zip64_archive = true;
+      std::vector<std::uint8_t> z64;
+      if (need_sz64) {
+        u64(z64, entry.size);
+        u64(z64, entry.size);
+      }
+      if (need_off64)
+        u64(z64, entry.offset);
+      u16(extra, 0x0001u);
+      u16(extra, static_cast<std::uint16_t>(z64.size()));
+      bytes(extra, z64.data(), z64.size());
+    }
+    const std::uint16_t ver = (need_sz64 || need_off64) ? 45 : 20;
+    u32(cd, 0x02014b50u);
+    u16(cd, ver);
+    u16(cd, ver);
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u32(cd, entry.crc);
+    u32(cd, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(entry.size));
+    u32(cd, need_sz64 ? 0xffffffffu : static_cast<std::uint32_t>(entry.size));
+    u16(cd, static_cast<std::uint16_t>(entry.name.size()));
+    u16(cd, static_cast<std::uint16_t>(extra.size()));
+    u16(cd, 0);
+    u16(cd, 0);
+    u16(cd, 0);
+    u32(cd, 0);
+    u32(cd, need_off64 ? 0xffffffffu : static_cast<std::uint32_t>(entry.offset));
+    string_bytes(cd, entry.name);
+    if (!extra.empty())
+      bytes(cd, extra.data(), extra.size());
+  }
+
+  const std::uint64_t central_size = cd.size();
+  if (central_size >= kMaxU32)
+    need_zip64_archive = true;
+  write_all(file, cd.data(), cd.size(), temp);
+  written += central_size;
+
+  std::vector<std::uint8_t> tail;
+  if (need_zip64_archive) {
+    const std::uint64_t zip64_eocd_offset = written;
+    u32(tail, 0x06064b50u);
+    u64(tail, 44);
+    u16(tail, 45);
+    u16(tail, 45);
+    u32(tail, 0);
+    u32(tail, 0);
+    u64(tail, records.size());
+    u64(tail, records.size());
+    u64(tail, central_size);
+    u64(tail, central_offset);
+    u32(tail, 0x07064b50u);
+    u32(tail, 0);
+    u64(tail, zip64_eocd_offset);
+    u32(tail, 1);
+  }
+  u32(tail, 0x06054b50u);
+  u16(tail, 0);
+  u16(tail, 0);
+  u16(tail, records.size() >= kMaxU16
+                ? 0xffffu
+                : static_cast<std::uint16_t>(records.size()));
+  u16(tail, records.size() >= kMaxU16
+                ? 0xffffu
+                : static_cast<std::uint16_t>(records.size()));
+  u32(tail, central_size >= kMaxU32 ? 0xffffffffu
+                                    : static_cast<std::uint32_t>(central_size));
+  u32(tail, central_offset >= kMaxU32
+                ? 0xffffffffu
+                : static_cast<std::uint32_t>(central_offset));
+  u16(tail, 0);
+  write_all(file, tail.data(), tail.size(), temp);
+  file.flush();
+  file.close();
+  if (!file)
+    throw std::runtime_error("failed to flush " + temp.string());
+
+  {
+    auto archive = PthArchive::open(temp.string(), true);
+    if (!archive.ok())
+      throw std::runtime_error("streaming PTH self-check failed");
+    auto parsed = parse_pth_tensor_records(archive.value());
+    if (!parsed.ok() || parsed.value().size() != metas.size())
+      throw std::runtime_error("streaming PTH self-check count mismatch");
+  }
+  std::filesystem::rename(temp, path);
+}
 } // namespace llm_infer

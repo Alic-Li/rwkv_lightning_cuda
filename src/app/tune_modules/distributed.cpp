@@ -27,7 +27,7 @@ void TrainingSession::prepare_dp() {
       const std::size_t off = r_lo.first;
       const std::size_t end = r_hi.first + r_hi.second;
       if (end > off)
-        grad_buckets.push_back({l_lo, off, end - off});
+        grad_buckets.push_back({l_lo, off, end - off, 0, 0});
     }
   }
   use_async_ar = dp.async_allreduce() && !grad_buckets.empty();
@@ -37,6 +37,25 @@ void TrainingSession::prepare_dp() {
       max_bucket_elems = std::max(max_bucket_elems, b.count);
     dp.reserve_bf16_allreduce(max_bucket_elems);
   }
+#elif defined(RWKV_FULL_TUNE)
+  const auto &gs = full.groups();
+  std::size_t max_padded = 0;
+  for (const auto &g : gs)
+    max_padded = std::max(max_padded, g.padded_elems);
+  if (dp.async_allreduce()) {
+    for (int i = static_cast<int>(gs.size()) - 1; i >= 0; --i) {
+      const auto &g = gs[i];
+      // Head group (layer_id == L) is ready before layer L-1 finishes; trigger
+      // it alongside layer L-1 so every rank issues identical bucket order.
+      const int trig = (g.layer_id >= L) ? (L - 1) : g.layer_id;
+      grad_buckets.push_back(
+          {trig, g.offset, g.padded_elems, g.owned_begin, g.shard_elems});
+    }
+  }
+  use_async_ar = dp.async_allreduce() && !grad_buckets.empty();
+  // Always pre-allocate bounded 32 MiB BF16 scratch in both sync & async modes.
+  if (max_padded > 0)
+    dp.reserve_bf16_allreduce(max_padded);
 #endif
 }
 
@@ -49,6 +68,26 @@ void TrainingSession::enqueue_buckets(int layer) {
                        static_cast<int>(next_bucket));
     ++next_bucket;
   }
+}
+#elif defined(RWKV_FULL_TUNE)
+void TrainingSession::enqueue_buckets(int layer) {
+  while (next_bucket < grad_buckets.size() &&
+         layer <= grad_buckets[next_bucket].trigger_layer) {
+    const auto &b = grad_buckets[next_bucket];
+    dp.reduce_scatter_grads_async(
+        full.grad_f32_data() + b.offset, full.grad_f32_data() + b.recv_offset,
+        b.shard_count, stream.value, static_cast<int>(next_bucket));
+    ++next_bucket;
+  }
+}
+void TrainingSession::all_gather_full_weights() {
+  dp.begin_group();
+  for (const auto &g : full.groups()) {
+    dp.all_gather_bf16(full.weights_bf16_data() + g.owned_begin,
+                       full.weights_bf16_data() + g.offset, g.shard_elems,
+                       stream.value);
+  }
+  dp.end_group();
 }
 #endif
 
@@ -71,6 +110,8 @@ TrainingSession::RankStep TrainingSession::partition(std::vector<Sample> &batch,
   // Empty ranks in the last partial batch still reduce a zero gradient.
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   miss.zero_gradient();
+#elif defined(RWKV_FULL_TUNE)
+  full.zero_gradient();
 #endif
   return rank_step;
 }
@@ -81,6 +122,11 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
   if (use_async_ar) {
     // Ensure empty/zero-active ranks enqueue the identical bucket sequence.
     enqueue_buckets(0);
+  }
+#elif defined(RWKV_FULL_TUNE)
+  executor.set_layer_backward_hook({});
+  if (use_async_ar) {
+    enqueue_buckets(-1);
   }
 #endif
   check(cudaStreamSynchronize(stream.value), "DP local gradient ready");
@@ -93,6 +139,24 @@ void TrainingSession::reduce(const RankStep &rank_step, StepMetrics &step) {
     dp.wait_async_grads(stream.value);
   else
     dp.sum_grads(miss.gradient_data(), miss.gradient_size(), stream.value);
+#elif defined(RWKV_FULL_TUNE)
+  if (use_async_ar) {
+    dp.wait_async_grads(stream.value);
+  } else if (!dp.bf16_allreduce()) {
+    dp.begin_group();
+    for (const auto &g : full.groups()) {
+      dp.reduce_scatter_grads(full.grad_f32_data() + g.offset,
+                              full.grad_f32_data() + g.owned_begin,
+                              g.shard_elems, stream.value);
+    }
+    dp.end_group();
+  } else {
+    for (const auto &g : full.groups()) {
+      dp.reduce_scatter_grads(full.grad_f32_data() + g.offset,
+                              full.grad_f32_data() + g.owned_begin,
+                              g.shard_elems, stream.value);
+    }
+  }
 #else
   dp.sum(buffers.state_gradient.p, state_count, stream.value);
   check(cudaMemcpyAsync(accumulated.data(), buffers.state_gradient.p,

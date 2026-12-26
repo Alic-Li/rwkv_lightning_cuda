@@ -17,6 +17,8 @@
 #endif
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
 #include "rwkv/bf16_training/trainer.hpp"
+#elif defined(RWKV_FULL_TUNE)
+#include "rwkv/bf16_training/full_trainer.hpp"
 #endif
 
 namespace rwkv_tune {
@@ -53,7 +55,7 @@ struct StateBuffers {
 class TrainingSession {
 public:
   TrainingSession(const Options &options,
-                  const rwkv_bf16_training::Model &model, int micro_bsz,
+                  rwkv_bf16_training::Model &model, int micro_bsz,
 #ifdef RWKV_NCCL_DP
                   rwkv_dp::Group &dp,
 #endif
@@ -78,6 +80,10 @@ private:
 #if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
   Json::Value adapter_config(const rwkv_bf16_training::Model &model);
   rwkv_bf16_miss::Trainer miss;
+#elif defined(RWKV_FULL_TUNE)
+  Json::Value full_config(const rwkv_bf16_training::Model &model);
+  rwkv_bf16_training::FullTrainerConfig make_full_trainer_config() const;
+  rwkv_bf16_training::FullTrainer full;
 #else
   std::vector<float> host_gradient, accumulated;
   void accumulate_state(std::size_t samples);
@@ -97,6 +103,7 @@ private:
   std::size_t skipped = 0;
   int resume_epoch = 1;
   std::uint64_t resume_row = 0;
+  Json::Value resume_mix_state_;
 
   std::uint64_t lr_planned() const {
     return options.lr_steps ? options.lr_steps : planned;
@@ -116,7 +123,8 @@ private:
   void run_eval(double &out_macro_nll,
                 std::vector<std::pair<std::string, double>> &out_buckets);
   void resume(std::size_t dataset_rows);
-  void save_checkpoint(int epoch, std::uint64_t data_row);
+  void save_checkpoint(int epoch, std::uint64_t data_row,
+                       const Json::Value *mix_state = nullptr);
   void export_final();
 #ifdef RWKV_NCCL_DP
   std::vector<double> dp_inv_speeds;
@@ -128,16 +136,21 @@ private:
   void prepare_dp();
   RankStep partition(std::vector<Sample> &batch, StepMetrics &step);
   void reduce(const RankStep &rank_step, StepMetrics &step);
-#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE)
+#if defined(RWKV_MISS_TUNE) || defined(RWKV_NORA_TUNE) || defined(RWKV_FULL_TUNE)
   struct GradBucket {
     int trigger_layer = 0;
     std::size_t offset = 0;
     std::size_t count = 0;
+    std::size_t recv_offset = 0;
+    std::size_t shard_count = 0;
   };
   std::vector<GradBucket> grad_buckets;
   std::size_t next_bucket = 0;
   bool use_async_ar = false;
   void enqueue_buckets(int layer);
+#endif
+#ifdef RWKV_FULL_TUNE
+  void all_gather_full_weights();
 #endif
 #endif
 };

@@ -25,9 +25,10 @@ CPU_TESTS = (
 BINARIES = (
     "rwkv_lighting_cuda", "rwkv_quantize", "rwkv_state_tune", "rwkv_miss_tune",
     "rwkv_miss_tune_server", "rwkv_state_tune_server",
-    "rwkv_nora_tune", "rwkv_nora_tune_server", "rwkv_mtp_train",
+    "rwkv_nora_tune", "rwkv_nora_tune_server", "rwkv_full_tune", "rwkv_mtp_train",
 ) + (() if WINDOWS else (
-    "rwkv_state_tune_dp", "rwkv_miss_tune_dp", "rwkv_nora_tune_dp", "rwkv_mtp_train_dp",
+    "rwkv_state_tune_dp", "rwkv_miss_tune_dp", "rwkv_nora_tune_dp",
+    "rwkv_full_tune_dp", "rwkv_mtp_train_dp",
 ))
 
 GO_BINARIES = ("rwkv_launcher", "rwkv_router")

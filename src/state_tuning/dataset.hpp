@@ -37,11 +37,14 @@ struct JsonlRowOffset {
 
 // Parses one JSONL row into segments. When `out_bucket` is non-null, an
 // optional string `"bucket"` field is accepted and written to `*out_bucket`
-// (cleared when absent); when null, any extra top-level field is rejected.
+// (cleared when absent). When `allow_extra_fields` is true (used for sealed
+// multi-bucket `.mix.json` shards carrying provenance metadata such as `id`,
+// `source`, `exact_tokens`), valid non-payload JSON metadata fields are skipped.
 std::vector<TextSegment> parse_jsonl_row(const std::string &line,
                                          const std::string &path = {},
                                          std::size_t line_number = 0,
-                                         std::string *out_bucket = nullptr);
+                                         std::string *out_bucket = nullptr,
+                                         bool allow_extra_fields = false);
 
 // Scans byte offsets of all non-empty lines in a JSONL file (binary mode) for
 // deterministic shuffled O(1) random-access reading and exact cursor resume.
@@ -51,7 +54,8 @@ class JsonlTextReader {
 public:
   explicit JsonlTextReader(const std::string &path);
   bool next(std::vector<TextSegment> &segments,
-            std::string *out_bucket = nullptr);
+            std::string *out_bucket = nullptr,
+            bool allow_extra_fields = false);
   // Plain {"text": ...} rows only; throws on rows with masked segments.
   bool next(std::string &text);
   std::size_t line_number() const { return line_number_; }

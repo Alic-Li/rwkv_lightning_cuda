@@ -4,6 +4,7 @@
 #include "rwkv/io/pth_tensor.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 namespace rwkv_bf16_training {
@@ -95,9 +96,59 @@ struct Staging {
       gpu_check(cudaStreamSynchronize(nullptr), "staging ready");
     }
   }
+  void load_host_bf16(const PthArchive &a, const TensorRecord &r,
+                      std::vector<std::uint8_t> &out) {
+    if (r.dtype != TensorDType::kBFloat16 && r.dtype != TensorDType::kFloat32 &&
+        r.dtype != TensorDType::kFloat16)
+      throw std::runtime_error("unsupported base tensor dtype: " + r.name);
+    if (r.storage_offset < 0)
+      throw std::runtime_error("negative storage offset: " + r.name);
+    auto *entry = a.find_entry("archive/data/" + r.storage_key);
+    if (!entry) {
+      for (auto &e : a.entries())
+        if (e.name.size() >= r.storage_key.size() + 6 &&
+            e.name.substr(e.name.size() - r.storage_key.size() - 6) ==
+                "/data/" + r.storage_key) {
+          entry = &e;
+          break;
+        }
+    }
+    if (!entry || !entry->is_stored())
+      throw std::runtime_error("missing/uncompressed tensor storage: " +
+                               r.name);
+    size_t n = elements(r), width = dtype_size_bytes(r.dtype),
+           step = bytes / width;
+    out.resize(n * 2);
+    for (size_t off = 0; off < n; off += step) {
+      size_t count = std::min(step, n - off);
+      auto status = a.read_stored_entry_range(
+          *entry, (r.storage_offset + off) * width, raw, count * width);
+      if (!status.ok_status())
+        throw std::runtime_error(status.message());
+      const uint16_t *source = static_cast<uint16_t *>(raw);
+      if (r.dtype == TensorDType::kBFloat16) {
+        for (size_t i = 0; i < count; ++i)
+          if ((source[i] & 0x7f80) == 0x7f80)
+            throw std::runtime_error("nonfinite base: " + r.name);
+      } else {
+        for (size_t i = 0; i < count; ++i) {
+          float x = r.dtype == TensorDType::kFloat32
+                        ? static_cast<float *>(raw)[i]
+                        : f16_bits_to_float(source[i]);
+          if (!std::isfinite(x))
+            throw std::runtime_error("nonfinite base: " + r.name);
+          converted[i] = float_to_bf16_bits(x);
+          if ((converted[i] & 0x7f80) == 0x7f80)
+            throw std::runtime_error("BF16 conversion overflow: " + r.name);
+        }
+        source = converted;
+      }
+      std::memcpy(out.data() + off * 2, source, count * 2);
+    }
+  }
 };
 } // namespace
-Model::Model(const std::string &path) {
+Model::Model(const std::string &path, bool keep_gpu_emb) {
   auto opened = llm_infer::PthArchive::open(path, true);
   if (!opened.ok())
     throw std::runtime_error(opened.status().message());
@@ -142,6 +193,7 @@ Model::Model(const std::string &path) {
     if (squeezed != wanted)
       throw std::runtime_error("base tensor shape mismatch: " + name);
     auto &b = weights_[name];
+    shapes_[name] = r.shape;
     b.resize(elements(r), name.c_str());
     staging.load(a, r, b.p);
     if (transpose) {
@@ -154,25 +206,33 @@ Model::Model(const std::string &path) {
   };
   auto ln0w = load("blocks.0.ln0.weight", {C}),
        ln0b = load("blocks.0.ln0.bias", {C});
-  // Embedding is normalized in BF16 on device once; only the BF16 lookup lives
-  // in RAM.
   auto emb = load("emb.weight", {V, C});
-  DeviceBuffer<bf16> normalized;
-  normalized.resize(size_t(256) * C, "embedding tile");
-  embeddings_.resize(size_t(V) * C);
-  for (int row = 0; row < V; row += 256) {
-    int rows = std::min(256, V - row);
-    rwkv7_v3a_layer_norm_bf16_launch(nullptr, rows, C, emb + size_t(row) * C,
-                                     ln0w, ln0b, normalized.p, 1e-5f);
-    gpu_check(cudaMemcpy(embeddings_.data() + size_t(row) * C, normalized.p,
-                         size_t(rows) * C * 2, cudaMemcpyDeviceToHost),
-              "embedding normalization");
+  if (keep_gpu_emb) {
+    view_.gpu_emb_weight = emb;
+    view_.gpu_ln0_weight = ln0w;
+    view_.gpu_ln0_bias = ln0b;
+    view_.cpu_emb_ln0_bf16 = nullptr;
+    view_.cpu_emb_ln0_elements = 0;
+  } else {
+    // Embedding is normalized in BF16 on device once; only the BF16 lookup
+    // lives in RAM.
+    DeviceBuffer<bf16> normalized;
+    normalized.resize(size_t(256) * C, "embedding tile");
+    embeddings_.resize(size_t(V) * C);
+    for (int row = 0; row < V; row += 256) {
+      int rows = std::min(256, V - row);
+      rwkv7_v3a_layer_norm_bf16_launch(nullptr, rows, C, emb + size_t(row) * C,
+                                       ln0w, ln0b, normalized.p, 1e-5f);
+      gpu_check(cudaMemcpy(embeddings_.data() + size_t(row) * C, normalized.p,
+                           size_t(rows) * C * 2, cudaMemcpyDeviceToHost),
+                "embedding normalization");
+    }
+    weights_.erase("emb.weight");
+    weights_.erase("blocks.0.ln0.weight");
+    weights_.erase("blocks.0.ln0.bias");
+    view_.cpu_emb_ln0_bf16 = embeddings_.data();
+    view_.cpu_emb_ln0_elements = embeddings_.size();
   }
-  weights_.erase("emb.weight");
-  weights_.erase("blocks.0.ln0.weight");
-  weights_.erase("blocks.0.ln0.bias");
-  view_.cpu_emb_ln0_bf16 = embeddings_.data();
-  view_.cpu_emb_ln0_elements = embeddings_.size();
   view_.ln_out_weight = load("ln_out.weight", {C});
   view_.ln_out_bias = load("ln_out.bias", {C});
   view_.head_weight_orig = load("head.weight", {V, C});
@@ -224,6 +284,20 @@ Model::Model(const std::string &path) {
       w.v0 = vec("att.v0");
       w.v1 = load(p + "att.v1", {C, w.rank_v});
       w.v2 = load(p + "att.v2", {w.rank_v, C});
+    } else if (keep_gpu_emb) {
+      // Preserve BlinkDL layer-0 unused v0/v1/v2 placeholders on host so
+      // exported full-parameter `.pth` checkpoints keep 100% key parity.
+      for (const char *vn : {"att.v0", "att.v1", "att.v2"}) {
+        const std::string full_name = p + vn;
+        auto it = records.find(full_name);
+        if (it == records.end())
+          continue;
+        PassthroughTensor pt;
+        pt.name = full_name;
+        pt.shape = it->second.shape;
+        staging.load_host_bf16(a, it->second, pt.bf16_bytes);
+        passthrough_.push_back(std::move(pt));
+      }
     }
     w.ffn_key = load(p + "ffn.key.weight", {w.ffn, C});
     w.ffn_value = load(p + "ffn.value.weight", {C, w.ffn}, true);
@@ -235,4 +309,23 @@ Model::Model(const std::string &path) {
     throw std::runtime_error("base has no layers");
   fingerprint_ = rwkv7_miss::fingerprint_file(path);
 }
+
+const std::vector<std::int64_t> &
+Model::weight_shape(const std::string &name) const {
+  auto it = shapes_.find(name);
+  if (it == shapes_.end())
+    throw std::runtime_error("missing recorded shape for weight: " + name);
+  return it->second;
+}
+
+DeviceBuffer<bf16> Model::take_weight(const std::string &name) {
+  auto it = weights_.find(name);
+  if (it == weights_.end())
+    throw std::runtime_error("missing loaded weight: " + name);
+  DeviceBuffer<bf16> out = std::move(it->second);
+  weights_.erase(it);
+  return out;
+}
+
+void Model::release_gpu_weights() { weights_.clear(); }
 } // namespace rwkv_bf16_training

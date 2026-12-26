@@ -1616,12 +1616,18 @@ int main() {
             for (int j = 0; j < 64; ++j) {
               const double v = to_float(hk[base + j]);
               const double u = v * to_float(hkw[cb + j]);
-              const double a = 1.0 / (1.0 + std::exp(-(double(to_float(ha0[cb + j])) + to_float(ha12[base + j]))));
+              const double a_pre = double(to_float(ha0[cb + j])) + to_float(ha12[base + j]);
+              const double a = 1.0 / (1.0 + std::exp(-a_pre));
+#ifdef RWKV_USE_HIP
+              const double alpha_ref = a;
+#else
+              const double alpha_ref = a_pre;
+#endif
               const double b = to_float(hka[cb + j]);
               const double nk_ref = v * (1.0 - b + a * b);
               const double neg_ref = -u * inv_n;
               const double kka_ref = u * inv_n * a;
-              near(to_float(galpha[base + j]), a, bf16_tol(a), "warp kk alpha");
+              near(to_float(galpha[base + j]), alpha_ref, bf16_tol(alpha_ref), "warp kk alpha");
               near(to_float(gnk[base + j]), nk_ref, bf16_tol(nk_ref), "warp kk nk");
               near(to_float(gneg[base + j]), neg_ref, bf16_tol(neg_ref), "warp kk neg");
               near(to_float(gkka[base + j]), kka_ref, bf16_tol(kka_ref), "warp kk kka");

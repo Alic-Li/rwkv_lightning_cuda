@@ -305,11 +305,77 @@ TextSegment parse_segment(const std::string &line, std::size_t &at) {
   return segment;
 }
 
+void skip_json_value(const std::string &line, std::size_t &at, int depth = 0) {
+  if (depth > 64)
+    throw std::runtime_error("JSON metadata nesting too deep");
+  whitespace(line, at);
+  if (at >= line.size())
+    throw std::runtime_error("unexpected end of JSON value");
+  const char c = line[at];
+  if (c == '"') {
+    (void)json_string(line, at);
+    return;
+  }
+  if (c == '{') {
+    ++at;
+    whitespace(line, at);
+    if (at < line.size() && line[at] == '}') {
+      ++at;
+      return;
+    }
+    while (true) {
+      whitespace(line, at);
+      (void)json_string(line, at);
+      expect(line, at, ':', "missing ':' in JSON metadata object");
+      skip_json_value(line, at, depth + 1);
+      whitespace(line, at);
+      if (at < line.size() && line[at] == ',') {
+        ++at;
+        continue;
+      }
+      expect(line, at, '}', "missing '}' in JSON metadata object");
+      return;
+    }
+  }
+  if (c == '[') {
+    ++at;
+    whitespace(line, at);
+    if (at < line.size() && line[at] == ']') {
+      ++at;
+      return;
+    }
+    while (true) {
+      skip_json_value(line, at, depth + 1);
+      whitespace(line, at);
+      if (at < line.size() && line[at] == ',') {
+        ++at;
+        continue;
+      }
+      expect(line, at, ']', "missing ']' in JSON metadata array");
+      return;
+    }
+  }
+  if (line.compare(at, 4, "true") == 0) {
+    at += 4;
+    return;
+  }
+  if (line.compare(at, 5, "false") == 0) {
+    at += 5;
+    return;
+  }
+  if (line.compare(at, 4, "null") == 0) {
+    at += 4;
+    return;
+  }
+  (void)json_number(line, at);
+}
+
 // A row is either {"text": "..."} (every token trained) or
 // {"segments": [{"text": "...", "train": bool}, ...]}. When `out_bucket` is
 // non-null, an optional non-empty string `"bucket"` field is also accepted.
 std::vector<TextSegment> parse_row(const std::string &line,
-                                   std::string *out_bucket) {
+                                   std::string *out_bucket,
+                                   bool allow_extra_fields) {
   if (out_bucket)
     out_bucket->clear();
   std::size_t at = 0;
@@ -343,6 +409,8 @@ std::vector<TextSegment> parse_row(const std::string &line,
       if (out_bucket->empty())
         throw std::runtime_error("bucket must not be empty");
       has_bucket = true;
+    } else if (allow_extra_fields && key != "text" && key != "segments") {
+      skip_json_value(line, at);
     } else if (!out_bucket && !has_payload) {
       throw std::runtime_error(
           "JSONL row must contain a text or segments field");
@@ -353,7 +421,7 @@ std::vector<TextSegment> parse_row(const std::string &line,
     }
     whitespace(line, at);
     if (at < line.size() && line[at] == ',') {
-      if (!out_bucket)
+      if (!out_bucket && !allow_extra_fields)
         throw std::runtime_error("JSONL row must contain exactly one field");
       expect(line, at, ',', "missing ','");
       continue;
@@ -373,9 +441,10 @@ std::vector<TextSegment> parse_row(const std::string &line,
 std::vector<TextSegment> parse_jsonl_row(const std::string &line,
                                          const std::string &path,
                                          std::size_t line_number,
-                                         std::string *out_bucket) {
+                                         std::string *out_bucket,
+                                         bool allow_extra_fields) {
   try {
-    return parse_row(line, out_bucket);
+    return parse_row(line, out_bucket, allow_extra_fields);
   } catch (const std::exception &error) {
     if (!path.empty()) {
       throw std::runtime_error(path + ":" + std::to_string(line_number) +
@@ -416,7 +485,8 @@ JsonlTextReader::JsonlTextReader(const std::string &path)
 }
 
 bool JsonlTextReader::next(std::vector<TextSegment> &segments,
-                           std::string *out_bucket) {
+                           std::string *out_bucket,
+                           bool allow_extra_fields) {
   std::string line;
   while (std::getline(input_, line)) {
     ++line_number_;
@@ -424,7 +494,8 @@ bool JsonlTextReader::next(std::vector<TextSegment> &segments,
       line.pop_back();
     if (line.empty())
       continue;
-    segments = parse_jsonl_row(line, path_, line_number_, out_bucket);
+    segments = parse_jsonl_row(line, path_, line_number_, out_bucket,
+                               allow_extra_fields);
     return true;
   }
   return false;

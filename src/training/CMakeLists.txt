@@ -20,12 +20,18 @@ else()
     ${RWKV_MODEL_TRAIN_DIR}/ops.cu
     ${RWKV_MODEL_TRAIN_DIR}/backward_kernels.cu
     ${RWKV_MODEL_TRAIN_DIR}/training_kernels.cu
+    ${RWKV_MODEL_TRAIN_DIR}/adamw_exact.cu
+    ${RWKV_MODEL_TRAIN_DIR}/full_kernels.cu
     ${RWKV_MODEL_TRAIN_DIR}/block_forward.cu
     ${RWKV_MODEL_TRAIN_DIR}/block_backward.cu
     ${RWKV_MODEL_TRAIN_DIR}/model_forward.cu
     ${RWKV_TRAINING_SOURCE_ROOT}/miss/training_kernels.cu
     ${RWKV_TRAINING_SOURCE_ROOT}/nora/training_kernels.cu
     ${PROJECT_SOURCE_DIR}/cuda/modeling_rwkv7/training/wkv/rwkv7_statepassing_clampw.cu
+  )
+  set_source_files_properties(
+    ${RWKV_MODEL_TRAIN_DIR}/adamw_exact.cu
+    PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true;--prec-sqrt=true;--ftz=false>"
   )
 endif()
 
@@ -44,6 +50,7 @@ add_library(rwkv_bf16_training STATIC
   executor_modules/workspace.cpp
   adapter_trainer.cpp
   adapter_checkpoint.cpp
+  $<$<STREQUAL:${RWKV_GPU_BACKEND},CUDA>:full_trainer.cpp>
   ${RWKV_MODEL_TRAIN_DIR}/model_backward.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/io/bf16_model_loader.cpp
   ${RWKV_TRAINING_SOURCE_ROOT}/io/bf16_state.cpp

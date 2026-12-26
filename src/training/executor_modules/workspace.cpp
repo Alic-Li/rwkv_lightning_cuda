@@ -24,6 +24,7 @@ Executor::Impl::Impl(const FrozenModelView &m, int time, cudaStream_t s,
   const int logit_rows = std::min(capacity, kOutputTileRows);
   logits.resize(size_t(logit_rows) * V, "executor tiled logits");
   targets.resize(capacity, "executor targets");
+  input_tokens_dev.resize(capacity, "executor input tokens");
   weights.resize(capacity, "CE row weights");
   active_rows_dev.resize(capacity, "active CE row indices");
   offsets.resize(B + 1, "packed lane offsets");
@@ -43,6 +44,9 @@ Executor::Impl::Impl(const FrozenModelView &m, int time, cudaStream_t s,
     gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&slot.input),
                             rows * sizeof(uint16_t), cudaHostAllocDefault),
               "alloc pinned input");
+    gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&slot.tokens_in),
+                            capacity * sizeof(int), cudaHostAllocDefault),
+              "alloc pinned input tokens");
     gpu_check(cudaHostAlloc(reinterpret_cast<void **>(&slot.offsets),
                             (B + 1) * sizeof(int), cudaHostAllocDefault),
               "alloc pinned offsets");
@@ -92,28 +96,35 @@ Executor::Impl::Impl(const FrozenModelView &m, int time, cudaStream_t s,
          block_backward_workspace_bf16_elements(1, capacity, m.blocks[l])});
     const size_t state_at = size_t(l) * B * lane,
                  shift_at = size_t(l) * 2 * B * C;
+    const bool keep_l0_att = (m.full_grad != nullptr);
     gradients[l] = {state_gradient.p + state_at,
                     per_batch_gradient.p + state_at,
-                    l == 0 ? nullptr : shift_grad.p + shift_at,
+                    (l == 0 && !keep_l0_att) ? nullptr : shift_grad.p + shift_at,
                     shift_grad.p + shift_at + size_t(B) * C,
-                    first_grad.p,
-                    l == 0 ? nullptr : terminal_shift.p + shift_at,
+                    (L > 1) ? first_grad.p : nullptr,
+                    (l == 0 && !keep_l0_att) ? nullptr
+                                             : terminal_shift.p + shift_at,
                     terminal_shift.p + shift_at + size_t(B) * C,
                     nullptr};
   }
   size_t nora_in = 0, nora_rank = 0;
-  for (const auto &b : m.blocks)
+  for (const auto &b : m.blocks) {
+    if (b.full_grad || b.gate_w || b.gate_a || b.gate_g || b.gate_v) {
+      nora_in = std::max(nora_in, size_t(capacity) * std::max(b.channels, b.ffn));
+    }
     for (const auto &a : b.miss)
       if (a.a) {
         nora_in = std::max(nora_in, size_t(capacity) * a.in);
         nora_rank = std::max(nora_rank, size_t(capacity) * a.rank);
       }
+  }
   if (nora_in) {
-    nora_input.resize(nora_in, "NoRA shared input replay");
-    nora_ds.resize(nora_rank, "NoRA shared latent adjoint");
+    nora_input.resize(nora_in, "NoRA/full shared input replay");
+    if (nora_rank)
+      nora_ds.resize(nora_rank, "NoRA shared latent adjoint");
     for (auto &t : tapes) {
       t.nora_input = nora_input.p;
-      t.nora_ds = nora_ds.p;
+      t.nora_ds = nora_rank ? nora_ds.p : nullptr;
     }
   }
   workspace.resize(scratch, "executor block workspace");
@@ -130,6 +141,8 @@ Executor::Impl::~Impl() {
                               "cudaEventDestroy");
     if (slot.input)
       rwkv_gpu::check_cleanup(cudaFreeHost(slot.input), "cudaFreeHost");
+    if (slot.tokens_in)
+      rwkv_gpu::check_cleanup(cudaFreeHost(slot.tokens_in), "cudaFreeHost");
     if (slot.offsets)
       rwkv_gpu::check_cleanup(cudaFreeHost(slot.offsets), "cudaFreeHost");
     if (slot.doc_start)
@@ -187,20 +200,54 @@ void Executor::Impl::single_lane() const {
     throw std::logic_error("single-sequence executor call needs lanes=1");
 }
 
+void Executor::Impl::upload_input_tokens(const int *toks, int rows) {
+  PinnedSlot &slot = acquire_slot();
+  for (int t = 0; t < rows; ++t) {
+    if (toks[t] < 0 || toks[t] >= V)
+      throw std::invalid_argument("token out of range");
+    slot.tokens_in[t] = toks[t];
+  }
+  gpu_check(cudaMemcpyAsync(input_tokens_dev.p, slot.tokens_in,
+                            size_t(rows) * sizeof(int), cudaMemcpyHostToDevice,
+                            stream),
+            "upload input tokens");
+  record_slot(slot);
+}
+
 void Executor::Impl::upload_embeddings_and_offsets(
     const FrozenModelView &m, const int *toks, int rows, const int *host_offs,
     int offs_count, int *dev_offs_dst, const uint8_t *host_doc,
     uint8_t *dev_doc_dst) {
   PinnedSlot &slot = acquire_slot();
-  for (int t = 0; t < rows; ++t) {
-    if (toks[t] < 0 || toks[t] >= V)
-      throw std::invalid_argument("token out of range");
-    std::copy_n(m.cpu_emb_ln0_bf16 + size_t(toks[t]) * C, C,
-                slot.input + size_t(t) * C);
+  if (m.gpu_emb_weight && m.gpu_ln0_weight && m.gpu_ln0_bias) {
+#ifdef RWKV_USE_HIP
+    throw std::runtime_error(
+        "full-parameter GPU embedding gather requires CUDA backend");
+#else
+    for (int t = 0; t < rows; ++t) {
+      if (toks[t] < 0 || toks[t] >= V)
+        throw std::invalid_argument("token out of range");
+      slot.tokens_in[t] = toks[t];
+    }
+    gpu_check(cudaMemcpyAsync(input_tokens_dev.p, slot.tokens_in,
+                              size_t(rows) * sizeof(int),
+                              cudaMemcpyHostToDevice, stream),
+              "upload input token ids");
+    full_gather_emb_ln0_bf16(stream, rows, C, V, input_tokens_dev.p,
+                             m.gpu_emb_weight, m.gpu_ln0_weight, m.gpu_ln0_bias,
+                             input.p);
+#endif
+  } else {
+    for (int t = 0; t < rows; ++t) {
+      if (toks[t] < 0 || toks[t] >= V)
+        throw std::invalid_argument("token out of range");
+      std::copy_n(m.cpu_emb_ln0_bf16 + size_t(toks[t]) * C, C,
+                  slot.input + size_t(t) * C);
+    }
+    gpu_check(cudaMemcpyAsync(input.p, slot.input, size_t(rows) * C * 2,
+                              cudaMemcpyHostToDevice, stream),
+              "upload embeddings");
   }
-  gpu_check(cudaMemcpyAsync(input.p, slot.input, size_t(rows) * C * 2,
-                            cudaMemcpyHostToDevice, stream),
-            "upload embeddings");
   if (host_offs && dev_offs_dst && offs_count > 0) {
     std::copy_n(host_offs, offs_count, slot.offsets);
     gpu_check(cudaMemcpyAsync(dev_offs_dst, slot.offsets,
