@@ -516,6 +516,61 @@ void test_multirank_dp_exact_parity_including_empty_rank() {
         "DP summed neg_tokens matches reference");
 }
 
+void test_small_nonzero_masses_and_zero_positive_mass() {
+  // Case 1: tiny strictly positive mass (< 1e-8) must still trigger ratio cap
+  // and report eff_neg_pos_ratio accurately.
+  {
+    std::vector<float> w_pos = {0.0f, 1e-9f};
+    std::vector<float> w_neg = {0.0f, -1.0f};
+    AdvantageEquilibriumConfig cfg;
+    cfg.max_neg_pos_ratio = 1.0f;
+    cfg.neg_damp_floor = 0.0f;
+    cfg.preserve_l1_cap = false;
+    auto st = apply_advantage_equilibrium(
+        {make_sample(&w_pos), make_sample(&w_neg)}, cfg);
+    check(std::fabs(double(w_neg[1]) + 1e-9) < 1e-12,
+          "tiny positive mass must damp negative weight to ~-1e-9");
+    check(st.neg_damp_applied < 1e-6f,
+          "tiny positive mass must apply damping");
+    check(near(st.eff_neg_pos_ratio, 1.0, 1e-4),
+          "tiny positive mass must report eff_neg_pos_ratio == 1.0");
+  }
+
+  // Case 2: tiny strictly positive orig_abs_mass (< 1e-8) must still enforce
+  // preserve_l1_cap.
+  {
+    std::vector<float> w = {0.0f, -1e-9f};
+    AdvantageEquilibriumConfig cfg;
+    cfg.neg_scale = 2.0f;
+    cfg.preserve_l1_cap = true;
+    auto st = apply_advantage_equilibrium({make_sample(&w)}, cfg);
+    check(near(st.l1_rescale_applied, 0.5, 1e-5),
+          "tiny L1 mass must trigger L1 cap rescale == 0.5");
+    check(near(st.neg_adv_mass, 1e-9, 1e-13),
+          "tiny L1 mass must stay capped at orig_abs_mass");
+    check(std::fabs(double(w[1]) + 1e-9) < 1e-13,
+          "tiny L1 mass weight must stay capped at -1e-9");
+  }
+
+  // Case 3: strictly zero positive mass must not divide by zero or damp.
+  {
+    std::vector<float> w = {0.0f, -1.0f, -1.0f};
+    AdvantageEquilibriumConfig cfg;
+    cfg.max_neg_pos_ratio = 1.0f;
+    cfg.neg_damp_floor = 0.0f;
+    auto st = apply_advantage_equilibrium({make_sample(&w)}, cfg);
+    check(std::isfinite(st.neg_damp_applied) &&
+              std::isfinite(st.eff_neg_pos_ratio),
+          "zero positive mass must produce finite stats");
+    check(near(st.neg_damp_applied, 1.0),
+          "zero positive mass must leave neg_damp_applied == 1.0");
+    check(near(st.eff_neg_pos_ratio, 0.0),
+          "zero positive mass must report eff_neg_pos_ratio == 0.0");
+    check(near(w[1], -1.0) && near(w[2], -1.0),
+          "zero positive mass must keep negative weights unchanged");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -529,6 +584,7 @@ int main() {
   test_episode_id_grouping_for_folded_slices();
   test_composition_with_anchor_opd();
   test_multirank_dp_exact_parity_including_empty_rank();
+  test_small_nonzero_masses_and_zero_positive_mass();
   std::cout << "rwkv_advantage_equilibrium_test: all checks passed\n";
   return 0;
 }

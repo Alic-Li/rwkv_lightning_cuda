@@ -223,7 +223,7 @@ Json::Value Runtime::train(const Json::Value &r) {
         eq_cfg.length_norm = eq["length_norm"].asString();
       }
       eq_cfg.length_min_scale = real(eq, "length_min_scale",
-                                     eq_cfg.length_min_scale, 1e-6f, 1.0f);
+                                     eq_cfg.length_min_scale, 0.0f, 1.0f);
       eq_cfg.length_max_scale = real(eq, "length_max_scale",
                                      eq_cfg.length_max_scale, 1.0f, 100.0f);
       eq_cfg.neg_scale = real(eq, "neg_scale", eq_cfg.neg_scale, 0.0f, 2.0f);

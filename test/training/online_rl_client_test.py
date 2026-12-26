@@ -4,6 +4,7 @@ import copy
 import http.server
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -505,7 +506,7 @@ class EndToEndLoopTest(unittest.TestCase):
     def test_main_forwards_advantage_equilibrium_and_requires_health_support(self):
         calls = []
 
-        def make_server(supported):
+        def make_server(supported, server_adv_eq_enabled=True):
             state = {"step": 0, "published_step": 0, "version": "v0"}
 
             class Handler(http.server.BaseHTTPRequestHandler):
@@ -558,7 +559,7 @@ class EndToEndLoopTest(unittest.TestCase):
                         })
                     elif self.path == "/v1/train":
                         state["step"] += 1
-                        self._send(200, {
+                        resp = {
                             "loss": 0.1,
                             "grad_norm": 0.2,
                             "learning_rate": body["learning_rate"],
@@ -567,13 +568,15 @@ class EndToEndLoopTest(unittest.TestCase):
                             "total_tokens": 10,
                             "seconds": 0.1,
                             "updated": True,
-                            "advantage_equilibrium": {
-                                "enabled": True,
+                        }
+                        if supported:
+                            resp["advantage_equilibrium"] = {
+                                "enabled": server_adv_eq_enabled,
                                 "eff_neg_pos_ratio": 1.0,
                                 "neg_damp_applied": 1.0,
                                 "l1_rescale_applied": 1.0,
-                            },
-                        })
+                            }
+                        self._send(200, resp)
                     elif self.path == "/v1/publish":
                         state["published_step"] = body["expected_step"]
                         state["version"] = f"v{state['published_step']}"
@@ -586,37 +589,8 @@ class EndToEndLoopTest(unittest.TestCase):
             thread.start()
             return httpd
 
-        # 1. Server lacking advantage_equilibrium.supported must fail fast.
-        httpd_old = make_server(supported=False)
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                data_path = Path(tmp) / "data.jsonl"
-                data_path.write_text(json.dumps({"prompt": "User: 21+21?\n\nAssistant: <think", "answer": "42"}) + "\n")
-                old_argv = sys.argv
-                sys.argv = [
-                    "online_rl.py",
-                    "--url", f"http://127.0.0.1:{httpd_old.server_address[1]}",
-                    "--data", str(data_path),
-                    "--steps", "1",
-                    "--group-size", "2",
-                    "--lr", "1e-5",
-                    "--adv-length-norm", "seq",
-                    "--adv-max-neg-pos-ratio", "1.35",
-                ]
-                try:
-                    with self.assertRaises(SystemExit) as cm:
-                        online_rl.main()
-                    self.assertNotEqual(cm.exception.code, 0)
-                finally:
-                    sys.argv = old_argv
-        finally:
-            httpd_old.shutdown()
-            httpd_old.server_close()
-
-        # 2. Server advertising support receives advantage_equilibrium config and metrics persist telemetry.
-        calls.clear()
-        httpd_new = make_server(supported=True)
-        try:
+        def run_client(httpd, extra_argv):
+            calls.clear()
             with tempfile.TemporaryDirectory() as tmp:
                 data_path = Path(tmp) / "data.jsonl"
                 metrics_path = Path(tmp) / "metrics.jsonl"
@@ -624,32 +598,88 @@ class EndToEndLoopTest(unittest.TestCase):
                 old_argv = sys.argv
                 sys.argv = [
                     "online_rl.py",
-                    "--url", f"http://127.0.0.1:{httpd_new.server_address[1]}",
+                    "--url", f"http://127.0.0.1:{httpd.server_address[1]}",
                     "--data", str(data_path),
                     "--steps", "1",
                     "--group-size", "2",
                     "--lr", "1e-5",
-                    "--adv-length-norm", "seq",
-                    "--adv-max-neg-pos-ratio", "1.35",
-                    "--adv-neg-damp-floor", "0.35",
                     "--metrics", str(metrics_path),
+                    *extra_argv,
                 ]
                 try:
                     online_rl.main()
                 finally:
                     sys.argv = old_argv
                 train_calls = [body for path, body in calls if path == "/v1/train"]
-                self.assertEqual(len(train_calls), 1)
-                eq = train_calls[0]["advantage_equilibrium"]
-                self.assertEqual(eq["length_norm"], "seq")
-                self.assertEqual(eq["max_neg_pos_ratio"], 1.35)
-                self.assertEqual(eq["neg_damp_floor"], 0.35)
-                self.assertTrue(eq["preserve_l1_cap"])
-                rec = json.loads(metrics_path.read_text().splitlines()[0])
-                self.assertTrue(rec["advantage_equilibrium"]["enabled"])
+                rec = json.loads(metrics_path.read_text().splitlines()[0]) if metrics_path.exists() else None
+                return train_calls, rec
+
+        # 1. Server lacking advantage_equilibrium.supported must fail fast for active and explicit inactive flags.
+        httpd_old = make_server(supported=False)
+        try:
+            for extra in (
+                ["--adv-length-norm", "seq", "--adv-max-neg-pos-ratio", "1.35"],
+                ["--adv-length-norm", "none", "--adv-neg-scale", "1.0", "--adv-max-neg-pos-ratio", "0.0"],
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    run_client(httpd_old, extra)
+                self.assertNotEqual(cm.exception.code, 0)
+        finally:
+            httpd_old.shutdown()
+            httpd_old.server_close()
+
+        # 2. Only explicitly supplied fields are forwarded; loss_abs_error is None while server shaping is enabled.
+        httpd_new = make_server(supported=True, server_adv_eq_enabled=True)
+        try:
+            train_calls, rec = run_client(httpd_new, [
+                "--adv-length-norm", "seq",
+                "--adv-max-neg-pos-ratio", "1.35",
+                "--adv-neg-damp-floor", "0.35",
+            ])
+            self.assertEqual(len(train_calls), 1)
+            self.assertEqual(train_calls[0]["advantage_equilibrium"], {
+                "length_norm": "seq",
+                "max_neg_pos_ratio": 1.35,
+                "neg_damp_floor": 0.35,
+            })
+            self.assertTrue(rec["advantage_equilibrium"]["enabled"])
+            self.assertIsNone(rec["loss_abs_error"])
         finally:
             httpd_new.shutdown()
             httpd_new.server_close()
+
+        # 3. Explicitly supplied inactive defaults are forwarded and loss_abs_error is computed when disabled.
+        httpd_off = make_server(supported=True, server_adv_eq_enabled=False)
+        try:
+            train_calls, rec = run_client(httpd_off, [
+                "--adv-length-norm", "none",
+                "--adv-neg-scale", "1.0",
+                "--adv-max-neg-pos-ratio", "0.0",
+            ])
+            self.assertEqual(len(train_calls), 1)
+            self.assertEqual(train_calls[0]["advantage_equilibrium"], {
+                "length_norm": "none",
+                "neg_scale": 1.0,
+                "max_neg_pos_ratio": 0.0,
+            })
+            self.assertFalse(rec["advantage_equilibrium"]["enabled"])
+            self.assertIsInstance(rec["loss_abs_error"], float)
+            self.assertTrue(math.isfinite(rec["loss_abs_error"]))
+        finally:
+            httpd_off.shutdown()
+            httpd_off.server_close()
+
+        # 4. Omitting all --adv-* flags omits the request field, yet still suppresses loss_abs_error if server defaults enable shaping.
+        httpd_inherited = make_server(supported=True, server_adv_eq_enabled=True)
+        try:
+            train_calls, rec = run_client(httpd_inherited, [])
+            self.assertEqual(len(train_calls), 1)
+            self.assertNotIn("advantage_equilibrium", train_calls[0])
+            self.assertTrue(rec["advantage_equilibrium"]["enabled"])
+            self.assertIsNone(rec["loss_abs_error"])
+        finally:
+            httpd_inherited.shutdown()
+            httpd_inherited.server_close()
 
 
 if __name__ == "__main__":

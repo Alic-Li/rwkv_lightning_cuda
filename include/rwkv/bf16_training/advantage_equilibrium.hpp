@@ -20,9 +20,10 @@ namespace rwkv_bf16_training {
 //      with a negative damping safety floor (`neg_damp_floor`), capping excess
 //      negative gradient mass without inflating negative tokens or crushing the
 //      loop-braking negative signal on hard batches.
-//   4. Scale-preserving L1 mass cap (`preserve_l1_cap`), ensuring post-shaping
-//      global L1 advantage mass never exceeds the pre-shaping DR-GRPO / GRPO
-//      scale so the intended PG / KL ratio is preserved.
+//   4. Scale-preserving L1 mass cap (`preserve_l1_cap`), capping post-shaping
+//      global L1 advantage mass at most at the pre-shaping DR-GRPO / GRPO scale
+//      to prevent advantage-mass amplification relative to `--kl-beta` (it does
+//      not re-amplify damped batches or change `--kl-beta`).
 //
 // Mathematical invariants:
 //   - Inactive default config (`length_norm == "none"`, `neg_scale == 1.0`,
@@ -32,6 +33,10 @@ namespace rwkv_bf16_training {
 //   - Every distributed collective condition depends solely on rank-invariant
 //     config fields and globally reduced quantities, preventing DP deadlocks
 //     even when a rank holds zero active samples.
+//   - `episode_id` grouping is per-request and rank-local: under DP, callers
+//     must place all folded slices sharing an `episode_id` on the same rank
+//     in a single-part request (splitting an `episode_id` across ranks causes
+//     each rank to count and normalize its fragment separately).
 struct AdvantageEquilibriumConfig {
   std::string length_norm = "none"; // none | seq | sqrt
   float length_min_scale = 0.1f;
@@ -209,7 +214,7 @@ apply_advantage_equilibrium(const std::vector<AdvantageEquilibriumSample> &sampl
         }
       }
       allreduce_sum_doubles(masses, 2);
-      if (masses[0] > 1e-8) {
+      if (masses[0] > 0.0) {
         const double max_neg =
             static_cast<double>(cfg.max_neg_pos_ratio) * masses[0];
         if (masses[1] > max_neg) {
@@ -236,9 +241,10 @@ apply_advantage_equilibrium(const std::vector<AdvantageEquilibriumSample> &sampl
       }
     }
 
-    // Stage 3: Scale-preserving L1 mass cap so total PG gradient mass never
-    // exceeds pre-shaping scale (preserves exact intended PG / KL ratio).
-    if (cfg.preserve_l1_cap && stats.orig_abs_mass > 1e-8) {
+    // Stage 3: Upper-bound L1 mass cap limiting post-shaping global L1
+    // advantage-mass amplification to at most the pre-shaping scale (prevents
+    // inflation relative to `--kl-beta` without re-amplifying damped batches).
+    if (cfg.preserve_l1_cap && stats.orig_abs_mass > 0.0) {
       double post_abs = 0.0;
       for (const auto &s : samples) {
         if (!s.weights)
@@ -287,7 +293,7 @@ apply_advantage_equilibrium(const std::vector<AdvantageEquilibriumSample> &sampl
       post[2] > 0.0 ? static_cast<std::size_t>(std::llround(post[2])) : 0;
   stats.neg_tokens =
       post[3] > 0.0 ? static_cast<std::size_t>(std::llround(post[3])) : 0;
-  stats.eff_neg_pos_ratio = (post[0] > 1e-8) ? (post[1] / post[0]) : 0.0;
+  stats.eff_neg_pos_ratio = (post[0] > 0.0) ? (post[1] / post[0]) : 0.0;
   return stats;
 }
 

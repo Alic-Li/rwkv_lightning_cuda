@@ -575,6 +575,11 @@ def main():
                     advantage_equilibrium={"length_norm": "bogus"},
                     samples=[dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0)],
                 ), status=400)
+                api_eq_on.call("/v1/train", dict(
+                    policy_version=hq["policy_version"], learning_rate=1e-3,
+                    advantage_equilibrium={"length_min_scale": 0.0},
+                    samples=[dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0)],
+                ), status=400)
                 r_eq_on = api_eq_on.call("/v1/train", dict(
                     policy_version=hq["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
                     samples=[
@@ -587,6 +592,18 @@ def main():
                 assert math.isclose(eqm["eff_neg_pos_ratio"], 1.35, rel_tol=1e-4), eqm
                 assert math.isclose(eqm["neg_damp_applied"], 0.81, rel_tol=1e-3), eqm
                 assert not math.isclose(r_eq_on["grad_norm"], r_eq_base["grad_norm"], rel_tol=1e-4), (r_eq_on["grad_norm"], r_eq_base["grad_norm"])
+            with server(args, "nora", "nora-adv-eq-minscale", state=args.state) as api_eq_min:
+                hm = api_eq_min.call("/health")
+                r_min = api_eq_min.call("/v1/train", dict(
+                    policy_version=hm["policy_version"], learning_rate=1e-3, max_grad_norm=0.0,
+                    advantage_equilibrium={"length_norm": "seq", "length_min_scale": 1e-7},
+                    samples=[
+                        dict(tokens=short_pass, loss_mask=[0, 1, 1], advantages=1.0),
+                        dict(tokens=long_fail, loss_mask=[0] + [1] * 8, advantages=-1.0),
+                    ],
+                ))
+                assert r_min["updated"] is True, r_min
+                assert math.isclose(r_min["advantage_equilibrium"]["length_min_scale"], 1e-7, rel_tol=1e-5), r_min["advantage_equilibrium"]
             with server(args, "nora", "nora-adv-eq-rft", state=args.state) as api_rft:
                 hr = api_rft.call("/health")
                 lp_pass = api_rft.call("/v1/logprobs", dict(policy_version=hr["policy_version"], sequences=[short_pass], temperature=1.0))["logprobs"][0]

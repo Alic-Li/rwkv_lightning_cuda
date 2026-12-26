@@ -394,9 +394,9 @@ the learner side without mutating reward scales:
    mass without inflating negative weights on balanced batches and never crushes
    negative loop-braking below `neg_damp_floor`.
 4. **Scale-preserving L1 mass cap** (enabled by default; disable with
-   `--adv-no-l1-cap`): caps post-shaping global L1 advantage mass at the
-   pre-shaping scale so the intended policy-gradient / KL (`--kl-beta`) ratio is
-   preserved.
+   `--adv-no-l1-cap`): limits post-shaping global L1 advantage-mass
+   amplification to at most the pre-shaping scale, preventing inflation relative
+   to `--kl-beta` (it does not re-amplify damped batches or change `--kl-beta`).
 
 - **`GET /health` & `POST /v1/train`**: `/health` advertises
   `"advantage_equilibrium": {"supported": true, ...}`. Requests may override
@@ -409,9 +409,13 @@ the learner side without mutating reward scales:
 - **Composition & DP scope**: When combined with `anchor_opd`, AnchorOPD runs
   first within each episode and Advantage Equilibrium runs next across the
   global batch (using FP64 `ncclAllReduce` under DP), preserving both sign and
-  within-episode credit ratios. Multi-part DP gradient accumulation (`accumulation`)
-  is rejected with HTTP 400 when Advantage Equilibrium is active because global
-  length and mass statistics span the full step.
+  within-episode credit ratios. Consistent with `anchor_opd`, `episode_id`
+  grouping is per-request and per-DP-rank: callers must send all folded slices
+  sharing an `episode_id` to the same DP rank in a single-part `/v1/train`
+  request (splitting one `episode_id` across ranks causes each rank to count
+  and normalize its fragment separately). Multi-part DP gradient accumulation
+  (`accumulation`) is rejected with HTTP 400 when Advantage Equilibrium is active
+  because global length and mass statistics span the full step.
 
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
 
