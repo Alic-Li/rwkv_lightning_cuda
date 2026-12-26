@@ -174,6 +174,8 @@ cmake --build build -j --config Release --target bundle_all
 - [RWKV-CUDA](https://github.com/BlinkDL/RWKV-CUDA)
 - [Rapid-Sampling](https://github.com/Triang-jyed-driung/Rapid-Sampling)
 - [Drogon](https://github.com/drogonframework/drogon)
+- [RWKV7-MTP-Exp by OpenMOSE](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp)
+- [RWKV-Infer-Next by OpenMOSE](https://github.com/OpenMOSE/RWKV-Infer-Next)
 
 感谢 RWKV 社区同志们给予的帮助，也感谢 AMD 赞助的云算力和 GPU。
 

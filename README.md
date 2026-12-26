@@ -185,6 +185,8 @@ This project builds on and draws from the following projects.
 - [RWKV-CUDA](https://github.com/BlinkDL/RWKV-CUDA)
 - [Rapid-Sampling](https://github.com/Triang-jyed-driung/Rapid-Sampling)
 - [Drogon](https://github.com/drogonframework/drogon)
+- [RWKV7-MTP-Exp by OpenMOSE](https://huggingface.co/OpenMOSE/RWKV7-MTP-Exp)
+- [RWKV-Infer-Next by OpenMOSE](https://github.com/OpenMOSE/RWKV-Infer-Next)
 
 We also thank the RWKV community for its help and AMD for sponsoring cloud compute and GPUs.
 
