@@ -414,6 +414,17 @@ Json::Value Runtime::health() const {
     opd["min_class_tokens"] = o_.opd.min_class_tokens;
     opd["class_wise"] = o_.opd.class_wise;
   }
+  {
+    auto &eq = r["advantage_equilibrium"];
+    eq["supported"] = true;
+    eq["length_norm"] = o_.adv_eq.length_norm;
+    eq["length_min_scale"] = o_.adv_eq.length_min_scale;
+    eq["length_max_scale"] = o_.adv_eq.length_max_scale;
+    eq["neg_scale"] = o_.adv_eq.neg_scale;
+    eq["max_neg_pos_ratio"] = o_.adv_eq.max_neg_pos_ratio;
+    eq["neg_damp_floor"] = o_.adv_eq.neg_damp_floor;
+    eq["preserve_l1_cap"] = o_.adv_eq.preserve_l1_cap;
+  }
   if (nora_) {
     r["lora_init"] = o_.lora_init;
     r["lr_a_mult"] = o_.lr_a_mult;

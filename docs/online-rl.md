@@ -373,6 +373,50 @@ zero-mean sign-preserving privileged PMI modulation):
   AnchorOPD fields, since older servers ignore unknown fields and apply unmodulated
   updates.
 
+### Advantage Equilibrium (`advantage_equilibrium`)
+
+Long-horizon multi-turn RLVR suffers from asymmetric episode lengths: failing
+trajectories are routinely `2x–4x` longer than passing ones, so token-level
+negative advantage mass overwhelms positive mass (`|NegMass| / PosMass = L_neg / L_pos`)
+and collapses reasoning depth, while uncapped negative damping removes the brake
+on runaway failure loops. **Advantage Equilibrium** solves both failure modes on
+the learner side without mutating reward scales:
+
+1. **Episode length-balanced normalization** (`--adv-length-norm none|seq|sqrt`,
+   clamped to `[--adv-length-min-scale 0.1, --adv-length-max-scale 1.5]` around
+   the global mean active episode length; folded slices sharing `episode_id` use
+   their combined episode length).
+2. **Orthogonal negative advantage scaling** (`--adv-neg-scale FLOAT`, default
+   `1.0`; `0.0` yields Online RFT).
+3. **Bounded global negative-to-positive mass ratio cap with safety floor**
+   (`--adv-max-neg-pos-ratio FLOAT`, default `0.0` disabled, recommended `1.35`;
+   `--adv-neg-damp-floor FLOAT`, default `0.35`): damps excess global negative
+   mass without inflating negative weights on balanced batches and never crushes
+   negative loop-braking below `neg_damp_floor`.
+4. **Scale-preserving L1 mass cap** (enabled by default; disable with
+   `--adv-no-l1-cap`): limits post-shaping global L1 advantage-mass
+   amplification to at most the pre-shaping scale, preventing inflation relative
+   to `--kl-beta` (it does not re-amplify damped batches or change `--kl-beta`).
+
+- **`GET /health` & `POST /v1/train`**: `/health` advertises
+  `"advantage_equilibrium": {"supported": true, ...}`. Requests may override
+  CLI defaults via `"advantage_equilibrium": {"length_norm": "seq",
+  "max_neg_pos_ratio": 1.35, "neg_damp_floor": 0.35, ...}` and receive global
+  telemetry (`active_episodes`, `mean_episode_tokens`, `orig_abs_mass`,
+  `pos_adv_mass`, `neg_adv_mass`, `eff_neg_pos_ratio`, `neg_damp_applied`,
+  `l1_rescale_applied`). The Python client exposes matching `--adv-*` flags and
+  checks `/health` support upfront.
+- **Composition & DP scope**: When combined with `anchor_opd`, AnchorOPD runs
+  first within each episode and Advantage Equilibrium runs next across the
+  global batch (using FP64 `ncclAllReduce` under DP), preserving both sign and
+  within-episode credit ratios. Consistent with `anchor_opd`, `episode_id`
+  grouping is per-request and per-DP-rank: callers must send all folded slices
+  sharing an `episode_id` to the same DP rank in a single-part `/v1/train`
+  request (splitting one `episode_id` across ranks causes each rank to count
+  and normalize its fragment separately). Multi-part DP gradient accumulation
+  (`accumulation`) is rejected with HTTP 400 when Advantage Equilibrium is active
+  because global length and mass statistics span the full step.
+
 See the [full request/response examples](online-rl.zh-CN.md#http-api).
 
 ## Split actors and DP adapter learners

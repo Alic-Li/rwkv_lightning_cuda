@@ -116,6 +116,9 @@ Json::Value Runtime::train(const Json::Value &r) {
   AnchorOpdConfig opd_cfg = o_.opd;
   AnchorOpdStats opd_stats;
   bool any_opd_input = false;
+  AdvantageEquilibriumConfig eq_cfg = o_.adv_eq;
+  AdvantageEquilibriumStats eq_stats;
+  bool has_eq_request = false;
   struct SampleOpdMeta {
     std::string episode_id;
     bool has_episode_id = false;
@@ -209,6 +212,36 @@ Json::Value Runtime::train(const Json::Value &r) {
       }
     }
     opd_cfg.validate();
+    if (r.isMember("advantage_equilibrium") &&
+        !r["advantage_equilibrium"].isNull()) {
+      has_eq_request = true;
+      const auto &eq = r["advantage_equilibrium"];
+      require(eq.isObject(), "advantage_equilibrium must be an object");
+      if (eq.isMember("length_norm") && !eq["length_norm"].isNull()) {
+        require(eq["length_norm"].isString(),
+                "advantage_equilibrium.length_norm must be string");
+        eq_cfg.length_norm = eq["length_norm"].asString();
+      }
+      eq_cfg.length_min_scale = real(eq, "length_min_scale",
+                                     eq_cfg.length_min_scale, 0.0f, 1.0f);
+      eq_cfg.length_max_scale = real(eq, "length_max_scale",
+                                     eq_cfg.length_max_scale, 1.0f, 100.0f);
+      eq_cfg.neg_scale = real(eq, "neg_scale", eq_cfg.neg_scale, 0.0f, 2.0f);
+      eq_cfg.max_neg_pos_ratio = real(eq, "max_neg_pos_ratio",
+                                      eq_cfg.max_neg_pos_ratio, 0.0f, 10.0f);
+      eq_cfg.neg_damp_floor =
+          real(eq, "neg_damp_floor", eq_cfg.neg_damp_floor, 0.0f, 1.0f);
+      if (eq.isMember("preserve_l1_cap") && !eq["preserve_l1_cap"].isNull()) {
+        require(eq["preserve_l1_cap"].isBool(),
+                "advantage_equilibrium.preserve_l1_cap must be boolean");
+        eq_cfg.preserve_l1_cap = eq["preserve_l1_cap"].asBool();
+      }
+    }
+    try {
+      eq_cfg.validate();
+    } catch (const std::invalid_argument &e) {
+      throw HttpError(400, e.what());
+    }
     for (const auto &row : rows) {
       require(row.isObject(), "sample must be an object");
       Sample s;
@@ -459,6 +492,10 @@ Json::Value Runtime::train(const Json::Value &r) {
                         std::string::npos &&
                     parts >= 2 && parts <= 65536 && part >= 0 && part < parts,
                 "invalid accumulation cursor");
+        require(!eq_cfg.is_active(),
+                "advantage_equilibrium does not support multi-part "
+                "accumulation; send one full batch per step or disable "
+                "advantage_equilibrium");
       }
       // Compare optimizer controls as well as the cursor across ranks.
       std::ostringstream key;
@@ -472,7 +509,10 @@ Json::Value Runtime::train(const Json::Value &r) {
           << opd_cfg.lambda << ':' << opd_cfg.z_clip << ':' << opd_cfg.min_std
           << ':' << opd_cfg.min_factor << ':' << opd_cfg.max_factor << ':'
           << opd_cfg.pmi_clip << ':' << opd_cfg.min_class_tokens << ':'
-          << opd_cfg.class_wise;
+          << opd_cfg.class_wise << ':' << eq_cfg.length_norm << ':'
+          << eq_cfg.length_min_scale << ':' << eq_cfg.length_max_scale << ':'
+          << eq_cfg.neg_scale << ':' << eq_cfg.max_neg_pos_ratio << ':'
+          << eq_cfg.neg_damp_floor << ':' << eq_cfg.preserve_l1_cap;
       const auto spec = key.str();
       const auto signature = digest(spec.data(), spec.size());
       if (part) {
@@ -523,6 +563,47 @@ Json::Value Runtime::train(const Json::Value &r) {
     any_weight = dp_->sum_loss(any_weight ? 1.0f : 0.0f, stream_.value) > 0;
   }
 #endif
+  if (eq_cfg.is_active()) {
+    std::vector<AdvantageEquilibriumSample> eq_samples;
+    eq_samples.reserve(batch.size());
+    for (size_t idx = 0; idx < batch.size(); ++idx) {
+      eq_samples.push_back(AdvantageEquilibriumSample{
+          &batch[idx].weights, opd_batch[idx].episode_id,
+          opd_batch[idx].has_episode_id});
+    }
+    auto reduce_doubles = [&](double *vals, size_t count) {
+#ifdef RWKV_NCCL_DP
+      if (dp_)
+        dp_->sum_doubles(vals, count, stream_.value);
+#else
+      (void)vals;
+      (void)count;
+#endif
+    };
+    eq_stats = apply_advantage_equilibrium(eq_samples, eq_cfg, reduce_doubles);
+    // Recompute exact expected_is and any_weight after shaping (e.g. Online
+    // RFT with neg_scale == 0.0 zeroes negative weights before backward).
+    expected_is = 0;
+    bool local_any = false;
+    for (const auto &s : batch) {
+      for (size_t i = 1; i < s.weights.size(); ++i) {
+        const float w = s.weights[i];
+        if (w != 0.0f) {
+          ++expected_is;
+          local_any = true;
+        } else if (bwd_opts.kl_beta > 0.0f && s.has_rl_meta &&
+                   i < s.rl_meta.size() &&
+                   std::isfinite(s.rl_meta[i].ref_logp)) {
+          local_any = true;
+        }
+      }
+    }
+    any_weight = local_any;
+#ifdef RWKV_NCCL_DP
+    if (dp_)
+      any_weight = dp_->sum_loss(local_any ? 1.0f : 0.0f, stream_.value) > 0;
+#endif
+  }
   Json::Value out;
   out["policy_version"] = p->version;
   out["policy_lag"] = Json::UInt64(policy_lag);
@@ -723,6 +804,52 @@ Json::Value Runtime::train(const Json::Value &r) {
           double(opd_stats.clamp_low) / double(opd_stats.factor_count);
       ao["clamp_high_fraction"] =
           double(opd_stats.clamp_high) / double(opd_stats.factor_count);
+    }
+  }
+  if (eq_cfg.is_active() || has_eq_request) {
+    auto &eq = out["advantage_equilibrium"];
+    eq["enabled"] = eq_cfg.is_active();
+    eq["length_norm"] = eq_cfg.length_norm;
+    eq["length_min_scale"] = eq_cfg.length_min_scale;
+    eq["length_max_scale"] = eq_cfg.length_max_scale;
+    eq["neg_scale"] = eq_cfg.neg_scale;
+    eq["max_neg_pos_ratio"] = eq_cfg.max_neg_pos_ratio;
+    eq["neg_damp_floor"] = eq_cfg.neg_damp_floor;
+    eq["preserve_l1_cap"] = eq_cfg.preserve_l1_cap;
+    eq["neg_damp_applied"] = eq_stats.neg_damp_applied;
+    eq["l1_rescale_applied"] = eq_stats.l1_rescale_applied;
+    if (eq_cfg.is_active()) {
+      eq["active_episodes"] = Json::UInt64(eq_stats.active_episodes);
+      eq["active_tokens"] = Json::UInt64(eq_stats.active_tokens);
+      eq["mean_episode_tokens"] = eq_stats.mean_episode_tokens;
+      eq["orig_abs_mass"] = eq_stats.orig_abs_mass;
+      eq["pos_adv_mass"] = eq_stats.pos_adv_mass;
+      eq["neg_adv_mass"] = eq_stats.neg_adv_mass;
+      eq["pos_tokens"] = Json::UInt64(eq_stats.pos_tokens);
+      eq["neg_tokens"] = Json::UInt64(eq_stats.neg_tokens);
+      eq["eff_neg_pos_ratio"] = eq_stats.eff_neg_pos_ratio;
+      bool log_rank = true;
+#ifdef RWKV_NCCL_DP
+      if (dp_ && rwkv_dp::rank() != 0)
+        log_rank = false;
+#endif
+      if (log_rank) {
+        std::fprintf(
+            stderr,
+            "[online_rl] step=%llu adv_eq norm=%s neg=%.2f cap=%.2f "
+            "floor=%.2f damp=%.2f l1=%.3f pos=%.1f(%llu) neg=%.1f(%llu) "
+            "ratio=%.3f loss=%+.4f kl_k3=%.4f grad=%.3f\n",
+            (unsigned long long)step_, eq_cfg.length_norm.c_str(),
+            eq_cfg.neg_scale, eq_cfg.max_neg_pos_ratio, eq_cfg.neg_damp_floor,
+            eq_stats.neg_damp_applied, eq_stats.l1_rescale_applied,
+            eq_stats.pos_adv_mass, (unsigned long long)eq_stats.pos_tokens,
+            eq_stats.neg_adv_mass, (unsigned long long)eq_stats.neg_tokens,
+            eq_stats.eff_neg_pos_ratio, double(loss),
+            rl_stats.kl_tokens > 0
+                ? rl_stats.kl_k3_sum / double(rl_stats.kl_tokens)
+                : 0.0,
+            grad_norm);
+      }
     }
   }
   out["seconds"] =

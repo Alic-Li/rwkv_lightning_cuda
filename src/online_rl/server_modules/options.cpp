@@ -58,6 +58,18 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
              "--opd-max-factor FLOAT\n"
              "  --opd-pmi-clip FLOAT --opd-min-class-tokens INT "
              "[--opd-no-class-wise]\n"
+             "  --adv-length-norm none|seq|sqrt (default: none; episode "
+             "length-balanced advantage norm)\n"
+             "  --adv-length-min-scale FLOAT --adv-length-max-scale FLOAT "
+             "(default: 0.1..1.5)\n"
+             "  --adv-neg-scale FLOAT (default: 1.0; scale negative advantages, "
+             "0.0=Online RFT)\n"
+             "  --adv-max-neg-pos-ratio FLOAT (default: 0.0=off; cap global "
+             "neg_mass <= ratio * pos_mass)\n"
+             "  --adv-neg-damp-floor FLOAT (default: 0.35; safety floor on "
+             "negative damping factor)\n"
+             "  [--adv-no-l1-cap] (disable scale-preserving L1 advantage mass "
+             "cap)\n"
              "  --max-grad-norm FLOAT (global FP32 L2 gradient clip, default "
              "1.0; 0 disables; or RWKV_MAX_GRAD_NORM)\n"
              "  --max-tokens 1024 (generation safety cap, not a target "
@@ -103,6 +115,10 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
     }
     if (key == "--opd-no-class-wise") {
       o.opd.class_wise = false;
+      continue;
+    }
+    if (key == "--adv-no-l1-cap") {
+      o.adv_eq.preserve_l1_cap = false;
       continue;
     }
     if (++i >= argc)
@@ -176,6 +192,18 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
       o.opd.pmi_clip = floating();
     else if (key == "--opd-min-class-tokens")
       o.opd.min_class_tokens = integer();
+    else if (key == "--adv-length-norm")
+      o.adv_eq.length_norm = v;
+    else if (key == "--adv-length-min-scale")
+      o.adv_eq.length_min_scale = floating();
+    else if (key == "--adv-length-max-scale")
+      o.adv_eq.length_max_scale = floating();
+    else if (key == "--adv-neg-scale")
+      o.adv_eq.neg_scale = floating();
+    else if (key == "--adv-max-neg-pos-ratio")
+      o.adv_eq.max_neg_pos_ratio = floating();
+    else if (key == "--adv-neg-damp-floor")
+      o.adv_eq.neg_damp_floor = floating();
     else if (key == "--max-grad-norm")
       o.max_grad_norm = floating();
     else if (key == "--max-tokens")
@@ -255,6 +283,7 @@ Options parse(int argc, char **argv, bool miss, bool nora) {
         "model/port/chunk/ctx/batch/micro-bsz/versions/rank/gemm-mode/role/lag/"
         "max-tokens/max-grad-norm");
   o.opd.validate();
+  o.adv_eq.validate();
   if (o.aligned_prefixes &&
       (o.role == "colocated" || !o.cache_capacity.vram || o.cache_capacity.ram))
     throw std::invalid_argument(

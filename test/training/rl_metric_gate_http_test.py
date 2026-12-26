@@ -164,6 +164,36 @@ def main():
         for pattern in ([1, 0], [0, 1], [1, 0, 1], [0, 0]):
             accumulation(args, pattern)
         accumulation(args, [0, 1], abandon=True)
+        # Advantage Equilibrium works on single-part DP (via FP64 sum_doubles)
+        # and cleanly rejects multi-part accumulation with HTTP 400.
+        local_dp = copy.copy(args)
+        local_dp.binary_suffix = "_dp"
+        local_dp.extra_args = [*args.extra_args, "--devices", "0"]
+        with server(local_dp, "nora", "dp-adv-eq") as api:
+            health = api.call("/health")
+            assert health["advantage_equilibrium"]["supported"] is True, health
+            v = health["policy_version"]
+            pos_row = sample(api, v)
+            neg_row = copy.deepcopy(pos_row)
+            neg_row["advantages"] = [0.] * 33 + [-1.] * 8
+            # Multi-part accumulation with active advantage_equilibrium must fail with 400.
+            api.call("/v1/train", request(
+                api, [pos_row], dp=True,
+                expected_step=0, policy_step=0,
+                global_trained_tokens=16,
+                accumulation=dict(id=uuid.uuid4().hex, index=0, count=2),
+                advantage_equilibrium=dict(length_norm="seq", max_neg_pos_ratio=1.35),
+            ), status=400)
+            # Single-part DP with active advantage_equilibrium succeeds cleanly.
+            res = api.call("/v1/train", request(
+                api, [pos_row, neg_row], dp=True,
+                expected_step=0, policy_step=0,
+                advantage_equilibrium=dict(length_norm="seq", max_neg_pos_ratio=1.35, neg_damp_floor=0.35),
+            ))
+            assert res["updated"] is True and res["step"] == 1, res
+            assert res["advantage_equilibrium"]["enabled"] is True, res["advantage_equilibrium"]
+            assert res["advantage_equilibrium"]["eff_neg_pos_ratio"] <= 1.35 + 1e-4, res["advantage_equilibrium"]
+        print("dp-adv-eq: DP single-part Advantage Equilibrium and multi-part guard passed", flush=True)
 
 
 if __name__ == "__main__":

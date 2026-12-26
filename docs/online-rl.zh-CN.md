@@ -358,6 +358,18 @@ $$
 - **离线 `rwkv_*_tune` JSONL 扩展**：每个 segment 支持可选 `"teacher_pmi"` 或成对 `"teacher_priv_logp"` + `"teacher_blind_logp"` 及 `"token_class"`（允许与负 `"advantage"` 组合）。
 - **作用域与灰度/回滚检查**：`episode_id` 分组仅限单次 `/v1/train` 请求与单个 DP rank 内（请将同一轨迹的所有切片发往同一 rank 的同一次请求；拆分后的切片会独立标准化，多片 DP 累积仅返回本 rank/末片统计）。灰度发布或回滚时，请先确认 `GET /health` 返回 `anchor_opd.supported == true` 再发送 AnchorOPD 字段，避免旧服务忽略未知字段而执行未调制更新。
 
+### 优势平衡塑形（`advantage_equilibrium`）
+
+在长程多轮在线 RLVR 中，失败轨迹通常比通过轨迹长 `2x~4x`，导致原始 token 级负优势质量远大于正优势质量（`|NegMass| / PosMass = L_neg / L_pos`）并压塌思考深度；而若对负优势做无下限硬压制，又会削弱对长循环失败的制动。**Advantage Equilibrium** 在 Learner 侧提供四阶段均衡塑形：
+
+1. **按轨迹长度均衡归一化**：`--adv-length-norm none|seq|sqrt`（默认 `none`），以全 batch 平均活跃轨迹长度为基准缩放，并限幅在 `[--adv-length-min-scale 0.1, --adv-length-max-scale 1.5]`；共享同一 `episode_id` 的折叠切片合并计为同一轨迹长度。
+2. **正交负优势系数**：`--adv-neg-scale FLOAT`（默认 `1.0`；设为 `0.0` 即 Online RFT）。
+3. **带制动下限的全局负/正质量比上限**：`--adv-max-neg-pos-ratio FLOAT`（默认 `0.0` 关闭，推荐 `1.35`）与 `--adv-neg-damp-floor FLOAT`（默认 `0.35`），仅在全局负优势质量超出上限时温和衰减，绝不反向放大正常 batch 的负优势，同时确保衰减系数不低于下限，保留对死循环的负梯度制动。
+4. **保尺度 L1 质量上限**（默认开启，可用 `--adv-no-l1-cap` 关闭）：限制塑形后的全局 L1 优势质量不超过原始 Dr.GRPO / GRPO 量级，防止优势质量相对 KL 惩罚（`--kl-beta`）被放大（不会反向放大已衰减的 batch，也不修改 `--kl-beta`）。
+
+- **`GET /health` 与 `POST /v1/train`**：`/health` 暴露 `"advantage_equilibrium": {"supported": true, ...}`；训练请求可通过 `"advantage_equilibrium": {"length_norm": "seq", "max_neg_pos_ratio": 1.35, "neg_damp_floor": 0.35, ...}` 单步覆盖，并在响应中返回全局诊断指标（`active_episodes`、`mean_episode_tokens`、`orig_abs_mass`、`pos_adv_mass`、`neg_adv_mass`、`eff_neg_pos_ratio`、`neg_damp_applied`、`l1_rescale_applied`）。`tools/online_rl.py` 提供对应的 `--adv-*` 参数，并在启用时先校验 `/health` 支持状态。
+- **组合与 DP 说明**：与 `anchor_opd` 同用时，先执行轨内 AnchorOPD 调制，再执行全局 Advantage Equilibrium 塑形（DP 下采用 FP64 `ncclAllReduce` 精确规约），完整保留正负号与轨内相对归因比例；与 `anchor_opd` 一致，`episode_id` 长度合并仅在单次 `/v1/train` 请求的单个 DP rank 内生效，同一轨迹的所有折叠切片须发往同一 DP rank（跨 rank 拆分会被各自计为独立轨迹并按片段长度归一化）；启用时若请求带多片 DP 梯度累积（`accumulation`）会直接返回 HTTP 400，避免跨片全局质量统计失真。
+
 目标为（**全 batch 有效生成 Token 均值归约，非 sum**）：
 
 ```text
