@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer IntBuf { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t shift_state;
+  uint64_t token_prev_slot;
+  uint64_t x_k;
+  uint64_t out_;
+  uint64_t total_pairs;
+  int C;
+  int use_vec4;
+} pc;
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+  const uint64_t idx =
+      uint64_t(gl_GlobalInvocationID.y) * (uint64_t(gl_NumWorkGroups.x) * 256ul) +
+      uint64_t(gl_GlobalInvocationID.x);
+
+  if (pc.use_vec4 != 0) {
+    const uint64_t total_quads = pc.total_pairs >> 1;
+    if (idx >= total_quads) return;
+
+    const uint64_t c_quads = uint64_t(pc.C >> 2);
+    const uint64_t tok = idx / c_quads;
+    const uint64_t c_quad = idx - tok * c_quads;
+    const uint64_t idx_bytes = (tok * c_quads + c_quad) * 8ul;
+    const uint64_t c_bytes = c_quad * 8ul;
+
+    const vec4 cur = unpack_f16x4(Uvec2Buf(pc.x + idx_bytes).d[0]);
+    const int pslot = IntBuf(pc.token_prev_slot + tok * 4ul).d[0];
+    const vec4 prev = (pslot >= 0)
+        ? unpack_f16x4(Uvec2Buf(pc.shift_state + (uint64_t(pslot) * c_quads + c_quad) * 8ul).d[0])
+        : unpack_f16x4(Uvec2Buf(pc.x + idx_bytes - c_quads * 8ul).d[0]);
+    const vec4 mixv = unpack_f16x4(Uvec2Buf(pc.x_k + c_bytes).d[0]);
+    Uvec2Buf(pc.out_ + idx_bytes).d[0] = pack_f16x4(cur + (prev - cur) * mixv);
+    return;
+  }
+
+  if (idx >= pc.total_pairs) return;
+
+  const uint64_t c_pairs = uint64_t(pc.C >> 1);
+  const uint64_t tok = idx / c_pairs;
+  const uint64_t c_pair = idx - tok * c_pairs;
+  const uint64_t idx_bytes = (tok * c_pairs + c_pair) * 4ul;
+  const uint64_t c_bytes = c_pair * 4ul;
+
+  const vec2 cur = unpackHalf2x16(UintBuf(pc.x + idx_bytes).d[0]);
+  const int pslot = IntBuf(pc.token_prev_slot + tok * 4ul).d[0];
+  const vec2 prev = (pslot >= 0)
+      ? unpackHalf2x16(UintBuf(pc.shift_state + (uint64_t(pslot) * c_pairs + c_pair) * 4ul).d[0])
+      : unpackHalf2x16(UintBuf(pc.x + idx_bytes - c_pairs * 4ul).d[0]);
+  const vec2 mixv = unpackHalf2x16(UintBuf(pc.x_k + c_bytes).d[0]);
+  UintBuf(pc.out_ + idx_bytes).d[0] = packHalf2x16(cur + (prev - cur) * mixv);
+}

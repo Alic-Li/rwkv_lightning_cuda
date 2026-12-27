@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// 2D FP16 transpose using 16x16 shared-memory tiles (safe on 256-thread limits).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint rows;
+  uint cols;
+} pc;
+
+shared uint s_tile[16][17];
+
+void main() {
+  uint x = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x;
+  uint y = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y;
+  if (x < pc.cols && y < pc.rows) {
+    s_tile[gl_LocalInvocationID.y][gl_LocalInvocationID.x] =
+        uint(U16In(pc.src + (uint64_t(y) * uint64_t(pc.cols) + uint64_t(x)) * 2ul).d[0]);
+  }
+  barrier();
+  x = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.x;
+  y = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.y;
+  if (x < pc.rows && y < pc.cols) {
+    U16Out(pc.dst + (uint64_t(y) * uint64_t(pc.rows) + uint64_t(x)) * 2ul).d[0] =
+        uint16_t(s_tile[gl_LocalInvocationID.x][gl_LocalInvocationID.y]);
+  }
+}

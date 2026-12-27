@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfRO { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfRW { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a;
+  uint64_t d;
+  uint64_t x;
+  uint64_t y;
+  int in_dim;
+  int out_dim;
+  int rank;
+  float scale;
+} pc;
+
+shared float s[1024];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  uint rank = uint(pc.rank);
+  uint in_dim = uint(pc.in_dim);
+  uint out_dim = uint(pc.out_dim);
+
+  uint64_t x_base = pc.x + uint64_t(row) * uint64_t(in_dim) * 2ul;
+
+  for (uint j = tid; j < rank; j += 256u) {
+    uint64_t a_base = pc.a + uint64_t(j) * uint64_t(in_dim) * 2ul;
+    float sum = 0.0;
+    for (uint k = 0u; k < in_dim; ++k) {
+      sum = fma(float(HalfRO(x_base + uint64_t(k) * 2ul).d[0]),
+                float(HalfRO(a_base + uint64_t(k) * 2ul).d[0]), sum);
+    }
+    s[j] = sum;
+  }
+  barrier();
+
+  uint o = gl_WorkGroupID.x * 256u + tid;
+  if (o >= out_dim) return;
+
+  uint64_t d_base = pc.d + uint64_t(o) * uint64_t(rank) * 2ul;
+  float delta = 0.0;
+  for (uint j = 0u; j < rank; ++j) {
+    delta = fma(s[j], float(HalfRO(d_base + uint64_t(j) * 2ul).d[0]), delta);
+  }
+  uint64_t y_addr = pc.y + (uint64_t(row) * uint64_t(out_dim) + uint64_t(o)) * 2ul;
+  HalfRW y_buf = HalfRW(y_addr);
+  y_buf.d[0] = float16_t(fma(pc.scale, delta, float(y_buf.d[0])));
+}

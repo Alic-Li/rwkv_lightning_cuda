@@ -1,0 +1,119 @@
+// 3-way fused R/K/V GEMM: C_g[M, N] = A_g[M, K] * B_g[N, K]^T for g in 0..2 (R, K, V).
+// Single-path gl_CooperativeMatrixClampModeConstantNV so NVVM preserves TMA/workgroup-scope pipelining.
+// Supports Split-K (splits > 1) writing FP32 partials[group][split_idx][M, N] to pc.partial.
+// Tile sizes via -DBM/-DBN/-DBK/-DWG (default 64x64x64, WG=128).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef BK
+#define BK 64
+#endif
+#ifndef WG
+#define WG 128
+#endif
+
+// Use the same shape and Split-K encoding as gemm_f16_cm2.comp.
+layout(constant_id = 0) const uint CONFIG = 0u;
+layout(constant_id = 1) const uint ROWS = 0u;
+layout(constant_id = 2) const uint COLS = 0u;
+layout(constant_id = 3) const uint INNER = 0u;
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16In { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x[3];
+  uint64_t w[3];
+  uint64_t y[3];
+  uint M;
+  uint N;
+  uint K;
+  uint splits;
+  uint64_t partial;
+} pc;
+
+const uint BAND = 8u;
+
+void main() {
+  const uint M = ROWS != 0u ? ROWS : pc.M;
+  const uint N = ROWS != 0u ? COLS : pc.N;
+  const uint K = ROWS != 0u ? INNER : pc.K;
+  const uint splits = ROWS != 0u ? (CONFIG >> 3u) : pc.splits;
+  const uint num_m = (M + uint(BM) - 1u) / uint(BM);
+  const uint num_n = (N + uint(BN) - 1u) / uint(BN);
+  const bool split_k = (splits > 1u);
+  const uint group = gl_WorkGroupID.z % 3u;
+  const uint split_idx = split_k ? (gl_WorkGroupID.z / 3u) : 0u;
+
+  const uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint per_band = num_m * BAND;
+  const uint band = id / per_band;
+  const uint pos = id - band * per_band;
+  const uint width = min(BAND, num_n - band * BAND);
+  const uint m_base = (pos / width) * uint(BM);
+  const uint n_base = (band * BAND + pos % width) * uint(BN);
+
+  if (m_base >= M || n_base >= N) return;
+
+  const uint64_t a_base = pc.x[group];
+  const uint64_t b_base = pc.w[group];
+  const uint64_t c_base = pc.y[group];
+
+  const uint k_tiles = (K + uint(BK) - 1u) / uint(BK);
+  const uint tiles_per_split = split_k ? ((k_tiles + splits - 1u) / splits) : k_tiles;
+  const uint k_start = split_idx * tiles_per_split * uint(BK);
+  const uint k_end = min(K, k_start + tiles_per_split * uint(BK));
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlA =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlA = setTensorLayoutDimensionNV(tlA, M, K);
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlB =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlB = setTensorLayoutDimensionNV(tlB, N, K);
+  const tensorViewNV<2, false, 1, 0> tvBT = createTensorViewNV(2, false, 1, 0);
+
+  coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+
+  for (uint k = k_start; k < k_end; k += uint(BK)) {
+    coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mb;
+
+    coopMatLoadTensorNV(ma, F16In(a_base).d, 0, sliceTensorLayoutNV(tlA, m_base, uint(BM), k, uint(BK)));
+    coopMatLoadTensorNV(mb, F16In(b_base).d, 0, sliceTensorLayoutNV(tlB, n_base, uint(BN), k, uint(BK)), tvBT);
+    acc = coopMatMulAdd(ma, mb, acc);
+  }
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlC = setTensorLayoutDimensionNV(tlC, M, N);
+  const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC_tile =
+      sliceTensorLayoutNV(tlC, m_base, uint(BM), n_base, uint(BN));
+
+  if (split_k) {
+    const uint64_t split_base =
+        pc.partial + (uint64_t(group) * uint64_t(splits) + uint64_t(split_idx)) *
+                         uint64_t(M) * uint64_t(N) * 4ul;
+    coopMatStoreTensorNV(acc, F32Out(split_base).d, 0, tlC_tile);
+  } else {
+    const coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc16 =
+        coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
+    coopMatStoreTensorNV(acc16, F16Out(c_base).d, 0, tlC_tile);
+  }
+}

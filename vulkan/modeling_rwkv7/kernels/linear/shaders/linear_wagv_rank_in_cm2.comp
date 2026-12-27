@@ -1,0 +1,145 @@
+// Fused multi-group low-rank input projection using VK_NV_cooperative_matrix2.
+// Single-path gl_CooperativeMatrixClampModeConstantNV so NVVM preserves TMA/workgroup-scope pipelining.
+// y_g[M, R_g] = x_g[M, K] * wt_g[R_g, K]^T for g in 0..2 (WAG) or 0..3 (WAGV).
+// Tile sizes via -DBM/-DBN/-DBK/-DWG (default 32x32x64, WG=128).
+// Spec const 0: PREACT (when true & splits==1, applies safe_tanh on group 0 and safe_sigmoid on group 2).
+// When splits > 1, writes FP32 partials to p.y[group] + split_idx * M * R * 4 (reuses rank_in_reduce).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef BM
+#define BM 32
+#endif
+#ifndef BN
+#define BN 32
+#endif
+#ifndef BK
+#define BK 64
+#endif
+#ifndef WG
+#define WG 128
+#endif
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool PREACT = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16In { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
+
+// With Split-K, y points to the FP32 partial planes.
+layout(push_constant, std430) uniform RankInParams {
+  uint64_t x[4];
+  uint64_t wt[4];
+  uint64_t y[4];
+  uint R[4];
+  uint M;
+  uint K;
+  uint groups;
+  uint splits;
+} p;
+
+float safe_tanh(float z) {
+  const float c = clamp(z, -20.0, 20.0);
+  const float e = exp(-2.0 * abs(c));
+  const float t = (1.0 - e) / (1.0 + e);
+  return c < 0.0 ? -t : t;
+}
+
+float safe_sigmoid(float z) {
+  if (z >= 0.0) {
+    const float e = exp(-z);
+    return 1.0 / (1.0 + e);
+  }
+  const float e = exp(z);
+  return e / (1.0 + e);
+}
+
+uint g_group = 0u;
+
+float apply_group_act_cb(const in uint row, const in uint col, const in float elem) {
+  if (g_group == 0u) return safe_tanh(elem);
+  if (g_group == 2u) return safe_sigmoid(elem);
+  return elem;
+}
+
+void main() {
+  const bool split_k = (p.splits > 1u);
+  uint tile = gl_WorkGroupID.x;
+  uint group, split_idx;
+  if (gl_NumWorkGroups.z == p.splits) {
+    // Each group starts after the last full or partial tile of its predecessor.
+    const uint a = (p.R[0] + BN - 1u) / BN;
+    const uint b = a + (p.R[1] + BN - 1u) / BN;
+    const uint c = b + (p.R[2] + BN - 1u) / BN;
+    group = uint(tile >= a) + uint(tile >= b) + uint(tile >= c);
+    tile -= tile >= c ? c : (tile >= b ? b : (tile >= a ? a : 0u));
+    split_idx = gl_WorkGroupID.z;
+  } else {
+    group = gl_WorkGroupID.z % p.groups;
+    split_idx = gl_WorkGroupID.z / p.groups;
+  }
+  const uint R = p.R[group];
+  const uint M = p.M;
+  const uint K = p.K;
+  const uint m_base = gl_WorkGroupID.y * uint(BM);
+  const uint n_base = tile * uint(BN);
+  if (R == 0u || m_base >= M || n_base >= R) return;
+
+  g_group = group;
+
+  const uint64_t a_base = p.x[group];
+  const uint64_t b_base = p.wt[group];
+  const uint64_t c_base = p.y[group];
+
+  const uint k_tiles = (K + uint(BK) - 1u) / uint(BK);
+  const uint tiles_per_split = split_k ? ((k_tiles + p.splits - 1u) / p.splits) : k_tiles;
+  const uint k_start = split_idx * tiles_per_split * uint(BK);
+  const uint k_end = min(K, k_start + tiles_per_split * uint(BK));
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlA =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlA = setTensorLayoutDimensionNV(tlA, M, K);
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlB =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlB = setTensorLayoutDimensionNV(tlB, R, K);
+  const tensorViewNV<2, false, 1, 0> tvBT = createTensorViewNV(2, false, 1, 0);
+
+  coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+
+  for (uint k = k_start; k < k_end; k += uint(BK)) {
+    coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mb;
+
+    coopMatLoadTensorNV(ma, F16In(a_base).d, 0, sliceTensorLayoutNV(tlA, m_base, uint(BM), k, uint(BK)));
+    coopMatLoadTensorNV(mb, F16In(b_base).d, 0, sliceTensorLayoutNV(tlB, n_base, uint(BN), k, uint(BK)), tvBT);
+    acc = coopMatMulAdd(ma, mb, acc);
+  }
+
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlC = setTensorLayoutDimensionNV(tlC, M, R);
+  const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC_tile =
+      sliceTensorLayoutNV(tlC, m_base, uint(BM), n_base, uint(BN));
+
+  if (split_k) {
+    const uint64_t split_base = c_base + uint64_t(split_idx) * uint64_t(M) * uint64_t(R) * 4ul;
+    coopMatStoreTensorNV(acc, F32Out(split_base).d, 0, tlC_tile);
+  } else {
+    if (PREACT && (group == 0u || group == 2u)) {
+      coopMatPerElementNV(acc, acc, apply_group_act_cb);
+    }
+    const coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc16 =
+        coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
+    coopMatStoreTensorNV(acc16, F16Out(c_base).d, 0, tlC_tile);
+  }
+}

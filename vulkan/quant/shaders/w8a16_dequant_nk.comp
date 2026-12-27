@@ -1,0 +1,63 @@
+// INT8 NK -> FP16 dequantization or lossless unpack (K % 16 == 0, Vulkan 1.2+).
+//   APPLY_SCALE == true : out_f16[n, k] = float16_t(float(q[n, k]) * float(scales[n]))
+//   APPLY_SCALE == false: out_f16[n, k] = float16_t(float(q[n, k]))
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool APPLY_SCALE = true;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t q;
+  uint64_t scales;
+  uint64_t out_f16;
+  uint K;
+  uint N;
+} pc;
+
+void main() {
+  const uint64_t vec_k = uint64_t(pc.K >> 4u);
+  const uint64_t total_vecs = uint64_t(pc.N) * vec_k;
+  const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
+  const bool vec_ok = ((pc.q & 15ul) == 0ul) && ((pc.out_f16 & 7ul) == 0ul);
+
+  for (uint64_t idx = uint64_t(gl_GlobalInvocationID.x); idx < total_vecs; idx += stride) {
+    const uint64_t n = idx / vec_k;
+    const uint64_t k = (idx - n * vec_k) << 4u;
+    const uint64_t off = n * uint64_t(pc.K) + k;
+    const float scale = APPLY_SCALE ? float(F16R(pc.scales + n * 2ul).d[0]) : 1.0;
+
+    if (vec_ok) {
+      const uvec4 qv = U32V4R(pc.q + off).d[0];
+      [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+        const int p = int(qv[w]);
+        vec4 v = vec4(
+            float(bitfieldExtract(p, 0, 8)),
+            float(bitfieldExtract(p, 8, 8)),
+            float(bitfieldExtract(p, 16, 8)),
+            float(bitfieldExtract(p, 24, 8)));
+        if (APPLY_SCALE) v *= scale;
+        F16V4W(pc.out_f16 + (off + uint64_t(w * 4u)) * 2ul).d[0] = f16vec4(v);
+      }
+    } else {
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+        float v = float(I8R(pc.q + off + uint64_t(j)).d[0]);
+        if (APPLY_SCALE) v *= scale;
+        F16W(pc.out_f16 + (off + uint64_t(j)) * 2ul).d[0] = float16_t(v);
+      }
+    }
+  }
+}

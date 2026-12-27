@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer IntBuf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer TmixMix6IndexedParams {
+  uint64_t x;
+  uint64_t shift_state;
+  uint64_t slot_indices;
+  uint64_t x_r;
+  uint64_t x_w;
+  uint64_t x_k;
+  uint64_t x_v;
+  uint64_t x_a;
+  uint64_t x_g;
+  uint64_t out_r;
+  uint64_t out_w;
+  uint64_t out_k;
+  uint64_t out_v;
+  uint64_t out_a;
+  uint64_t out_g;
+  uint64_t total_pairs;
+  int C;
+  int use_vec4;
+};
+
+layout(push_constant) uniform PC {
+  uint64_t params;
+} pc;
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+  TmixMix6IndexedParams p = TmixMix6IndexedParams(pc.params);
+  const uint64_t idx =
+      uint64_t(gl_GlobalInvocationID.y) * (uint64_t(gl_NumWorkGroups.x) * 256ul) +
+      uint64_t(gl_GlobalInvocationID.x);
+
+  if (p.use_vec4 != 0) {
+    const uint64_t total_quads = p.total_pairs >> 1;
+    if (idx >= total_quads) return;
+
+    const uint64_t c_quads = uint64_t(p.C >> 2);
+    const uint64_t b = idx / c_quads;
+    const uint64_t c_quad = idx - b * c_quads;
+    const uint64_t idx_bytes = (b * c_quads + c_quad) * 8ul;
+    const uint64_t c_bytes = c_quad * 8ul;
+
+    const int slot = IntBuf(p.slot_indices + b * 4ul).d[0];
+    const uvec2 cur_u = Uvec2Buf(p.x + idx_bytes).d[0];
+    uvec2 prev_u = cur_u;
+    if (slot >= 0) {
+      const uint64_t state_bytes = (uint64_t(slot) * c_quads + c_quad) * 8ul;
+      prev_u = Uvec2Buf(p.shift_state + state_bytes).d[0];
+      Uvec2Buf(p.shift_state + state_bytes).d[0] = cur_u;
+    }
+
+    const vec4 cur = unpack_f16x4(cur_u);
+    const vec4 prev = unpack_f16x4(prev_u);
+    const vec4 dx = prev - cur;
+
+    const vec4 xr = unpack_f16x4(Uvec2Buf(p.x_r + c_bytes).d[0]);
+    const vec4 xw = unpack_f16x4(Uvec2Buf(p.x_w + c_bytes).d[0]);
+    const vec4 xk = unpack_f16x4(Uvec2Buf(p.x_k + c_bytes).d[0]);
+    const vec4 xv = unpack_f16x4(Uvec2Buf(p.x_v + c_bytes).d[0]);
+    const vec4 xa = unpack_f16x4(Uvec2Buf(p.x_a + c_bytes).d[0]);
+    const vec4 xg = unpack_f16x4(Uvec2Buf(p.x_g + c_bytes).d[0]);
+
+    Uvec2Buf(p.out_r + idx_bytes).d[0] = pack_f16x4(cur + dx * xr);
+    Uvec2Buf(p.out_w + idx_bytes).d[0] = pack_f16x4(cur + dx * xw);
+    Uvec2Buf(p.out_k + idx_bytes).d[0] = pack_f16x4(cur + dx * xk);
+    Uvec2Buf(p.out_v + idx_bytes).d[0] = pack_f16x4(cur + dx * xv);
+    Uvec2Buf(p.out_a + idx_bytes).d[0] = pack_f16x4(cur + dx * xa);
+    Uvec2Buf(p.out_g + idx_bytes).d[0] = pack_f16x4(cur + dx * xg);
+    return;
+  }
+
+  if (idx >= p.total_pairs) return;
+
+  const uint64_t c_pairs = uint64_t(p.C >> 1);
+  const uint64_t b = idx / c_pairs;
+  const uint64_t c_pair = idx - b * c_pairs;
+  const uint64_t idx_bytes = (b * c_pairs + c_pair) * 4ul;
+  const uint64_t c_bytes = c_pair * 4ul;
+
+  const int slot = IntBuf(p.slot_indices + b * 4ul).d[0];
+  const uint cur_u = UintBuf(p.x + idx_bytes).d[0];
+  uint prev_u = cur_u;
+  if (slot >= 0) {
+    const uint64_t state_bytes = (uint64_t(slot) * c_pairs + c_pair) * 4ul;
+    prev_u = UintBuf(p.shift_state + state_bytes).d[0];
+    UintBuf(p.shift_state + state_bytes).d[0] = cur_u;
+  }
+
+  const vec2 cur = unpackHalf2x16(cur_u);
+  const vec2 prev = unpackHalf2x16(prev_u);
+  const vec2 dx = prev - cur;
+
+  const vec2 xr = unpackHalf2x16(UintBuf(p.x_r + c_bytes).d[0]);
+  const vec2 xw = unpackHalf2x16(UintBuf(p.x_w + c_bytes).d[0]);
+  const vec2 xk = unpackHalf2x16(UintBuf(p.x_k + c_bytes).d[0]);
+  const vec2 xv = unpackHalf2x16(UintBuf(p.x_v + c_bytes).d[0]);
+  const vec2 xa = unpackHalf2x16(UintBuf(p.x_a + c_bytes).d[0]);
+  const vec2 xg = unpackHalf2x16(UintBuf(p.x_g + c_bytes).d[0]);
+
+  UintBuf(p.out_r + idx_bytes).d[0] = packHalf2x16(cur + dx * xr);
+  UintBuf(p.out_w + idx_bytes).d[0] = packHalf2x16(cur + dx * xw);
+  UintBuf(p.out_k + idx_bytes).d[0] = packHalf2x16(cur + dx * xk);
+  UintBuf(p.out_v + idx_bytes).d[0] = packHalf2x16(cur + dx * xv);
+  UintBuf(p.out_a + idx_bytes).d[0] = packHalf2x16(cur + dx * xa);
+  UintBuf(p.out_g + idx_bytes).d[0] = packHalf2x16(cur + dx * xg);
+}

@@ -8,6 +8,20 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
   find_package(hipblas REQUIRED CONFIG)
   find_package(hipblaslt REQUIRED CONFIG)
   find_package(hiprand REQUIRED CONFIG)
+elseif(RWKV_GPU_BACKEND STREQUAL "VULKAN")
+  find_path(RWKV_VULKAN_INCLUDE_DIR vulkan/vulkan_core.h
+    HINTS
+      "$ENV{VULKAN_SDK}/include"
+      "$ENV{VULKAN_SDK}/Include"
+      "/usr/include"
+      "${PROJECT_SOURCE_DIR}/vulkan/third_party/include"
+    REQUIRED)
+  find_program(GLSL_COMPILER NAMES glslc
+    HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "/usr/bin"
+    REQUIRED)
+  add_library(rwkv_vulkan_headers INTERFACE)
+  target_include_directories(rwkv_vulkan_headers SYSTEM INTERFACE "${RWKV_VULKAN_INCLUDE_DIR}")
+  find_package(Threads REQUIRED)
 else()
   find_package(CUDAToolkit REQUIRED)
 endif()

@@ -1,0 +1,52 @@
+// Per-output-channel FP32 scale epilogue (Vulkan 1.2+):
+//   out_f16[m, n] = float16_t(in_f32[m, n] * float(scales[n]))
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t in_f32;
+  uint64_t scales;
+  uint64_t out_f16;
+  uint M;
+  uint N;
+} pc;
+
+void main() {
+  const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
+  const bool vec4_ok = ((pc.N & 3u) == 0u) &&
+                       ((pc.in_f32 & 15ul) == 0ul) &&
+                       ((pc.scales & 7ul) == 0ul) &&
+                       ((pc.out_f16 & 7ul) == 0ul);
+
+  if (vec4_ok) {
+    const uint64_t n4_dim = uint64_t(pc.N >> 2u);
+    const uint64_t total = uint64_t(pc.M) * n4_dim;
+    for (uint64_t idx = uint64_t(gl_GlobalInvocationID.x); idx < total; idx += stride) {
+      const uint64_t n4 = idx % n4_dim;
+      const vec4 v = F32V4R(pc.in_f32 + idx * 16ul).d[0];
+      const vec4 s = vec4(F16V4R(pc.scales + n4 * 8ul).d[0]);
+      F16V4W(pc.out_f16 + idx * 8ul).d[0] = f16vec4(v * s);
+    }
+  } else {
+    const uint64_t n_dim = uint64_t(pc.N);
+    const uint64_t total = uint64_t(pc.M) * n_dim;
+    for (uint64_t idx = uint64_t(gl_GlobalInvocationID.x); idx < total; idx += stride) {
+      const uint64_t n = idx % n_dim;
+      const float v = F32R(pc.in_f32 + idx * 4ul).d[0];
+      const float s = float(F16R(pc.scales + n * 2ul).d[0]);
+      F16W(pc.out_f16 + idx * 2ul).d[0] = float16_t(v * s);
+    }
+  }
+}

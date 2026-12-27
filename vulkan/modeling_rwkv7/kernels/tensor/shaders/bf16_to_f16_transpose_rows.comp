@@ -1,0 +1,40 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint chunk_rows;
+  uint cols;
+  uint total_rows;
+  uint row_offset;
+} pc;
+
+uint16_t bf16_to_f16_bits(uint16_t bits) {
+  float f = uintBitsToFloat(uint(bits) << 16);
+  return uint16_t(packHalf2x16(vec2(f, 0.0)) & 0xffffu);
+}
+
+void main() {
+  uint sx = gl_NumWorkGroups.x * 16u;
+  uint sy = gl_NumWorkGroups.y * 16u;
+  uint64_t cols64 = uint64_t(pc.cols);
+  uint64_t total_rows64 = uint64_t(pc.total_rows);
+  uint64_t row_off64 = uint64_t(pc.row_offset);
+  for (uint r = gl_GlobalInvocationID.y; r < pc.chunk_rows; r += sy) {
+    uint64_t r64 = uint64_t(r);
+    for (uint c = gl_GlobalInvocationID.x; c < pc.cols; c += sx) {
+      uint64_t c64 = uint64_t(c);
+      uint16_t b = U16In(pc.src + (r64 * cols64 + c64) * 2ul).d[0];
+      U16Out(pc.dst + (c64 * total_rows64 + row_off64 + r64) * 2ul).d[0] = bf16_to_f16_bits(b);
+    }
+  }
+}

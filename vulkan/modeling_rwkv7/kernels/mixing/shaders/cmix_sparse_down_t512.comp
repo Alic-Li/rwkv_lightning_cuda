@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Single-pass atomic-free sparse down-projection with TILE = 512.
+// Each workgroup owns 512 output channels (128 threads x 4 channels/thread) for one row.
+// Preserves launch grid contract: (C / 512, rows, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t preact;
+  uint64_t value_fc;
+  uint64_t out_;
+  int C;
+  int F;
+} pc;
+
+shared float s_act[512];
+shared uint s_nnz_ids[512];
+shared uint s_sg_cnt[128];
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+float relu_sq_f16(float raw) {
+  const float r = max(raw, 0.0);
+  return float(float16_t(r * r));
+}
+
+void main() {
+  const uint c_block = gl_WorkGroupID.x;
+  const uint row = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+
+  const uint64_t row_in_base = pc.preact + uint64_t(row) * uint64_t(pc.F) * 2ul;
+  const uint64_t c_bytes = (uint64_t(c_block) * 512ul + uint64_t(tid) * 4ul) * 2ul;
+  const uint64_t w_stride = uint64_t(pc.C) * 2ul;
+  const bool aligned8 = ((pc.value_fc | pc.out_) & 7ul) == 0ul;
+
+  vec4 acc = vec4(0.0);
+
+  for (uint start_f = 0u; start_f < uint(pc.F); start_f += 512u) {
+    const float a0 = relu_sq_f16(float(HalfBuf(row_in_base + uint64_t(start_f + tid) * 2ul).d[0]));
+    const float a1 = relu_sq_f16(float(HalfBuf(row_in_base + uint64_t(start_f + tid + 128u) * 2ul).d[0]));
+    const float a2 = relu_sq_f16(float(HalfBuf(row_in_base + uint64_t(start_f + tid + 256u) * 2ul).d[0]));
+    const float a3 = relu_sq_f16(float(HalfBuf(row_in_base + uint64_t(start_f + tid + 384u) * 2ul).d[0]));
+    const bool nz0 = (a0 != 0.0);
+    const bool nz1 = (a1 != 0.0);
+    const bool nz2 = (a2 != 0.0);
+    const bool nz3 = (a3 != 0.0);
+
+    const uvec4 b0 = subgroupBallot(nz0);
+    const uvec4 b1 = subgroupBallot(nz1);
+    const uvec4 b2 = subgroupBallot(nz2);
+    const uvec4 b3 = subgroupBallot(nz3);
+    const uint c0 = subgroupBallotBitCount(b0);
+    const uint c1 = subgroupBallotBitCount(b1);
+    const uint c2 = subgroupBallotBitCount(b2);
+    const uint c3 = subgroupBallotBitCount(b3);
+    const uint o0 = subgroupBallotExclusiveBitCount(b0);
+    const uint o1 = subgroupBallotExclusiveBitCount(b1);
+    const uint o2 = subgroupBallotExclusiveBitCount(b2);
+    const uint o3 = subgroupBallotExclusiveBitCount(b3);
+
+    if (subgroupElect()) {
+      s_sg_cnt[gl_SubgroupID] = (c0 + c1) + (c2 + c3);
+    }
+    barrier();
+
+    uint sg_base = 0u;
+    uint nnz = 0u;
+    const uint my_sg = gl_SubgroupID;
+    for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+      const uint cnt = s_sg_cnt[g];
+      if (g < my_sg) sg_base += cnt;
+      nnz += cnt;
+    }
+
+    if (nz0) {
+      const uint pos = sg_base + o0;
+      s_nnz_ids[pos] = tid;
+      s_act[pos] = a0;
+    }
+    if (nz1) {
+      const uint pos = sg_base + c0 + o1;
+      s_nnz_ids[pos] = tid + 128u;
+      s_act[pos] = a1;
+    }
+    if (nz2) {
+      const uint pos = sg_base + c0 + c1 + o2;
+      s_nnz_ids[pos] = tid + 256u;
+      s_act[pos] = a2;
+    }
+    if (nz3) {
+      const uint pos = sg_base + c0 + c1 + c2 + o3;
+      s_nnz_ids[pos] = tid + 384u;
+      s_act[pos] = a3;
+    }
+    barrier();
+
+    if (aligned8) {
+      uint i = 0u;
+      for (; i + 3u < nnz; i += 4u) {
+        const float act0 = s_act[i + 0u];
+        const float act1 = s_act[i + 1u];
+        const float act2 = s_act[i + 2u];
+        const float act3 = s_act[i + 3u];
+        const vec4 w0 = unpack_f16x4(Uvec2Buf(pc.value_fc + uint64_t(start_f + s_nnz_ids[i + 0u]) * w_stride + c_bytes).d[0]);
+        const vec4 w1 = unpack_f16x4(Uvec2Buf(pc.value_fc + uint64_t(start_f + s_nnz_ids[i + 1u]) * w_stride + c_bytes).d[0]);
+        const vec4 w2 = unpack_f16x4(Uvec2Buf(pc.value_fc + uint64_t(start_f + s_nnz_ids[i + 2u]) * w_stride + c_bytes).d[0]);
+        const vec4 w3 = unpack_f16x4(Uvec2Buf(pc.value_fc + uint64_t(start_f + s_nnz_ids[i + 3u]) * w_stride + c_bytes).d[0]);
+        acc = fma(vec4(act0), w0, acc);
+        acc = fma(vec4(act1), w1, acc);
+        acc = fma(vec4(act2), w2, acc);
+        acc = fma(vec4(act3), w3, acc);
+      }
+      for (; i < nnz; ++i) {
+        const float a = s_act[i];
+        const vec4 w = unpack_f16x4(Uvec2Buf(pc.value_fc + uint64_t(start_f + s_nnz_ids[i]) * w_stride + c_bytes).d[0]);
+        acc = fma(vec4(a), w, acc);
+      }
+    } else {
+      for (uint i = 0u; i < nnz; ++i) {
+        const float a = s_act[i];
+        const uint64_t w_off = uint64_t(start_f + s_nnz_ids[i]) * w_stride + c_bytes;
+        const vec2 w0 = unpackHalf2x16(UintBuf(pc.value_fc + w_off).d[0]);
+        const vec2 w1 = unpackHalf2x16(UintBuf(pc.value_fc + w_off + 4ul).d[0]);
+        acc = fma(vec4(a), vec4(w0, w1), acc);
+      }
+    }
+    barrier();
+  }
+
+  const uint64_t out_off = uint64_t(row) * w_stride + c_bytes;
+  if (aligned8) {
+    Uvec2Buf(pc.out_ + out_off).d[0] = pack_f16x4(acc);
+  } else {
+    UintBuf(pc.out_ + out_off).d[0] = packHalf2x16(acc.xy);
+    UintBuf(pc.out_ + out_off + 4ul).d[0] = packHalf2x16(acc.zw);
+  }
+}

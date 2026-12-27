@@ -1,0 +1,209 @@
+// Y[b, M, N] = X[b, M, K] * W[b, N, K]^T (Vulkan 1.2+, subgroup-reduced GEMV with uvec4 16B loads + Split-K).
+// Each subgroup owns 1 output column n and up to M_ROWS rows (1 or 4 via spec const 1).
+// Never assumes gl_SubgroupSize == 32.
+// When splits > 1, gl_WorkGroupID.z is split_idx and FP32 partials are written to [splits, M, N].
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool OUT_F32 = false;
+layout(constant_id = 1) const uint M_ROWS = 4u;
+layout(constant_id = 2) const bool RELU_SQ = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a;
+  uint64_t b;
+  uint64_t c;
+  uint64_t partial;
+  uint64_t stride_a;
+  uint64_t stride_b;
+  uint64_t stride_c;
+  uint M;
+  uint N;
+  uint K;
+  uint lda;
+  uint ldb;
+  uint ldc;
+  uint splits;
+  uint _pad;
+} pc;
+
+float dot8(uvec4 wu, uvec4 xu) {
+  float s = 0.0;
+  vec2 w0 = unpackHalf2x16(wu.x); vec2 x0 = unpackHalf2x16(xu.x);
+  s = fma(x0.x, w0.x, s); s = fma(x0.y, w0.y, s);
+  vec2 w1 = unpackHalf2x16(wu.y); vec2 x1 = unpackHalf2x16(xu.y);
+  s = fma(x1.x, w1.x, s); s = fma(x1.y, w1.y, s);
+  vec2 w2 = unpackHalf2x16(wu.z); vec2 x2 = unpackHalf2x16(xu.z);
+  s = fma(x2.x, w2.x, s); s = fma(x2.y, w2.y, s);
+  vec2 w3 = unpackHalf2x16(wu.w); vec2 x3 = unpackHalf2x16(xu.w);
+  s = fma(x3.x, w3.x, s); s = fma(x3.y, w3.y, s);
+  return s;
+}
+
+void main() {
+  // Pair the two row groups of a column tile so they can reuse cached weights.
+  const bool pair_rows = M_ROWS == 4u && gl_NumWorkGroups.y == 2u && (gl_NumWorkGroups.x & 1u) == 0u;
+  const uint col = pair_rows ? (gl_WorkGroupID.x >> 1u) + gl_WorkGroupID.y * (gl_NumWorkGroups.x >> 1u)
+                             : gl_WorkGroupID.x;
+  const uint n = col * gl_NumSubgroups + gl_SubgroupID;
+  const uint m0 = (pair_rows ? (gl_WorkGroupID.x & 1u) : gl_WorkGroupID.y) * M_ROWS;
+  if (n >= pc.N || m0 >= pc.M) return;
+
+  const bool split_k = (pc.splits > 1u);
+  const uint split_idx = split_k ? gl_WorkGroupID.z : 0u;
+  const uint batch = split_k ? 0u : gl_WorkGroupID.z;
+
+  const uint64_t a_base = pc.a + uint64_t(batch) * pc.stride_a * 2ul;
+  const uint64_t b_base = pc.b + uint64_t(batch) * pc.stride_b * 2ul;
+  const uint64_t c_base = pc.c + uint64_t(batch) * pc.stride_c * (OUT_F32 ? 4ul : 2ul);
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_size = gl_SubgroupSize;
+  const uint m_cnt = (M_ROWS == 1u) ? 1u : min(M_ROWS, pc.M - m0);
+
+  const uint64_t w_row = b_base + uint64_t(n) * pc.ldb * 2ul;
+  const uint64_t x0 = a_base + uint64_t(m0 + 0u) * pc.lda * 2ul;
+  const uint64_t x1 = a_base + uint64_t(m0 + 1u) * pc.lda * 2ul;
+  const uint64_t x2 = a_base + uint64_t(m0 + 2u) * pc.lda * 2ul;
+  const uint64_t x3 = a_base + uint64_t(m0 + 3u) * pc.lda * 2ul;
+
+  const uint k_blocks = (pc.K + 7u) >> 3u;
+  const uint blk_per_split = split_k ? ((k_blocks + pc.splits - 1u) / pc.splits) : k_blocks;
+  const uint blk_begin = split_idx * blk_per_split;
+  const uint blk_end = min(k_blocks, blk_begin + blk_per_split);
+  const uint k_begin = min(pc.K, blk_begin << 3u);
+  const uint k_end = min(pc.K, blk_end << 3u);
+
+  const bool fast_u4 = ((pc.lda & 7u) == 0u) && ((pc.ldb & 7u) == 0u) &&
+                       ((a_base & 15ul) == 0ul) && ((b_base & 15ul) == 0ul);
+  const uint k8_end = fast_u4 ? (k_end >> 3u) : blk_begin;
+  const uint scalar_start = fast_u4 ? (k8_end << 3u) : k_begin;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+  if (fast_u4) {
+    uint i = blk_begin + lane;
+    if (M_ROWS == 1u) {
+      float acc0_b = 0.0;
+      const uint stride2 = sg_size << 1u;
+      for (; i + sg_size < k8_end; i += stride2) {
+        const uvec4 wu_a = U4R(w_row).d[i];
+        const uvec4 xu_a = U4R(x0).d[i];
+        const uint i2 = i + sg_size;
+        const uvec4 wu_b = U4R(w_row).d[i2];
+        const uvec4 xu_b = U4R(x0).d[i2];
+        acc0 += dot8(wu_a, xu_a);
+        acc0_b += dot8(wu_b, xu_b);
+      }
+      if (i < k8_end) {
+        acc0 += dot8(U4R(w_row).d[i], U4R(x0).d[i]);
+      }
+      acc0 += acc0_b;
+    } else if (m_cnt == 4u) {
+      float acc0_b = 0.0, acc1_b = 0.0, acc2_b = 0.0, acc3_b = 0.0;
+      const uint stride2 = sg_size << 1u;
+      for (; i + sg_size < k8_end; i += stride2) {
+        const uint i2 = i + sg_size;
+        const uvec4 wu_a = U4R(w_row).d[i];
+        const uvec4 wu_b = U4R(w_row).d[i2];
+        acc0 += dot8(wu_a, U4R(x0).d[i]);
+        acc1 += dot8(wu_a, U4R(x1).d[i]);
+        acc2 += dot8(wu_a, U4R(x2).d[i]);
+        acc3 += dot8(wu_a, U4R(x3).d[i]);
+        acc0_b += dot8(wu_b, U4R(x0).d[i2]);
+        acc1_b += dot8(wu_b, U4R(x1).d[i2]);
+        acc2_b += dot8(wu_b, U4R(x2).d[i2]);
+        acc3_b += dot8(wu_b, U4R(x3).d[i2]);
+      }
+      if (i < k8_end) {
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8(wu, U4R(x0).d[i]);
+        acc1 += dot8(wu, U4R(x1).d[i]);
+        acc2 += dot8(wu, U4R(x2).d[i]);
+        acc3 += dot8(wu, U4R(x3).d[i]);
+      }
+      acc0 += acc0_b;
+      acc1 += acc1_b;
+      acc2 += acc2_b;
+      acc3 += acc3_b;
+    } else {
+      for (; i < k8_end; i += sg_size) {
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8(wu, U4R(x0).d[i]);
+        if (m_cnt > 1u) acc1 += dot8(wu, U4R(x1).d[i]);
+        if (m_cnt > 2u) acc2 += dot8(wu, U4R(x2).d[i]);
+        if (m_cnt > 3u) acc3 += dot8(wu, U4R(x3).d[i]);
+      }
+    }
+  }
+
+  for (uint k = scalar_start + lane; k < k_end; k += sg_size) {
+    const float wv = float(F16R(w_row).d[k]);
+    acc0 = fma(float(F16R(x0).d[k]), wv, acc0);
+    if (M_ROWS > 1u) {
+      if (m_cnt > 1u) acc1 = fma(float(F16R(x1).d[k]), wv, acc1);
+      if (m_cnt > 2u) acc2 = fma(float(F16R(x2).d[k]), wv, acc2);
+      if (m_cnt > 3u) acc3 = fma(float(F16R(x3).d[k]), wv, acc3);
+    }
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (M_ROWS > 1u) {
+    if (m_cnt > 1u) acc1 = subgroupAdd(acc1);
+    if (m_cnt > 2u) acc2 = subgroupAdd(acc2);
+    if (m_cnt > 3u) acc3 = subgroupAdd(acc3);
+  }
+
+  if (lane == 0u) {
+    if (split_k) {
+      const uint64_t split_base = pc.partial + uint64_t(split_idx) * uint64_t(pc.M) * uint64_t(pc.N) * 4ul;
+      F32W(split_base + (uint64_t(m0 + 0u) * uint64_t(pc.N) + n) * 4ul).d[0] = acc0;
+      if (M_ROWS > 1u) {
+        if (m_cnt > 1u) F32W(split_base + (uint64_t(m0 + 1u) * uint64_t(pc.N) + n) * 4ul).d[0] = acc1;
+        if (m_cnt > 2u) F32W(split_base + (uint64_t(m0 + 2u) * uint64_t(pc.N) + n) * 4ul).d[0] = acc2;
+        if (m_cnt > 3u) F32W(split_base + (uint64_t(m0 + 3u) * uint64_t(pc.N) + n) * 4ul).d[0] = acc3;
+      }
+    } else {
+      if (RELU_SQ) {
+        acc0 = max(acc0, 0.0); acc0 *= acc0;
+        if (M_ROWS > 1u) {
+          acc1 = max(acc1, 0.0); acc1 *= acc1;
+          acc2 = max(acc2, 0.0); acc2 *= acc2;
+          acc3 = max(acc3, 0.0); acc3 *= acc3;
+        }
+      }
+      const uint64_t idx0 = uint64_t(m0 + 0u) * uint64_t(pc.ldc) + n;
+      if (OUT_F32) F32W(c_base + idx0 * 4ul).d[0] = acc0;
+      else F16W(c_base + idx0 * 2ul).d[0] = float16_t(acc0);
+      if (M_ROWS > 1u) {
+        if (m_cnt > 1u) {
+          const uint64_t idx1 = uint64_t(m0 + 1u) * uint64_t(pc.ldc) + n;
+          if (OUT_F32) F32W(c_base + idx1 * 4ul).d[0] = acc1;
+          else F16W(c_base + idx1 * 2ul).d[0] = float16_t(acc1);
+        }
+        if (m_cnt > 2u) {
+          const uint64_t idx2 = uint64_t(m0 + 2u) * uint64_t(pc.ldc) + n;
+          if (OUT_F32) F32W(c_base + idx2 * 4ul).d[0] = acc2;
+          else F16W(c_base + idx2 * 2ul).d[0] = float16_t(acc2);
+        }
+        if (m_cnt > 3u) {
+          const uint64_t idx3 = uint64_t(m0 + 3u) * uint64_t(pc.ldc) + n;
+          if (OUT_F32) F32W(c_base + idx3 * 4ul).d[0] = acc3;
+          else F16W(c_base + idx3 * 2ul).d[0] = float16_t(acc3);
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,120 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One workgroup per (b, t, h), 32 threads x 2 channels (f16vec2) = HEAD_SIZE (64).
+// On sg >= 32 (NVIDIA/AMD): 1 subgroup per head -> ZERO SMEM, ZERO barriers,
+// full 128-byte coalesced cache line reads/writes per head.
+// Portable fallback for sg < 32 and unaligned pointers.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t r;
+  uint64_t k;
+  uint64_t v;
+  uint64_t r_k;
+  uint64_t weight;
+  uint64_t bias;
+  uint64_t g;
+  uint64_t out_;
+  uint64_t bth_size;
+  int H;
+  int _pad;
+} pc;
+
+shared float s_partial[32];
+
+float reduce_sum32(float val) {
+  const float sg = subgroupAdd(val);
+  if (gl_SubgroupSize >= 32u) {
+    return sg;
+  }
+  if (subgroupElect()) {
+    s_partial[gl_SubgroupID] = sg;
+  }
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+    total += s_partial[i];
+  }
+  barrier();
+  return total;
+}
+
+void main() {
+  const uint bth_u = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint64_t bth = uint64_t(bth_u);
+  if (bth >= pc.bth_size) return;
+
+  const uint lane = gl_LocalInvocationID.x;
+  const uint64_t h = uint64_t(bth_u % uint(pc.H));
+  const uint64_t align_mask =
+      pc.x | pc.r | pc.k | pc.v | pc.r_k | pc.weight | pc.bias | pc.g | pc.out_;
+
+  if ((align_mask & 3ul) == 0ul) {
+    const uint64_t idx_bytes = (bth * 32ul + uint64_t(lane)) * 4ul;
+    const uint64_t c_bytes = (h * 32ul + uint64_t(lane)) * 4ul;
+
+    const vec2 xv = unpackHalf2x16(UintBuf(pc.x + idx_bytes).d[0]);
+    const float mean = reduce_sum32(xv.x + xv.y) * (1.0 / 64.0);
+    const vec2 d = xv - mean;
+    const float var = reduce_sum32(dot(d, d)) * (1.0 / 64.0);
+    const float rstd = inversesqrt(var + 64.0e-5);
+
+    const vec2 rv = unpackHalf2x16(UintBuf(pc.r + idx_bytes).d[0]);
+    const vec2 kv = unpackHalf2x16(UintBuf(pc.k + idx_bytes).d[0]);
+    const vec2 vv = unpackHalf2x16(UintBuf(pc.v + idx_bytes).d[0]);
+    const vec2 rkv_pair = unpackHalf2x16(UintBuf(pc.r_k + c_bytes).d[0]);
+    const float rkv = reduce_sum32(dot(rv * kv, rkv_pair));
+
+    const vec2 w = unpackHalf2x16(UintBuf(pc.weight + c_bytes).d[0]);
+    const vec2 b = unpackHalf2x16(UintBuf(pc.bias + c_bytes).d[0]);
+    const vec2 gv = unpackHalf2x16(UintBuf(pc.g + idx_bytes).d[0]);
+    const vec2 y = (d * rstd * w + b + rkv * vv) * gv;
+    UintBuf(pc.out_ + idx_bytes).d[0] = packHalf2x16(y);
+    return;
+  }
+
+  // Scalar unaligned fallback (2 elements per thread).
+  const uint c0 = lane;
+  const uint c1 = lane + 32u;
+  const uint64_t idx0 = (bth * 64ul + uint64_t(c0)) * 2ul;
+  const uint64_t idx1 = (bth * 64ul + uint64_t(c1)) * 2ul;
+  const uint64_t cb0 = (h * 64ul + uint64_t(c0)) * 2ul;
+  const uint64_t cb1 = (h * 64ul + uint64_t(c1)) * 2ul;
+
+  const float x0 = float(HalfBuf(pc.x + idx0).d[0]);
+  const float x1 = float(HalfBuf(pc.x + idx1).d[0]);
+  const float mean = reduce_sum32(x0 + x1) * (1.0 / 64.0);
+  const float d0 = x0 - mean;
+  const float d1 = x1 - mean;
+  const float var = reduce_sum32(d0 * d0 + d1 * d1) * (1.0 / 64.0);
+  const float rstd = inversesqrt(var + 64.0e-5);
+
+  const float r0 = float(HalfBuf(pc.r + idx0).d[0]);
+  const float r1 = float(HalfBuf(pc.r + idx1).d[0]);
+  const float k0 = float(HalfBuf(pc.k + idx0).d[0]);
+  const float k1 = float(HalfBuf(pc.k + idx1).d[0]);
+  const float v0 = float(HalfBuf(pc.v + idx0).d[0]);
+  const float v1 = float(HalfBuf(pc.v + idx1).d[0]);
+  const float rk0 = float(HalfBuf(pc.r_k + cb0).d[0]);
+  const float rk1 = float(HalfBuf(pc.r_k + cb1).d[0]);
+  const float rkv = reduce_sum32(r0 * k0 * rk0 + r1 * k1 * rk1);
+
+  const float w0 = float(HalfBuf(pc.weight + cb0).d[0]);
+  const float w1 = float(HalfBuf(pc.weight + cb1).d[0]);
+  const float b0 = float(HalfBuf(pc.bias + cb0).d[0]);
+  const float b1 = float(HalfBuf(pc.bias + cb1).d[0]);
+  const float g0 = float(HalfBuf(pc.g + idx0).d[0]);
+  const float g1 = float(HalfBuf(pc.g + idx1).d[0]);
+  HalfBuf(pc.out_ + idx0).d[0] = float16_t((d0 * rstd * w0 + b0 + rkv * v0) * g0);
+  HalfBuf(pc.out_ + idx1).d[0] = float16_t((d1 * rstd * w1 + b1 + rkv * v1) * g1);
+}

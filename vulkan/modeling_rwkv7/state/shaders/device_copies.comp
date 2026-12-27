@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4u { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer Bytes { uint8_t d[]; };
+
+struct DeviceCopyDesc {
+  uint64_t src;
+  uint64_t dst;
+  uint64_t bytes;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer CopyDescs {
+  DeviceCopyDesc d[];
+};
+
+layout(push_constant) uniform PC {
+  uint64_t copies;
+  uint count;
+  uint pad;
+} pc;
+
+void main() {
+  uint idx = gl_WorkGroupID.x;
+  if (idx >= pc.count) return;
+  DeviceCopyDesc c = CopyDescs(pc.copies).d[idx];
+  uint64_t first = uint64_t(gl_WorkGroupID.y) * 256ul + uint64_t(gl_LocalInvocationID.x);
+  uint64_t step = uint64_t(gl_NumWorkGroups.y) * 256ul;
+
+  if (((c.src | c.dst | c.bytes) & 15ul) == 0ul) {
+    uint64_t words = c.bytes >> 4;
+    for (uint64_t i = first; i < words; i += step) {
+      uvec4 v = (c.src != 0ul) ? Vec4u(c.src + i * 16ul).d[0] : uvec4(0u);
+      Vec4u(c.dst + i * 16ul).d[0] = v;
+    }
+  } else if (((c.src | c.dst | c.bytes) & 3ul) == 0ul) {
+    uint64_t words = c.bytes >> 2;
+    for (uint64_t i = first; i < words; i += step) {
+      uint v = (c.src != 0ul) ? Words(c.src + i * 4ul).d[0] : 0u;
+      Words(c.dst + i * 4ul).d[0] = v;
+    }
+  } else {
+    for (uint64_t i = first; i < c.bytes; i += step) {
+      uint8_t v = (c.src != 0ul) ? Bytes(c.src + i).d[0] : uint8_t(0u);
+      Bytes(c.dst + i).d[0] = v;
+    }
+  }
+}

@@ -1,0 +1,97 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct RowSamplingOptions {
+  float presence;
+  float frequency;
+  float decay;
+  float temperature;
+  int top_k;
+  float top_p;
+  int force_reasoning_mask;
+  int slot_index;
+  int skip_penalties;
+  int score_target;
+  uint64_t allowed;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatBuf {
+  float d[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FloatRWBuf {
+  float d[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer IntBuf {
+  int d[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer OptsBuf {
+  RowSamplingOptions d[];
+};
+
+layout(push_constant) uniform Push {
+  uint64_t logits;
+  uint64_t tokens;
+  uint64_t result;
+  uint64_t opts;
+  int vocab;
+  int pad;
+} pc;
+
+shared float buf[256];
+
+void main() {
+  int b = int(gl_WorkGroupID.x);
+  int t = int(gl_LocalInvocationID.x);
+
+  OptsBuf opts_buf = OptsBuf(pc.opts);
+  RowSamplingOptions opt = opts_buf.d[b];
+  int target = opt.score_target;
+  if (target == -2) return;
+
+  IntBuf tokens_buf = IntBuf(pc.tokens);
+  int id = target < 0 ? tokens_buf.d[b] : target;
+  int slot = opt.slot_index < 0 ? b : opt.slot_index;
+
+  uint64_t row_addr = pc.logits + uint64_t(slot) * uint64_t(pc.vocab) * 4UL;
+  FloatBuf logits_buf = FloatBuf(row_addr);
+
+  float m = uintBitsToFloat(0xff800000u);  // -INFINITY
+  for (int j = t; j < pc.vocab; j += 256) {
+    float v = logits_buf.d[j];
+    m = max(m, v);
+  }
+  buf[t] = m;
+  barrier();
+  for (int k = 128; k > 0; k >>= 1) {
+    if (t < k) buf[t] = max(buf[t], buf[t + k]);
+    barrier();
+  }
+  m = buf[0];
+  barrier();
+
+  float sum = 0.0;
+  for (int j = t; j < pc.vocab; j += 256) {
+    float v = logits_buf.d[j];
+    sum += exp(v - m);
+  }
+  buf[t] = sum;
+  barrier();
+  for (int k = 128; k > 0; k >>= 1) {
+    if (t < k) buf[t] += buf[t + k];
+    barrier();
+  }
+
+  if (t == 0) {
+    FloatRWBuf res_buf = FloatRWBuf(pc.result);
+    if (id >= 0 && id < pc.vocab) {
+      float lv = logits_buf.d[id];
+      res_buf.d[b] = (lv - m) - log(buf[0]);
+    } else {
+      res_buf.d[b] = uintBitsToFloat(0x7fc00000u);  // NaN
+    }
+    if (target >= 0) tokens_buf.d[b] = id;
+  }
+}

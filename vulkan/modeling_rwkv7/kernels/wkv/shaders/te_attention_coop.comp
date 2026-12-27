@@ -1,0 +1,264 @@
+// Causal GQA scaled-dot-product attention on cooperative matrices (bf16 or f16 with -DF16) for the Qwen3.5 text
+// encoder's full-attention layers: head_dim 256, query head h reads KV head h / group, fp32 online softmax, reverse
+// key-tile iteration matching te_attention.comp and FlashAttention.
+//
+// 128 invocations (4 full subgroups of 32), 64 query rows per workgroup (16 per subgroup), 16 keys per step.
+// Shared memory: 2336 uvec4 = 37,376 bytes <= kCoopBf16SharedBytes (40,960 bytes).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifdef F16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ELEM float16_t
+#define TO_FRAG(v, scale) bf8_to_f16(v, scale)
+const float P_SCALE = 32768.0;
+#else
+#extension GL_EXT_bfloat16 : require
+#define ELEM bfloat16_t
+#define TO_FRAG(v, scale) (v)
+const float P_SCALE = 1.0;
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4s { uvec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t q;
+  uint64_t k;
+  uint64_t v;
+  uint64_t o;
+  uint ldq;
+  uint ldk;
+  uint ldv;
+  uint ldo;
+  uint hsq;
+  uint hsk;
+  uint hsv;
+  uint hso;
+  uint q_first;
+  uint row_end;
+  uint group;
+  float log2_scale;
+} pc;
+
+const uint D = 256u;
+const uint ROWS = 64u;
+const uint STEP = 16u;
+const uint KV_ROW = 33u;  // 32 uvec4 (256 bf16/f16) + 1 uvec4 padding
+const uint S_ROW = 17u;   // 16 uvec4 (64 floats = 4 fragments) + 1 uvec4 padding
+const uint P_ROW = 3u;    // 2 uvec4 (16 bf16/f16) + 1 uvec4 padding
+const uint SK = 0u;
+const uint SV = SK + STEP * KV_ROW;                // 528
+const uint SS = SV + STEP * KV_ROW;                // 1056
+const uint SP = SS + 4u * 16u * S_ROW;             // 2144
+const uint TOTAL = SP + 4u * 16u * P_ROW;          // 2336 uvec4 = 37,376 B (also >= 64 * 33 = 2112 for Q staging)
+
+shared uvec4 smem[TOTAL];
+
+#define FRAG_A coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+void sync_subgroup() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+// 128 threads load 16 rows x 32 uvec4 = 512 uvec4 -> 4 uvec4 per thread.
+void load_kv(uint64_t k_head, uint64_t v_head, uint n0, uint n_keys, out uvec4 rk[4], out uvec4 rv[4]) {
+  const uint i = gl_LocalInvocationIndex;
+  const uint c = i % 32u;
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    const uint r = i / 32u + 4u * j;
+    rk[j] = uvec4(0u);
+    rv[j] = uvec4(0u);
+    if (n0 + r < n_keys) {
+      rk[j] = Vec4s(k_head + uint64_t(n0 + r) * pc.ldk * 2ul).d[c];
+      rv[j] = Vec4s(v_head + uint64_t(n0 + r) * pc.ldv * 2ul).d[c];
+    }
+  }
+}
+
+void store_kv(const uvec4 rk[4], const uvec4 rv[4]) {
+  const uint i = gl_LocalInvocationIndex;
+  const uint c = i % 32u;
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    const uint at = (i / 32u + 4u * j) * KV_ROW + c;
+    smem[SK + at] = TO_FRAG(rk[j], 1.0);
+    smem[SV + at] = TO_FRAG(rv[j], 1.0);
+  }
+}
+
+void main() {
+  const uint head = gl_WorkGroupID.x;
+  const uint kv_head = head / pc.group;
+  const uint i0 = pc.q_first + gl_WorkGroupID.y * ROWS;
+  const uint n_keys = min(i0 + ROWS, pc.row_end);
+  const uint sg = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint frow = lane / 2u, half_ = lane % 2u;
+  const uint i = gl_LocalInvocationIndex;
+
+  // Stage 64 rows of Q (64 * 32 = 2048 uvec4 -> 16 per thread).
+  const uint qc = i % 32u;
+  [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+    const uint r = i / 32u + 4u * j;
+    uvec4 v = uvec4(0u);
+    if (i0 + r < pc.row_end) {
+      v = Vec4s(pc.q + (uint64_t(i0 + r) * pc.ldq + uint64_t(head) * pc.hsq) * 2ul).d[qc];
+    }
+    smem[r * KV_ROW + qc] = TO_FRAG(v, 1.0);
+  }
+  barrier();
+  FRAG_A fq[16];
+  [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+    coopMatLoad(fq[d], smem, sg * 16u * KV_ROW + d * 2u, KV_ROW, gl_CooperativeMatrixLayoutRowMajor);
+  }
+  barrier();
+
+  const uint64_t k_head = pc.k + uint64_t(kv_head) * pc.hsk * 2ul;
+  const uint64_t v_head = pc.v + uint64_t(kv_head) * pc.hsv * 2ul;
+  const uint steps = (n_keys + STEP - 1u) / STEP;
+  const uint sg_row_end = min(i0 + sg * 16u + 16u, pc.row_end);
+  const uint my_row = i0 + sg * 16u + frow;
+
+  ACC acc[16];
+  [[unroll]] for (uint d = 0u; d < 16u; ++d) acc[d] = ACC(0.0);
+  float row_max = 0.0, row_sum = 0.0;
+  bool sg_first = true;
+
+  const uint ss = SS + sg * 16u * S_ROW, sp = SP + sg * 16u * P_ROW;
+  uvec4 rk[4], rv[4];
+  if (steps > 0u) {
+    load_kv(k_head, v_head, (steps - 1u) * STEP, n_keys, rk, rv);
+    store_kv(rk, rv);
+  }
+  barrier();
+
+  for (uint step_plus_1 = steps; step_plus_1 > 0u; --step_plus_1) {
+    const uint step_index = step_plus_1 - 1u;
+    const uint j0 = step_index * STEP;
+    const bool sg_active = j0 < sg_row_end;
+
+    if (sg_active) {
+      ACC s = ACC(0.0);
+      [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+        FRAG_B fk;
+        coopMatLoad(fk, smem, SK + d * 2u, KV_ROW, gl_CooperativeMatrixLayoutColumnMajor);
+        s = coopMatMulAdd(fq[d], fk, s);
+      }
+      coopMatStore(s, smem, ss, S_ROW, gl_CooperativeMatrixLayoutRowMajor);
+      sync_subgroup();
+
+      // Each lane reads 8 keys of row frow (half_ * 8 .. +8).
+      float sv[8];
+      const vec4 v0 = uintBitsToFloat(smem[ss + frow * S_ROW + half_ * 2u]);
+      const vec4 v1 = uintBitsToFloat(smem[ss + frow * S_ROW + half_ * 2u + 1u]);
+      sv[0] = v0.x; sv[1] = v0.y; sv[2] = v0.z; sv[3] = v0.w;
+      sv[4] = v1.x; sv[5] = v1.y; sv[6] = v1.z; sv[7] = v1.w;
+
+      float cur = sg_first ? NEG_INF : row_max;
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint key = j0 + half_ * 8u + j;
+        if (key <= my_row && key < n_keys) cur = max(cur, sv[j]);
+        else sv[j] = NEG_INF;
+      }
+      cur = max(cur, subgroupShuffleXor(cur, 1u));
+
+      float rescale = 1.0;
+      if (!sg_first) {
+        precise const float diff = (row_max - cur) * pc.log2_scale;
+        rescale = (isinf(row_max) && row_max < 0.0) ? 0.0 : exp2(diff);
+        precise const float scaled = row_sum * rescale;
+        row_sum = scaled;
+      }
+      row_max = cur;
+      precise const float max_scaled = isinf(cur) ? 0.0 : cur * pc.log2_scale;
+      precise float part = 0.0;
+      uint p_bits[4];
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) p_bits[j] = 0u;
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const float w = isinf(sv[j]) ? 0.0 : exp2(fma(sv[j], pc.log2_scale, -max_scaled));
+        part = part + w;
+        p_bits[j / 2u] |= bf(w) << (16u * (j % 2u));
+      }
+      const float row_part = part + subgroupShuffleXor(part, 1u);
+      precise const float total = row_sum + row_part;
+      row_sum = sg_first ? row_part : total;
+      smem[sp + frow * P_ROW + half_] = TO_FRAG(uvec4(p_bits[0], p_bits[1], p_bits[2], p_bits[3]), P_SCALE);
+      sg_first = false;
+      sync_subgroup();
+
+      // Rescale acc_o in 4 passes of 4 fragments (64 cols at a time in SS).
+      if (subgroupAny(rescale != 1.0)) {
+        [[unroll]] for (uint grp = 0u; grp < 4u; ++grp) {
+          [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            coopMatStore(acc[4u * grp + k], smem, ss + k * 4u, S_ROW, gl_CooperativeMatrixLayoutRowMajor);
+          }
+          sync_subgroup();
+          [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const uint at = ss + frow * S_ROW + half_ * 8u + j;
+            precise const vec4 scaled = uintBitsToFloat(smem[at]) * rescale;
+            smem[at] = floatBitsToUint(scaled);
+          }
+          sync_subgroup();
+          [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            coopMatLoad(acc[4u * grp + k], smem, ss + k * 4u, S_ROW, gl_CooperativeMatrixLayoutRowMajor);
+          }
+          if (grp < 3u) sync_subgroup();
+        }
+      }
+    }
+
+    if (step_index > 0u) load_kv(k_head, v_head, j0 - STEP, n_keys, rk, rv);
+
+    if (sg_active) {
+      FRAG_A fp;
+      coopMatLoad(fp, smem, sp, P_ROW, gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+        FRAG_B fv;
+        coopMatLoad(fv, smem, SV + d * 2u, KV_ROW, gl_CooperativeMatrixLayoutRowMajor);
+        acc[d] = coopMatMulAdd(fp, fv, acc[d]);
+      }
+    }
+
+    barrier();
+    if (step_index > 0u) {
+      store_kv(rk, rv);
+      barrier();
+    }
+  }
+
+  // Output epilogue: 4 passes of 4 fragments (64 cols/pass -> 32 cols per lane = 4 uvec4).
+  const float inv_sum = ((row_sum == 0.0 || isnan(row_sum)) ? 1.0 : 1.0 / row_sum) * (1.0 / P_SCALE);
+  const bool write = my_row < pc.row_end;
+  const uint64_t out_row = pc.o + (uint64_t(my_row) * pc.ldo + uint64_t(head) * pc.hso) * 2ul;
+  [[unroll]] for (uint grp = 0u; grp < 4u; ++grp) {
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+      coopMatStore(acc[4u * grp + k], smem, ss + k * 4u, S_ROW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    sync_subgroup();
+    uvec4 packed[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      precise const vec4 a = uintBitsToFloat(smem[ss + frow * S_ROW + half_ * 8u + 2u * j]) * inv_sum;
+      precise const vec4 b = uintBitsToFloat(smem[ss + frow * S_ROW + half_ * 8u + 2u * j + 1u]) * inv_sum;
+      packed[j] = uvec4(bf4(a), bf4(b));
+    }
+    if (write) {
+      Vec4s out_v = Vec4s(out_row + uint64_t(64u * grp + 32u * half_) * 2ul);
+      out_v.d[0] = packed[0];
+      out_v.d[1] = packed[1];
+      out_v.d[2] = packed[2];
+      out_v.d[3] = packed[3];
+    }
+    if (grp < 3u) sync_subgroup();
+  }
+}

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64Buf {
+  uint64_t d[];
+};
+
+layout(push_constant) uniform Push {
+  uint64_t states;
+  uint64_t seed;
+  int batch_size;
+  int pad;
+} pc;
+
+uint64_t splitmix64(inout uint64_t x) {
+  uint64_t z = (x += 0x9e3779b97f4a7c15UL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+  return z ^ (z >> 31);
+}
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.batch_size) return;
+
+  // Deterministic per-slot PCG32 state seeded via SplitMix64.
+  uint64_t s = pc.seed ^ (uint64_t(i) * 0x9e3779b97f4a7c15UL);
+  uint64_t inc = (splitmix64(s) << 1) | 1UL;
+  uint64_t st = 0UL;
+  st = st * 6364136223846793005UL + inc;
+  st += splitmix64(s);
+  st = st * 6364136223846793005UL + inc;
+
+  U64Buf out_states = U64Buf(pc.states);
+  out_states.d[2 * i + 0] = st;
+  out_states.d[2 * i + 1] = inc;
+}

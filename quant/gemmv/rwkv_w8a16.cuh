@@ -1,5 +1,7 @@
 #pragma once
-#ifdef RWKV_USE_HIP
+#ifdef RWKV_USE_VULKAN
+#include "rwkv/vulkan/w8a16.hpp"
+#elif defined(RWKV_USE_HIP)
 #include "rwkv/hip/w8a16.hpp"
 #else
 

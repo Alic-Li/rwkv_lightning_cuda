@@ -1,0 +1,94 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Sliding-window causal softmax over ring buffer of length Ring = 520, Window = 512.
+// Full FP32 accumulation for max and exp-sum.
+const uint D = 128u;
+const uint H = 16u;
+const uint GROUP = 4u;
+const uint WINDOW = 512u;
+const uint RING = 520u;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t scores;
+  uint64_t positions;
+  uint n;
+  int pos;
+} pc;
+
+shared float s_red[256];
+
+void main() {
+  const uint row_idx = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+
+  int pos_b = pc.pos;
+  if (pc.positions != 0ul) {
+    pos_b += I32In(pc.positions + uint64_t(row_idx / (pc.n * H)) * 4ul).d[0];
+  }
+  const int p = pos_b + int((row_idx / GROUP) % pc.n);
+  const int p_mod = ((p % int(RING)) + int(RING)) % int(RING);
+  const uint64_t row_base = pc.scores + uint64_t(row_idx) * uint64_t(RING) * 2ul;
+  const float scale = inversesqrt(float(D));
+  const float neg_inf = uintBitsToFloat(0xff800000u);
+
+  float vals[3];
+  bool valid[3];
+  float local_max = neg_inf;
+  for (uint j = 0u; j < 3u; ++j) {
+    const uint i = tid + j * 256u;
+    const int age = (p_mod + int(RING) - int(i)) % int(RING);
+    const bool ok = (i < RING) && (age < int(WINDOW)) && (age <= p);
+    valid[j] = ok;
+    if (ok) {
+      const float s = unpackHalf2x16(uint(U16Buf(row_base + uint64_t(i) * 2ul).d[0])).x;
+      vals[j] = s * scale;
+      local_max = max(local_max, vals[j]);
+    } else {
+      vals[j] = neg_inf;
+    }
+  }
+
+  s_red[tid] = local_max;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_red[tid] = max(s_red[tid], s_red[tid + stride]);
+    barrier();
+  }
+  const float maximum = s_red[0];
+  barrier();
+
+  float local_sum = 0.0;
+  for (uint j = 0u; j < 3u; ++j) {
+    if (valid[j]) {
+      vals[j] = exp(vals[j] - maximum);
+      local_sum += vals[j];
+    } else {
+      vals[j] = 0.0;
+    }
+  }
+
+  s_red[tid] = local_sum;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_red[tid] += s_red[tid + stride];
+    barrier();
+  }
+  const float inv = (s_red[0] > 0.0) ? (1.0 / s_red[0]) : 0.0;
+
+  for (uint j = 0u; j < 3u; ++j) {
+    const uint i = tid + j * 256u;
+    if (i < RING) {
+      U16Buf(row_base + uint64_t(i) * 2ul).d[0] =
+          uint16_t(packHalf2x16(vec2(vals[j] * inv, 0.0)) & 0xffffu);
+    }
+  }
+}

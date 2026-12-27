@@ -1,0 +1,147 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct MissLinear {
+  int in_dim;
+  int out_dim;
+  int rank;
+  float scale;
+  uint64_t d;
+  uint64_t a;
+  uint64_t at;
+  uint64_t packed_d;
+  uint64_t packed_a;
+};
+
+struct MergeJobDev {
+  uint64_t x;
+  uint64_t y;
+  uint64_t table;
+  int in_dim;
+  int out_dim;
+};
+
+struct MergePlanDev {
+  MergeJobDev job[6];
+  int chunk_off[7];
+  int tile_off[7];
+  int count;
+  int pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfRO { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer IntRO { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatWO { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer LinearRO { MissLinear d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer PlanRO { MergePlanDev p; };
+
+layout(push_constant) uniform PC {
+  uint64_t plan_ptr;
+  uint64_t row_slot;
+  uint64_t latent;
+  int max_rank;
+  int relu2_input;
+} pc;
+
+const uint kLatentChunk = 512u;
+
+shared float xs[512];
+shared float partial[8][256];
+
+float load_x(float16_t v, int relu2) {
+  float f = float(v);
+  if (relu2 != 0) {
+    f = f > 0.0 ? f * f : 0.0;
+  }
+  return f;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  int block = int(gl_WorkGroupID.x);
+
+  int slot = (pc.row_slot != 0ul) ? IntRO(pc.row_slot).d[row] : 0;
+  if (slot < 0) return;
+
+  MergePlanDev plan = PlanRO(pc.plan_ptr).p;
+  int j_idx = 0;
+  while (j_idx + 1 < plan.count && block >= plan.chunk_off[j_idx + 1]) {
+    ++j_idx;
+  }
+  MergeJobDev jb = plan.job[j_idx];
+  MissLinear w = LinearRO(jb.table).d[slot];
+  if (w.d == 0ul || w.scale == 0.0) return;
+
+  uint rank = uint(w.rank);
+  uint in_dim = uint(jb.in_dim);
+  uint k0 = uint(block - plan.chunk_off[j_idx]) * kLatentChunk;
+  uint n = min(in_dim - k0, kLatentChunk);
+
+  uint64_t x_base = jb.x + (uint64_t(row) * uint64_t(in_dim) + uint64_t(k0)) * 2ul;
+  for (uint i = tid; i < n; i += 256u) {
+    xs[i] = load_x(HalfRO(x_base + uint64_t(i) * 2ul).d[0], pc.relu2_input);
+  }
+  barrier();
+
+  uint total_chunks = uint(plan.chunk_off[plan.count]);
+  uint64_t out_base = pc.latent + ((uint64_t(row) * uint64_t(total_chunks) + uint64_t(block)) * uint64_t(pc.max_rank)) * 4ul;
+
+  if (w.a != 0ul || w.at != 0ul) {
+    uint k = 2u * tid;
+    float x0 = (k < n) ? xs[k] : 0.0;
+    float x1 = (k + 1u < n) ? xs[k + 1u] : 0.0;
+    for (uint start = 0u; start < rank; start += 8u) {
+      uint count = min(8u, rank - start);
+      for (uint q = 0u; q < 8u; ++q) {
+        float val = 0.0;
+        if (q < count) {
+          uint j = start + q;
+          if (w.at != 0ul) {
+            if (k < n) {
+              uint64_t addr = w.at + (uint64_t(k0 + k) * uint64_t(rank) + uint64_t(j)) * 2ul;
+              val = fma(x0, float(HalfRO(addr).d[0]), val);
+            }
+            if (k + 1u < n) {
+              uint64_t addr = w.at + (uint64_t(k0 + k + 1u) * uint64_t(rank) + uint64_t(j)) * 2ul;
+              val = fma(x1, float(HalfRO(addr).d[0]), val);
+            }
+          } else {
+            uint64_t a_addr = w.a + (uint64_t(j) * uint64_t(in_dim) + uint64_t(k0 + k)) * 2ul;
+            if (k < n) {
+              val = fma(x0, float(HalfRO(a_addr).d[0]), val);
+            }
+            if (k + 1u < n) {
+              val = fma(x1, float(HalfRO(a_addr + 2ul).d[0]), val);
+            }
+          }
+        }
+        partial[q][tid] = val;
+      }
+      barrier();
+      if (tid < count) {
+        float sum = 0.0;
+        for (uint t = 0u; t < 256u; ++t) {
+          sum += partial[tid][t];
+        }
+        FloatWO(out_base + uint64_t(start + tid) * 4ul).d[0] = sum;
+      }
+      if (start + 8u < rank) {
+        barrier();
+      }
+    }
+  } else {
+    for (uint j = tid; j < rank; j += 256u) {
+      float sum = 0.0;
+      uint start_k = (j + rank - (k0 % rank)) % rank;
+      for (uint k = start_k; k < n; k += rank) {
+        sum += xs[k];
+      }
+      FloatWO(out_base + uint64_t(j) * 4ul).d[0] = sum;
+    }
+  }
+}

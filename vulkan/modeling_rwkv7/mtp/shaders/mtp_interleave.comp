@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint rows;
+  uint planes;
+  uint C;
+  uint pad;
+} pc;
+
+void main() {
+  const uint r = gl_WorkGroupID.x;
+  const uint p = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint64_t src_base = pc.src + (uint64_t(p) * uint64_t(pc.rows) + uint64_t(r)) * uint64_t(pc.C) * 2ul;
+  const uint64_t dst_base = pc.dst + (uint64_t(r) * uint64_t(pc.planes) + uint64_t(p)) * uint64_t(pc.C) * 2ul;
+  for (uint i = tid; i < pc.C; i += 256u) {
+    U16Out(dst_base + uint64_t(i) * 2ul).d[0] = U16In(src_base + uint64_t(i) * 2ul).d[0];
+  }
+}

@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out { uvec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t token_ids;
+  uint64_t emb;
+  uint64_t out_;
+  uint rows;
+  uint C;
+  uint use_vec8;
+  uint pad;
+} pc;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint64_t c64 = uint64_t(pc.C);
+  if (pc.use_vec8 != 0u) {
+    uint c_vec = pc.C >> 3;
+    uint64_t cv64 = uint64_t(c_vec);
+    for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+      int tok = I32In(pc.token_ids + uint64_t(row) * 4ul).d[0];
+      uint64_t src = pc.emb + uint64_t(tok) * cv64 * 16ul;
+      uint64_t dst = pc.out_ + uint64_t(row) * cv64 * 16ul;
+      for (uint i = tid; i < c_vec; i += 256u) {
+        Uvec4Out(dst + uint64_t(i) * 16ul).d[0] = Uvec4In(src + uint64_t(i) * 16ul).d[0];
+      }
+    }
+  } else {
+    for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+      int tok = I32In(pc.token_ids + uint64_t(row) * 4ul).d[0];
+      uint64_t src = pc.emb + uint64_t(tok) * c64 * 2ul;
+      uint64_t dst = pc.out_ + uint64_t(row) * c64 * 2ul;
+      for (uint i = tid; i < pc.C; i += 256u) {
+        U16Out(dst + uint64_t(i) * 2ul).d[0] = U16In(src + uint64_t(i) * 2ul).d[0];
+      }
+    }
+  }
+}

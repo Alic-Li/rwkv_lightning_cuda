@@ -1,0 +1,80 @@
+// SB6 W4/W6 row gather into FP16 [rows, K] (K % 32 == 0, Vulkan 1.2+).
+// Matches hip/quant/rwkv_asym_a16.hip bit-for-bit:
+//   W4: 16 bytes per 32-col group (4 uint32 words of 8x 4-bit unsigned codes)
+//   W6: 24 bytes per 32-col group (16 bytes low nibbles + 4 bytes bit4 + 4 bytes bit5)
+//   sm[group] = half2(scale, offset), w = fma(float(code), scale, offset)
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const int BITS = 4;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8R { uint8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32R { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t ids;
+  uint64_t q;
+  uint64_t sm;
+  uint64_t out_;
+  uint K;
+  uint rows;
+} pc;
+
+uint load_u32_bytewise(uint64_t addr) {
+  return uint(U8R(addr + 0ul).d[0]) |
+         (uint(U8R(addr + 1ul).d[0]) << 8u) |
+         (uint(U8R(addr + 2ul).d[0]) << 16u) |
+         (uint(U8R(addr + 3ul).d[0]) << 24u);
+}
+
+void main() {
+  const uint64_t groups_per_row = uint64_t(pc.K >> 5u);
+  const uint64_t group_bytes = uint64_t(4 * BITS);
+  const bool q_aligned4 = (pc.q & 3ul) == 0ul;
+
+  for (uint r = gl_WorkGroupID.x; r < pc.rows; r += gl_NumWorkGroups.x) {
+    const int id = I32R(pc.ids + uint64_t(r) * 4ul).d[0];
+    const uint64_t row_group_base = uint64_t(id) * groups_per_row;
+    const uint64_t out_row = pc.out_ + uint64_t(r) * uint64_t(pc.K) * 2ul;
+
+    for (uint k = gl_LocalInvocationID.x * 8u; k < pc.K; k += 256u * 8u) {
+      const uint64_t group = row_group_base + uint64_t(k >> 5u);
+      const uint part = (k >> 3u) & 3u;
+      const uint64_t src = pc.q + group * group_bytes;
+
+      const uint low = q_aligned4
+                           ? U32R(src + uint64_t(part) * 4ul).d[0]
+                           : load_u32_bytewise(src + uint64_t(part) * 4ul);
+      uint hi4 = 0u;
+      uint hi5 = 0u;
+      if (BITS == 6) {
+        hi4 = uint(U8R(src + uint64_t(16u + part)).d[0]);
+        hi5 = uint(U8R(src + uint64_t(20u + part)).d[0]);
+      }
+
+      const vec2 params = unpackHalf2x16(U32R(pc.sm + group * 4ul).d[0]);
+      const float scale = params.x;
+      const float offset = params.y;
+
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint code = (low >> (4u * j)) & 15u;
+        if (BITS == 6) {
+          code |= ((hi4 >> j) & 1u) << 4u;
+          code |= ((hi5 >> j) & 1u) << 5u;
+        }
+        const float w = fma(float(code), scale, offset);
+        F16W(out_row + uint64_t(k + j) * 2ul).d[0] = float16_t(w);
+      }
+    }
+  }
+}

@@ -1,0 +1,256 @@
+// Universal Vulkan 1.2 non-cooperative tiled FP16 GEMM (BM=64, BN=64, BK=32, 256 threads = 16x16).
+// Each thread computes a 4x4 FP32 accumulator tile. Uses f16vec4 loads and padded shared memory:
+//   sa[64][36] (4608 B) + sb[32][68] (4352 B) = 8960 B total.
+// Supports TRANS_B (spec const 1), OUT_F32 (spec const 0), arbitrary M/N/K, and Split-K (splits > 1).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool OUT_F32 = false;
+layout(constant_id = 1) const bool TRANS_B = false;
+layout(constant_id = 2) const bool RELU_SQ = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a;
+  uint64_t b;
+  uint64_t c;
+  uint64_t partial;
+  uint64_t stride_a;
+  uint64_t stride_b;
+  uint64_t stride_c;
+  uint M;
+  uint N;
+  uint K;
+  uint lda;
+  uint ldb;
+  uint ldc;
+  uint splits;
+  uint _pad;
+} pc;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint BAND = 8u;
+
+shared float16_t sa[64][36];
+shared float16_t sb[32][68];
+
+void main() {
+  const uint num_m = (pc.M + BM - 1u) / BM;
+  const uint num_n = (pc.N + BN - 1u) / BN;
+  const bool split_k = (pc.splits > 1u);
+  const uint split_idx = split_k ? gl_WorkGroupID.z : 0u;
+  const uint batch = split_k ? 0u : gl_WorkGroupID.z;
+
+  const uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint per_band = num_m * BAND;
+  const uint band = id / per_band;
+  const uint pos = id - band * per_band;
+  const uint width = min(BAND, num_n - band * BAND);
+  const uint m_base = (pos / width) * BM;
+  const uint n_base = (band * BAND + pos % width) * BN;
+
+  const uint64_t a_base = pc.a + uint64_t(batch) * pc.stride_a * 2ul;
+  const uint64_t b_base = pc.b + uint64_t(batch) * pc.stride_b * 2ul;
+  const uint64_t c_base = pc.c + uint64_t(batch) * pc.stride_c * (OUT_F32 ? 4ul : 2ul);
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 15u;
+  const uint ty = tid >> 4u;
+
+  const uint k_tiles = (pc.K + BK - 1u) / BK;
+  const uint tiles_per_split = split_k ? ((k_tiles + pc.splits - 1u) / pc.splits) : k_tiles;
+  const uint k_begin = split_idx * tiles_per_split * BK;
+  const uint k_end = min(pc.K, k_begin + tiles_per_split * BK);
+
+  const bool fast_a = ((pc.K & 3u) == 0u) && ((pc.lda & 3u) == 0u) && ((a_base & 7ul) == 0ul);
+  const bool fast_b = TRANS_B
+      ? (((pc.K & 3u) == 0u) && ((pc.ldb & 3u) == 0u) && ((b_base & 7ul) == 0ul))
+      : (((pc.N & 3u) == 0u) && ((pc.ldb & 3u) == 0u) && ((b_base & 7ul) == 0ul));
+
+  float acc[4][4];
+  [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[r][c] = 0.0;
+  }
+
+  const f16vec4 zero4 = f16vec4(0.0hf);
+  for (uint k0 = k_begin; k0 < k_end; k0 += BK) {
+    const uint k_len = min(BK, k_end - k0);
+    const uint k_vecs = k_len >> 2u;
+
+    // Load A[BM, BK] -> sa[64][36] (2 f16vec4 per thread)
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+      const uint idx = tid + h * 256u;
+      const uint r_loc = idx >> 3u;
+      const uint k4 = idx & 7u;
+      const uint k_off = k4 << 2u;
+      const uint m = m_base + r_loc;
+      if (fast_a) {
+        f16vec4 v = zero4;
+        if (m < pc.M && k4 < k_vecs) {
+          v = F16V4R(a_base + (uint64_t(m) * pc.lda + k0) * 2ul).d[k4];
+        }
+        sa[r_loc][k_off + 0u] = v.x;
+        sa[r_loc][k_off + 1u] = v.y;
+        sa[r_loc][k_off + 2u] = v.z;
+        sa[r_loc][k_off + 3u] = v.w;
+      } else {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          const uint k = k0 + k_off + j;
+          sa[r_loc][k_off + j] = (m < pc.M && k < k_end)
+              ? F16R(a_base + (uint64_t(m) * pc.lda + k) * 2ul).d[0]
+              : 0.0hf;
+        }
+      }
+    }
+
+    // Load B -> sb[32][68] (2 f16vec4 per thread)
+    if (TRANS_B) {
+      [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint idx = tid + h * 256u;
+        const uint n_loc = idx >> 3u;
+        const uint k4 = idx & 7u;
+        const uint k_off = k4 << 2u;
+        const uint n = n_base + n_loc;
+        if (fast_b) {
+          f16vec4 w = zero4;
+          if (n < pc.N && k4 < k_vecs) {
+            w = F16V4R(b_base + (uint64_t(n) * pc.ldb + k0) * 2ul).d[k4];
+          }
+          sb[k_off + 0u][n_loc] = w.x;
+          sb[k_off + 1u][n_loc] = w.y;
+          sb[k_off + 2u][n_loc] = w.z;
+          sb[k_off + 3u][n_loc] = w.w;
+        } else {
+          [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint k = k0 + k_off + j;
+            sb[k_off + j][n_loc] = (n < pc.N && k < k_end)
+                ? F16R(b_base + (uint64_t(n) * pc.ldb + k) * 2ul).d[0]
+                : 0.0hf;
+          }
+        }
+      }
+    } else {
+      const uint n_vecs = (n_base < pc.N) ? (min(BN, pc.N - n_base) >> 2u) : 0u;
+      [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint idx = tid + h * 256u;
+        const uint k_loc = idx >> 4u;
+        const uint n4 = idx & 15u;
+        const uint n_off = n4 << 2u;
+        const uint k = k0 + k_loc;
+        if (fast_b) {
+          f16vec4 w = zero4;
+          if (k < k_end && n4 < n_vecs) {
+            w = F16V4R(b_base + (uint64_t(k) * pc.ldb + n_base) * 2ul).d[n4];
+          }
+          sb[k_loc][n_off + 0u] = w.x;
+          sb[k_loc][n_off + 1u] = w.y;
+          sb[k_loc][n_off + 2u] = w.z;
+          sb[k_loc][n_off + 3u] = w.w;
+        } else {
+          [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint n = n_base + n_off + j;
+            sb[k_loc][n_off + j] = (k < k_end && n < pc.N)
+                ? F16R(b_base + (uint64_t(k) * pc.ldb + n) * 2ul).d[0]
+                : 0.0hf;
+          }
+        }
+      }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    const uint r0 = ty << 2u;
+    const uint c0 = tx << 2u;
+    for (uint kk = 0u; kk < k_len; ++kk) {
+      const float a0 = float(sa[r0 + 0u][kk]);
+      const float a1 = float(sa[r0 + 1u][kk]);
+      const float a2 = float(sa[r0 + 2u][kk]);
+      const float a3 = float(sa[r0 + 3u][kk]);
+      const float b0 = float(sb[kk][c0 + 0u]);
+      const float b1 = float(sb[kk][c0 + 1u]);
+      const float b2 = float(sb[kk][c0 + 2u]);
+      const float b3 = float(sb[kk][c0 + 3u]);
+      acc[0][0] = fma(a0, b0, acc[0][0]); acc[0][1] = fma(a0, b1, acc[0][1]);
+      acc[0][2] = fma(a0, b2, acc[0][2]); acc[0][3] = fma(a0, b3, acc[0][3]);
+      acc[1][0] = fma(a1, b0, acc[1][0]); acc[1][1] = fma(a1, b1, acc[1][1]);
+      acc[1][2] = fma(a1, b2, acc[1][2]); acc[1][3] = fma(a1, b3, acc[1][3]);
+      acc[2][0] = fma(a2, b0, acc[2][0]); acc[2][1] = fma(a2, b1, acc[2][1]);
+      acc[2][2] = fma(a2, b2, acc[2][2]); acc[2][3] = fma(a2, b3, acc[2][3]);
+      acc[3][0] = fma(a3, b0, acc[3][0]); acc[3][1] = fma(a3, b1, acc[3][1]);
+      acc[3][2] = fma(a3, b2, acc[3][2]); acc[3][3] = fma(a3, b3, acc[3][3]);
+    }
+    barrier();
+  }
+
+  const uint r0 = ty << 2u;
+  const uint c0 = tx << 2u;
+  const uint n0 = n_base + c0;
+  const bool n_vec_ok = (n0 + 3u < pc.N);
+
+  if (split_k) {
+    const bool p_vec = n_vec_ok && ((pc.N & 3u) == 0u) && ((pc.partial & 15ul) == 0ul);
+    const uint64_t split_base = pc.partial + uint64_t(split_idx) * uint64_t(pc.M) * uint64_t(pc.N) * 4ul;
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+      const uint m = m_base + r0 + r;
+      if (m >= pc.M) break;
+      if (p_vec) {
+        const uint64_t ptr = split_base + (uint64_t(m) * uint64_t(pc.N) + n0) * 4ul;
+        F32V4W(ptr).d[0] = vec4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+      } else {
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+          const uint n = n0 + c;
+          if (n < pc.N) {
+            F32W(split_base + (uint64_t(m) * uint64_t(pc.N) + n) * 4ul).d[0] = acc[r][c];
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const bool c_vec = n_vec_ok && ((pc.ldc & 3u) == 0u) &&
+                     ((c_base & (OUT_F32 ? 15ul : 7ul)) == 0ul);
+  [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+    const uint m = m_base + r0 + r;
+    if (m >= pc.M) break;
+    const uint64_t row_idx = uint64_t(m) * uint64_t(pc.ldc) + n0;
+    if (c_vec) {
+      vec4 v = vec4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+      if (RELU_SQ) {
+        v = max(v, vec4(0.0));
+        v *= v;
+      }
+      if (OUT_F32) F32V4W(c_base + row_idx * 4ul).d[0] = v;
+      else F16V4W(c_base + row_idx * 2ul).d[0] = f16vec4(v);
+    } else {
+      [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        const uint n = n0 + c;
+        if (n < pc.N) {
+          float val = acc[r][c];
+          if (RELU_SQ) {
+            val = max(val, 0.0);
+            val *= val;
+          }
+          const uint64_t idx = uint64_t(m) * uint64_t(pc.ldc) + n;
+          if (OUT_F32) F32W(c_base + idx * 4ul).d[0] = val;
+          else F16W(c_base + idx * 2ul).d[0] = float16_t(val);
+        }
+      }
+    }
+  }
+}

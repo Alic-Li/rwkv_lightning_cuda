@@ -1,0 +1,163 @@
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <iterator>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+#include "layer_norm.vk.hpp"
+#include "projection_buffer.hpp"
+#include "rwkv/vulkan/w8a16.hpp"
+
+namespace {
+// Use random half inputs to expose changes in the reduction tree.
+// Compare the rounded residual as well as the normalized output.
+void compare_split4(std::mt19937& rng, int m) {
+  constexpr int k = 736, n = 192;
+  Buffer<half> x(m * k), params(3 * n), input(m * n), y(m * n);
+  Buffer<half> expected(2 * m * n), actual(2 * m * n);
+  Buffer<std::int8_t> w(n * k);
+  Buffer<float> ws(m * n * 4);
+  std::uniform_real_distribution<float> sample(-1.f, 1.f);
+  for (auto& a : x.v) a = half(sample(rng));
+  for (auto& a : input.v) a = half(sample(rng));
+  for (auto& a : params.v) a = half(sample(rng));
+  for (int i = 0; i < n; ++i) params.v[i] = half((1.1f + sample(rng)) / 512.f);
+  for (auto& a : w.v) a = static_cast<std::int8_t>(int(rng() % 256) - 128);
+  x.send();
+  input.send();
+  params.send();
+  w.send();
+  for (bool fused : {false, true}) {
+    std::uint64_t partial = 0;
+    rwkv7_w8a16_linear_ex_launch(nullptr, m, k, n, x.p, w.p, params.p, W8BLayout::NK, y.p,
+                                 ws.p, ws.v.size() * sizeof(float), 4, false, true, fused ? &partial : nullptr);
+    if (fused && !partial) throw std::runtime_error("expected four partial planes");
+    auto& dst = fused ? actual : expected;
+    rwkv7_v3a_add_layer_norm_f16_launch(nullptr, m, n, input.p, fused ? nullptr : y.p,
+                                        params.p + n, params.p + 2 * n, dst.p, dst.p + m * n, 1e-5f, partial);
+    dst.receive();
+  }
+  if (std::memcmp(expected.v.data(), actual.v.data(), expected.v.size() * sizeof(half)))
+    throw std::runtime_error("fused W8A16 residual mismatch");
+}
+
+// One extra output column forces the generic NK path without changing
+// the row count or the accumulation order of a partial row group.
+void compare_paired(std::mt19937& rng, int m, int k, int n) {
+  Buffer<half> x(m * k), scales(n + 1), actual((m + 3) * n), expected(m * (n + 1));
+  Buffer<std::int8_t> w(k * (n + 1));
+  std::uniform_real_distribution<float> sample(-1.f, 1.f);
+  for (auto& a : x.v) a = half(sample(rng));
+  for (auto& a : scales.v) a = half((1.1f + sample(rng)) / 512.f);
+  for (auto& a : w.v) a = static_cast<std::int8_t>(int(rng() % 256) - 128);
+  x.send();
+  scales.send();
+  w.send();
+  for (bool relu : {false, true}) {
+    auto run = [&](int cols, Buffer<half>& dst) {
+      rwkv7_w8a16_linear_ex_launch(nullptr, m, k, cols, x.p, w.p, scales.p, W8BLayout::NK,
+                                   dst.p, nullptr, 0, 1, relu, true);
+      dst.receive();
+    };
+    std::fill(actual.v.begin(), actual.v.end(), half(-1024.f));
+    actual.send();
+    run(n, actual);
+    run(n + 1, expected);
+    for (int r = 0; r < m; ++r) {
+      if (std::memcmp(expected.v.data() + r * (n + 1), actual.v.data() + r * n, n * sizeof(half)))
+        throw std::runtime_error("paired GEMV mismatch");
+    }
+    for (int i = m * n; i < (m + 3) * n; ++i)
+      if (float(actual.v[i]) != -1024.f) throw std::runtime_error("paired GEMV wrote beyond the last row");
+  }
+}
+}  // namespace
+
+int main() {
+  // Small dyadic inputs keep every integer dot product exactly representable
+  // in FP32, including after scaling. Check the final FP16 rounding as well.
+
+  std::mt19937 rng(487);
+  int cases = 0;
+  // Cross tile boundaries in both directions to exercise the pipeline
+  // cache. Revisit the 96-row kernel on both sides of the 16-row
+  // boundary in its last band, interleaved with 64-row kernels.
+  for (int m : {8, 12, 13, 16, 15, 17, 24, 32, 31, 33, 34, 35, 40, 47, 48,
+                49, 64, 65, 128, 50, 96, 51, 97, 52, 127, 56, 64, 60, 63,
+                66, 79, 80, 81, 95, 112, 113, 65, 96, 64})
+    for (int k : {32, 96, 160, 320, 736, 1024})
+      for (int n : {64, 192}) {
+        const int guard = 64 * n;
+        Buffer<half> x(m * k * 3), scale(n * 3), out(m * n * 3 + guard);
+        Buffer<std::int8_t> w(n * k * 3);
+        // At 13 rows allow three disjoint four-plane projections. At 15
+        // only a single projection fits, exercising sequential reuse.
+        const int scratch = m * n * (m == 13 ? 12 : 6);
+        Buffer<float> ws(scratch + guard);
+        std::fill(out.v.begin(), out.v.end(), half(-1024.f));
+        std::fill(ws.v.begin(), ws.v.end(), -1024.f);
+        out.send();
+        ws.send();
+        for (auto& a : x.v) a = half((int(rng() % 15) - 7) / 8.f);
+        for (auto& a : w.v) a = static_cast<std::int8_t>(int(rng() % 256) - 128);
+        for (auto& a : scale.v) a = half((rng() % 7 + 1) / 512.f);
+        x.send();
+        w.send();
+        scale.send();
+        std::vector<float> ref(m * n * 3);
+        for (int z = 0; z < 3; z++)
+          for (int r = 0; r < m; r++)
+            for (int c = 0; c < n; c++) {
+              float sum = 0;
+              for (int j = 0; j < k; j++)
+                sum += float(x.v[(z * m + r) * k + j]) * w.v[(z * n + c) * k + j];
+              ref[(z * m + r) * n + c] = sum * float(scale.v[z * n + c]);
+            }
+        auto overwritten = [](auto x) { return float(x) != -1024.f; };
+        auto verify = [&](int count, bool relu, int split) {
+          out.receive();
+          // The three projections share one allocation. Catch writes into
+          // the next projection before the three-way call overwrites them.
+          if (std::any_of(out.v.begin() + count, out.v.end(), overwritten))
+            throw std::runtime_error("W8A16 projection wrote beyond the last row");
+          cases++;
+          for (int i = 0; i < count; i++) {
+            float v = relu ? std::max(0.f, ref[i]) : ref[i];
+            if (relu) v *= v;
+            if (float(half(v)) != float(out.v[i])) {
+              std::cerr << "M=" << m << " K=" << k << " N=" << n << " index=" << i << " split=" << split
+                        << " relu_sq=" << relu << " expected=" << float(half(v))
+                        << " actual=" << float(out.v[i]) << "\n";
+              throw std::runtime_error("W8A16 projection mismatch");
+            }
+          }
+        };
+        // Include empty trailing splits and spans shorter than the prefetch depth.
+        for (int split : {1, 2, 3, 4, 6})
+          if (split <= (m <= 12 ? (k + 127) / 128 : k / 32))
+            for (bool relu : {false, true}) {
+              rwkv7_w8a16_linear_ex_launch(nullptr, m, k, n, x.p, w.p, scale.p, W8BLayout::NK, out.p,
+                                           ws.p, scratch * sizeof(float), split, relu, true);
+              verify(m * n, relu, split);
+            }
+        rwkv7_w8a16_linear_3way_launch(nullptr, m, k, n, x.p, x.p + m * k, x.p + 2 * m * k, w.p,
+                                       w.p + k * n, w.p + 2 * k * n, scale.p, scale.p + n,
+                                       scale.p + 2 * n, out.p, out.p + m * n, out.p + 2 * m * n, ws.p,
+                                       scratch * sizeof(float));
+        verify(m * n * 3, false, 0);  // automatic split selection
+        ws.receive();
+        if (std::any_of(ws.v.end() - guard, ws.v.end(), overwritten))
+          throw std::runtime_error("W8A16 projection wrote beyond the last row");
+      }
+  constexpr int residual_rows[] = {16, 32, 33, 34, 35, 48, 49, 56, 63, 64, 65, 80, 81, 95, 96, 97, 128};
+  for (int m : residual_rows) compare_split4(rng, m);
+  for (int m = 4; m <= 12; ++m)
+    for (int k : {2560, 5120, 10240})
+      // 64 supports four columns per subgroup, 72 requires the two-column fallback.
+      for (int n : {64, 72}) compare_paired(rng, m, k, n);
+  std::cout << "108 bitwise paired GEMV matches\n";
+  std::cout << std::size(residual_rows) << " bitwise W8A16 residual matches\n";
+  std::cout << cases << " exact W8A16 projections\n";
+}

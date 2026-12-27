@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// NoRA / MiSS adapter latent projection + residual correction for single-row sparse FFN.
+// Mode 0: compute latent[rank] = A @ relu(preact)^2 (or MiSS scatter-add when a==0 && at==0)
+// Mode 1: out[c] = float16_t(float(out[c]) + scale * dot(D[c, :], latent))
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer IntBuf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FloatBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer LinearBuf {
+  int in_dim;
+  int out_dim;
+  int rank;
+  float scale;
+  uint64_t d_ptr;
+  uint64_t a_ptr;
+  uint64_t at_ptr;
+  uint64_t packed_d;
+  uint64_t packed_a;
+};
+
+layout(push_constant) uniform PC {
+  uint64_t table;
+  uint64_t row_slot;
+  uint64_t latent;
+  uint64_t preact;
+  uint64_t out_;
+  int C;
+  int F;
+  int mode;
+  int _pad;
+} pc;
+
+void main() {
+  const int slot = (pc.row_slot != 0ul) ? IntBuf(pc.row_slot).d[0] : 0;
+  if (slot < 0) return;
+
+  // sizeof(rwkv7_miss::Linear) == 56 bytes on LP64.
+  LinearBuf w = LinearBuf(pc.table + uint64_t(slot) * 56ul);
+  if (w.d_ptr == 0ul || w.scale == 0.0) return;
+
+  const uint gid = gl_GlobalInvocationID.x;
+
+  if (pc.mode == 0) {
+    // One thread per rank coordinate j in [0, w.rank).
+    if (int(gid) >= w.rank) return;
+    const uint j = gid;
+    float sum = 0.0;
+    for (int k = 0; k < pc.F; ++k) {
+      const float r = max(float(HalfBuf(pc.preact + uint64_t(k) * 2ul).d[0]), 0.0);
+      const float v = r * r;
+      if (v == 0.0) continue;
+      float a_val = 0.0;
+      if (w.at_ptr != 0ul) {
+        a_val = float(HalfBuf(w.at_ptr + (uint64_t(k) * uint64_t(w.rank) + uint64_t(j)) * 2ul).d[0]);
+      } else if (w.a_ptr != 0ul) {
+        a_val = float(HalfBuf(w.a_ptr + (uint64_t(j) * uint64_t(pc.F) + uint64_t(k)) * 2ul).d[0]);
+      } else {
+        a_val = (k % w.rank == int(j)) ? 1.0 : 0.0;
+      }
+      sum = fma(v, a_val, sum);
+    }
+    FloatBuf(pc.latent + uint64_t(j) * 4ul).d[0] = sum;
+  } else {
+    // One thread per output channel c in [0, C).
+    if (int(gid) >= pc.C) return;
+    const uint c = gid;
+    float dot = 0.0;
+    const uint64_t d_row = w.d_ptr + uint64_t(c) * uint64_t(w.rank) * 2ul;
+    for (int j = 0; j < w.rank; ++j) {
+      const float dv = float(HalfBuf(d_row + uint64_t(j) * 2ul).d[0]);
+      const float lv = FloatBuf(pc.latent + uint64_t(j) * 4ul).d[0];
+      dot = fma(dv, lv, dot);
+    }
+    const uint64_t out_off = uint64_t(c) * 2ul;
+    const float prev = float(HalfBuf(pc.out_ + out_off).d[0]);
+    HalfBuf(pc.out_ + out_off).d[0] = float16_t(fma(w.scale, dot, prev));
+  }
+}

@@ -1,0 +1,77 @@
+// Y[m, n] = v[m, n] + (v_first[m, n] - v[m, n]) * sigmoid(v0[n] + dot(X[m, :], W_t[n, :]))
+// Matches HIP linear_t_vres_f16_ntile_kernel.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t wt;
+  uint64_t v;
+  uint64_t v_first;
+  uint64_t v0;
+  uint64_t y;
+  uint M;
+  uint K;
+  uint N;
+} pc;
+
+float safe_sigmoid(float val) {
+  if (val >= 0.0) {
+    float e = exp(-val);
+    return 1.0 / (1.0 + e);
+  }
+  float e = exp(val);
+  return e / (1.0 + e);
+}
+
+void main() {
+  const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+  const uint m0 = gl_WorkGroupID.y * 4u;
+  if (n >= pc.N || m0 >= pc.M) return;
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_size = gl_SubgroupSize;
+  const uint m_cnt = min(4u, pc.M - m0);
+
+  const uint64_t w_row = pc.wt + uint64_t(n) * pc.K * 2ul;
+  const uint64_t x0 = pc.x + uint64_t(m0 + 0u) * pc.K * 2ul;
+  const uint64_t x1 = pc.x + uint64_t(m0 + 1u) * pc.K * 2ul;
+  const uint64_t x2 = pc.x + uint64_t(m0 + 2u) * pc.K * 2ul;
+  const uint64_t x3 = pc.x + uint64_t(m0 + 3u) * pc.K * 2ul;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  for (uint k = lane; k < pc.K; k += sg_size) {
+    const float wv = float(F16R(w_row).d[k]);
+    acc0 = fma(float(F16R(x0).d[k]), wv, acc0);
+    if (m_cnt > 1u) acc1 = fma(float(F16R(x1).d[k]), wv, acc1);
+    if (m_cnt > 2u) acc2 = fma(float(F16R(x2).d[k]), wv, acc2);
+    if (m_cnt > 3u) acc3 = fma(float(F16R(x3).d[k]), wv, acc3);
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (m_cnt > 1u) acc1 = subgroupAdd(acc1);
+  if (m_cnt > 2u) acc2 = subgroupAdd(acc2);
+  if (m_cnt > 3u) acc3 = subgroupAdd(acc3);
+
+  if (lane == 0u) {
+    const float bias = float(F16R(pc.v0).d[n]);
+    for (uint r = 0u; r < m_cnt; ++r) {
+      const float dot_val = (r == 0u) ? acc0 : (r == 1u ? acc1 : (r == 2u ? acc2 : acc3));
+      const uint64_t off = (uint64_t(m0 + r) * pc.N + n) * 2ul;
+      const float vv = float(F16R(pc.v + off).d[0]);
+      const float vf = float(F16R(pc.v_first + off).d[0]);
+      const float gate = safe_sigmoid(bias + dot_val);
+      F16W(pc.y + off).d[0] = float16_t(vv + (vf - vv) * gate);
+    }
+  }
+}

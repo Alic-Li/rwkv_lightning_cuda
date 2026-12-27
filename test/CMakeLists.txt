@@ -37,12 +37,14 @@ rwkv_add_unit_test(rwkv_sampler_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/sampl
 target_include_directories(rwkv_sampler_test PRIVATE ${RWKV_SAMPLING_DIR})
 
 # Explicit opt-in only. Each full-vocabulary trace needs a model and about 6 GiB.
-if(RWKV_GPU_BACKEND STREQUAL "HIP")
-  set_source_files_properties(inference/sampler_trace.cu PROPERTIES LANGUAGE HIP)
+if(RWKV_GPU_BACKEND STREQUAL "HIP" OR RWKV_GPU_BACKEND STREQUAL "CUDA")
+  if(RWKV_GPU_BACKEND STREQUAL "HIP")
+    set_source_files_properties(inference/sampler_trace.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  add_executable(rwkv_sampler_trace EXCLUDE_FROM_ALL inference/sampler_trace.cu)
+  target_include_directories(rwkv_sampler_trace PRIVATE ${RWKV_SAMPLING_DIR} ${RWKV_MODELING_DIR}/include)
+  target_link_libraries(rwkv_sampler_trace PRIVATE rwkv::backend)
 endif()
-add_executable(rwkv_sampler_trace EXCLUDE_FROM_ALL inference/sampler_trace.cu)
-target_include_directories(rwkv_sampler_trace PRIVATE ${RWKV_SAMPLING_DIR} ${RWKV_MODELING_DIR}/include)
-target_link_libraries(rwkv_sampler_trace PRIVATE rwkv::backend)
 
 rwkv_add_unit_test(rwkv_state_cache_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/state_cache_test.cpp)
 rwkv_add_unit_test(rwkv_inference_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/inference/inference_engine_test.cpp)
@@ -56,7 +58,7 @@ if(RWKV_GPU_BACKEND STREQUAL "CUDA")
   rwkv_add_unit_test(rwkv_w8a16_kernels_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/w8a16_kernels_test.cpp)
   rwkv_add_unit_test(rwkv_wkv_dplr_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv_dplr_test.cpp)
   set_tests_properties(rwkv_wkv_dplr_test PROPERTIES SKIP_RETURN_CODE 77)
-else()
+elseif(RWKV_GPU_BACKEND STREQUAL "HIP")
   rwkv_add_unit_test(rwkv_hip_fp16_autotune_test kernels/hip_fp16_autotune_test.cpp)
   add_test(NAME rwkv_hip_fp16_autotune_off_test COMMAND rwkv_hip_fp16_autotune_test --off)
   set_tests_properties(rwkv_hip_fp16_autotune_test PROPERTIES SKIP_RETURN_CODE 77

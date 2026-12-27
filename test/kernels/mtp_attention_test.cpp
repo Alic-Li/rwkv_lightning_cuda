@@ -1,4 +1,6 @@
-#ifdef RWKV_USE_HIP
+#ifdef RWKV_USE_VULKAN
+#include "mtp_attention.vk.hpp"
+#elif defined(RWKV_USE_HIP)
 #include "mtp_attention.hip.hpp"
 #else
 #include "mtp_attention.cuh"

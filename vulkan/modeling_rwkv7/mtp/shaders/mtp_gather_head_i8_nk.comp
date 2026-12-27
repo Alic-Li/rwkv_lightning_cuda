@@ -1,0 +1,40 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In { int8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8Out { int8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t ids;
+  uint64_t bytes;
+  uint64_t src_scale;
+  uint64_t dst_nk;
+  uint64_t dst_scale;
+  uint C;
+  uint pad;
+} pc;
+
+void main() {
+  const uint out_row = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const int row = I32In(pc.ids + uint64_t(out_row) * 4ul).d[0];
+  if (tid == 0u) {
+    U16Out(pc.dst_scale + uint64_t(out_row) * 2ul).d[0] =
+        U16In(pc.src_scale + uint64_t(row) * 2ul).d[0];
+  }
+  const uint64_t src_base = pc.bytes + uint64_t(row) * uint64_t(pc.C);
+  const uint64_t dst_base = pc.dst_nk + uint64_t(out_row) * uint64_t(pc.C);
+  for (uint c = tid; c < pc.C; c += 256u) {
+    I8Out(dst_base + uint64_t(c)).d[0] = I8In(src_base + uint64_t(c)).d[0];
+  }
+}

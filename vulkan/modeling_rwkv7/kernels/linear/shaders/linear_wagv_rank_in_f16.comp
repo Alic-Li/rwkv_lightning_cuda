@@ -1,0 +1,189 @@
+// Fused multi-group low-rank input projection for WAG (3 groups) or WAGV (4 groups).
+// y_g[m, r] = dot(x_g[m, :], wt_g[r, :])
+// Packs all groups into a flat column grid (ZERO empty WGs) with local_size_x=32 (512 real warps on 2.9B).
+// Uses 16B uvec4 loads + 2x-unrolled MLP loop for M_ROWS=1 (spec const 0).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+// Non-split GEMV uses only the first 120 bytes of RankInParams.
+layout(push_constant, std430) uniform RankInParams {
+  uint64_t x[4];
+  uint64_t wt[4];
+  uint64_t y[4];
+  uint R[4];
+  uint M;
+  uint K;
+} p;
+
+float dot8(uvec4 wu, uvec4 xu) {
+  float s = 0.0;
+  vec2 w0 = unpackHalf2x16(wu.x); vec2 x0 = unpackHalf2x16(xu.x);
+  s = fma(x0.x, w0.x, s); s = fma(x0.y, w0.y, s);
+  vec2 w1 = unpackHalf2x16(wu.y); vec2 x1 = unpackHalf2x16(xu.y);
+  s = fma(x1.x, w1.x, s); s = fma(x1.y, w1.y, s);
+  vec2 w2 = unpackHalf2x16(wu.z); vec2 x2 = unpackHalf2x16(xu.z);
+  s = fma(x2.x, w2.x, s); s = fma(x2.y, w2.y, s);
+  vec2 w3 = unpackHalf2x16(wu.w); vec2 x3 = unpackHalf2x16(xu.w);
+  s = fma(x3.x, w3.x, s); s = fma(x3.y, w3.y, s);
+  return s;
+}
+
+void main() {
+  const uint total_R = p.R[0] + p.R[1] + p.R[2] + p.R[3];
+  const uint c = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+  const uint m0 = gl_WorkGroupID.y * M_ROWS;
+  if (c >= total_R || m0 >= p.M) return;
+
+  uint group = 0u;
+  uint r = c;
+  if (r >= p.R[0]) {
+    r -= p.R[0]; group = 1u;
+    if (r >= p.R[1]) {
+      r -= p.R[1]; group = 2u;
+      if (r >= p.R[2]) {
+        r -= p.R[2]; group = 3u;
+      }
+    }
+  }
+  const uint R = p.R[group];
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_size = gl_SubgroupSize;
+  const uint m_cnt = (M_ROWS == 1u) ? 1u : min(M_ROWS, p.M - m0);
+
+  const uint64_t x_ptr = p.x[group];
+  const uint64_t wt_ptr = p.wt[group];
+  const uint64_t y_ptr = p.y[group];
+
+  const uint64_t w_row = wt_ptr + uint64_t(r) * p.K * 2ul;
+  const uint64_t x0 = x_ptr + uint64_t(m0 + 0u) * p.K * 2ul;
+  const uint64_t x1 = x_ptr + uint64_t(m0 + 1u) * p.K * 2ul;
+  const uint64_t x2 = x_ptr + uint64_t(m0 + 2u) * p.K * 2ul;
+  const uint64_t x3 = x_ptr + uint64_t(m0 + 3u) * p.K * 2ul;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  const bool u4_ok = ((p.K & 7u) == 0u) && ((x_ptr & 15ul) == 0ul) && ((wt_ptr & 15ul) == 0ul);
+  const bool v4_ok = !u4_ok && ((p.K & 3u) == 0u) && ((x_ptr & 7ul) == 0ul) && ((wt_ptr & 7ul) == 0ul);
+  uint k_start = 0u;
+
+  if (u4_ok) {
+    const uint k8 = p.K >> 3u;
+    k_start = k8 << 3u;
+    if (M_ROWS == 1u) {
+      float acc0_b = 0.0;
+      uint i = lane;
+      const uint stride2 = sg_size << 1u;
+      for (; i + sg_size < k8; i += stride2) {
+        const uvec4 wu_a = U4R(w_row).d[i];
+        const uvec4 xu_a = U4R(x0).d[i];
+        const uint i2 = i + sg_size;
+        const uvec4 wu_b = U4R(w_row).d[i2];
+        const uvec4 xu_b = U4R(x0).d[i2];
+        acc0 += dot8(wu_a, xu_a);
+        acc0_b += dot8(wu_b, xu_b);
+      }
+      if (i < k8) {
+        acc0 += dot8(U4R(w_row).d[i], U4R(x0).d[i]);
+      }
+      acc0 += acc0_b;
+    } else if (m_cnt == 4u && sg_size == 32u && k8 % 320u == 0u) {
+      // Fetch ten consecutive weight vectors per lane. Preserve the
+      // ascending dot8 accumulation order in every row.
+      for (uint i = lane; i < k8; i += 320u) {
+        uvec4 w[10];
+        [[unroll]] for (uint j = 0; j < 10; ++j)
+          w[j] = U4R(w_row).d[i + j * 32u];
+        [[unroll]] for (uint j = 0; j < 10; ++j) {
+          const uint idx = i + j * 32u;
+          acc0 += dot8(w[j], U4R(x0).d[idx]);
+          acc1 += dot8(w[j], U4R(x1).d[idx]);
+          acc2 += dot8(w[j], U4R(x2).d[idx]);
+          acc3 += dot8(w[j], U4R(x3).d[idx]);
+        }
+      }
+    } else if (m_cnt == 4u) {
+      for (uint i = lane; i < k8; i += sg_size) {
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8(wu, U4R(x0).d[i]);
+        acc1 += dot8(wu, U4R(x1).d[i]);
+        acc2 += dot8(wu, U4R(x2).d[i]);
+        acc3 += dot8(wu, U4R(x3).d[i]);
+      }
+    } else {
+      for (uint i = lane; i < k8; i += sg_size) {
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8(wu, U4R(x0).d[i]);
+        if (m_cnt > 1u) acc1 += dot8(wu, U4R(x1).d[i]);
+        if (m_cnt > 2u) acc2 += dot8(wu, U4R(x2).d[i]);
+        if (m_cnt > 3u) acc3 += dot8(wu, U4R(x3).d[i]);
+      }
+    }
+  } else if (v4_ok) {
+    const uint k4 = p.K >> 2u;
+    k_start = k4 << 2u;
+    for (uint i = lane; i < k4; i += sg_size) {
+      const vec4 wv = vec4(F16V4R(w_row).d[i]);
+      const vec4 xv0 = vec4(F16V4R(x0).d[i]);
+      acc0 = fma(xv0.x, wv.x, acc0); acc0 = fma(xv0.y, wv.y, acc0);
+      acc0 = fma(xv0.z, wv.z, acc0); acc0 = fma(xv0.w, wv.w, acc0);
+      if (M_ROWS > 1u) {
+        if (m_cnt > 1u) {
+          const vec4 xv1 = vec4(F16V4R(x1).d[i]);
+          acc1 = fma(xv1.x, wv.x, acc1); acc1 = fma(xv1.y, wv.y, acc1);
+          acc1 = fma(xv1.z, wv.z, acc1); acc1 = fma(xv1.w, wv.w, acc1);
+        }
+        if (m_cnt > 2u) {
+          const vec4 xv2 = vec4(F16V4R(x2).d[i]);
+          acc2 = fma(xv2.x, wv.x, acc2); acc2 = fma(xv2.y, wv.y, acc2);
+          acc2 = fma(xv2.z, wv.z, acc2); acc2 = fma(xv2.w, wv.w, acc2);
+        }
+        if (m_cnt > 3u) {
+          const vec4 xv3 = vec4(F16V4R(x3).d[i]);
+          acc3 = fma(xv3.x, wv.x, acc3); acc3 = fma(xv3.y, wv.y, acc3);
+          acc3 = fma(xv3.z, wv.z, acc3); acc3 = fma(xv3.w, wv.w, acc3);
+        }
+      }
+    }
+  }
+
+  for (uint k = k_start + lane; k < p.K; k += sg_size) {
+    const float wv = float(F16R(w_row).d[k]);
+    acc0 = fma(float(F16R(x0).d[k]), wv, acc0);
+    if (M_ROWS > 1u) {
+      if (m_cnt > 1u) acc1 = fma(float(F16R(x1).d[k]), wv, acc1);
+      if (m_cnt > 2u) acc2 = fma(float(F16R(x2).d[k]), wv, acc2);
+      if (m_cnt > 3u) acc3 = fma(float(F16R(x3).d[k]), wv, acc3);
+    }
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (M_ROWS > 1u) {
+    if (m_cnt > 1u) acc1 = subgroupAdd(acc1);
+    if (m_cnt > 2u) acc2 = subgroupAdd(acc2);
+    if (m_cnt > 3u) acc3 = subgroupAdd(acc3);
+  }
+
+  if (lane == 0u) {
+    F16W(y_ptr + (uint64_t(m0 + 0u) * R + r) * 2ul).d[0] = float16_t(acc0);
+    if (M_ROWS > 1u) {
+      if (m_cnt > 1u) F16W(y_ptr + (uint64_t(m0 + 1u) * R + r) * 2ul).d[0] = float16_t(acc1);
+      if (m_cnt > 2u) F16W(y_ptr + (uint64_t(m0 + 2u) * R + r) * 2ul).d[0] = float16_t(acc2);
+      if (m_cnt > 3u) F16W(y_ptr + (uint64_t(m0 + 3u) * R + r) * 2ul).d[0] = float16_t(acc3);
+    }
+  }
+}

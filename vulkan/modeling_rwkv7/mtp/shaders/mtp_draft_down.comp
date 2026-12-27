@@ -1,0 +1,61 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Two 64-lane halves share a row of the 16384 -> 4096 draft FFN down projection.
+// Accumulates in FP32 and writes one FP16 output per workgroup.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t weight;
+  uint64_t out_;
+  uint C4;
+  uint pad;
+} pc;
+
+shared float s_sum[128];
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint64_t row_w = pc.weight + uint64_t(row) * uint64_t(pc.C4) * 2ul;
+
+  float sum = 0.0;
+  for (uint k = tid * 8u; k < pc.C4; k += 128u * 8u) {
+    const uint64_t byte_off = uint64_t(k) * 2ul;
+    const uvec4 a = Uvec4In(pc.x + byte_off).d[0];
+    const uvec4 b = Uvec4In(row_w + byte_off).d[0];
+    const vec2 a0 = unpackHalf2x16(a.x);
+    const vec2 a1 = unpackHalf2x16(a.y);
+    const vec2 a2 = unpackHalf2x16(a.z);
+    const vec2 a3 = unpackHalf2x16(a.w);
+    const vec2 b0 = unpackHalf2x16(b.x);
+    const vec2 b1 = unpackHalf2x16(b.y);
+    const vec2 b2 = unpackHalf2x16(b.z);
+    const vec2 b3 = unpackHalf2x16(b.w);
+    sum = fma(a0.x, b0.x, sum);
+    sum = fma(a0.y, b0.y, sum);
+    sum = fma(a1.x, b1.x, sum);
+    sum = fma(a1.y, b1.y, sum);
+    sum = fma(a2.x, b2.x, sum);
+    sum = fma(a2.y, b2.y, sum);
+    sum = fma(a3.x, b3.x, sum);
+    sum = fma(a3.y, b3.y, sum);
+  }
+
+  s_sum[tid] = sum;
+  barrier();
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+    barrier();
+  }
+  if (tid == 0u) {
+    U16Out(pc.out_ + uint64_t(row) * 2ul).d[0] = uint16_t(packHalf2x16(vec2(s_sum[0], 0.0)) & 0xffffu);
+  }
+}

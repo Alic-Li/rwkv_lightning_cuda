@@ -1,0 +1,346 @@
+// Fused multi-group low-rank output projection for WAG (3 groups) or WAGV (4 groups).
+// Group 0 (w): tanh(w1) @ w2_t^T -> w
+// Group 1 (a): a1 @ a2_t^T -> a
+// Group 2 (g): sigmoid(g1) @ g2_t^T -> g
+// Group 3 (v): v + (v_first - v) * sigmoid(v0 + v1 @ v2_t^T) -> v_out
+// local_size_x = 256:
+//   - For K <= 128 aligned to 8 (w/a/v on 2.9B): 8 lanes/col (32 cols/WG), 16B uvec4 loads,
+//     subgroupShuffleXor(4,2,1) reduction -> 100% warp utilization, 8x fewer s_in loads & barriers!
+//   - For K > 128 (g on 2.9B): one column per subgroup, or four with WIDE_COLUMNS.
+//     Both paths use 16B uvec4 loads and subgroupAdd.
+// Activated inputs are cached in shared memory when K <= 512 (4 * 512 * 4 = 8 KiB).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifdef WIDE_COLUMNS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+#include "rank_out_params.glsl"
+
+shared float s_in[4][512];
+
+float safe_tanh(float z) {
+  float c = clamp(z, -20.0, 20.0);
+  float e = exp(-2.0 * abs(c));
+  float t = (1.0 - e) / (1.0 + e);
+  return c < 0.0 ? -t : t;
+}
+
+float safe_sigmoid(float z) {
+  if (z >= 0.0) {
+    float e = exp(-z);
+    return 1.0 / (1.0 + e);
+  }
+  float e = exp(z);
+  return e / (1.0 + e);
+}
+
+float apply_group_act(float z, uint group) {
+  if (group == 0u) return safe_tanh(z);
+  if (group == 2u) return safe_sigmoid(z);
+  return z;
+}
+
+float dot8_smem(uvec4 wu, uint row, uint k) {
+  float s = 0.0;
+  vec2 w0 = unpackHalf2x16(wu.x);
+  s = fma(s_in[row][k + 0u], w0.x, s); s = fma(s_in[row][k + 1u], w0.y, s);
+  vec2 w1 = unpackHalf2x16(wu.y);
+  s = fma(s_in[row][k + 2u], w1.x, s); s = fma(s_in[row][k + 3u], w1.y, s);
+  vec2 w2 = unpackHalf2x16(wu.z);
+  s = fma(s_in[row][k + 4u], w2.x, s); s = fma(s_in[row][k + 5u], w2.y, s);
+  vec2 w3 = unpackHalf2x16(wu.w);
+  s = fma(s_in[row][k + 6u], w3.x, s); s = fma(s_in[row][k + 7u], w3.y, s);
+  return s;
+}
+
+void write_col(uint group, uint64_t y_ptr, uint m0, uint m_cnt, uint n,
+               float acc0, float acc1, float acc2, float acc3) {
+#ifndef DIRECT_PARAMS
+  RankOutParams p = RankOutParams(pc.params);
+#endif
+  if (M_ROWS == 1u) {
+    float sum = acc0;
+    const uint64_t off = (uint64_t(m0) * p.C + n) * 2ul;
+    if (group == 3u) {
+      const float vv = float(F16R(p.v + off).d[0]);
+      const float vf = float(F16R(p.v_first + off).d[0]);
+      const float bias = float(F16R(p.v0).d[n]);
+      sum = vv + (vf - vv) * safe_sigmoid(bias + sum);
+    }
+    F16W(y_ptr + off).d[0] = float16_t(sum);
+    return;
+  }
+  for (uint r = 0u; r < m_cnt; ++r) {
+    float sum = (r == 0u) ? acc0 : (r == 1u ? acc1 : (r == 2u ? acc2 : acc3));
+    const uint64_t off = (uint64_t(m0 + r) * p.C + n) * 2ul;
+    if (group == 3u) {
+      const float vv = float(F16R(p.v + off).d[0]);
+      const float vf = float(F16R(p.v_first + off).d[0]);
+      const float bias = float(F16R(p.v0).d[n]);
+      sum = vv + (vf - vv) * safe_sigmoid(bias + sum);
+    }
+    F16W(y_ptr + off).d[0] = float16_t(sum);
+  }
+}
+
+void main() {
+#ifndef DIRECT_PARAMS
+  RankOutParams p = RankOutParams(pc.params);
+#endif
+  const uint group = gl_WorkGroupID.z;
+  const uint m0 = gl_WorkGroupID.y * M_ROWS;
+  if (m0 >= p.M) return;
+
+  const uint K = p.K[group];
+  const uint64_t wt_ptr = p.wt[group];
+  const uint sg_size = gl_SubgroupSize;
+  const bool u4_w_ok = ((K & 7u) == 0u) && ((wt_ptr & 15ul) == 0ul);
+  const bool fast_l8 = (K <= 128u) && u4_w_ok && (sg_size >= 8u) && ((sg_size & 7u) == 0u);
+
+#ifdef WIDE_COLUMNS
+  const uint cols_per_wg = 32u;
+#else
+  const uint cols_per_wg = fast_l8 ? 32u : gl_NumSubgroups;
+#endif
+  if (gl_WorkGroupID.x * cols_per_wg >= p.C) return;
+
+  const uint m_cnt = (M_ROWS == 1u) ? 1u : min(M_ROWS, p.M - m0);
+  const uint64_t x_ptr = p.x[group];
+  const uint64_t y_ptr = p.y[group];
+  const uint tid = gl_LocalInvocationIndex;
+
+  const bool use_smem = (K <= 512u);
+  const bool vec_x_ok = ((K & 3u) == 0u) && ((x_ptr & 7ul) == 0ul);
+  const bool vec_w_ok = ((K & 3u) == 0u) && ((wt_ptr & 7ul) == 0ul);
+
+  if (use_smem) {
+    if (M_ROWS == 1u && vec_x_ok) {
+      const uint k4 = K >> 2u;
+      if (tid < k4) {
+        const uint k = tid << 2u;
+        const vec4 zv = vec4(F16V4R(x_ptr + (uint64_t(m0) * K + k) * 2ul).d[0]);
+        s_in[0][k + 0u] = apply_group_act(zv.x, group);
+        s_in[0][k + 1u] = apply_group_act(zv.y, group);
+        s_in[0][k + 2u] = apply_group_act(zv.z, group);
+        s_in[0][k + 3u] = apply_group_act(zv.w, group);
+      }
+    } else if (vec_x_ok) {
+      const uint k4 = K >> 2u;
+      const uint total4 = m_cnt * k4;
+      for (uint idx4 = tid; idx4 < total4; idx4 += 256u) {
+        const uint r = idx4 / k4;
+        const uint c4 = idx4 - r * k4;
+        const uint k = c4 << 2u;
+        const vec4 zv = vec4(F16V4R(x_ptr + (uint64_t(m0 + r) * K + k) * 2ul).d[0]);
+        s_in[r][k + 0u] = apply_group_act(zv.x, group);
+        s_in[r][k + 1u] = apply_group_act(zv.y, group);
+        s_in[r][k + 2u] = apply_group_act(zv.z, group);
+        s_in[r][k + 3u] = apply_group_act(zv.w, group);
+      }
+    } else {
+      const uint total = m_cnt * K;
+      for (uint idx = tid; idx < total; idx += 256u) {
+        const uint r = idx / K;
+        const uint k = idx - r * K;
+        const float z = float(F16R(x_ptr + (uint64_t(m0 + r) * K + k) * 2ul).d[0]);
+        s_in[r][k] = apply_group_act(z, group);
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  // Fast 8-lanes-per-column path for K <= 128 (w, a, v on 2.9B): 100% lane utilization, 128B coalesced uvec4.
+  if (fast_l8) {
+    const uint col_in_wg = tid >> 3u;
+    const uint lane_in_col = tid & 7u;
+    const uint n = gl_WorkGroupID.x * 32u + col_in_wg;
+    const uint n_safe = min(n, p.C - 1u);
+    const uint64_t w_row = wt_ptr + uint64_t(n_safe) * K * 2ul;
+    const uint k8 = K >> 3u;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    if (M_ROWS == 1u) {
+      for (uint i = lane_in_col; i < k8; i += 8u) {
+        acc0 += dot8_smem(U4R(w_row).d[i], 0u, i << 3u);
+      }
+    } else if (m_cnt == 4u) {
+      for (uint i = lane_in_col; i < k8; i += 8u) {
+        const uint k = i << 3u;
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8_smem(wu, 0u, k);
+        acc1 += dot8_smem(wu, 1u, k);
+        acc2 += dot8_smem(wu, 2u, k);
+        acc3 += dot8_smem(wu, 3u, k);
+      }
+    } else {
+      for (uint i = lane_in_col; i < k8; i += 8u) {
+        const uint k = i << 3u;
+        const uvec4 wu = U4R(w_row).d[i];
+        acc0 += dot8_smem(wu, 0u, k);
+        if (m_cnt > 1u) acc1 += dot8_smem(wu, 1u, k);
+        if (m_cnt > 2u) acc2 += dot8_smem(wu, 2u, k);
+        if (m_cnt > 3u) acc3 += dot8_smem(wu, 3u, k);
+      }
+    }
+
+    acc0 += subgroupShuffleXor(acc0, 4u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    if (M_ROWS > 1u) {
+      if (m_cnt > 1u) {
+        acc1 += subgroupShuffleXor(acc1, 4u);
+        acc1 += subgroupShuffleXor(acc1, 2u);
+        acc1 += subgroupShuffleXor(acc1, 1u);
+      }
+      if (m_cnt > 2u) {
+        acc2 += subgroupShuffleXor(acc2, 4u);
+        acc2 += subgroupShuffleXor(acc2, 2u);
+        acc2 += subgroupShuffleXor(acc2, 1u);
+      }
+      if (m_cnt > 3u) {
+        acc3 += subgroupShuffleXor(acc3, 4u);
+        acc3 += subgroupShuffleXor(acc3, 2u);
+        acc3 += subgroupShuffleXor(acc3, 1u);
+      }
+    }
+
+    if (lane_in_col == 0u && n < p.C) {
+      write_col(group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
+    }
+    return;
+  }
+
+#ifdef WIDE_COLUMNS
+  // Each subgroup reuses its four input rows across four columns.
+  // Use the original 32-lane K stripes independently for each column.
+  const uint lane = gl_SubgroupInvocationID;
+  const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID;
+  vec4 acc[4];
+  [[unroll]] for (uint c = 0; c < 4u; ++c) acc[c] = vec4(0.0);
+  for (uint i = lane; i < (K >> 3u); i += 32u) {
+    uvec4 weights[4];
+    [[unroll]] for (uint c = 0; c < 4u; ++c) {
+      const uint64_t row = wt_ptr + uint64_t(n + c * 8u) * K * 2ul;
+      weights[c] = U4R(row).d[i];
+    }
+    [[unroll]] for (uint r = 0; r < 4u; ++r) {
+      if (r < m_cnt) {
+        [[unroll]] for (uint c = 0; c < 4u; ++c)
+          acc[c][r] += dot8_smem(weights[c], r, i << 3u);
+      }
+    }
+  }
+  [[unroll]] for (uint c = 0; c < 4u; ++c) {
+    const vec4 a = subgroupAdd(acc[c]);
+    if (lane == 0u) write_col(group, y_ptr, m0, m_cnt, n + c * 8u, a.x, a.y, a.z, a.w);
+  }
+#else
+  // General 1-subgroup-per-column path (g with K=256, or fallback).
+  const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+  if (n >= p.C) return;
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint64_t w_row = wt_ptr + uint64_t(n) * K * 2ul;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  if (use_smem) {
+    if (u4_w_ok) {
+      const uint k8 = K >> 3u;
+      if (M_ROWS == 1u) {
+        for (uint i = lane; i < k8; i += sg_size) {
+          acc0 += dot8_smem(U4R(w_row).d[i], 0u, i << 3u);
+        }
+      } else if (m_cnt == 4u) {
+        for (uint i = lane; i < k8; i += sg_size) {
+          const uint k = i << 3u;
+          const uvec4 wu = U4R(w_row).d[i];
+          acc0 += dot8_smem(wu, 0u, k);
+          acc1 += dot8_smem(wu, 1u, k);
+          acc2 += dot8_smem(wu, 2u, k);
+          acc3 += dot8_smem(wu, 3u, k);
+        }
+      } else {
+        for (uint i = lane; i < k8; i += sg_size) {
+          const uint k = i << 3u;
+          const uvec4 wu = U4R(w_row).d[i];
+          acc0 += dot8_smem(wu, 0u, k);
+          if (m_cnt > 1u) acc1 += dot8_smem(wu, 1u, k);
+          if (m_cnt > 2u) acc2 += dot8_smem(wu, 2u, k);
+          if (m_cnt > 3u) acc3 += dot8_smem(wu, 3u, k);
+        }
+      }
+    } else if (vec_w_ok) {
+      const uint k4 = K >> 2u;
+      for (uint i = lane; i < k4; i += sg_size) {
+        const uint k = i << 2u;
+        const vec4 wv = vec4(F16V4R(w_row).d[i]);
+        acc0 = fma(s_in[0][k + 0u], wv.x, acc0); acc0 = fma(s_in[0][k + 1u], wv.y, acc0);
+        acc0 = fma(s_in[0][k + 2u], wv.z, acc0); acc0 = fma(s_in[0][k + 3u], wv.w, acc0);
+        if (M_ROWS > 1u) {
+          if (m_cnt > 1u) {
+            acc1 = fma(s_in[1][k + 0u], wv.x, acc1); acc1 = fma(s_in[1][k + 1u], wv.y, acc1);
+            acc1 = fma(s_in[1][k + 2u], wv.z, acc1); acc1 = fma(s_in[1][k + 3u], wv.w, acc1);
+          }
+          if (m_cnt > 2u) {
+            acc2 = fma(s_in[2][k + 0u], wv.x, acc2); acc2 = fma(s_in[2][k + 1u], wv.y, acc2);
+            acc2 = fma(s_in[2][k + 2u], wv.z, acc2); acc2 = fma(s_in[2][k + 3u], wv.w, acc2);
+          }
+          if (m_cnt > 3u) {
+            acc3 = fma(s_in[3][k + 0u], wv.x, acc3); acc3 = fma(s_in[3][k + 1u], wv.y, acc3);
+            acc3 = fma(s_in[3][k + 2u], wv.z, acc3); acc3 = fma(s_in[3][k + 3u], wv.w, acc3);
+          }
+        }
+      }
+    } else {
+      for (uint k = lane; k < K; k += sg_size) {
+        const float wv = float(F16R(w_row).d[k]);
+        acc0 = fma(s_in[0][k], wv, acc0);
+        if (M_ROWS > 1u) {
+          if (m_cnt > 1u) acc1 = fma(s_in[1][k], wv, acc1);
+          if (m_cnt > 2u) acc2 = fma(s_in[2][k], wv, acc2);
+          if (m_cnt > 3u) acc3 = fma(s_in[3][k], wv, acc3);
+        }
+      }
+    }
+  } else {
+    for (uint k = lane; k < K; k += sg_size) {
+      const float wv = float(F16R(w_row).d[k]);
+      acc0 = fma(apply_group_act(float(F16R(x_ptr + (uint64_t(m0 + 0u) * K + k) * 2ul).d[0]), group), wv, acc0);
+      if (M_ROWS > 1u) {
+        if (m_cnt > 1u) acc1 = fma(apply_group_act(float(F16R(x_ptr + (uint64_t(m0 + 1u) * K + k) * 2ul).d[0]), group), wv, acc1);
+        if (m_cnt > 2u) acc2 = fma(apply_group_act(float(F16R(x_ptr + (uint64_t(m0 + 2u) * K + k) * 2ul).d[0]), group), wv, acc2);
+        if (m_cnt > 3u) acc3 = fma(apply_group_act(float(F16R(x_ptr + (uint64_t(m0 + 3u) * K + k) * 2ul).d[0]), group), wv, acc3);
+      }
+    }
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (M_ROWS > 1u) {
+    if (m_cnt > 1u) acc1 = subgroupAdd(acc1);
+    if (m_cnt > 2u) acc2 = subgroupAdd(acc2);
+    if (m_cnt > 3u) acc3 = subgroupAdd(acc3);
+  }
+
+  if (lane == 0u) {
+    write_col(group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
+  }
+#endif
+}

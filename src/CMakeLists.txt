@@ -40,6 +40,13 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
     ${PROJECT_SOURCE_DIR}/hip/quant/rwkv_asym_a16.hip
     ${PROJECT_SOURCE_DIR}/hip/sampling.hip
   )
+elseif(RWKV_GPU_BACKEND STREQUAL "VULKAN")
+  set(RWKV_CORE_GPU_SOURCES
+    ${PROJECT_SOURCE_DIR}/vulkan/rwkv7_fast_v4.cpp
+    ${PROJECT_SOURCE_DIR}/vulkan/quant/rwkv_quantized.cpp
+    ${PROJECT_SOURCE_DIR}/vulkan/quant/rwkv_asym_a16.cpp
+    ${PROJECT_SOURCE_DIR}/vulkan/sampling.cpp
+  )
 else()
   set(RWKV_CORE_GPU_SOURCES
     ${PROJECT_SOURCE_DIR}/cuda/rwkv7_fast_v4.cu
@@ -76,6 +83,12 @@ if(RWKV_GPU_BACKEND STREQUAL "HIP")
   target_compile_definitions(rwkv7_fast_backend_core PUBLIC RWKV_USE_HIP)
   target_link_libraries(rwkv7_fast_backend_core PUBLIC
     hip::host roc::hipblas roc::hipblaslt hip::hiprand ${RWKV_SQLITE_TARGET}
+  )
+elseif(RWKV_GPU_BACKEND STREQUAL "VULKAN")
+  target_include_directories(rwkv7_fast_backend_core PUBLIC ${PROJECT_SOURCE_DIR}/vulkan/include)
+  target_compile_definitions(rwkv7_fast_backend_core PUBLIC RWKV_USE_VULKAN)
+  target_link_libraries(rwkv7_fast_backend_core PUBLIC
+    rwkv_vulkan_headers Threads::Threads ${CMAKE_DL_LIBS} ${RWKV_SQLITE_TARGET}
   )
 else()
   target_link_libraries(rwkv7_fast_backend_core PUBLIC

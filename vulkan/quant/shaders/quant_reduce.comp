@@ -1,0 +1,110 @@
+// Split-K FP32 partial -> FP16 output reduction (Vulkan 1.2+):
+//   y[i] = float16_t(sum_{s=0..splits-1} partial[s * count + i])
+// Fast path: 16B vec4 FP32 reads -> 8B uvec2 (4x fp16) writes with unrolled switch(splits)
+// and pointer increment (zero per-split multiplies). Safe scalar fallback otherwise.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool RELU_SQ = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer U32V2W { uvec2 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t partial;
+  uint64_t y;
+  uint64_t count;
+  uint splits;
+  uint pad;
+} pc;
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+  const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
+  const bool vec4_ok = ((pc.count & 3ul) == 0ul) &&
+                       ((pc.partial & 15ul) == 0ul) &&
+                       ((pc.y & 7ul) == 0ul);
+
+  if (vec4_ok) {
+    const uint64_t vec_count = pc.count >> 2u;
+    const uint64_t split_bytes = pc.count << 2u;
+    for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < vec_count; i += stride) {
+      const uint64_t base_p = pc.partial + (i << 4u);
+      vec4 sum;
+      switch (pc.splits) {
+        case 2u: {
+          const vec4 s0 = F32V4R(base_p).d[0];
+          const vec4 s1 = F32V4R(base_p + split_bytes).d[0];
+          sum = s0 + s1;
+          break;
+        }
+        case 3u: {
+          const vec4 s0 = F32V4R(base_p).d[0];
+          const vec4 s1 = F32V4R(base_p + split_bytes).d[0];
+          const vec4 s2 = F32V4R(base_p + split_bytes * 2ul).d[0];
+          sum = (s0 + s1) + s2;
+          break;
+        }
+        case 4u: {
+          const vec4 s0 = F32V4R(base_p).d[0];
+          const vec4 s1 = F32V4R(base_p + split_bytes).d[0];
+          const vec4 s2 = F32V4R(base_p + split_bytes * 2ul).d[0];
+          const vec4 s3 = F32V4R(base_p + split_bytes * 3ul).d[0];
+          sum = (s0 + s1) + (s2 + s3);
+          break;
+        }
+        case 6u: {
+          const vec4 s0 = F32V4R(base_p).d[0];
+          const vec4 s1 = F32V4R(base_p + split_bytes).d[0];
+          const vec4 s2 = F32V4R(base_p + split_bytes * 2ul).d[0];
+          const vec4 s3 = F32V4R(base_p + split_bytes * 3ul).d[0];
+          const vec4 s4 = F32V4R(base_p + split_bytes * 4ul).d[0];
+          const vec4 s5 = F32V4R(base_p + split_bytes * 5ul).d[0];
+          sum = ((s0 + s1) + (s2 + s3)) + (s4 + s5);
+          break;
+        }
+        default: {
+          sum = vec4(0.0);
+          uint64_t p = base_p;
+          for (uint s = 0u; s < pc.splits; ++s) {
+            sum += F32V4R(p).d[0];
+            p += split_bytes;
+          }
+          break;
+        }
+      }
+      if (RELU_SQ) {
+        sum = max(sum, vec4(0.0));
+        sum *= sum;
+      }
+      U32V2W(pc.y + (i << 3u)).d[0] = pack_f16x4(sum);
+    }
+    return;
+  }
+
+  const uint64_t split_bytes = pc.count << 2u;
+  for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < pc.count; i += stride) {
+    float sum = 0.0;
+    uint64_t p = pc.partial + (i << 2u);
+    for (uint s = 0u; s < pc.splits; ++s) {
+      sum += F32R(p).d[0];
+      p += split_bytes;
+    }
+    if (RELU_SQ) {
+      sum = max(sum, 0.0);
+      sum *= sum;
+    }
+    F16W(pc.y + (i << 1u)).d[0] = float16_t(sum);
+  }
+}
