@@ -1,0 +1,79 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t emb;
+  uint64_t weight;
+  uint64_t bias;
+  uint64_t out_;
+  uint V;
+  uint C;
+  float eps;
+  uint pad;
+} pc;
+
+shared float s_partial[64];
+
+float block_sum(float v) {
+  float sg = subgroupAdd(v);
+  if (subgroupElect()) {
+    s_partial[gl_SubgroupID] = sg;
+  }
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+    total += s_partial[i];
+  }
+  barrier();
+  return total;
+}
+
+float bf16_to_f32(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16);
+}
+
+uint16_t f32_to_f16_bits(float f) {
+  return uint16_t(packHalf2x16(vec2(f, 0.0)) & 0xffffu);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint64_t c64 = uint64_t(pc.C);
+  float inv_c = 1.0 / float(pc.C);
+
+  for (uint tok = gl_WorkGroupID.x; tok < pc.V; tok += gl_NumWorkGroups.x) {
+    uint64_t er = pc.emb + uint64_t(tok) * c64 * 2ul;
+    uint64_t yr = pc.out_ + uint64_t(tok) * c64 * 2ul;
+
+    float sum = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+      sum += bf16_to_f32(U16In(er + uint64_t(c) * 2ul).d[0]);
+    }
+    float mean = block_sum(sum) * inv_c;
+
+    float var = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+      float d = bf16_to_f32(U16In(er + uint64_t(c) * 2ul).d[0]) - mean;
+      var += d * d;
+    }
+    float rstd = inversesqrt(block_sum(var) * inv_c + pc.eps);
+
+    for (uint c = tid; c < pc.C; c += 256u) {
+      uint64_t off = uint64_t(c) * 2ul;
+      float x = bf16_to_f32(U16In(er + off).d[0]);
+      float w = bf16_to_f32(U16In(pc.weight + off).d[0]);
+      float b = bf16_to_f32(U16In(pc.bias + off).d[0]);
+      U16Out(yr + off).d[0] = f32_to_f16_bits((x - mean) * rstd * w + b);
+    }
+  }
+}

@@ -1,0 +1,63 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Per-row symmetric absmax quantization: src [N, K] f16 -> dst [N, K] int8 NK + scale [N] f16.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8Out { int8_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint64_t scale;
+  uint N;
+  uint K;
+} pc;
+
+shared float s_max[256];
+shared float s_inv;
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  if (row >= pc.N) return;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint64_t src_base = pc.src + uint64_t(row) * uint64_t(pc.K) * 2ul;
+  const uint64_t dst_base = pc.dst + uint64_t(row) * uint64_t(pc.K);
+
+  float local_max = 0.0;
+  for (uint k = tid; k < pc.K; k += 256u) {
+    const float v = unpackHalf2x16(uint(U16In(src_base + uint64_t(k) * 2ul).d[0])).x;
+    local_max = max(local_max, abs(v));
+  }
+  s_max[tid] = local_max;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);
+    barrier();
+  }
+  if (tid == 0u) {
+    const float row_max = s_max[0];
+    const float s = row_max > 0.0 ? (row_max / 127.0) : 1.0;
+    const uint sh = packHalf2x16(vec2(s, 0.0)) & 0xffffu;
+    const float sf = unpackHalf2x16(sh).x;
+    U16Out(pc.scale + uint64_t(row) * 2ul).d[0] = uint16_t(sh);
+    s_inv = sf > 0.0 ? (1.0 / sf) : 0.0;
+  }
+  barrier();
+
+  const float inv = s_inv;
+  for (uint k = tid; k < pc.K; k += 256u) {
+    const float v = unpackHalf2x16(uint(U16In(src_base + uint64_t(k) * 2ul).d[0])).x;
+    int q = int(roundEven(v * inv));
+    q = clamp(q, -127, 127);
+    I8Out(dst_base + uint64_t(k)).d[0] = int8_t(q);
+  }
+}

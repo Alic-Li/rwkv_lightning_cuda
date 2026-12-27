@@ -1,0 +1,108 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused v-residual gate: out = v + (v_first - v) * sigmoid(v0 + v12).
+// 2D grid (gx = ceil(c_units / 256), gy = min(rows, 65535)) eliminates all 64-bit modulos.
+// Loads v0[c] once per thread and reuses across rows with 16B uvec4 (8 halfs) fast path.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t v;
+  uint64_t v_first;
+  uint64_t v0;
+  uint64_t v12;
+  uint64_t out_;
+  uint64_t total;
+  int C;
+  int rows;
+} pc;
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+vec4 apply_gate4(vec4 vv, vec4 vf, vec4 v0v, vec4 v12v) {
+  const vec4 gate = 1.0 / (1.0 + exp(-(v0v + v12v)));
+  return fma(vf - vv, gate, vv);
+}
+
+void main() {
+  const uint tid = gl_GlobalInvocationID.x;
+  const uint64_t align_mask = pc.v | pc.v_first | pc.v0 | pc.v12 | pc.out_;
+  const uint64_t row_bytes = uint64_t(pc.C) * 2ul;
+  const uint rows = uint(pc.rows);
+
+  if (((pc.C & 7) == 0) && ((align_mask & 15ul) == 0ul)) {
+    const uint c_octs = uint(pc.C >> 3);
+    if (tid >= c_octs) return;
+    const uint64_t c_bytes = uint64_t(tid) * 16ul;
+    const uvec4 v0_u = Uvec4Buf(pc.v0 + c_bytes).d[0];
+    const vec4 v0_lo = unpack_f16x4(v0_u.xy);
+    const vec4 v0_hi = unpack_f16x4(v0_u.zw);
+    for (uint r = gl_WorkGroupID.y; r < rows; r += gl_NumWorkGroups.y) {
+      const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+      const uvec4 v_u = Uvec4Buf(pc.v + off).d[0];
+      const uvec4 vf_u = Uvec4Buf(pc.v_first + off).d[0];
+      const uvec4 v12_u = Uvec4Buf(pc.v12 + off).d[0];
+      const vec4 o_lo = apply_gate4(unpack_f16x4(v_u.xy), unpack_f16x4(vf_u.xy), v0_lo, unpack_f16x4(v12_u.xy));
+      const vec4 o_hi = apply_gate4(unpack_f16x4(v_u.zw), unpack_f16x4(vf_u.zw), v0_hi, unpack_f16x4(v12_u.zw));
+      Uvec4Buf(pc.out_ + off).d[0] = uvec4(pack_f16x4(o_lo), pack_f16x4(o_hi));
+    }
+    return;
+  }
+
+  if (((pc.C & 3) == 0) && ((align_mask & 7ul) == 0ul)) {
+    const uint c_quads = uint(pc.C >> 2);
+    if (tid >= c_quads) return;
+    const uint64_t c_bytes = uint64_t(tid) * 8ul;
+    const vec4 v0v = unpack_f16x4(Uvec2Buf(pc.v0 + c_bytes).d[0]);
+    for (uint r = gl_WorkGroupID.y; r < rows; r += gl_NumWorkGroups.y) {
+      const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+      const vec4 vv = unpack_f16x4(Uvec2Buf(pc.v + off).d[0]);
+      const vec4 vf = unpack_f16x4(Uvec2Buf(pc.v_first + off).d[0]);
+      const vec4 v12v = unpack_f16x4(Uvec2Buf(pc.v12 + off).d[0]);
+      Uvec2Buf(pc.out_ + off).d[0] = pack_f16x4(apply_gate4(vv, vf, v0v, v12v));
+    }
+    return;
+  }
+
+  if (((pc.C & 1) == 0) && ((align_mask & 3ul) == 0ul)) {
+    const uint c_pairs = uint(pc.C >> 1);
+    if (tid >= c_pairs) return;
+    const uint64_t c_bytes = uint64_t(tid) * 4ul;
+    const vec2 v0v = unpackHalf2x16(UintBuf(pc.v0 + c_bytes).d[0]);
+    for (uint r = gl_WorkGroupID.y; r < rows; r += gl_NumWorkGroups.y) {
+      const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+      const vec2 vv = unpackHalf2x16(UintBuf(pc.v + off).d[0]);
+      const vec2 vf = unpackHalf2x16(UintBuf(pc.v_first + off).d[0]);
+      const vec2 v12v = unpackHalf2x16(UintBuf(pc.v12 + off).d[0]);
+      const vec2 gate = 1.0 / (1.0 + exp(-(v0v + v12v)));
+      UintBuf(pc.out_ + off).d[0] = packHalf2x16(fma(vf - vv, gate, vv));
+    }
+    return;
+  }
+
+  if (tid >= uint(pc.C)) return;
+  const uint64_t c_bytes = uint64_t(tid) * 2ul;
+  const float v0v = float(HalfBuf(pc.v0 + c_bytes).d[0]);
+  for (uint r = gl_WorkGroupID.y; r < rows; r += gl_NumWorkGroups.y) {
+    const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+    const float vv = float(HalfBuf(pc.v + off).d[0]);
+    const float vf = float(HalfBuf(pc.v_first + off).d[0]);
+    const float v12v = float(HalfBuf(pc.v12 + off).d[0]);
+    const float gate = 1.0 / (1.0 + exp(-(v0v + v12v)));
+    HalfBuf(pc.out_ + off).d[0] = float16_t(fma(vf - vv, gate, vv));
+  }
+}

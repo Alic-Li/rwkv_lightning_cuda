@@ -1,0 +1,320 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// RWKV7 WKV7 FP16 v2 recurrence kernel (N = 64).
+// Matches hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.hip math bit-for-bit:
+// - State layout: [slot, H, K=64, V=64] (stride between slots = C * 64, between heads = 64 * 64).
+// - Exact w_delta = float16_t(exp2(NEXP_HALF_LOG2_E / (1 + exp2(NLOG2_E * (w + w0)))) - 1 + rotator1(phase)).
+// - Update: s = fma(s, w_delta, fma(k, v, fma(sa, b, s))) using f16vec2 FMAs matching __hfma2.
+// - Two specialized launch geometries:
+//   * SPLIT_V=false, local_size_x=64, gy=1: 1 WG/head; stages [64, 64] state via 8x 16B uvec4
+//     through bank-padded shared float16_t s_smem[64][72] (when 16B aligned).
+//   * SPLIT_V=true,  local_size_x=32, gy=2: 2 WGs/head (V[0..31] & V[32..63]) for 2x SM
+//     occupancy on small-batch prefill (B * H < 96 && T >= 16).
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const bool SPLIT_V = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F16x2Buf { f16vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 d[]; };
+
+layout(push_constant, std430) uniform Push {
+  uint64_t state;
+  uint64_t r;
+  uint64_t w;
+  uint64_t w0;
+  uint64_t k;
+  uint64_t v;
+  uint64_t a;
+  uint64_t b;
+  uint64_t y;
+  uint64_t elapsed_t;
+  uint64_t slot_indices;
+  uint64_t cu_seqlens;
+  uint64_t prefixes;
+  int T_in;
+  int C;
+  int H;
+  int round_w_sum;
+} pc;
+
+const int N = 64;
+const int HALF2_N = 32;
+const float TWO_NEG_41 = 4.547473508864641e-13;
+const float NEXP_HALF_LOG2_E = -0.8750387749145276;
+const float NLOG2_E = -1.4426950408889634;
+const uint ROT1 = 2654435769u;
+
+float rotator1(int x) {
+  uint bits = ROT1 * uint(x);
+  return TWO_NEG_41 * float(int(bits));
+}
+
+float16_t compute_w_delta_cached(float16_t w_raw, float w0_val, int phase) {
+  float wf = float(w_raw) + w0_val;
+  // Preserve the half store/load of the former standalone prefill add_vec.
+  if (pc.round_w_sum != 0) wf = float(float16_t(wf));
+  float d = exp2(NEXP_HALF_LOG2_E / (1.0 + exp2(clamp(NLOG2_E * wf, -126.0, 88.0)))) - 1.0 + rotator1(phase);
+  return float16_t(d);
+}
+
+shared float16_t s_smem[64][72];
+shared uvec4 s_coeff[HALF2_N];
+shared f16vec2 s_r[HALF2_N];
+shared f16vec2 s_w[HALF2_N];
+shared f16vec2 s_k[HALF2_N];
+shared f16vec2 s_a[HALF2_N];
+shared f16vec2 s_b[HALF2_N];
+
+void store_vec8_smem(int row, int col, uvec4 packed) {
+  vec2 p0 = unpackHalf2x16(packed.x);
+  vec2 p1 = unpackHalf2x16(packed.y);
+  vec2 p2 = unpackHalf2x16(packed.z);
+  vec2 p3 = unpackHalf2x16(packed.w);
+  s_smem[row][col + 0] = float16_t(p0.x);
+  s_smem[row][col + 1] = float16_t(p0.y);
+  s_smem[row][col + 2] = float16_t(p1.x);
+  s_smem[row][col + 3] = float16_t(p1.y);
+  s_smem[row][col + 4] = float16_t(p2.x);
+  s_smem[row][col + 5] = float16_t(p2.y);
+  s_smem[row][col + 6] = float16_t(p3.x);
+  s_smem[row][col + 7] = float16_t(p3.y);
+}
+
+uvec4 load_vec8_smem(int row, int col) {
+  return uvec4(
+      packHalf2x16(vec2(float(s_smem[row][col + 0]), float(s_smem[row][col + 1]))),
+      packHalf2x16(vec2(float(s_smem[row][col + 2]), float(s_smem[row][col + 3]))),
+      packHalf2x16(vec2(float(s_smem[row][col + 4]), float(s_smem[row][col + 5]))),
+      packHalf2x16(vec2(float(s_smem[row][col + 6]), float(s_smem[row][col + 7]))));
+}
+
+void main() {
+  const int bh = int(gl_WorkGroupID.x);
+  const int lane = int(gl_LocalInvocationID.x);
+  const int v_col = SPLIT_V ? (int(gl_WorkGroupID.y) * 32 + lane) : lane;
+
+  const int H = pc.H;
+  const int C = pc.C;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+
+  const int start = (pc.cu_seqlens != 0ul)
+      ? I32Buf(pc.cu_seqlens + uint64_t(b_id) * 4ul).d[0]
+      : (b_id * pc.T_in);
+  const int T = (pc.cu_seqlens != 0ul)
+      ? (I32Buf(pc.cu_seqlens + uint64_t(b_id + 1) * 4ul).d[0] - start)
+      : pc.T_in;
+  if (T <= 0) return;
+
+  const int slot = (pc.slot_indices != 0ul)
+      ? I32Buf(pc.slot_indices + uint64_t(b_id) * 4ul).d[0]
+      : b_id;
+
+  const uint64_t c_stride = uint64_t(C);
+  const uint64_t h_off = uint64_t(h * N);
+
+  if (slot < 0) {
+    for (int tt = 0; tt < T; ++tt) {
+      uint64_t out_addr = pc.y + ((uint64_t(start) + uint64_t(tt)) * c_stride + h_off + uint64_t(v_col)) * 2ul;
+      F16Buf(out_addr).d[0] = float16_t(0.0);
+    }
+    return;
+  }
+
+  const uint64_t state_base = pc.state + (uint64_t(slot) * c_stride * uint64_t(N) + uint64_t(h) * uint64_t(N * N)) * 2ul;
+  const int elapsed_base = I32Buf(pc.elapsed_t + uint64_t(slot) * 4ul).d[0] + h * N;
+  const bool use_smem_vec8 = !SPLIT_V && ((state_base & 15ul) == 0ul);
+  const int s_row_off = lane >> 3;
+  const int s_col = (lane & 7) * 8;
+
+  // Load V column state[0..63, v_col] packed as f16vec2 state_reg[0..31].
+  f16vec2 state_reg[HALF2_N];
+  if (use_smem_vec8) {
+    [[unroll]] for (int chunk = 0; chunk < 8; ++chunk) {
+      const int row = chunk * 8 + s_row_off;
+      const uint64_t addr = state_base + uint64_t(row * N + s_col) * 2ul;
+      store_vec8_smem(row, s_col, Uvec4Buf(addr).d[0]);
+    }
+    barrier();
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      state_reg[j] = f16vec2(s_smem[2 * j][v_col], s_smem[2 * j + 1][v_col]);
+    }
+  } else {
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      float16_t s0 = F16Buf(state_base + uint64_t((2 * j) * N + v_col) * 2ul).d[0];
+      float16_t s1 = F16Buf(state_base + uint64_t((2 * j + 1) * N + v_col) * 2ul).d[0];
+      state_reg[j] = f16vec2(s0, s1);
+    }
+  }
+
+  float w0_0 = 0.0;
+  float w0_1 = 0.0;
+  if (pc.w0 != 0ul && (SPLIT_V || lane < HALF2_N)) {
+    const int c0 = h * N + 2 * lane;
+    w0_0 = float(F16Buf(pc.w0 + uint64_t(c0) * 2ul).d[0]);
+    w0_1 = float(F16Buf(pc.w0 + uint64_t(c0 + 1) * 2ul).d[0]);
+  }
+
+  if (SPLIT_V && gl_SubgroupSize == 32u) {
+    const uint64_t pair_bytes = uint64_t(lane) * 4ul;
+    const uint64_t v_bytes = uint64_t(v_col) * 2ul;
+    uint64_t cur_tok_bytes = (uint64_t(start) * c_stride + h_off) * 2ul;
+    f16vec2 cur_r = F16x2Buf(pc.r + cur_tok_bytes + pair_bytes).d[0];
+    f16vec2 cur_w_raw = F16x2Buf(pc.w + cur_tok_bytes + pair_bytes).d[0];
+    f16vec2 cur_k = F16x2Buf(pc.k + cur_tok_bytes + pair_bytes).d[0];
+    f16vec2 cur_a = F16x2Buf(pc.a + cur_tok_bytes + pair_bytes).d[0];
+    f16vec2 cur_b = F16x2Buf(pc.b + cur_tok_bytes + pair_bytes).d[0];
+    float16_t cur_v = F16Buf(pc.v + cur_tok_bytes + v_bytes).d[0];
+
+    for (int tt = 0; tt < T; ++tt) {
+      f16vec2 nxt_r, nxt_w_raw, nxt_k, nxt_a, nxt_b;
+      float16_t nxt_v;
+      if (tt + 1 < T) {
+        const uint64_t nxt_tok_bytes = cur_tok_bytes + c_stride * 2ul;
+        nxt_r = F16x2Buf(pc.r + nxt_tok_bytes + pair_bytes).d[0];
+        nxt_w_raw = F16x2Buf(pc.w + nxt_tok_bytes + pair_bytes).d[0];
+        nxt_k = F16x2Buf(pc.k + nxt_tok_bytes + pair_bytes).d[0];
+        nxt_a = F16x2Buf(pc.a + nxt_tok_bytes + pair_bytes).d[0];
+        nxt_b = F16x2Buf(pc.b + nxt_tok_bytes + pair_bytes).d[0];
+        nxt_v = F16Buf(pc.v + nxt_tok_bytes + v_bytes).d[0];
+      }
+
+      const f16vec2 cur_w = f16vec2(
+          compute_w_delta_cached(cur_w_raw.x, w0_0, elapsed_base + 2 * lane + tt),
+          compute_w_delta_cached(cur_w_raw.y, w0_1, elapsed_base + 2 * lane + 1 + tt));
+
+      // One full subgroup per split. Broadcast the four coefficients
+      // together, leaving the first dot product in registers.
+      if (tt > 0) subgroupBarrier();
+      s_coeff[lane] = uvec4(packFloat2x16(cur_b), packFloat2x16(cur_k),
+                            packFloat2x16(cur_w), packFloat2x16(cur_r));
+      subgroupBarrier();
+      const uint pa = packFloat2x16(cur_a);
+      const f16vec2 vv2 = f16vec2(cur_v, cur_v);
+
+      f16vec2 sa2 = f16vec2(float16_t(0.0), float16_t(0.0));
+      [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+        sa2 = fma(unpackFloat2x16(subgroupShuffle(pa, uint(j))), state_reg[j], sa2);
+      }
+      const float16_t sa = sa2.x + sa2.y;
+      const f16vec2 sa_v = f16vec2(sa, sa);
+
+      f16vec2 y2 = f16vec2(float16_t(0.0), float16_t(0.0));
+      [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+        const uvec4 coeff = s_coeff[j];
+        const f16vec2 bj = unpackFloat2x16(coeff.x);
+        const f16vec2 kj = unpackFloat2x16(coeff.y);
+        const f16vec2 wj = unpackFloat2x16(coeff.z);
+        const f16vec2 rj = unpackFloat2x16(coeff.w);
+        f16vec2 s = state_reg[j];
+        f16vec2 t0 = fma(sa_v, bj, s);
+        f16vec2 t1 = fma(kj, vv2, t0);
+        s = fma(s, wj, t1);
+        state_reg[j] = s;
+        y2 = fma(s, rj, y2);
+      }
+
+      F16Buf(pc.y + cur_tok_bytes + v_bytes).d[0] = y2.x + y2.y;
+
+      if (pc.prefixes != 0ul) {
+        uint64_t pfx_base = pc.prefixes + (((uint64_t(b_id) * uint64_t(T) + uint64_t(tt)) * uint64_t(H) + uint64_t(h)) * uint64_t(N * N)) * 2ul;
+        for (int j = 0; j < HALF2_N; ++j) {
+          F16Buf(pfx_base + uint64_t((2 * j) * N + v_col) * 2ul).d[0] = state_reg[j].x;
+          F16Buf(pfx_base + uint64_t((2 * j + 1) * N + v_col) * 2ul).d[0] = state_reg[j].y;
+        }
+      }
+
+      if (tt + 1 < T) {
+        cur_r = nxt_r;
+        cur_w_raw = nxt_w_raw;
+        cur_k = nxt_k;
+        cur_a = nxt_a;
+        cur_b = nxt_b;
+        cur_v = nxt_v;
+        cur_tok_bytes += c_stride * 2ul;
+      }
+    }
+  } else {
+    for (int tt = 0; tt < T; ++tt) {
+      const uint64_t tok = (uint64_t(start) + uint64_t(tt)) * c_stride + h_off;
+      const uint64_t tok_bytes = tok * 2ul;
+
+      if (tt > 0) {
+        barrier();
+      }
+
+      if (SPLIT_V || lane < HALF2_N) {
+        const uint64_t pair_bytes = uint64_t(lane) * 4ul;
+        s_r[lane] = F16x2Buf(pc.r + tok_bytes + pair_bytes).d[0];
+        f16vec2 w_pair = F16x2Buf(pc.w + tok_bytes + pair_bytes).d[0];
+        s_w[lane] = f16vec2(
+            compute_w_delta_cached(w_pair.x, w0_0, elapsed_base + 2 * lane + tt),
+            compute_w_delta_cached(w_pair.y, w0_1, elapsed_base + 2 * lane + 1 + tt));
+        s_k[lane] = F16x2Buf(pc.k + tok_bytes + pair_bytes).d[0];
+        s_a[lane] = F16x2Buf(pc.a + tok_bytes + pair_bytes).d[0];
+        s_b[lane] = F16x2Buf(pc.b + tok_bytes + pair_bytes).d[0];
+      }
+
+      const float16_t vv = F16Buf(pc.v + tok_bytes + uint64_t(v_col) * 2ul).d[0];
+      const f16vec2 vv2 = f16vec2(vv, vv);
+
+      barrier();
+
+      f16vec2 sa2 = f16vec2(float16_t(0.0), float16_t(0.0));
+      [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+        sa2 = fma(s_a[j], state_reg[j], sa2);
+      }
+      const float16_t sa = sa2.x + sa2.y;
+      const f16vec2 sa_v = f16vec2(sa, sa);
+
+      f16vec2 y2 = f16vec2(float16_t(0.0), float16_t(0.0));
+      [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+        f16vec2 s = state_reg[j];
+        f16vec2 t0 = fma(sa_v, s_b[j], s);
+        f16vec2 t1 = fma(s_k[j], vv2, t0);
+        s = fma(s, s_w[j], t1);
+        state_reg[j] = s;
+        y2 = fma(s, s_r[j], y2);
+      }
+
+      F16Buf(pc.y + tok_bytes + uint64_t(v_col) * 2ul).d[0] = y2.x + y2.y;
+
+      if (pc.prefixes != 0ul) {
+        uint64_t pfx_base = pc.prefixes + (((uint64_t(b_id) * uint64_t(T) + uint64_t(tt)) * uint64_t(H) + uint64_t(h)) * uint64_t(N * N)) * 2ul;
+        for (int j = 0; j < HALF2_N; ++j) {
+          F16Buf(pfx_base + uint64_t((2 * j) * N + v_col) * 2ul).d[0] = state_reg[j].x;
+          F16Buf(pfx_base + uint64_t((2 * j + 1) * N + v_col) * 2ul).d[0] = state_reg[j].y;
+        }
+      }
+    }
+  }
+
+  // Write updated V column state_reg[0..31] back to [slot, H, K=64, V=64].
+  if (use_smem_vec8) {
+    barrier();
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      s_smem[2 * j][v_col] = state_reg[j].x;
+      s_smem[2 * j + 1][v_col] = state_reg[j].y;
+    }
+    barrier();
+    [[unroll]] for (int chunk = 0; chunk < 8; ++chunk) {
+      const int row = chunk * 8 + s_row_off;
+      const uint64_t addr = state_base + uint64_t(row * N + s_col) * 2ul;
+      Uvec4Buf(addr).d[0] = load_vec8_smem(row, s_col);
+    }
+  } else {
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      F16Buf(state_base + uint64_t((2 * j) * N + v_col) * 2ul).d[0] = state_reg[j].x;
+      F16Buf(state_base + uint64_t((2 * j + 1) * N + v_col) * 2ul).d[0] = state_reg[j].y;
+    }
+  }
+}

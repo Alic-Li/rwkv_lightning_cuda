@@ -1,0 +1,268 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// SPEC_OP: 0=relu_square, 3=add_vec, 255=dynamic (tanh/sigmoid/fallback).
+layout(constant_id = 0) const uint SPEC_OP = 255u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32In { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out { uvec4 d[]; };
+
+// op: 0=relu_square, 1=tanh, 2=sigmoid, 3=add_vec
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t vec;
+  uint64_t out_;
+  uint64_t elems;
+  uint C;
+  uint op;
+  uint rows_2d;
+  uint _pad;
+} pc;
+
+float tanh_safe_f32(float v) {
+  float e = exp(-2.0 * min(abs(v), 12.0));
+  precise float t = (1.0 - e) / (1.0 + e);
+  precise float v2 = v * v;
+  precise float series = v * (1.0 + v2 * (-1.0 / 3.0 + v2 * (2.0 / 15.0)));
+  return abs(v) < 0.0625 ? series : (v < 0.0 ? -t : t);
+}
+
+float apply_unary(float v, uint op) {
+  if (op == 0u) {
+    float r = max(v, 0.0);
+    return r * r;
+  } else if (op == 1u) {
+    return tanh_safe_f32(v);
+  } else {
+    return 1.0 / (1.0 + exp(-v));
+  }
+}
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+uvec4 relu_sq_oct(uvec4 p) {
+  vec4 lo = max(unpack_f16x4(p.xy), vec4(0.0));
+  vec4 hi = max(unpack_f16x4(p.zw), vec4(0.0));
+  return uvec4(pack_f16x4(lo * lo), pack_f16x4(hi * hi));
+}
+
+vec4 apply_unary4(vec4 v, uint op) {
+  return vec4(apply_unary(v.x, op), apply_unary(v.y, op),
+              apply_unary(v.z, op), apply_unary(v.w, op));
+}
+
+void main() {
+  // Specialized razor-thin path for relu_square (op == 0): zero add_vec/2D/tanh/exp code.
+  if (SPEC_OP == 0u) {
+    const uint64_t align_mask = pc.x | pc.out_;
+    const uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+    const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * 256ul;
+
+    if (((pc.elems & 7ul) == 0ul) && ((align_mask & 15ul) == 0ul)) {
+      const uint64_t total_octs = pc.elems >> 3;
+      uint64_t o = gid;
+      const uint64_t step2 = stride * 2ul;
+      for (; o + stride < total_octs; o += step2) {
+        const uint64_t off0 = o * 16ul;
+        const uint64_t off1 = (o + stride) * 16ul;
+        const uvec4 p0 = Uvec4In(pc.x + off0).d[0];
+        const uvec4 p1 = Uvec4In(pc.x + off1).d[0];
+        Uvec4Out(pc.out_ + off0).d[0] = relu_sq_oct(p0);
+        Uvec4Out(pc.out_ + off1).d[0] = relu_sq_oct(p1);
+      }
+      if (o < total_octs) {
+        const uint64_t off = o * 16ul;
+        Uvec4Out(pc.out_ + off).d[0] = relu_sq_oct(Uvec4In(pc.x + off).d[0]);
+      }
+      return;
+    }
+
+    if (((pc.elems & 3ul) == 0ul) && ((align_mask & 7ul) == 0ul)) {
+      const uint64_t total_quads = pc.elems >> 2;
+      for (uint64_t q = gid; q < total_quads; q += stride) {
+        const uint64_t off = q * 8ul;
+        const vec4 v = max(unpack_f16x4(Uvec2In(pc.x + off).d[0]), vec4(0.0));
+        Uvec2Out(pc.out_ + off).d[0] = pack_f16x4(v * v);
+      }
+      return;
+    }
+
+    if ((pc.elems & 1ul) == 0ul) {
+      const uint64_t total_pairs = pc.elems >> 1;
+      for (uint64_t p = gid; p < total_pairs; p += stride) {
+        const uint64_t off = p * 4ul;
+        const vec2 v = max(unpackHalf2x16(U32In(pc.x + off).d[0]), vec2(0.0));
+        U32Out(pc.out_ + off).d[0] = packHalf2x16(v * v);
+      }
+      return;
+    }
+
+    for (uint64_t i = gid; i < pc.elems; i += stride) {
+      const float v = max(unpackHalf2x16(uint(U16In(pc.x + i * 2ul).d[0])).x, 0.0);
+      U16Out(pc.out_ + i * 2ul).d[0] = uint16_t(packHalf2x16(vec2(v * v, 0.0)) & 0xffffu);
+    }
+    return;
+  }
+
+  const uint eff_op = (SPEC_OP == 255u) ? pc.op : SPEC_OP;
+  const uint64_t align_mask = pc.x | pc.out_ | ((eff_op == 3u) ? pc.vec : 0ul);
+
+  // Fast 2D path for add_vec (zero 64-bit modulo, vec[c] loaded once per thread).
+  if (SPEC_OP == 3u || (SPEC_OP == 255u && pc.rows_2d != 0u)) {
+    if (pc.rows_2d != 0u) {
+      const uint tid = gl_GlobalInvocationID.x;
+      const uint64_t row_bytes = uint64_t(pc.C) * 2ul;
+
+      if (((pc.C & 7u) == 0u) && ((align_mask & 15ul) == 0ul)) {
+        const uint c_octs = pc.C >> 3;
+        if (tid >= c_octs) return;
+        const uint64_t c_bytes = uint64_t(tid) * 16ul;
+        const uvec4 pv = Uvec4In(pc.vec + c_bytes).d[0];
+        const vec4 vv_lo = unpack_f16x4(pv.xy);
+        const vec4 vv_hi = unpack_f16x4(pv.zw);
+        for (uint r = gl_WorkGroupID.y; r < pc.rows_2d; r += gl_NumWorkGroups.y) {
+          const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+          const uvec4 px = Uvec4In(pc.x + off).d[0];
+          const vec4 r_lo = unpack_f16x4(px.xy) + vv_lo;
+          const vec4 r_hi = unpack_f16x4(px.zw) + vv_hi;
+          Uvec4Out(pc.out_ + off).d[0] = uvec4(pack_f16x4(r_lo), pack_f16x4(r_hi));
+        }
+        return;
+      }
+
+      if (((pc.C & 3u) == 0u) && ((align_mask & 7ul) == 0ul)) {
+        const uint c_quads = pc.C >> 2;
+        if (tid >= c_quads) return;
+        const uint64_t c_bytes = uint64_t(tid) * 8ul;
+        const vec4 vv = unpack_f16x4(Uvec2In(pc.vec + c_bytes).d[0]);
+        for (uint r = gl_WorkGroupID.y; r < pc.rows_2d; r += gl_NumWorkGroups.y) {
+          const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+          const vec4 v = unpack_f16x4(Uvec2In(pc.x + off).d[0]);
+          Uvec2Out(pc.out_ + off).d[0] = pack_f16x4(v + vv);
+        }
+        return;
+      }
+
+      if (((pc.C & 1u) == 0u) && ((align_mask & 3ul) == 0ul)) {
+        const uint c_pairs = pc.C >> 1;
+        if (tid >= c_pairs) return;
+        const uint64_t c_bytes = uint64_t(tid) * 4ul;
+        const vec2 vv = unpackHalf2x16(U32In(pc.vec + c_bytes).d[0]);
+        for (uint r = gl_WorkGroupID.y; r < pc.rows_2d; r += gl_NumWorkGroups.y) {
+          const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+          const vec2 v = unpackHalf2x16(U32In(pc.x + off).d[0]);
+          U32Out(pc.out_ + off).d[0] = packHalf2x16(v + vv);
+        }
+        return;
+      }
+
+      if (tid >= pc.C) return;
+      const uint64_t c_bytes = uint64_t(tid) * 2ul;
+      const float vv = unpackHalf2x16(uint(U16In(pc.vec + c_bytes).d[0])).x;
+      for (uint r = gl_WorkGroupID.y; r < pc.rows_2d; r += gl_NumWorkGroups.y) {
+        const uint64_t off = uint64_t(r) * row_bytes + c_bytes;
+        const float v = unpackHalf2x16(uint(U16In(pc.x + off).d[0])).x;
+        U16Out(pc.out_ + off).d[0] = uint16_t(packHalf2x16(vec2(v + vv, 0.0)) & 0xffffu);
+      }
+      return;
+    }
+  }
+
+  // 1D path for dynamic ops (tanh, sigmoid) and non-divisible add_vec.
+  const uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+  const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * 256ul;
+
+  const bool use_vec8 = ((pc.elems & 7ul) == 0ul) && (eff_op != 3u || (pc.C & 7u) == 0u) &&
+                        ((align_mask & 15ul) == 0ul);
+  if (use_vec8) {
+    const uint64_t total_octs = pc.elems >> 3;
+    const uint64_t c_octs = uint64_t(pc.C >> 3);
+    for (uint64_t o = gid; o < total_octs; o += stride) {
+      const uint64_t off = o * 16ul;
+      const uvec4 p = Uvec4In(pc.x + off).d[0];
+      vec4 v_lo = unpack_f16x4(p.xy);
+      vec4 v_hi = unpack_f16x4(p.zw);
+      vec4 r_lo;
+      vec4 r_hi;
+      if (eff_op == 3u) {
+        const uint64_t co = o % c_octs;
+        const uvec4 pv = Uvec4In(pc.vec + co * 16ul).d[0];
+        r_lo = v_lo + unpack_f16x4(pv.xy);
+        r_hi = v_hi + unpack_f16x4(pv.zw);
+      } else {
+        r_lo = apply_unary4(v_lo, eff_op);
+        r_hi = apply_unary4(v_hi, eff_op);
+      }
+      Uvec4Out(pc.out_ + off).d[0] = uvec4(pack_f16x4(r_lo), pack_f16x4(r_hi));
+    }
+    return;
+  }
+
+  const bool use_vec4 = ((pc.elems & 3ul) == 0ul) && (eff_op != 3u || (pc.C & 3u) == 0u) &&
+                        ((align_mask & 7ul) == 0ul);
+  if (use_vec4) {
+    const uint64_t total_quads = pc.elems >> 2;
+    const uint64_t c_quads = uint64_t(pc.C >> 2);
+    for (uint64_t q = gid; q < total_quads; q += stride) {
+      const uint64_t off = q * 8ul;
+      const vec4 v = unpack_f16x4(Uvec2In(pc.x + off).d[0]);
+      vec4 r;
+      if (eff_op == 3u) {
+        const uint64_t cq = q % c_quads;
+        r = v + unpack_f16x4(Uvec2In(pc.vec + cq * 8ul).d[0]);
+      } else {
+        r = apply_unary4(v, eff_op);
+      }
+      Uvec2Out(pc.out_ + off).d[0] = pack_f16x4(r);
+    }
+    return;
+  }
+
+  const bool use_pairs = ((pc.elems & 1ul) == 0ul) && (eff_op != 3u || (pc.C & 1u) == 0u);
+  if (use_pairs) {
+    const uint64_t total_pairs = pc.elems >> 1;
+    const uint64_t c_pairs = uint64_t(pc.C >> 1);
+    for (uint64_t p = gid; p < total_pairs; p += stride) {
+      const uint64_t off = p * 4ul;
+      const vec2 v = unpackHalf2x16(U32In(pc.x + off).d[0]);
+      vec2 r;
+      if (eff_op == 3u) {
+        const uint64_t cp = p % c_pairs;
+        r = v + unpackHalf2x16(U32In(pc.vec + cp * 4ul).d[0]);
+      } else {
+        r = vec2(apply_unary(v.x, eff_op), apply_unary(v.y, eff_op));
+      }
+      U32Out(pc.out_ + off).d[0] = packHalf2x16(r);
+    }
+  } else {
+    const uint64_t c64 = uint64_t(pc.C);
+    for (uint64_t i = gid; i < pc.elems; i += stride) {
+      const float v = unpackHalf2x16(uint(U16In(pc.x + i * 2ul).d[0])).x;
+      float r;
+      if (eff_op == 3u) {
+        const float vv = unpackHalf2x16(uint(U16In(pc.vec + (i % c64) * 2ul).d[0])).x;
+        r = v + vv;
+      } else {
+        r = apply_unary(v, eff_op);
+      }
+      U16Out(pc.out_ + i * 2ul).d[0] = uint16_t(packHalf2x16(vec2(r, 0.0)) & 0xffffu);
+    }
+  }
+}

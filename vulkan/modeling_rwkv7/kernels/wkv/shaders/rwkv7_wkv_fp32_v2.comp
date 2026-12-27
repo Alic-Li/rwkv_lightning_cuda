@@ -1,0 +1,145 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+
+// RWKV7 WKV7 FP32-state (FP16 I/O) v2 recurrence kernel (32-lane row tiling, N = 64).
+// Matches hip/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp32_v2.hip math:
+// - State layout: [slot, H, K=64, V=64] of float32 (stride between slots = C * 64, between heads = 64 * 64).
+// - Decay: w_eff(w) = exp2(W_SCALE_LOG2_E / (1.0 + exp2(NLOG2_E * w))).
+// - Update: s = s * w_eff + sa * b + k * v in float32.
+// - Workgroup layout: local_size_x = 32 (1 warp on NVIDIA), gx = B * H, gy = 2 (V cols 0..31 and 32..63).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F16x2Buf { f16vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+
+layout(push_constant, std430) uniform Push {
+  uint64_t state;
+  uint64_t r;
+  uint64_t w;
+  uint64_t k;
+  uint64_t v;
+  uint64_t a;
+  uint64_t b;
+  uint64_t y;
+  uint64_t slot_indices;
+  uint64_t cu_seqlens;
+  int T_in;
+  int C;
+  int H;
+  int pad;
+} pc;
+
+const int N = 64;
+const float W_SCALE_LOG2_E = -0.8750387749145276;
+const float NLOG2_E = -1.4426950408889634;
+
+float w_eff(float w) {
+  return exp2(W_SCALE_LOG2_E / (1.0 + exp2(clamp(NLOG2_E * w, -126.0, 88.0))));
+}
+
+shared float s_r[N];
+shared float s_w[N];
+shared float s_k[N];
+shared float s_a[N];
+shared float s_b[N];
+
+void main() {
+  const int bh = int(gl_WorkGroupID.x);
+  const int v_half = int(gl_WorkGroupID.y);  // 0 -> V[0..31], 1 -> V[32..63]
+  const int lane = int(gl_LocalInvocationID.x);
+  const int v_col = v_half * 32 + lane;
+
+  const int H = pc.H;
+  const int C = pc.C;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+
+  const int start = (pc.cu_seqlens != 0ul)
+      ? I32Buf(pc.cu_seqlens + uint64_t(b_id) * 4ul).d[0]
+      : (b_id * pc.T_in);
+  const int T = (pc.cu_seqlens != 0ul)
+      ? (I32Buf(pc.cu_seqlens + uint64_t(b_id + 1) * 4ul).d[0] - start)
+      : pc.T_in;
+  if (T <= 0) return;
+
+  const int slot = (pc.slot_indices != 0ul)
+      ? I32Buf(pc.slot_indices + uint64_t(b_id) * 4ul).d[0]
+      : b_id;
+
+  const uint64_t c_stride = uint64_t(C);
+  const uint64_t h_off = uint64_t(h * N);
+
+  if (slot < 0) {
+    for (int tt = 0; tt < T; ++tt) {
+      uint64_t out_addr = pc.y + ((uint64_t(start) + uint64_t(tt)) * c_stride + h_off + uint64_t(v_col)) * 2ul;
+      F16Buf(out_addr).d[0] = float16_t(0.0);
+    }
+    return;
+  }
+
+  const uint64_t state_base = pc.state + (uint64_t(slot) * c_stride * uint64_t(N) + uint64_t(h) * uint64_t(N * N)) * 4ul;
+
+  float state_reg[N];
+  for (int j = 0; j < N; ++j) {
+    state_reg[j] = F32Buf(state_base + uint64_t(j * N + v_col) * 4ul).d[0];
+  }
+
+  const int k0 = 2 * lane;
+  const int k1 = k0 + 1;
+
+  for (int tt = 0; tt < T; ++tt) {
+    const uint64_t tok = (uint64_t(start) + uint64_t(tt)) * c_stride + h_off;
+    const uint64_t tok_bytes = tok * 2ul;
+    const uint64_t pair_bytes = uint64_t(lane) * 4ul;
+
+    if (tt > 0) {
+      barrier();
+    }
+
+    f16vec2 r_pair = F16x2Buf(pc.r + tok_bytes + pair_bytes).d[0];
+    f16vec2 w_pair = F16x2Buf(pc.w + tok_bytes + pair_bytes).d[0];
+    f16vec2 k_pair = F16x2Buf(pc.k + tok_bytes + pair_bytes).d[0];
+    f16vec2 a_pair = F16x2Buf(pc.a + tok_bytes + pair_bytes).d[0];
+    f16vec2 b_pair = F16x2Buf(pc.b + tok_bytes + pair_bytes).d[0];
+
+    s_r[k0] = float(r_pair.x);
+    s_r[k1] = float(r_pair.y);
+    s_w[k0] = w_eff(float(w_pair.x));
+    s_w[k1] = w_eff(float(w_pair.y));
+    s_k[k0] = float(k_pair.x);
+    s_k[k1] = float(k_pair.y);
+    s_a[k0] = float(a_pair.x);
+    s_a[k1] = float(a_pair.y);
+    s_b[k0] = float(b_pair.x);
+    s_b[k1] = float(b_pair.y);
+
+    const float vi = float(F16Buf(pc.v + tok_bytes + uint64_t(v_col) * 2ul).d[0]);
+
+    barrier();
+
+    float sa = 0.0;
+    for (int j = 0; j < N; ++j) {
+      sa += state_reg[j] * s_a[j];
+    }
+
+    float y = 0.0;
+    for (int j = 0; j < N; ++j) {
+      float s = state_reg[j];
+      s = s * s_w[j] + sa * s_b[j] + s_k[j] * vi;
+      y += s * s_r[j];
+      state_reg[j] = s;
+    }
+
+    F16Buf(pc.y + tok_bytes + uint64_t(v_col) * 2ul).d[0] = float16_t(y);
+  }
+
+  for (int j = 0; j < N; ++j) {
+    F32Buf(state_base + uint64_t(j * N + v_col) * 4ul).d[0] = state_reg[j];
+  }
+}

@@ -1,0 +1,60 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Deterministic FP32 reduction across num_tiles partial tiles per row.
+// Vectorized 8B (4x fp16) fast path when (C & 3) == 0 and aligned, else 4B pair fallback.
+// Grid: (ceil((use_vec4 ? C/4 : C/2) / 256), rows, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t partials;
+  uint64_t out_;
+  int C;
+  int num_tiles;
+} pc;
+
+void main() {
+  const bool use_vec4 = ((pc.C & 3) == 0) && (((pc.partials | pc.out_) & 7ul) == 0ul);
+  const uint row = gl_WorkGroupID.y;
+
+  if (use_vec4) {
+    const uint c_quad = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint c_quads = uint(pc.C >> 2);
+    if (c_quad >= c_quads) return;
+
+    const uint64_t stride_bytes = uint64_t(c_quads) * 8ul;
+    const uint64_t row_base = pc.partials + uint64_t(row) * uint64_t(pc.num_tiles) * stride_bytes;
+    const uint64_t c_bytes = uint64_t(c_quad) * 8ul;
+
+    vec4 sum = vec4(0.0);
+    for (int tile = 0; tile < pc.num_tiles; ++tile) {
+      const uvec2 p = Uvec2Buf(row_base + uint64_t(tile) * stride_bytes + c_bytes).d[0];
+      sum += vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+    }
+
+    Uvec2Buf(pc.out_ + uint64_t(row) * stride_bytes + c_bytes).d[0] =
+        uvec2(packHalf2x16(sum.xy), packHalf2x16(sum.zw));
+    return;
+  }
+
+  const uint c_pair = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  const uint c_pairs = uint(pc.C >> 1);
+  if (c_pair >= c_pairs) return;
+
+  const uint64_t stride_bytes = uint64_t(c_pairs) * 4ul;
+  const uint64_t row_base = pc.partials + uint64_t(row) * uint64_t(pc.num_tiles) * stride_bytes;
+  const uint64_t c_bytes = uint64_t(c_pair) * 4ul;
+
+  vec2 sum = vec2(0.0);
+  for (int tile = 0; tile < pc.num_tiles; ++tile) {
+    sum += unpackHalf2x16(UintBuf(row_base + uint64_t(tile) * stride_bytes + c_bytes).d[0]);
+  }
+
+  UintBuf(pc.out_ + uint64_t(row) * stride_bytes + c_bytes).d[0] = packHalf2x16(sum);
+}

@@ -10,7 +10,12 @@
 #include <string>
 #include <vector>
 
-#ifdef RWKV_USE_HIP
+#ifdef RWKV_USE_VULKAN
+#include "rwkv/runtime/rwkv_gpu_runtime.hpp"
+#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/rwkv_server_backend.hpp"
+#include "rwkv7_fast_v4_kernels.vk.hpp"
+#elif defined(RWKV_USE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "rwkv/runtime/rwkv7_fast_v4_common.hpp"

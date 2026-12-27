@@ -1,0 +1,129 @@
+// Split-K reduction for linear_wagv_rank_in_coop (Vulkan 1.2+).
+// Sums splits FP32 partials[group][s, M, R_g] into FP16 y[group][M, R_g].
+// When PREACT=true (spec const 0), applies safe_tanh (group 0) and safe_sigmoid (group 2).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool PREACT = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankInParams {
+  uint64_t x[4];
+  uint64_t wt[4];
+  uint64_t y[4];
+  uint R[4];
+  uint M;
+  uint K;
+  uint64_t partial[4];
+  uint groups;
+  uint splits;
+};
+
+layout(push_constant) uniform PC {
+  uint64_t params;
+} pc;
+
+float safe_tanh(float z) {
+  float c = clamp(z, -20.0, 20.0);
+  float e = exp(-2.0 * abs(c));
+  float t = (1.0 - e) / (1.0 + e);
+  return c < 0.0 ? -t : t;
+}
+
+float safe_sigmoid(float z) {
+  if (z >= 0.0) {
+    float e = exp(-z);
+    return 1.0 / (1.0 + e);
+  }
+  float e = exp(z);
+  return e / (1.0 + e);
+}
+
+float apply_group_act(float z, uint group) {
+  if (group == 0u) return safe_tanh(z);
+  if (group == 2u) return safe_sigmoid(z);
+  return z;
+}
+
+void main() {
+  RankInParams p = RankInParams(pc.params);
+  const uint group = gl_WorkGroupID.y;
+  const uint R = p.R[group];
+  const uint M = p.M;
+  if (R == 0u || M == 0u) return;
+
+  const uint64_t total = uint64_t(M) * uint64_t(R);
+  const uint64_t partial_base = p.partial[group];
+  const uint64_t y_base = p.y[group];
+  const bool vec_ok = ((R & 3u) == 0u) && ((partial_base & 15ul) == 0ul) && ((y_base & 7ul) == 0ul);
+  const uint64_t step_bytes = total * 4ul;
+
+  if (vec_ok) {
+    const uint64_t total4 = total >> 2u;
+    const uint64_t idx4 = uint64_t(gl_GlobalInvocationID.x);
+    if (idx4 >= total4) return;
+
+    const uint64_t base = partial_base + idx4 * 16ul;
+    vec4 acc = vec4(0.0);
+
+    switch (p.splits) {
+      case 2u: {
+        acc = F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0];
+        break;
+      }
+      case 4u: {
+        acc = (F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0]) +
+              (F32V4R(base + 2ul * step_bytes).d[0] + F32V4R(base + 3ul * step_bytes).d[0]);
+        break;
+      }
+      case 8u: {
+        const vec4 a0 = F32V4R(base + 0ul * step_bytes).d[0] + F32V4R(base + 1ul * step_bytes).d[0];
+        const vec4 a1 = F32V4R(base + 2ul * step_bytes).d[0] + F32V4R(base + 3ul * step_bytes).d[0];
+        const vec4 a2 = F32V4R(base + 4ul * step_bytes).d[0] + F32V4R(base + 5ul * step_bytes).d[0];
+        const vec4 a3 = F32V4R(base + 6ul * step_bytes).d[0] + F32V4R(base + 7ul * step_bytes).d[0];
+        acc = (a0 + a1) + (a2 + a3);
+        break;
+      }
+      default: {
+        uint64_t ptr = base;
+        for (uint s = 0u; s < p.splits; ++s) {
+          acc += F32V4R(ptr).d[0];
+          ptr += step_bytes;
+        }
+        break;
+      }
+    }
+
+    if (PREACT && (group == 0u || group == 2u)) {
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        acc[j] = apply_group_act(acc[j], group);
+      }
+    }
+    F16V4W(y_base + idx4 * 8ul).d[0] = f16vec4(acc);
+    return;
+  }
+
+  const uint64_t idx = uint64_t(gl_GlobalInvocationID.x);
+  if (idx >= total) return;
+
+  float acc = 0.0;
+  uint64_t ptr = partial_base + idx * 4ul;
+  for (uint s = 0u; s < p.splits; ++s) {
+    acc += F32R(ptr).d[0];
+    ptr += step_bytes;
+  }
+  if (PREACT && (group == 0u || group == 2u)) {
+    acc = apply_group_act(acc, group);
+  }
+  F16W(y_base + idx * 2ul).d[0] = float16_t(acc);
+}

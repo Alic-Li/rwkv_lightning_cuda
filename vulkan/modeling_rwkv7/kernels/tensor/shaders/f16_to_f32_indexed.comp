@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst_pool;
+  uint64_t output_slots;
+  uint num_outputs;
+  uint V;
+} pc;
+
+void main() {
+  uint64_t v64 = uint64_t(pc.V);
+  uint sx = gl_NumWorkGroups.x * 256u;
+  bool vec_ok = ((pc.V & 3u) == 0u) && ((pc.src & 7ul) == 0ul) && ((pc.dst_pool & 15ul) == 0ul);
+  if (vec_ok) {
+    uint v_quads = pc.V >> 2;
+    for (uint row = gl_WorkGroupID.y; row < pc.num_outputs; row += gl_NumWorkGroups.y) {
+      int slot = I32In(pc.output_slots + uint64_t(row) * 4ul).d[0];
+      if (slot < 0) continue;
+      uint64_t src_row = pc.src + uint64_t(row) * v64 * 2ul;
+      uint64_t dst_row = pc.dst_pool + uint64_t(slot) * v64 * 4ul;
+      for (uint q = gl_GlobalInvocationID.x; q < v_quads; q += sx) {
+        uvec2 p = Uvec2In(src_row + uint64_t(q) * 8ul).d[0];
+        Vec4Out(dst_row + uint64_t(q) * 16ul).d[0] = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+      }
+    }
+  } else {
+    for (uint row = gl_WorkGroupID.y; row < pc.num_outputs; row += gl_NumWorkGroups.y) {
+      int slot = I32In(pc.output_slots + uint64_t(row) * 4ul).d[0];
+      if (slot < 0) continue;
+      uint64_t src_row = pc.src + uint64_t(row) * v64 * 2ul;
+      uint64_t dst_row = pc.dst_pool + uint64_t(slot) * v64 * 4ul;
+      for (uint v = gl_GlobalInvocationID.x; v < pc.V; v += sx) {
+        float fv = unpackHalf2x16(uint(U16In(src_row + uint64_t(v) * 2ul).d[0])).x;
+        F32Out(dst_row + uint64_t(v) * 4ul).d[0] = fv;
+      }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t elapsed;
+  uint64_t positions;
+  uint width;
+  uint pad;
+} pc;
+
+void main() {
+  const uint b = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const int base = I32In(pc.elapsed + uint64_t(b) * 4ul).d[0];
+  for (uint t = tid; t < pc.width; t += 64u) {
+    I32Out(pc.positions + (uint64_t(b) * uint64_t(pc.width) + uint64_t(t)) * 4ul).d[0] =
+        base + int(t) + 1;
+  }
+}

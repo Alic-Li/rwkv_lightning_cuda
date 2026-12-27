@@ -1,0 +1,99 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// One workgroup per (head, token, batch). Applies per-head RMSNorm + partial RoPE
+// on the first 32 channels (pairing i with i ^ 16 via shared memory, no subgroup dep),
+// packs Q by KV group, and writes K/V straight into the sliding-window ring buffer.
+const uint D = 128u;
+const uint H = 16u;
+const uint KV = 4u;
+const uint GROUP = 4u;
+const uint RING = 520u;        // Window (512) + MaxDepth (8)
+const uint CACHE_SIZE = 266240u; // KV * RING * D
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t q;
+  uint64_t k;
+  uint64_t v;
+  uint64_t qw;
+  uint64_t kw;
+  uint64_t queries;
+  uint64_t keys;
+  uint64_t values;
+  uint64_t positions;
+  uint n;
+  int pos;
+} pc;
+
+shared float s_sum[128];
+shared float s_rope[32];
+
+void main() {
+  const uint h = gl_WorkGroupID.x;
+  const uint t = gl_WorkGroupID.y;
+  const uint b = gl_WorkGroupID.z;
+  const uint i = gl_LocalInvocationID.x;
+
+  int pos_b = pc.pos;
+  if (pc.positions != 0ul) {
+    pos_b += I32In(pc.positions + uint64_t(b) * 4ul).d[0];
+  }
+
+  const bool is_query = (h < H);
+  const uint64_t q_base = pc.q + uint64_t(b) * uint64_t(pc.n) * H * D * 2ul;
+  const uint64_t k_base = pc.k + uint64_t(b) * uint64_t(pc.n) * KV * D * 2ul;
+  const uint64_t v_base = pc.v + uint64_t(b) * uint64_t(pc.n) * KV * D * 2ul;
+  const uint64_t queries_base = pc.queries + uint64_t(b) * uint64_t(pc.n) * H * D * 2ul;
+  const uint64_t keys_base = pc.keys + uint64_t(b) * uint64_t(CACHE_SIZE) * 2ul;
+  const uint64_t values_base = pc.values + uint64_t(b) * uint64_t(CACHE_SIZE) * 2ul;
+
+  const uint row = is_query ? (t * H + h) : (t * KV + (h - H));
+  const uint64_t src_addr = (is_query ? q_base : k_base) + (uint64_t(row) * D + uint64_t(i)) * 2ul;
+  const uint64_t w_addr = (is_query ? pc.qw : pc.kw) + uint64_t(i) * 2ul;
+
+  float x = unpackHalf2x16(uint(U16In(src_addr).d[0])).x;
+  s_sum[i] = x * x;
+  barrier();
+
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (i < stride) s_sum[i] += s_sum[i + stride];
+    barrier();
+  }
+  const float rms_inv = inversesqrt(s_sum[0] / float(D) + 1.0e-6);
+  const float w = unpackHalf2x16(uint(U16In(w_addr).d[0])).x;
+  x *= rms_inv * w;
+
+  if (i < 32u) s_rope[i] = x;
+  barrier();
+
+  if (i < 32u) {
+    const float other = s_rope[i ^ 16u];
+    const float freq = pow(1.0e6, -float(i % 16u) / 16.0);
+    const float angle = float(pos_b + int(t)) * freq;
+    const float sn = sin(angle);
+    const float cs = cos(angle);
+    x = x * cs + ((i < 16u) ? -other : other) * sn;
+  }
+
+  const uint16_t out_h = uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xffffu);
+  if (is_query) {
+    const uint64_t q_dst = (((uint64_t(h / GROUP) * uint64_t(pc.n) + uint64_t(t)) * GROUP +
+                             uint64_t(h % GROUP)) * D + uint64_t(i)) * 2ul;
+    U16Out(queries_base + q_dst).d[0] = out_h;
+  } else {
+    const uint slot = uint((pos_b + int(t)) % int(RING));
+    const uint64_t kv_off = ((uint64_t(h - H) * RING + uint64_t(slot)) * D + uint64_t(i)) * 2ul;
+    U16Out(keys_base + kv_off).d[0] = out_h;
+    U16Out(values_base + kv_off).d[0] =
+        U16In(v_base + (uint64_t(row) * D + uint64_t(i)) * 2ul).d[0];
+  }
+}

@@ -1,0 +1,272 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// 3-in-1 fused T=1 Decode kernel:
+//   tmix_kk_a_gate + rwkv7_wkv_fp16_v2 (T=1) + tmix_lnx_rkvres_xg
+// Matches cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu wkv_fp16_one_fused_kernel:
+// - 1 workgroup per (b, h) head (local_size_x = 64, gx = B * H).
+// - Loads/stores [64, 64] FP16 state via 8x 16B uvec4 (LDG.128/STG.128) through
+//   bank-padded shared f16vec2 s_smem[32][68] (8704 B).
+// - Preserves exact FP32 kk_a_gate + FP16 intermediate rounding, exact compute_w_delta
+//   with rotator1(elapsed_t[slot] + c_off), exact f16vec2 FMA recurrence, and exact
+//   GroupNorm (eps = 64.0e-5, + rkv * v, * g).
+// - Portable across gl_SubgroupSize = 16, 32, 64 (and any size <= 64 subgroups).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 d[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer WkvFusedParams {
+  uint64_t state;
+  uint64_t r;
+  uint64_t w12;
+  uint64_t w0;
+  uint64_t k;
+  uint64_t k_k;
+  uint64_t a0;
+  uint64_t a12;
+  uint64_t k_a;
+  uint64_t v;
+  uint64_t r_k;
+  uint64_t ln_x_w;
+  uint64_t ln_x_b;
+  uint64_t g;
+  uint64_t y2;
+  uint64_t elapsed_t;
+  uint64_t slot_indices;
+  int C;
+  int H;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t params;
+} pc;
+
+const int N = 64;
+const int HALF2_N = 32;
+const float TWO_NEG_41 = 4.547473508864641e-13;
+const float NEXP_HALF_LOG2_E = -0.8750387749145276;
+const float NLOG2_E = -1.4426950408889634;
+const uint ROT1 = 2654435769u;
+
+float rotator1(int x) {
+  uint bits = ROT1 * uint(x);
+  return TWO_NEG_41 * float(int(bits));
+}
+
+float16_t compute_w_delta(float16_t w_raw, uint64_t w0_ptr, int c, int phase) {
+  float wf = float(w_raw);
+  if (w0_ptr != 0ul) {
+    wf += float(F16Buf(w0_ptr + uint64_t(c) * 2ul).d[0]);
+  }
+  float d = exp2(NEXP_HALF_LOG2_E / (1.0 + exp2(clamp(NLOG2_E * wf, -126.0, 88.0)))) - 1.0 + rotator1(phase);
+  return float16_t(d);
+}
+
+shared f16vec2 s_smem[HALF2_N][68];
+shared float16_t s_r[N];
+shared float16_t s_w[N];
+shared float16_t s_k[N];
+shared float16_t s_a[N];
+shared float16_t s_b[N];
+shared float s_red0[64];
+shared float s_red1[64];
+
+float sum_red0() {
+  if (gl_SubgroupSize == 32u) {
+    return s_red0[0] + s_red0[1];
+  }
+  float s = 0.0;
+  for (uint idx = 0u; idx < gl_NumSubgroups; ++idx) {
+    s += s_red0[idx];
+  }
+  return s;
+}
+
+float sum_red1() {
+  if (gl_SubgroupSize == 32u) {
+    return s_red1[0] + s_red1[1];
+  }
+  float s = 0.0;
+  for (uint idx = 0u; idx < gl_NumSubgroups; ++idx) {
+    s += s_red1[idx];
+  }
+  return s;
+}
+
+void main() {
+  WkvFusedParams p = WkvFusedParams(pc.params);
+  const int bh = int(gl_WorkGroupID.x);
+  const int H = p.H;
+  const int C = p.C;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+  const int i = int(gl_LocalInvocationID.x);  // 0..63
+
+  const uint64_t token_bytes = (uint64_t(b_id) * uint64_t(C) + uint64_t(h * N)) * 2ul;
+  const uint64_t tok_i_bytes = token_bytes + uint64_t(i) * 2ul;
+  const int slot = (p.slot_indices != 0ul)
+      ? I32Buf(p.slot_indices + uint64_t(b_id) * 4ul).d[0]
+      : b_id;
+  if (slot < 0) {
+    F16Buf(p.y2 + tok_i_bytes).d[0] = float16_t(0.0);
+    return;
+  }
+
+  const uint64_t state_base =
+      p.state + (uint64_t(slot) * uint64_t(C) * uint64_t(N) + uint64_t(h) * uint64_t(N * N)) * 2ul;
+  const bool aligned16 = ((state_base & 15ul) == 0ul);
+  const int s_row_off = i >> 3;
+  const int s_col = (i & 7) * 8;
+
+  // Pair adjacent K rows on the way into shared memory. The recurrence
+  // can then broadcast each vector and access the state as native half2.
+  if (aligned16) {
+    [[unroll]] for (int chunk = 0; chunk < 4; ++chunk) {
+      const int j = chunk * 8 + s_row_off;
+      const uint64_t addr = state_base + uint64_t(2 * j * N + s_col) * 2ul;
+      const uvec4 lo = Uvec4Buf(addr).d[0];
+      const uvec4 hi = Uvec4Buf(addr).d[8];
+      [[unroll]] for (int k = 0; k < 4; ++k) {
+        const f16vec2 a = unpackFloat2x16(lo[k]);
+        const f16vec2 b = unpackFloat2x16(hi[k]);
+        s_smem[j][s_col + 2 * k] = f16vec2(a.x, b.x);
+        s_smem[j][s_col + 2 * k + 1] = f16vec2(a.y, b.y);
+      }
+    }
+  } else {
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      const uint64_t addr = state_base + uint64_t(2 * j * N + i) * 2ul;
+      s_smem[j][i] = f16vec2(F16Buf(addr).d[0], F16Buf(addr).d[N]);
+    }
+  }
+
+  const int c_off = h * N + i;
+  const uint64_t c_bytes = uint64_t(c_off) * 2ul;
+
+  // Stage 1: tmix_kk_a_gate (exact FP32 math + FP16 intermediate rounding).
+  const float kv = float(F16Buf(p.k + tok_i_bytes).d[0]);
+  const float kk_scale = float(F16Buf(p.k_k + c_bytes).d[0]);
+  const float u = kv * kk_scale;
+  const float sg_ss = subgroupAdd(u * u);
+  float ss = sg_ss;
+  if (gl_SubgroupSize < 64u) {
+    if (subgroupElect()) s_red0[gl_SubgroupID] = sg_ss;
+    barrier();  // B1: red0 ready
+    ss = sum_red0();
+  }
+  const float inv_d = 1.0 / max(sqrt(ss), 1.0e-12);
+  const float kk = u * inv_d;
+
+  const float a0v = float(F16Buf(p.a0 + c_bytes).d[0]);
+  const float a12v = float(F16Buf(p.a12 + tok_i_bytes).d[0]);
+  const float av = 1.0 / (1.0 + exp(-(a0v + a12v)));
+  const float ka = float(F16Buf(p.k_a + c_bytes).d[0]);
+
+  const float16_t k2_h = float16_t(kv * fma(av, ka, 1.0 - ka));
+  const float16_t neg_kk_h = float16_t(-kk);
+  const float16_t kka_h = float16_t(kk * av);
+  const float16_t r_h = F16Buf(p.r + tok_i_bytes).d[0];
+  const int elapsed = I32Buf(p.elapsed_t + uint64_t(slot) * 4ul).d[0];
+  const float16_t w_h = compute_w_delta(F16Buf(p.w12 + tok_i_bytes).d[0], p.w0, c_off, elapsed + c_off);
+  const float16_t v_h = F16Buf(p.v + tok_i_bytes).d[0];
+
+  s_r[i] = r_h;
+  s_w[i] = w_h;
+  s_k[i] = k2_h;
+  s_a[i] = neg_kk_h;
+  s_b[i] = kka_h;
+
+  // Precompute rkv dot product before the shared state/vector barrier.
+  const float rk = float(F16Buf(p.r_k + c_bytes).d[0]);
+  const float sg_rkv = subgroupAdd(float(r_h) * float(k2_h) * rk);
+  if (gl_SubgroupSize < 64u) {
+    if (subgroupElect()) s_red1[gl_SubgroupID] = sg_rkv;
+  }
+
+  // B2: publishes s_smem, s_r..s_b, and s_red1 together.
+  barrier();
+  const float rkv = (gl_SubgroupSize < 64u) ? sum_red1() : sg_rkv;
+
+  // Stage 2: WKV-7 state update (exact f16vec2 FMA order matching rwkv7_wkv_fp16_v2).
+  f16vec2 sa2 = f16vec2(float16_t(0.0), float16_t(0.0));
+  [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+    const f16vec2 sj = s_smem[j][i];
+    const f16vec2 aj = f16vec2(s_a[2 * j], s_a[2 * j + 1]);
+    sa2 = fma(aj, sj, sa2);
+  }
+  const float16_t sa = sa2.x + sa2.y;
+  const f16vec2 sa_v = f16vec2(sa, sa);
+
+  const f16vec2 vv2 = f16vec2(v_h, v_h);
+  f16vec2 y2_acc = f16vec2(float16_t(0.0), float16_t(0.0));
+  [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+    f16vec2 s = s_smem[j][i];
+    const f16vec2 bj = f16vec2(s_b[2 * j], s_b[2 * j + 1]);
+    const f16vec2 kj = f16vec2(s_k[2 * j], s_k[2 * j + 1]);
+    const f16vec2 wj = f16vec2(s_w[2 * j], s_w[2 * j + 1]);
+    const f16vec2 rj = f16vec2(s_r[2 * j], s_r[2 * j + 1]);
+    f16vec2 t0 = fma(sa_v, bj, s);
+    f16vec2 t1 = fma(kj, vv2, t0);
+    s = fma(s, wj, t1);
+    s_smem[j][i] = s;
+    y2_acc = fma(s, rj, y2_acc);
+  }
+  const float16_t y_h = y2_acc.x + y2_acc.y;
+
+  // Stage 3: tmix_lnx_rkvres_xg (exact GroupNorm eps=64.0e-5 + rkv * v) * g.
+  const float xv = float(y_h);
+  const float sg_m = subgroupAdd(xv);
+  if (gl_SubgroupSize < 64u) {
+    if (subgroupElect()) s_red0[gl_SubgroupID] = sg_m;
+  }
+  // B3: publishes updated s_smem for uvec4 writeback AND s_red0 for mean.
+  barrier();
+  const float mean = ((gl_SubgroupSize < 64u) ? sum_red0() : sg_m) * (1.0 / 64.0);
+
+  const float d = xv - mean;
+  const float sg_v = subgroupAdd(d * d);
+  float var_sum = sg_v;
+  if (gl_SubgroupSize < 64u) {
+    if (subgroupElect()) s_red1[gl_SubgroupID] = sg_v;
+    barrier();  // B4: s_red1 ready
+    var_sum = sum_red1();
+  }
+  const float rstd = inversesqrt(var_sum * (1.0 / 64.0) + 64.0e-5);
+
+  const float ln_w = float(F16Buf(p.ln_x_w + c_bytes).d[0]);
+  const float ln_b = float(F16Buf(p.ln_x_b + c_bytes).d[0]);
+  const float gv = float(F16Buf(p.g + tok_i_bytes).d[0]);
+  F16Buf(p.y2 + tok_i_bytes).d[0] = float16_t((d * rstd * ln_w + ln_b + rkv * float(v_h)) * gv);
+
+  // Reverse the pair transpose for coalesced 16-byte state stores.
+  if (aligned16) {
+    [[unroll]] for (int chunk = 0; chunk < 4; ++chunk) {
+      const int j = chunk * 8 + s_row_off;
+      const uint64_t addr = state_base + uint64_t(2 * j * N + s_col) * 2ul;
+      uvec4 lo, hi;
+      [[unroll]] for (int k = 0; k < 4; ++k) {
+        const f16vec2 a = s_smem[j][s_col + 2 * k];
+        const f16vec2 b = s_smem[j][s_col + 2 * k + 1];
+        lo[k] = packFloat2x16(f16vec2(a.x, b.x));
+        hi[k] = packFloat2x16(f16vec2(a.y, b.y));
+      }
+      Uvec4Buf(addr).d[0] = lo;
+      Uvec4Buf(addr).d[8] = hi;
+    }
+  } else {
+    [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
+      const uint64_t addr = state_base + uint64_t(2 * j * N + i) * 2ul;
+      F16Buf(addr).d[0] = s_smem[j][i].x;
+      F16Buf(addr).d[N] = s_smem[j][i].y;
+    }
+  }
+}

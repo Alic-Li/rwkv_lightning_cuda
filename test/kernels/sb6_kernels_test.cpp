@@ -1,5 +1,10 @@
 #include "rwkv/runtime/rwkv_gpu_runtime.hpp"
-#ifdef RWKV_USE_HIP
+#ifdef RWKV_USE_VULKAN
+#include "rwkv_asym_a16.vk.hpp"
+using rwkv::vk::rwkv7_asym_gather_rows_launch;
+using rwkv::vk::rwkv7_asym_linear_launch;
+using rwkv::vk::rwkv7_asym_workspace_bytes;
+#elif defined(RWKV_USE_HIP)
 #include "rwkv_asym_a16.hip.hpp"
 using rwkv::hip::rwkv7_asym_gather_rows_launch;
 using rwkv::hip::rwkv7_asym_linear_launch;
@@ -82,12 +87,14 @@ void run(int bits,int M,int K,int N){
   rwkv7_asym_linear_launch(streams[1],M,K,N,dx.p,dq.p,ds.p,y1.p,bits,p1.p,
                           rwkv7_asym_workspace_bytes(M,N,splits),splits);
   for(auto s:streams)check(cudaStreamSynchronize(s));verify(y0.p);verify(y1.p);
+#ifndef RWKV_USE_VULKAN
   cudaGraph_t graph;cudaGraphExec_t exec;
   check(cudaStreamBeginCapture(streams[0],cudaStreamCaptureModeThreadLocal));
   rwkv7_asym_linear_launch(streams[0],M,K,N,dx.p,dq.p,ds.p,y0.p,bits,p0.p,bytes,splits);
   check(cudaStreamEndCapture(streams[0],&graph));check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
   check(cudaGraphLaunch(exec,streams[0]));check(cudaGraphLaunch(exec,streams[0]));check(cudaStreamSynchronize(streams[0]));verify(y0.p);
   check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));
+#endif
   if(splits>1){bool rejected=false;try{rwkv7_asym_linear_launch(nullptr,M,K,N,dx.p,dq.p,ds.p,y0.p,bits,p0.p,rwkv7_asym_workspace_bytes(M,N,splits)-1,splits);}catch(const std::invalid_argument&){rejected=true;}require(rejected,"undersized workspace accepted");}
   for(auto s:streams)check(cudaStreamDestroy(s));
 }

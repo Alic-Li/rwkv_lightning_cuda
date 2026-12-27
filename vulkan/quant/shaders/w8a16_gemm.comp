@@ -1,0 +1,223 @@
+// Tiled shared-memory W8A16 GEMM (Vulkan 1.2+ non-coop fallback, subgroup-size independent):
+//   Y[M, N] = X[M, K] * (Q * scale)^T  (kn == 0: Q is [N, K])
+//   Y[M, N] = X[M, K] * (Q * scale)    (kn == 1: Q is [K, N])
+// Tile: BM=64, BN=64, BK=32, 256 threads (16x16), each thread computes 4x4 FP32 outputs.
+// Uses vectorized uvec4 (16B) loads + bank-padded shared float16_t tiles (8960 B total).
+// Supports split-K when pc.splits > 1 (writes FP32 partial[split, M, N]).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool RELU_SQ = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t q;
+  uint64_t scales;
+  uint64_t y;
+  uint64_t partial;
+  uint M;
+  uint K;
+  uint N;
+  uint kn;
+  uint splits;
+} pc;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+
+shared float16_t sa[BM][BK + 4u];  // 64 * 36 * 2 = 4608 B
+shared float16_t sb[BK][BN + 4u];  // 32 * 68 * 2 = 4352 B (total 8960 B)
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 15u;
+  const uint ty = tid >> 4u;
+
+  const uint m0 = gl_WorkGroupID.y * BM;
+  const uint n0 = gl_WorkGroupID.x * BN;
+  const uint split_idx = gl_WorkGroupID.z;
+
+  const uint tiles = (pc.K + BK - 1u) / BK;
+  const uint t_begin = uint((int64_t(tiles) * int64_t(split_idx)) / int64_t(pc.splits));
+  const uint t_end   = uint((int64_t(tiles) * int64_t(split_idx + 1u)) / int64_t(pc.splits));
+
+  const bool fast_a = ((pc.K & 7u) == 0u) && ((pc.x & 15ul) == 0ul);
+  const bool fast_b = (pc.kn != 0u)
+                          ? (((pc.N & 15u) == 0u) && ((pc.q & 15ul) == 0ul))
+                          : (((pc.K & 15u) == 0u) && ((pc.q & 15ul) == 0ul));
+
+  float acc[4][4];
+  [[unroll]] for (int r = 0; r < 4; ++r) {
+    [[unroll]] for (int c = 0; c < 4; ++c) {
+      acc[r][c] = 0.0;
+    }
+  }
+
+  for (uint t = t_begin; t < t_end; ++t) {
+    const uint k0 = t * BK;
+
+    // Load A [64, 32] halfs = 256 uvec4 loads (1 per thread).
+    {
+      const uint r = tid >> 2u;         // 0..63
+      const uint k_off = (tid & 3u) * 8u;
+      const uint gm = m0 + r;
+      if (fast_a) {
+        uvec4 av = uvec4(0u);
+        if (gm < pc.M && k0 + k_off < pc.K) {
+          av = U32V4R(pc.x + (uint64_t(gm) * uint64_t(pc.K) + uint64_t(k0 + k_off)) * 2ul).d[0];
+        }
+        const vec2 h0 = unpackHalf2x16(av.x);
+        const vec2 h1 = unpackHalf2x16(av.y);
+        const vec2 h2 = unpackHalf2x16(av.z);
+        const vec2 h3 = unpackHalf2x16(av.w);
+        sa[r][k_off + 0u] = float16_t(h0.x);
+        sa[r][k_off + 1u] = float16_t(h0.y);
+        sa[r][k_off + 2u] = float16_t(h1.x);
+        sa[r][k_off + 3u] = float16_t(h1.y);
+        sa[r][k_off + 4u] = float16_t(h2.x);
+        sa[r][k_off + 5u] = float16_t(h2.y);
+        sa[r][k_off + 6u] = float16_t(h3.x);
+        sa[r][k_off + 7u] = float16_t(h3.y);
+      } else {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          const uint gk = k0 + k_off + j;
+          sa[r][k_off + j] = (gm < pc.M && gk < pc.K)
+                                 ? F16R(pc.x + (uint64_t(gm) * uint64_t(pc.K) + uint64_t(gk)) * 2ul).d[0]
+                                 : 0.0hf;
+        }
+      }
+    }
+
+    // Load B [32, 64] int8s (exact in float16_t).
+    if (fast_b) {
+      if (tid < 128u) {
+        if (pc.kn != 0u) {
+          const uint r = tid >> 2u;          // 0..31 (k)
+          const uint n_off = (tid & 3u) * 16u;
+          const uint gk = k0 + r;
+          const uint gn = n0 + n_off;
+          uvec4 bv = uvec4(0u);
+          if (gk < pc.K && gn < pc.N) {
+            bv = U32V4R(pc.q + uint64_t(gk) * uint64_t(pc.N) + uint64_t(gn)).d[0];
+          }
+          [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+            const int p = int(bv[w]);
+            const uint c = n_off + w * 4u;
+            sb[r][c + 0u] = float16_t(bitfieldExtract(p, 0, 8));
+            sb[r][c + 1u] = float16_t(bitfieldExtract(p, 8, 8));
+            sb[r][c + 2u] = float16_t(bitfieldExtract(p, 16, 8));
+            sb[r][c + 3u] = float16_t(bitfieldExtract(p, 24, 8));
+          }
+        } else {
+          const uint nr = tid >> 1u;         // 0..63 (n)
+          const uint k_off = (tid & 1u) * 16u;
+          const uint gn = n0 + nr;
+          const uint gk = k0 + k_off;
+          uvec4 bv = uvec4(0u);
+          if (gn < pc.N && gk < pc.K) {
+            bv = U32V4R(pc.q + uint64_t(gn) * uint64_t(pc.K) + uint64_t(gk)).d[0];
+          }
+          [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+            const int p = int(bv[w]);
+            const uint kr = k_off + w * 4u;
+            sb[kr + 0u][nr] = float16_t(bitfieldExtract(p, 0, 8));
+            sb[kr + 1u][nr] = float16_t(bitfieldExtract(p, 8, 8));
+            sb[kr + 2u][nr] = float16_t(bitfieldExtract(p, 16, 8));
+            sb[kr + 3u][nr] = float16_t(bitfieldExtract(p, 24, 8));
+          }
+        }
+      }
+    } else {
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint idx = tid + i * 256u;
+        const uint r = idx >> 6u;   // k offset in 0..31
+        const uint c = idx & 63u;   // n offset in 0..63
+        const uint gk = k0 + r;
+        const uint gn = n0 + c;
+        float16_t val = 0.0hf;
+        if (gn < pc.N && gk < pc.K) {
+          const uint64_t q_idx = (pc.kn != 0u)
+                                     ? (uint64_t(gk) * uint64_t(pc.N) + uint64_t(gn))
+                                     : (uint64_t(gn) * uint64_t(pc.K) + uint64_t(gk));
+          val = float16_t(int(I8R(pc.q + q_idx).d[0]));
+        }
+        sb[r][c] = val;
+      }
+    }
+
+    barrier();
+
+    [[unroll]] for (uint kk = 0u; kk < BK; ++kk) {
+      const float a0 = float(sa[ty * 4u + 0u][kk]);
+      const float a1 = float(sa[ty * 4u + 1u][kk]);
+      const float a2 = float(sa[ty * 4u + 2u][kk]);
+      const float a3 = float(sa[ty * 4u + 3u][kk]);
+      const float b0 = float(sb[kk][tx + 0u]);
+      const float b1 = float(sb[kk][tx + 16u]);
+      const float b2 = float(sb[kk][tx + 32u]);
+      const float b3 = float(sb[kk][tx + 48u]);
+      acc[0][0] = fma(a0, b0, acc[0][0]);
+      acc[0][1] = fma(a0, b1, acc[0][1]);
+      acc[0][2] = fma(a0, b2, acc[0][2]);
+      acc[0][3] = fma(a0, b3, acc[0][3]);
+      acc[1][0] = fma(a1, b0, acc[1][0]);
+      acc[1][1] = fma(a1, b1, acc[1][1]);
+      acc[1][2] = fma(a1, b2, acc[1][2]);
+      acc[1][3] = fma(a1, b3, acc[1][3]);
+      acc[2][0] = fma(a2, b0, acc[2][0]);
+      acc[2][1] = fma(a2, b1, acc[2][1]);
+      acc[2][2] = fma(a2, b2, acc[2][2]);
+      acc[2][3] = fma(a2, b3, acc[2][3]);
+      acc[3][0] = fma(a3, b0, acc[3][0]);
+      acc[3][1] = fma(a3, b1, acc[3][1]);
+      acc[3][2] = fma(a3, b2, acc[3][2]);
+      acc[3][3] = fma(a3, b3, acc[3][3]);
+    }
+
+    barrier();
+  }
+
+  const uint64_t mn = uint64_t(pc.M) * uint64_t(pc.N);
+  const uint64_t split_off = uint64_t(split_idx) * mn;
+
+  float s_val[4];
+  [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+    const uint gn = n0 + tx + c * 16u;
+    s_val[c] = (gn < pc.N) ? float(F16R(pc.scales + uint64_t(gn) * 2ul).d[0]) : 0.0;
+  }
+
+  [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+    const uint gm = m0 + ty * 4u + r;
+    if (gm >= pc.M) continue;
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+      const uint gn = n0 + tx + c * 16u;
+      if (gn >= pc.N) continue;
+      float val = acc[r][c] * s_val[c];
+      const uint64_t out_idx = uint64_t(gm) * uint64_t(pc.N) + uint64_t(gn);
+      if (pc.splits == 1u) {
+        if (RELU_SQ) {
+          val = max(val, 0.0);
+          val *= val;
+        }
+        F16W(pc.y + out_idx * 2ul).d[0] = float16_t(val);
+      } else {
+        F32W(pc.partial + (split_off + out_idx) * 4ul).d[0] = val;
+      }
+    }
+  }
+}

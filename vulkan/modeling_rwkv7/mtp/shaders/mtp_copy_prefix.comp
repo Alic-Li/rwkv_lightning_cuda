@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+// Copy one FP16 state row between active pool and private verification buffer.
+// Each layer has 2 shift planes (ShiftWords uvec4s each) and 1 WKV plane (WkvWords uvec4s).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src_wkv;
+  uint64_t dst_wkv;
+  uint64_t src_shift;
+  uint64_t dst_shift;
+  uint64_t src_elapsed;
+  uint64_t dst_elapsed;
+  uint src_stride;
+  uint dst_stride;
+  uint shift_words;
+  uint wkv_words;
+} pc;
+
+void main() {
+  const uint layer = gl_WorkGroupID.y;
+  const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+
+  if (i < pc.wkv_words) {
+    const uint64_t s_off = (uint64_t(layer) * uint64_t(pc.src_stride) * uint64_t(pc.wkv_words) + uint64_t(i)) * 16ul;
+    const uint64_t d_off = (uint64_t(layer) * uint64_t(pc.dst_stride) * uint64_t(pc.wkv_words) + uint64_t(i)) * 16ul;
+    Uvec4Out(pc.dst_wkv + d_off).d[0] = Uvec4In(pc.src_wkv + s_off).d[0];
+  }
+  if (i < pc.shift_words) {
+    for (uint plane = 2u * layer; plane < 2u * layer + 2u; ++plane) {
+      const uint64_t s_off = (uint64_t(plane) * uint64_t(pc.src_stride) * uint64_t(pc.shift_words) + uint64_t(i)) * 16ul;
+      const uint64_t d_off = (uint64_t(plane) * uint64_t(pc.dst_stride) * uint64_t(pc.shift_words) + uint64_t(i)) * 16ul;
+      Uvec4Out(pc.dst_shift + d_off).d[0] = Uvec4In(pc.src_shift + s_off).d[0];
+    }
+  }
+  if (layer == 0u && i == 0u) {
+    I32Out(pc.dst_elapsed).d[0] = I32In(pc.src_elapsed).d[0];
+  }
+}

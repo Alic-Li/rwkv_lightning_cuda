@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t logits;
+  uint64_t ids;
+  uint64_t token;
+  uint64_t confidence;
+  uint draft_vocab;
+  uint pad;
+} pc;
+
+shared float s_score[256];
+shared int s_index[256];
+shared float s_top;
+shared float s_sum[256];
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+
+  float best_score = uintBitsToFloat(0xff800000u);  // -INFINITY
+  int best_index = 0;
+  for (uint i = tid; i < pc.draft_vocab; i += 256u) {
+    const float v = unpackHalf2x16(uint(U16In(pc.logits + uint64_t(i) * 2ul).d[0])).x;
+    if (v > best_score || (v == best_score && int(i) < best_index)) {
+      best_score = v;
+      best_index = int(i);
+    }
+  }
+  s_score[tid] = best_score;
+  s_index[tid] = best_index;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      const float os = s_score[tid + stride];
+      const int oi = s_index[tid + stride];
+      if (os > s_score[tid] || (os == s_score[tid] && oi < s_index[tid])) {
+        s_score[tid] = os;
+        s_index[tid] = oi;
+      }
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    I32Out(pc.token).d[0] = I32In(pc.ids + uint64_t(s_index[0]) * 4ul).d[0];
+    s_top = s_score[0];
+  }
+  barrier();
+
+  const float max_s = s_top;
+  float sum = 0.0;
+  for (uint i = tid; i < pc.draft_vocab; i += 256u) {
+    const float v = unpackHalf2x16(uint(U16In(pc.logits + uint64_t(i) * 2ul).d[0])).x;
+    sum += exp(v - max_s);
+  }
+  s_sum[tid] = sum;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+    barrier();
+  }
+  if (tid == 0u) {
+    const float total = s_sum[0];
+    F32Out(pc.confidence).d[0] = total > 0.0 ? (1.0 / total) : 0.0;
+  }
+}

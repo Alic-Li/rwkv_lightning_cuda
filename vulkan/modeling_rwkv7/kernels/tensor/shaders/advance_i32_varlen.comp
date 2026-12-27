@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32Buf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t slot_indices;
+  uint64_t cu_seqlens;
+  uint num_seqs;
+  uint pad;
+} pc;
+
+void main() {
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint s = gl_GlobalInvocationID.x; s < pc.num_seqs; s += stride) {
+    uint64_t s64 = uint64_t(s);
+    int slot = I32In(pc.slot_indices + s64 * 4ul).d[0];
+    if (slot >= 0) {
+      int c0 = I32In(pc.cu_seqlens + s64 * 4ul).d[0];
+      int c1 = I32In(pc.cu_seqlens + (s64 + 1ul) * 4ul).d[0];
+      uint64_t addr = pc.x + uint64_t(slot) * 4ul;
+      I32Buf(addr).d[0] = I32Buf(addr).d[0] + (c1 - c0);
+    }
+  }
+}

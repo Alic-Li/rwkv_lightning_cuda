@@ -2,7 +2,9 @@
 
 #include <cstdio>
 
-#ifdef RWKV_USE_HIP
+#ifdef RWKV_USE_VULKAN
+#include "rwkv/vulkan/runtime_compat.hpp"
+#elif defined(RWKV_USE_HIP)
 #include "rwkv/hip/runtime_compat.hpp"
 #else
 #include <cuda_fp16.h>

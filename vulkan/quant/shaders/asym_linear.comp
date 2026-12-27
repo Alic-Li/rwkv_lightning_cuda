@@ -1,0 +1,214 @@
+// SB6 W4/W6 linear kernel (Vulkan 1.2+, portable across subgroup sizes):
+//   Y[M, N] = X[M, K] * W_sb6[N, K]^T
+// Matches hip/quant/rwkv_asym_a16.hip bit-for-bit:
+//   W4: 16 bytes per 32-col group; W6: 24 bytes per 32-col group
+//   sm[group] = half2(scale, offset), w = fma(float(code), scale, offset)
+// When ROWS > 4, rounds unpacked weights to FP16 to match the matrix path.
+// Supports split-K when pc.splits > 1 (writes FP32 partial[split, M, N]).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const int BITS = 4;
+layout(constant_id = 1) const int ROWS = 1;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8R { uint8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t q;
+  uint64_t sm;
+  uint64_t y;
+  uint64_t partial;
+  uint M;
+  uint K;
+  uint N;
+  uint splits;
+  uint round_w;
+} pc;
+
+float f32_to_f16_to_f32(float f) {
+  uint b = floatBitsToUint(f);
+  uint sign = (b >> 16u) & 0x8000u;
+  int e = int((b >> 23u) & 0xffu) - 127 + 15;
+  uint m = b & 0x7fffffu;
+  uint h;
+  if (e >= 31) h = sign | 0x7c00u;
+  else if (e <= 0) {
+    if (e < -10) {
+      h = sign;
+    } else {
+      m |= 0x00800000u;
+      int sh = 14 - e;
+      uint hm = m >> uint(sh);
+      uint rem = m & ((1u << uint(sh)) - 1u);
+      uint halfway = 1u << uint(sh - 1);
+      uint rnd = (rem > halfway || (rem == halfway && (hm & 1u) != 0u)) ? 1u : 0u;
+      h = sign | (hm + rnd);
+    }
+  } else {
+    uint rm = m & 0x1fffu;
+    uint hm = m >> 13u;
+    h = sign | (uint(e) << 10u) | hm;
+    if (rm > 0x1000u || (rm == 0x1000u && (hm & 1u) != 0u)) h += 1u;
+  }
+  return unpackHalf2x16(h).x;
+}
+
+uint load_u32_bytewise(uint64_t addr) {
+  return uint(U8R(addr + 0ul).d[0]) |
+         (uint(U8R(addr + 1ul).d[0]) << 8u) |
+         (uint(U8R(addr + 2ul).d[0]) << 16u) |
+         (uint(U8R(addr + 3ul).d[0]) << 24u);
+}
+
+void main() {
+  const uint n_base = gl_WorkGroupID.x * 4u;
+  const uint m0 = gl_WorkGroupID.y * uint(ROWS);
+  if (m0 >= pc.M || n_base >= pc.N) return;
+
+  const uint split_idx = gl_WorkGroupID.z;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_size = gl_SubgroupSize;
+
+  const uint groups = (pc.K - 1u) / 32u + 1u;
+  const uint first = uint((int64_t(groups) * int64_t(split_idx)) / int64_t(pc.splits));
+  const uint last  = uint((int64_t(groups) * int64_t(split_idx + 1u)) / int64_t(pc.splits));
+
+  const uint part = lane & 3u;
+  const uint g_lane = lane >> 2u;
+  const uint g_stride = max(1u, sg_size >> 2u);
+  const uint64_t group_bytes = uint64_t(4 * BITS);
+  const bool q_aligned4 = (pc.q & 3ul) == 0ul;
+  const bool fast_k32_x8 = ((pc.K & 31u) == 0u) && ((pc.x & 7ul) == 0ul);
+  const bool fast_vec = fast_k32_x8 && (pc.round_w == 0u);
+
+  const uint64_t mn = uint64_t(pc.M) * uint64_t(pc.N);
+  const uint64_t split_off = uint64_t(split_idx) * mn;
+
+  for (uint n_off = gl_SubgroupID; n_off < 4u; n_off += gl_NumSubgroups) {
+    const uint n = n_base + n_off;
+    if (n >= pc.N) break;
+
+    const uint64_t row_group_base = uint64_t(n) * uint64_t(groups);
+    float sum[ROWS];
+    [[unroll]] for (int r = 0; r < ROWS; ++r) sum[r] = 0.0;
+
+    for (uint g = first + g_lane; g < last; g += g_stride) {
+      const uint k = g * 32u + part * 8u;
+      const uint64_t grp_idx = row_group_base + uint64_t(g);
+      const uint64_t src = pc.q + grp_idx * group_bytes;
+
+      const uint low = q_aligned4
+                           ? U32R(src + uint64_t(part) * 4ul).d[0]
+                           : load_u32_bytewise(src + uint64_t(part) * 4ul);
+      uint hi4 = 0u;
+      uint hi5 = 0u;
+      if (BITS == 6) {
+        hi4 = uint(U8R(src + uint64_t(16u + part)).d[0]);
+        hi5 = uint(U8R(src + uint64_t(20u + part)).d[0]);
+      }
+
+      const vec2 params = unpackHalf2x16(U32R(pc.sm + grp_idx * 4ul).d[0]);
+      const float scale = params.x;
+      const float offset = params.y;
+
+      float codes[8];
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint c = (low >> (4u * j)) & 15u;
+        if (BITS == 6) {
+          c |= ((hi4 >> j) & 1u) << 4u;
+          c |= ((hi5 >> j) & 1u) << 5u;
+        }
+        codes[j] = float(c);
+      }
+
+      if (fast_vec) {
+        [[unroll]] for (int r = 0; r < ROWS; ++r) {
+          if (m0 + uint(r) < pc.M) {
+            const uint64_t xp = pc.x + (uint64_t(m0 + uint(r)) * uint64_t(pc.K) + uint64_t(k)) * 2ul;
+            const vec4 x0 = vec4(F16V4R(xp).d[0]);
+            const vec4 x1 = vec4(F16V4R(xp + 8ul).d[0]);
+            float dot = 0.0;
+            float xsum = 0.0;
+            xsum += x0.x; dot = fma(codes[0], x0.x, dot);
+            xsum += x0.y; dot = fma(codes[1], x0.y, dot);
+            xsum += x0.z; dot = fma(codes[2], x0.z, dot);
+            xsum += x0.w; dot = fma(codes[3], x0.w, dot);
+            xsum += x1.x; dot = fma(codes[4], x1.x, dot);
+            xsum += x1.y; dot = fma(codes[5], x1.y, dot);
+            xsum += x1.z; dot = fma(codes[6], x1.z, dot);
+            xsum += x1.w; dot = fma(codes[7], x1.w, dot);
+            sum[r] = fma(dot, scale, fma(xsum, offset, sum[r]));
+          }
+        }
+      } else if (fast_k32_x8) {
+        float w[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          precise float wj = fma(codes[j], scale, offset);
+          if (pc.round_w != 0u) wj = f32_to_f16_to_f32(wj);
+          w[j] = wj;
+        }
+        [[unroll]] for (int r = 0; r < ROWS; ++r) {
+          if (m0 + uint(r) < pc.M) {
+            const uint64_t xp = pc.x + (uint64_t(m0 + uint(r)) * uint64_t(pc.K) + uint64_t(k)) * 2ul;
+            const vec4 x0 = vec4(F16V4R(xp).d[0]);
+            const vec4 x1 = vec4(F16V4R(xp + 8ul).d[0]);
+            sum[r] = fma(x0.x, w[0], sum[r]);
+            sum[r] = fma(x0.y, w[1], sum[r]);
+            sum[r] = fma(x0.z, w[2], sum[r]);
+            sum[r] = fma(x0.w, w[3], sum[r]);
+            sum[r] = fma(x1.x, w[4], sum[r]);
+            sum[r] = fma(x1.y, w[5], sum[r]);
+            sum[r] = fma(x1.z, w[6], sum[r]);
+            sum[r] = fma(x1.w, w[7], sum[r]);
+          }
+        }
+      } else {
+        float w[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          precise float wj = fma(codes[j], scale, offset);
+          if (pc.round_w != 0u) wj = f32_to_f16_to_f32(wj);
+          w[j] = wj;
+        }
+        [[unroll]] for (int r = 0; r < ROWS; ++r) {
+          if (m0 + uint(r) < pc.M) {
+            const uint64_t base = uint64_t(m0 + uint(r)) * uint64_t(pc.K);
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+              if (k + j < pc.K) {
+                const float xv = float(F16R(pc.x + (base + uint64_t(k + j)) * 2ul).d[0]);
+                sum[r] = fma(xv, w[j], sum[r]);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    [[unroll]] for (int r = 0; r < ROWS; ++r) {
+      const float total = subgroupAdd(sum[r]);
+      if (lane == 0u && m0 + uint(r) < pc.M) {
+        const uint64_t o = uint64_t(m0 + uint(r)) * uint64_t(pc.N) + uint64_t(n);
+        if (pc.splits == 1u) {
+          F16W(pc.y + o * 2ul).d[0] = float16_t(total);
+        } else {
+          F32W(pc.partial + (split_off + o) * 4ul).d[0] = total;
+        }
+      }
+    }
+  }
+}

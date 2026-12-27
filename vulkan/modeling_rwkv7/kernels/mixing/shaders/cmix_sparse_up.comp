@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t shift_state;
+  uint64_t x_k;
+  uint64_t key_fc;
+  uint64_t act;
+  int T;
+  int C;
+  int F;
+  int _pad;
+} pc;
+
+shared float s_sum[64];
+
+void main() {
+  const uint f = gl_WorkGroupID.x;
+  const uint row = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+
+  const uint uT = uint(pc.T);
+  const uint b = row / uT;
+  const uint t = row - b * uT;
+  const uint64_t c_pairs = uint64_t(pc.C >> 1);
+
+  const uint64_t x_row_base = pc.x + uint64_t(row) * c_pairs * 4ul;
+  const uint64_t p_row_base = (t == 0u)
+      ? (pc.shift_state + uint64_t(b) * c_pairs * 4ul)
+      : (pc.x + uint64_t(row - 1u) * c_pairs * 4ul);
+  const uint64_t w_row_base = pc.key_fc + uint64_t(f) * c_pairs * 4ul;
+
+  float acc = 0.0;
+  for (uint64_t j = uint64_t(tid); j < c_pairs; j += 64ul) {
+    const uint64_t off = j * 4ul;
+    const vec2 xv = unpackHalf2x16(UintBuf(x_row_base + off).d[0]);
+    const vec2 pv = unpackHalf2x16(UintBuf(p_row_base + off).d[0]);
+    const vec2 kv = unpackHalf2x16(UintBuf(pc.x_k + off).d[0]);
+    const vec2 wv = unpackHalf2x16(UintBuf(w_row_base + off).d[0]);
+    const vec2 mv = xv + (pv - xv) * kv;
+    acc = fma(mv.x, wv.x, acc);
+    acc = fma(mv.y, wv.y, acc);
+  }
+
+  s_sum[tid] = acc;
+  barrier();
+  if (tid < 32u) s_sum[tid] += s_sum[tid + 32u];
+  barrier();
+  if (tid < 16u) s_sum[tid] += s_sum[tid + 16u];
+  barrier();
+  if (tid < 8u) s_sum[tid] += s_sum[tid + 8u];
+  barrier();
+  if (tid < 4u) s_sum[tid] += s_sum[tid + 4u];
+  barrier();
+  if (tid < 2u) s_sum[tid] += s_sum[tid + 2u];
+  barrier();
+  if (tid == 0u) {
+    const float total = s_sum[0] + s_sum[1];
+    const float relu = max(total, 0.0);
+    const uint64_t out_off = (uint64_t(row) * uint64_t(pc.F) + uint64_t(f)) * 2ul;
+    HalfBuf(pc.act + out_off).d[0] = float16_t(relu * relu);
+  }
+}

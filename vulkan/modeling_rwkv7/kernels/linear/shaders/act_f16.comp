@@ -1,0 +1,40 @@
+// Elementwise activation for low-rank fallback path:
+// act == 1 -> tanh(x), else -> sigmoid(x).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t y;
+  uint64_t n;
+  int act;
+} pc;
+
+void main() {
+  const uint64_t i = uint64_t(gl_GlobalInvocationID.x);
+  if (i >= pc.n) return;
+  const uint64_t off = i * 2ul;
+  const float v = float(F16R(pc.x + off).d[0]);
+  float out_v;
+  if (pc.act == 1) {
+    float c = clamp(v, -20.0, 20.0);
+    float e = exp(-2.0 * abs(c));
+    float t = (1.0 - e) / (1.0 + e);
+    out_v = c < 0.0 ? -t : t;
+  } else if (v >= 0.0) {
+    float e = exp(-v);
+    out_v = 1.0 / (1.0 + e);
+  } else {
+    float e = exp(v);
+    out_v = e / (1.0 + e);
+  }
+  F16W(pc.y + off).d[0] = float16_t(out_v);
+}

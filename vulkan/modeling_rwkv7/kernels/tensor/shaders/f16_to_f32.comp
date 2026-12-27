@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint64_t elems;
+} pc;
+
+void main() {
+  uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+  uint64_t stride = uint64_t(gl_NumWorkGroups.x) * 256ul;
+  bool vec_ok = (pc.elems >= 4ul) && ((pc.src & 7ul) == 0ul) && ((pc.dst & 15ul) == 0ul);
+  if (vec_ok) {
+    uint64_t quads = pc.elems >> 2;
+    for (uint64_t q = gid; q < quads; q += stride) {
+      uvec2 p = Uvec2In(pc.src + q * 8ul).d[0];
+      Vec4Out(pc.dst + q * 16ul).d[0] = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+    }
+    uint64_t tail_base = quads << 2;
+    if (gid < (pc.elems & 3ul)) {
+      uint64_t i = tail_base + gid;
+      float v = unpackHalf2x16(uint(U16In(pc.src + i * 2ul).d[0])).x;
+      F32Out(pc.dst + i * 4ul).d[0] = v;
+    }
+  } else {
+    for (uint64_t i = gid; i < pc.elems; i += stride) {
+      float v = unpackHalf2x16(uint(U16In(pc.src + i * 2ul).d[0])).x;
+      F32Out(pc.dst + i * 4ul).d[0] = v;
+    }
+  }
+}

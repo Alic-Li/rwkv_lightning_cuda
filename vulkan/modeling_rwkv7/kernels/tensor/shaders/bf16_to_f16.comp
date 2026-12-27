@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t src;
+  uint64_t dst;
+  uint64_t n;
+} pc;
+
+uint16_t bf16_to_f16_bits(uint16_t bits) {
+  float f = uintBitsToFloat(uint(bits) << 16);
+  return uint16_t(packHalf2x16(vec2(f, 0.0)) & 0xffffu);
+}
+
+void main() {
+  uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+  uint64_t stride = uint64_t(gl_NumWorkGroups.x) * 256ul;
+  for (uint64_t i = gid; i < pc.n; i += stride) {
+    uint16_t b = U16In(pc.src + i * 2ul).d[0];
+    U16Out(pc.dst + i * 2ul).d[0] = bf16_to_f16_bits(b);
+  }
+}

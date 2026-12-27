@@ -1,0 +1,148 @@
+// Split-K reduction: y[M, N] = sum_{s=0}^{splits-1} partial[s, M, N] (Vulkan 1.2+).
+// partial is contiguous FP32 [splits, M, N]; y is FP16 (OUT_F32=false) or FP32 (OUT_F32=true) with stride ldc.
+// Uses vectorized vec4 loads/stores with unrolled fast paths for common split counts (2, 3, 4, 6, 8).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool OUT_F32 = false;
+layout(constant_id = 1) const bool RELU_SQ = false;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t partial;
+  uint64_t y;
+  uint M;
+  uint N;
+  uint ldc;
+  uint splits;
+} pc;
+
+void main() {
+  const uint64_t total = uint64_t(pc.M) * uint64_t(pc.N);
+  const bool vec_ok = (pc.ldc == pc.N) && ((pc.N & 3u) == 0u) &&
+                      ((pc.partial & 15ul) == 0ul) &&
+                      ((pc.y & (OUT_F32 ? 15ul : 7ul)) == 0ul);
+
+  if (vec_ok) {
+    const uint64_t total4 = total >> 2u;
+    const uint64_t idx4 = uint64_t(gl_GlobalInvocationID.x);
+    if (idx4 >= total4) return;
+
+    const uint64_t step_bytes = total * 4ul;
+    const uint64_t base = pc.partial + idx4 * 16ul;
+    vec4 acc = vec4(0.0);
+
+    switch (pc.splits) {
+      case 2u: {
+        acc = F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0];
+        break;
+      }
+      case 3u: {
+        acc = F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0] +
+              F32V4R(base + 2ul * step_bytes).d[0];
+        break;
+      }
+      case 4u: {
+        acc = (F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0]) +
+              (F32V4R(base + 2ul * step_bytes).d[0] + F32V4R(base + 3ul * step_bytes).d[0]);
+        break;
+      }
+      case 6u: {
+        const uint64_t s2 = 2ul * step_bytes;
+        const vec4 a0 = F32V4R(base).d[0] + F32V4R(base + step_bytes).d[0];
+        const vec4 a1 = F32V4R(base + s2).d[0] + F32V4R(base + s2 + step_bytes).d[0];
+        const vec4 a2 = F32V4R(base + 2ul * s2).d[0] + F32V4R(base + 2ul * s2 + step_bytes).d[0];
+        acc = (a0 + a1) + a2;
+        break;
+      }
+      case 8u: {
+        const vec4 a0 = F32V4R(base + 0ul * step_bytes).d[0] + F32V4R(base + 1ul * step_bytes).d[0];
+        const vec4 a1 = F32V4R(base + 2ul * step_bytes).d[0] + F32V4R(base + 3ul * step_bytes).d[0];
+        const vec4 a2 = F32V4R(base + 4ul * step_bytes).d[0] + F32V4R(base + 5ul * step_bytes).d[0];
+        const vec4 a3 = F32V4R(base + 6ul * step_bytes).d[0] + F32V4R(base + 7ul * step_bytes).d[0];
+        acc = (a0 + a1) + (a2 + a3);
+        break;
+      }
+      case 16u: {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        uint64_t p = base;
+        for (uint s = 0u; s < 16u; s += 4u) {
+          a0 += F32V4R(p + 0ul * step_bytes).d[0];
+          a1 += F32V4R(p + 1ul * step_bytes).d[0];
+          a2 += F32V4R(p + 2ul * step_bytes).d[0];
+          a3 += F32V4R(p + 3ul * step_bytes).d[0];
+          p += 4ul * step_bytes;
+        }
+        acc = (a0 + a1) + (a2 + a3);
+        break;
+      }
+      case 32u: {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        uint64_t p = base;
+        for (uint s = 0u; s < 32u; s += 4u) {
+          a0 += F32V4R(p + 0ul * step_bytes).d[0];
+          a1 += F32V4R(p + 1ul * step_bytes).d[0];
+          a2 += F32V4R(p + 2ul * step_bytes).d[0];
+          a3 += F32V4R(p + 3ul * step_bytes).d[0];
+          p += 4ul * step_bytes;
+        }
+        acc = (a0 + a1) + (a2 + a3);
+        break;
+      }
+      default: {
+        uint64_t p = base;
+        for (uint s = 0u; s < pc.splits; ++s) {
+          acc += F32V4R(p).d[0];
+          p += step_bytes;
+        }
+        break;
+      }
+    }
+
+    if (RELU_SQ) {
+      acc = max(acc, vec4(0.0));
+      acc *= acc;
+    }
+    if (OUT_F32) {
+      F32V4W(pc.y + idx4 * 16ul).d[0] = acc;
+    } else {
+      F16V4W(pc.y + idx4 * 8ul).d[0] = f16vec4(acc);
+    }
+    return;
+  }
+
+  const uint64_t idx = uint64_t(gl_GlobalInvocationID.x);
+  if (idx >= total) return;
+
+  float acc = 0.0;
+  uint64_t p = pc.partial + idx * 4ul;
+  const uint64_t step_bytes = total * 4ul;
+  for (uint s = 0u; s < pc.splits; ++s) {
+    acc += F32R(p).d[0];
+    p += step_bytes;
+  }
+
+  if (RELU_SQ) {
+    acc = max(acc, 0.0);
+    acc *= acc;
+  }
+  const uint64_t m = idx / uint64_t(pc.N);
+  const uint64_t n = idx - m * uint64_t(pc.N);
+  const uint64_t out_idx = m * uint64_t(pc.ldc) + n;
+  if (OUT_F32) {
+    F32W(pc.y + out_idx * 4ul).d[0] = acc;
+  } else {
+    F16W(pc.y + out_idx * 2ul).d[0] = float16_t(acc);
+  }
+}

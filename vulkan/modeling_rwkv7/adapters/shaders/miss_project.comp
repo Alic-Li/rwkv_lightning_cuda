@@ -1,0 +1,90 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfRO { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfRW { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FloatRW { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t saved;
+  uint64_t d;
+  uint64_t y;
+  int in_dim;
+  int out_dim;
+  int rank;
+  float scale;
+  int read_saved;
+  int pad;
+} pc;
+
+shared float s[1024];
+shared float partial[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  uint rank = uint(pc.rank);
+  uint in_dim = uint(pc.in_dim);
+  uint out_dim = uint(pc.out_dim);
+
+  if (pc.read_saved == 0 && rank <= 256u) {
+    uint groups = 256u / rank;
+    uint j = tid % rank;
+    uint group = tid / rank;
+    float sum = 0.0;
+    if (group < groups) {
+      uint64_t base = pc.x + uint64_t(row) * uint64_t(in_dim) * 2ul;
+      for (uint k = j + group * rank; k < in_dim; k += groups * rank) {
+        sum += float(HalfRO(base + uint64_t(k) * 2ul).d[0]);
+      }
+    }
+    partial[tid] = sum;
+    barrier();
+    if (tid < rank) {
+      float acc = 0.0;
+      for (uint g = 0u; g < groups; ++g) {
+        acc += partial[g * rank + tid];
+      }
+      s[tid] = acc;
+      if (pc.saved != 0ul && gl_WorkGroupID.x == 0u) {
+        FloatRW(pc.saved + (uint64_t(row) * uint64_t(rank) + uint64_t(tid)) * 4ul).d[0] = acc;
+      }
+    }
+  } else {
+    uint64_t x_base = pc.x + uint64_t(row) * uint64_t(in_dim) * 2ul;
+    uint64_t s_base = pc.saved + uint64_t(row) * uint64_t(rank) * 4ul;
+    for (uint j = tid; j < rank; j += 256u) {
+      float sum = 0.0;
+      if (pc.saved != 0ul && pc.read_saved != 0) {
+        sum = FloatRW(s_base + uint64_t(j) * 4ul).d[0];
+      } else {
+        for (uint k = j; k < in_dim; k += rank) {
+          sum += float(HalfRO(x_base + uint64_t(k) * 2ul).d[0]);
+        }
+      }
+      s[j] = sum;
+      if (pc.saved != 0ul && pc.read_saved == 0 && gl_WorkGroupID.x == 0u) {
+        FloatRW(s_base + uint64_t(j) * 4ul).d[0] = sum;
+      }
+    }
+  }
+
+  barrier();
+
+  uint o = gl_WorkGroupID.x * 256u + tid;
+  if (o >= out_dim) return;
+
+  uint64_t d_base = pc.d + uint64_t(o) * uint64_t(rank) * 2ul;
+  float delta = 0.0;
+  for (uint j = 0u; j < rank; ++j) {
+    delta = fma(s[j], float(HalfRO(d_base + uint64_t(j) * 2ul).d[0]), delta);
+  }
+  uint64_t y_addr = pc.y + (uint64_t(row) * uint64_t(out_dim) + uint64_t(o)) * 2ul;
+  HalfRW y_buf = HalfRW(y_addr);
+  y_buf.d[0] = float16_t(fma(pc.scale, delta, float(y_buf.d[0])));
+}

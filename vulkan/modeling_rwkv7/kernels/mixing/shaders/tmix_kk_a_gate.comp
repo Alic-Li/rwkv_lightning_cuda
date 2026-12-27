@@ -1,0 +1,165 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Two modes via pc.use_vec8:
+// - use_vec8 != 0: 16 heads/WG, 8 threads/head, 16B uvec4 (8 halfs/thread, HEAD_SIZE = 64).
+//   4x fewer threads, 4x wider LDG.128/STG.128, single barrier total (portable across all sg sizes).
+// - use_vec8 == 0: 4 heads/WG, 32 threads/head, 4B uint (2 halfs/thread, 0 barriers on sg=32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t k;
+  uint64_t k_k;
+  uint64_t a0;
+  uint64_t a12;
+  uint64_t k_a;
+  uint64_t new_k;
+  uint64_t neg_kk;
+  uint64_t kka;
+  uint64_t bth_size;
+  int H;
+  int use_vec8;
+} pc;
+
+shared float s_sum[128];
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+
+  if (pc.use_vec8 != 0) {
+    const uint head_local = tid >> 3;
+    const uint lane = tid & 7u;
+    const uint bth_u = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 16u + head_local;
+    const uint64_t bth = uint64_t(bth_u);
+    const bool valid = bth < pc.bth_size;
+
+    vec4 kv_lo = vec4(0.0);
+    vec4 kv_hi = vec4(0.0);
+    vec4 u_lo = vec4(0.0);
+    vec4 u_hi = vec4(0.0);
+    uint64_t idx_bytes = 0ul;
+    uint64_t c_bytes = 0ul;
+
+    if (valid) {
+      const uint64_t h = uint64_t(bth_u % uint(pc.H));
+      idx_bytes = (bth * 8ul + uint64_t(lane)) * 16ul;
+      c_bytes = (h * 8ul + uint64_t(lane)) * 16ul;
+      const uvec4 k_u = Uvec4Buf(pc.k + idx_bytes).d[0];
+      const uvec4 kk_u = Uvec4Buf(pc.k_k + c_bytes).d[0];
+      kv_lo = unpack_f16x4(k_u.xy);
+      kv_hi = unpack_f16x4(k_u.zw);
+      u_lo = kv_lo * unpack_f16x4(kk_u.xy);
+      u_hi = kv_hi * unpack_f16x4(kk_u.zw);
+    }
+
+    s_sum[tid] = dot(u_lo, u_lo) + dot(u_hi, u_hi);
+    barrier();
+
+    if (!valid) return;
+
+    const uint base = head_local << 3;
+    const float total =
+        ((s_sum[base + 0u] + s_sum[base + 1u]) + (s_sum[base + 2u] + s_sum[base + 3u])) +
+        ((s_sum[base + 4u] + s_sum[base + 5u]) + (s_sum[base + 6u] + s_sum[base + 7u]));
+    const float inv_d = 1.0 / max(sqrt(total), 1.0e-12);
+    const vec4 kk_lo = u_lo * inv_d;
+    const vec4 kk_hi = u_hi * inv_d;
+
+    const uvec4 a0_u = Uvec4Buf(pc.a0 + c_bytes).d[0];
+    const uvec4 a12_u = Uvec4Buf(pc.a12 + idx_bytes).d[0];
+    const uvec4 ka_u = Uvec4Buf(pc.k_a + c_bytes).d[0];
+
+    const vec4 av_lo = 1.0 / (1.0 + exp(-(unpack_f16x4(a0_u.xy) + unpack_f16x4(a12_u.xy))));
+    const vec4 av_hi = 1.0 / (1.0 + exp(-(unpack_f16x4(a0_u.zw) + unpack_f16x4(a12_u.zw))));
+    const vec4 ka_lo = unpack_f16x4(ka_u.xy);
+    const vec4 ka_hi = unpack_f16x4(ka_u.zw);
+
+    const vec4 nk_lo = kv_lo * fma(av_lo, ka_lo, vec4(1.0) - ka_lo);
+    const vec4 nk_hi = kv_hi * fma(av_hi, ka_hi, vec4(1.0) - ka_hi);
+
+    Uvec4Buf(pc.new_k + idx_bytes).d[0] = uvec4(pack_f16x4(nk_lo), pack_f16x4(nk_hi));
+    Uvec4Buf(pc.neg_kk + idx_bytes).d[0] = uvec4(pack_f16x4(-kk_lo), pack_f16x4(-kk_hi));
+    Uvec4Buf(pc.kka + idx_bytes).d[0] = uvec4(pack_f16x4(kk_lo * av_lo), pack_f16x4(kk_hi * av_hi));
+    return;
+  }
+
+  const uint head_local = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint bth_u = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 4u + head_local;
+  const uint64_t bth = uint64_t(bth_u);
+  const bool valid = bth < pc.bth_size;
+
+  vec2 kv = vec2(0.0);
+  vec2 u = vec2(0.0);
+  uint64_t idx_bytes = 0ul;
+  uint64_t c_bytes = 0ul;
+
+  if (valid) {
+    const uint64_t h = uint64_t(bth_u % uint(pc.H));
+    idx_bytes = (bth * 32ul + uint64_t(lane)) * 4ul;
+    c_bytes = (h * 32ul + uint64_t(lane)) * 4ul;
+    kv = unpackHalf2x16(UintBuf(pc.k + idx_bytes).d[0]);
+    const vec2 kk_scale = unpackHalf2x16(UintBuf(pc.k_k + c_bytes).d[0]);
+    u = kv * kk_scale;
+  }
+
+  const float my_sum = dot(u, u);
+  float total = 0.0;
+
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(my_sum);
+  } else if (gl_SubgroupSize == 16u) {
+    const float sg = subgroupAdd(my_sum);
+    if (subgroupElect()) s_sum[gl_SubgroupID] = sg;
+    barrier();
+    total = s_sum[head_local * 2u] + s_sum[head_local * 2u + 1u];
+    barrier();
+  } else {
+    s_sum[tid] = my_sum;
+    barrier();
+    const uint base = head_local << 5;
+    if (lane < 16u) s_sum[base + lane] += s_sum[base + lane + 16u];
+    barrier();
+    if (lane < 8u) s_sum[base + lane] += s_sum[base + lane + 8u];
+    barrier();
+    if (lane < 4u) s_sum[base + lane] += s_sum[base + lane + 4u];
+    barrier();
+    if (lane < 2u) s_sum[base + lane] += s_sum[base + lane + 2u];
+    barrier();
+    if (lane == 0u) s_sum[base] += s_sum[base + 1u];
+    barrier();
+    total = s_sum[base];
+    barrier();
+  }
+
+  if (!valid) return;
+
+  const float inv_d = 1.0 / max(sqrt(total), 1.0e-12);
+  const vec2 kk = u * inv_d;
+
+  const vec2 a0v = unpackHalf2x16(UintBuf(pc.a0 + c_bytes).d[0]);
+  const vec2 a12v = unpackHalf2x16(UintBuf(pc.a12 + idx_bytes).d[0]);
+  const vec2 av = 1.0 / (1.0 + exp(-(a0v + a12v)));
+  const vec2 ka = unpackHalf2x16(UintBuf(pc.k_a + c_bytes).d[0]);
+
+  const vec2 nk = kv * fma(av, ka, vec2(1.0) - ka);
+  UintBuf(pc.new_k + idx_bytes).d[0] = packHalf2x16(nk);
+  UintBuf(pc.neg_kk + idx_bytes).d[0] = packHalf2x16(-kk);
+  UintBuf(pc.kka + idx_bytes).d[0] = packHalf2x16(kk * av);
+}

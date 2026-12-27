@@ -1,0 +1,76 @@
+// Y[m, n] = sum_k act(X[m, k]) * W_t[n, k]
+// Matches HIP linear_t_act_f16_ntile_kernel: act == 1 -> tanh(x), else -> sigmoid(x).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t wt;
+  uint64_t y;
+  uint M;
+  uint K;
+  uint N;
+  int act;
+} pc;
+
+float apply_act(float v, int act) {
+  if (act == 1) {
+    float c = clamp(v, -20.0, 20.0);
+    float e = exp(-2.0 * abs(c));
+    float t = (1.0 - e) / (1.0 + e);
+    return c < 0.0 ? -t : t;
+  }
+  if (v >= 0.0) {
+    float e = exp(-v);
+    return 1.0 / (1.0 + e);
+  }
+  float e = exp(v);
+  return e / (1.0 + e);
+}
+
+void main() {
+  const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+  const uint m0 = gl_WorkGroupID.y * 4u;
+  if (n >= pc.N || m0 >= pc.M) return;
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_size = gl_SubgroupSize;
+  const uint m_cnt = min(4u, pc.M - m0);
+
+  const uint64_t w_row = pc.wt + uint64_t(n) * pc.K * 2ul;
+  const uint64_t x0 = pc.x + uint64_t(m0 + 0u) * pc.K * 2ul;
+  const uint64_t x1 = pc.x + uint64_t(m0 + 1u) * pc.K * 2ul;
+  const uint64_t x2 = pc.x + uint64_t(m0 + 2u) * pc.K * 2ul;
+  const uint64_t x3 = pc.x + uint64_t(m0 + 3u) * pc.K * 2ul;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  for (uint k = lane; k < pc.K; k += sg_size) {
+    const float wv = float(F16R(w_row).d[k]);
+    acc0 = fma(apply_act(float(F16R(x0).d[k]), pc.act), wv, acc0);
+    if (m_cnt > 1u) acc1 = fma(apply_act(float(F16R(x1).d[k]), pc.act), wv, acc1);
+    if (m_cnt > 2u) acc2 = fma(apply_act(float(F16R(x2).d[k]), pc.act), wv, acc2);
+    if (m_cnt > 3u) acc3 = fma(apply_act(float(F16R(x3).d[k]), pc.act), wv, acc3);
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (m_cnt > 1u) acc1 = subgroupAdd(acc1);
+  if (m_cnt > 2u) acc2 = subgroupAdd(acc2);
+  if (m_cnt > 3u) acc3 = subgroupAdd(acc3);
+
+  if (lane == 0u) {
+    F16W(pc.y + (uint64_t(m0 + 0u) * pc.N + n) * 2ul).d[0] = float16_t(acc0);
+    if (m_cnt > 1u) F16W(pc.y + (uint64_t(m0 + 1u) * pc.N + n) * 2ul).d[0] = float16_t(acc1);
+    if (m_cnt > 2u) F16W(pc.y + (uint64_t(m0 + 2u) * pc.N + n) * 2ul).d[0] = float16_t(acc2);
+    if (m_cnt > 3u) F16W(pc.y + (uint64_t(m0 + 3u) * pc.N + n) * 2ul).d[0] = float16_t(acc3);
+  }
+}

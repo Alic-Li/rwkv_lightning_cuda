@@ -1,0 +1,373 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16RW { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2RW { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4RW { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t residual;
+  uint64_t shift_state;
+  uint64_t slot_indices;
+  uint64_t weight;
+  uint64_t bias;
+  uint64_t x_k;
+  uint64_t x_out;
+  uint64_t mixed;
+  uint rows;
+  uint C;
+  float eps;
+  uint pad;
+} pc;
+
+shared float s_partial[64];
+
+float block_sum(float v) {
+  float sg = subgroupAdd(v);
+  if (subgroupElect()) s_partial[gl_SubgroupID] = sg;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_partial[i];
+  barrier();
+  return total;
+}
+
+vec4 unpack_f16x4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+float load_f16(uint64_t addr) {
+  return unpackHalf2x16(uint(U16In(addr).d[0])).x;
+}
+
+uint16_t to_f16_bits(float v) {
+  return uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xffffu);
+}
+
+#include "residual.glsl"
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint64_t c64 = uint64_t(pc.C);
+  uint64_t step = c64 * pc.rows * 4ul;
+  float inv_c = 1.0 / float(pc.C);
+
+  uint64_t align_mask =
+      pc.x | pc.residual | pc.shift_state | pc.weight | pc.bias |
+      pc.x_k | pc.x_out | pc.mixed;
+
+  // 16B uvec4 (8 halfs) single-read register-cached fast path (C <= 8192).
+  if (((pc.C & 7u) == 0u) && (pc.C <= 8192u) && ((align_mask & 15ul) == 0ul)) {
+    uint c_octs = pc.C >> 3;
+    if (c_octs <= 512u) {
+      for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+        int slot = (pc.slot_indices != 0ul)
+            ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
+            : int(row);
+        uint64_t base = uint64_t(row) * c64 * 2ul;
+        uint64_t x_row = pc.x + base;
+        uint64_t xo_row = pc.x_out + base;
+        uint64_t mo_row = pc.mixed + base;
+        uint64_t sh_row = (slot >= 0) ? (pc.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
+
+        vec4 v_lo[2];
+        vec4 v_hi[2];
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            uint64_t off = uint64_t(co) * 16ul;
+            uvec4 xv = Uvec4In(x_row + off).d[0];
+            uvec4 rv = SPLIT4
+                ? uvec4(residual4(pc.residual, base + off, step), residual4(pc.residual, base + off + 8ul, step))
+                : Uvec4In(pc.residual + base + off).d[0];
+            vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);
+            vec4 hi = unpack_f16x4(xv.zw) + unpack_f16x4(rv.zw);
+            v_lo[k] = lo;
+            v_hi[k] = hi;
+            sum += ((lo.x + lo.y) + (lo.z + lo.w)) + ((hi.x + hi.y) + (hi.z + hi.w));
+          }
+        }
+        float mean = block_sum(sum) * inv_c;
+
+        float sum_var = 0.0;
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            vec4 dl = v_lo[k] - mean;
+            vec4 dh = v_hi[k] - mean;
+            sum_var += dot(dl, dl) + dot(dh, dh);
+          }
+        }
+        float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            uint64_t off = uint64_t(co) * 16ul;
+            uvec4 wu = Uvec4In(pc.weight + off).d[0];
+            uvec4 bu = Uvec4In(pc.bias + off).d[0];
+            uvec4 mu = Uvec4In(pc.x_k + off).d[0];
+            uvec2 yb_lo = pack_f16x4((v_lo[k] - mean) * rstd * unpack_f16x4(wu.xy) + unpack_f16x4(bu.xy));
+            uvec2 yb_hi = pack_f16x4((v_hi[k] - mean) * rstd * unpack_f16x4(wu.zw) + unpack_f16x4(bu.zw));
+            vec4 y_lo = unpack_f16x4(yb_lo);
+            vec4 y_hi = unpack_f16x4(yb_hi);
+            uvec4 pr = (slot >= 0) ? Uvec4RW(sh_row + off).d[0] : uvec4(yb_lo, yb_hi);
+            Uvec4Out(xo_row + off).d[0] = uvec4(pack_f16x4(v_lo[k]), pack_f16x4(v_hi[k]));
+            Uvec4Out(mo_row + off).d[0] = uvec4(
+                pack_f16x4(y_lo + (unpack_f16x4(pr.xy) - y_lo) * unpack_f16x4(mu.xy)),
+                pack_f16x4(y_hi + (unpack_f16x4(pr.zw) - y_hi) * unpack_f16x4(mu.zw)));
+            if (slot >= 0) {
+              Uvec4RW(sh_row + off).d[0] = uvec4(yb_lo, yb_hi);
+            }
+          }
+        }
+      }
+    } else {
+      for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+        int slot = (pc.slot_indices != 0ul)
+            ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
+            : int(row);
+        uint64_t base = uint64_t(row) * c64 * 2ul;
+        uint64_t x_row = pc.x + base;
+        uint64_t xo_row = pc.x_out + base;
+        uint64_t mo_row = pc.mixed + base;
+        uint64_t sh_row = (slot >= 0) ? (pc.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
+
+        vec4 v_lo[4];
+        vec4 v_hi[4];
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            uint64_t off = uint64_t(co) * 16ul;
+            uvec4 xv = Uvec4In(x_row + off).d[0];
+            uvec4 rv = SPLIT4
+                ? uvec4(residual4(pc.residual, base + off, step), residual4(pc.residual, base + off + 8ul, step))
+                : Uvec4In(pc.residual + base + off).d[0];
+            vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);
+            vec4 hi = unpack_f16x4(xv.zw) + unpack_f16x4(rv.zw);
+            v_lo[k] = lo;
+            v_hi[k] = hi;
+            sum += ((lo.x + lo.y) + (lo.z + lo.w)) + ((hi.x + hi.y) + (hi.z + hi.w));
+          }
+        }
+        float mean = block_sum(sum) * inv_c;
+
+        float sum_var = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            vec4 dl = v_lo[k] - mean;
+            vec4 dh = v_hi[k] - mean;
+            sum_var += dot(dl, dl) + dot(dh, dh);
+          }
+        }
+        float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint co = tid + k * 256u;
+          if (co < c_octs) {
+            uint64_t off = uint64_t(co) * 16ul;
+            uvec4 wu = Uvec4In(pc.weight + off).d[0];
+            uvec4 bu = Uvec4In(pc.bias + off).d[0];
+            uvec4 mu = Uvec4In(pc.x_k + off).d[0];
+            uvec2 yb_lo = pack_f16x4((v_lo[k] - mean) * rstd * unpack_f16x4(wu.xy) + unpack_f16x4(bu.xy));
+            uvec2 yb_hi = pack_f16x4((v_hi[k] - mean) * rstd * unpack_f16x4(wu.zw) + unpack_f16x4(bu.zw));
+            vec4 y_lo = unpack_f16x4(yb_lo);
+            vec4 y_hi = unpack_f16x4(yb_hi);
+            uvec4 pr = (slot >= 0) ? Uvec4RW(sh_row + off).d[0] : uvec4(yb_lo, yb_hi);
+            Uvec4Out(xo_row + off).d[0] = uvec4(pack_f16x4(v_lo[k]), pack_f16x4(v_hi[k]));
+            Uvec4Out(mo_row + off).d[0] = uvec4(
+                pack_f16x4(y_lo + (unpack_f16x4(pr.xy) - y_lo) * unpack_f16x4(mu.xy)),
+                pack_f16x4(y_hi + (unpack_f16x4(pr.zw) - y_hi) * unpack_f16x4(mu.zw)));
+            if (slot >= 0) {
+              Uvec4RW(sh_row + off).d[0] = uvec4(yb_lo, yb_hi);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  bool fast_vec4 = ((pc.C & 3u) == 0u) && (pc.C <= 8192u) && ((align_mask & 7ul) == 0ul);
+
+  if (fast_vec4) {
+    uint c_vec = pc.C >> 2;
+    if (c_vec <= 1024u) {
+      for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+        int slot = (pc.slot_indices != 0ul)
+            ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
+            : int(row);
+        uint64_t base = uint64_t(row) * c64 * 2ul;
+        uint64_t x_row = pc.x + base;
+        uint64_t xo_row = pc.x_out + base;
+        uint64_t mo_row = pc.mixed + base;
+        uint64_t sh_row = (slot >= 0) ? (pc.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
+
+        vec4 vals[4];
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            uint64_t off = uint64_t(cv) * 8ul;
+            vec4 v = unpack_f16x4(Uvec2In(x_row + off).d[0]) +
+                     unpack_f16x4(residual4(pc.residual, base + off, step));
+            vals[k] = v;
+            sum += (v.x + v.y) + (v.z + v.w);
+          }
+        }
+        float mean = block_sum(sum) * inv_c;
+
+        float sum_var = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            vec4 d = vals[k] - mean;
+            sum_var += dot(d, d);
+          }
+        }
+        float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            uint64_t off = uint64_t(cv) * 8ul;
+            vec4 v = vals[k];
+            vec4 w = unpack_f16x4(Uvec2In(pc.weight + off).d[0]);
+            vec4 b = unpack_f16x4(Uvec2In(pc.bias + off).d[0]);
+            vec4 mixv = unpack_f16x4(Uvec2In(pc.x_k + off).d[0]);
+            uvec2 y_bits = pack_f16x4((v - mean) * rstd * w + b);
+            vec4 yv = unpack_f16x4(y_bits);
+            vec4 prev = (slot >= 0) ? unpack_f16x4(Uvec2RW(sh_row + off).d[0]) : yv;
+            Uvec2Out(xo_row + off).d[0] = pack_f16x4(v);
+            Uvec2Out(mo_row + off).d[0] = pack_f16x4(yv + (prev - yv) * mixv);
+            if (slot >= 0) {
+              Uvec2RW(sh_row + off).d[0] = y_bits;
+            }
+          }
+        }
+      }
+    } else {
+      for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+        int slot = (pc.slot_indices != 0ul)
+            ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
+            : int(row);
+        uint64_t base = uint64_t(row) * c64 * 2ul;
+        uint64_t x_row = pc.x + base;
+        uint64_t xo_row = pc.x_out + base;
+        uint64_t mo_row = pc.mixed + base;
+        uint64_t sh_row = (slot >= 0) ? (pc.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
+
+        vec4 vals[8];
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            uint64_t off = uint64_t(cv) * 8ul;
+            vec4 v = unpack_f16x4(Uvec2In(x_row + off).d[0]) +
+                     unpack_f16x4(residual4(pc.residual, base + off, step));
+            vals[k] = v;
+            sum += (v.x + v.y) + (v.z + v.w);
+          }
+        }
+        float mean = block_sum(sum) * inv_c;
+
+        float sum_var = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            vec4 d = vals[k] - mean;
+            sum_var += dot(d, d);
+          }
+        }
+        float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+          uint cv = tid + k * 256u;
+          if (cv < c_vec) {
+            uint64_t off = uint64_t(cv) * 8ul;
+            vec4 v = vals[k];
+            vec4 w = unpack_f16x4(Uvec2In(pc.weight + off).d[0]);
+            vec4 b = unpack_f16x4(Uvec2In(pc.bias + off).d[0]);
+            vec4 mixv = unpack_f16x4(Uvec2In(pc.x_k + off).d[0]);
+            uvec2 y_bits = pack_f16x4((v - mean) * rstd * w + b);
+            vec4 yv = unpack_f16x4(y_bits);
+            vec4 prev = (slot >= 0) ? unpack_f16x4(Uvec2RW(sh_row + off).d[0]) : yv;
+            Uvec2Out(xo_row + off).d[0] = pack_f16x4(v);
+            Uvec2Out(mo_row + off).d[0] = pack_f16x4(yv + (prev - yv) * mixv);
+            if (slot >= 0) {
+              Uvec2RW(sh_row + off).d[0] = y_bits;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+    int slot = (pc.slot_indices != 0ul)
+        ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
+        : int(row);
+    uint64_t base = uint64_t(row) * c64 * 2ul;
+    uint64_t x_row = pc.x + base;
+    uint64_t xo_row = pc.x_out + base;
+    uint64_t mo_row = pc.mixed + base;
+    uint64_t sh_row = (slot >= 0) ? (pc.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
+
+    float sum = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+      uint64_t off = uint64_t(c) * 2ul;
+      sum += load_f16(x_row + off) + residual1(pc.residual, base + off, step);
+    }
+    float mean = block_sum(sum) * inv_c;
+
+    float sum_var = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+      uint64_t off = uint64_t(c) * 2ul;
+      float v = load_f16(x_row + off) + residual1(pc.residual, base + off, step);
+      float d = v - mean;
+      sum_var += d * d;
+    }
+    float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+
+    for (uint c = tid; c < pc.C; c += 256u) {
+      uint64_t off = uint64_t(c) * 2ul;
+      float v = load_f16(x_row + off) + residual1(pc.residual, base + off, step);
+      float w = load_f16(pc.weight + off);
+      float b = load_f16(pc.bias + off);
+      float mix = load_f16(pc.x_k + off);
+      uint16_t y_bits = to_f16_bits((v - mean) * rstd * w + b);
+      float yv = unpackHalf2x16(uint(y_bits)).x;
+      float prev = (slot >= 0) ? unpackHalf2x16(uint(U16RW(sh_row + off).d[0])).x : yv;
+      U16Out(xo_row + off).d[0] = to_f16_bits(v);
+      U16Out(mo_row + off).d[0] = to_f16_bits(yv + (prev - yv) * mix);
+      if (slot >= 0) {
+        U16RW(sh_row + off).d[0] = y_bits;
+      }
+    }
+  }
+}

@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfRO { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfRW { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatRO { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatWO { float d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a_ptr; // mode 0: x (f16), mode 1: s (f32)
+  uint64_t b_ptr; // mode 0: A (f16 [N, K]), mode 1: D (f16 [N, K])
+  uint64_t c_ptr; // mode 0: s (f32 [M, N]), mode 1: y (f16 [M, N])
+  int M;
+  int N;
+  int K;
+  float scale;
+  int mode;
+  int pad;
+} pc;
+
+void main() {
+  uint n = gl_GlobalInvocationID.x;
+  uint m = gl_GlobalInvocationID.y;
+  if (m >= uint(pc.M) || n >= uint(pc.N)) return;
+
+  uint64_t b_base = pc.b_ptr + uint64_t(n) * uint64_t(pc.K) * 2ul;
+  float acc = 0.0;
+
+  if (pc.mode == 0) {
+    uint64_t a_base = pc.a_ptr + uint64_t(m) * uint64_t(pc.K) * 2ul;
+    for (int k = 0; k < pc.K; ++k) {
+      acc = fma(float(HalfRO(a_base + uint64_t(k) * 2ul).d[0]),
+                float(HalfRO(b_base + uint64_t(k) * 2ul).d[0]), acc);
+    }
+    uint64_t c_addr = pc.c_ptr + (uint64_t(m) * uint64_t(pc.N) + uint64_t(n)) * 4ul;
+    FloatWO(c_addr).d[0] = acc;
+  } else {
+    uint64_t a_base = pc.a_ptr + uint64_t(m) * uint64_t(pc.K) * 4ul;
+    for (int k = 0; k < pc.K; ++k) {
+      acc = fma(FloatRO(a_base + uint64_t(k) * 4ul).d[0],
+                float(HalfRO(b_base + uint64_t(k) * 2ul).d[0]), acc);
+    }
+    uint64_t c_addr = pc.c_ptr + (uint64_t(m) * uint64_t(pc.N) + uint64_t(n)) * 2ul;
+    HalfRW c_buf = HalfRW(c_addr);
+    c_buf.d[0] = float16_t(fma(pc.scale, acc, float(c_buf.d[0])));
+  }
+}

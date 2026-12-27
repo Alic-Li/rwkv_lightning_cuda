@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct MissLinear {
+  int in_dim;
+  int out_dim;
+  int rank;
+  float scale;
+  uint64_t d;
+  uint64_t a;
+  uint64_t at;
+  uint64_t packed_d;
+  uint64_t packed_a;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfRO { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer HalfRW { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer IntRO { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatRO { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer LinearRO { MissLinear d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t row_slot;
+  uint64_t table;
+  uint64_t latent;
+  uint64_t y;
+  int out_dim;
+  int chunks;
+  int max_rank;
+  int pad;
+} pc;
+
+shared float s[1024];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+
+  int slot = (pc.row_slot != 0ul) ? IntRO(pc.row_slot).d[row] : 0;
+  if (slot < 0) return;
+
+  MissLinear w = LinearRO(pc.table).d[slot];
+  if (w.d == 0ul || w.scale == 0.0) return;
+
+  uint rank = uint(w.rank);
+  uint out_dim = uint(pc.out_dim);
+  uint o = gl_WorkGroupID.x * 256u + tid;
+
+  uint64_t lat_base = pc.latent + uint64_t(row) * uint64_t(pc.chunks) * uint64_t(pc.max_rank) * 4ul;
+  for (uint j = tid; j < rank; j += 256u) {
+    float sum = 0.0;
+    for (uint c = 0u; c < uint(pc.chunks); ++c) {
+      sum += FloatRO(lat_base + (uint64_t(c) * uint64_t(pc.max_rank) + uint64_t(j)) * 4ul).d[0];
+    }
+    s[j] = sum;
+  }
+  barrier();
+
+  if (o >= out_dim) return;
+
+  uint64_t d_base = w.d + uint64_t(o) * uint64_t(rank) * 2ul;
+  float delta = 0.0;
+  for (uint j = 0u; j < rank; ++j) {
+    delta = fma(s[j], float(HalfRO(d_base + uint64_t(j) * 2ul).d[0]), delta);
+  }
+  uint64_t y_addr = pc.y + (uint64_t(row) * uint64_t(out_dim) + uint64_t(o)) * 2ul;
+  HalfRW y_buf = HalfRW(y_addr);
+  y_buf.d[0] = float16_t(fma(w.scale, delta, float(y_buf.d[0])));
+}

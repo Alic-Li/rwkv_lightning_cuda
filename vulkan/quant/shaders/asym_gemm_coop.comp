@@ -1,0 +1,258 @@
+// Fused SB6 W4/W6 cooperative matrix GEMM (Vulkan 1.3, require_subgroup_32=true):
+//   Y[M, N] = X[M, K] * W_sb6[N, K]^T
+// Requires (K & 31) == 0. Unpacks W4 (16 B/grp) or W6 (24 B/grp) directly into shared uvec4
+// using exact IEEE binary16 bit-level rounding (matching asym_linear.comp when round_w != 0).
+// Tile: BM=64, BN=64, BK=32, 256 threads = 8 subgroups (4x2), each sg computes 16x32 (1x2 frags).
+// Single-buffered bank-padded shared uvec4 (10 KiB, reused in epilogue) with STS.128 stores.
+// Supports split-K when pc.splits > 1 (writes FP32 partial[split, M, N]).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const int BITS = 4;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8R { uint8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4R { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;
+  uint64_t q;
+  uint64_t sm;
+  uint64_t y;
+  uint64_t partial;
+  uint M;
+  uint K;
+  uint N;
+  uint splits;
+  uint round_w;
+} pc;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint BAND = 8u;
+const uint ROW = 5u;             // 4 uvec4 data (32 halfs) + 1 pad = 80 B
+const uint STAGE = BM * ROW;     // 320 uvec4 (5 KiB)
+const uint E_ROW = 5u;
+const uint E_FRAG = 16u * E_ROW; // 80 uvec4 per frag (8 * 80 = 640 == 2 * STAGE)
+
+shared uvec4 smem[2u * STAGE];   // 640 uvec4 = 10 KiB
+
+#define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Exact IEEE binary16 bit-level round-to-nearest-even (cannot be folded to FP32 by NVVM).
+uint f32_to_f16_bits(float f) {
+  uint b = floatBitsToUint(f);
+  uint sign = (b >> 16u) & 0x8000u;
+  int e = int((b >> 23u) & 0xffu) - 127 + 15;
+  uint m = b & 0x7fffffu;
+  uint h;
+  if (e >= 31) h = sign | 0x7c00u;
+  else if (e <= 0) {
+    if (e < -10) {
+      h = sign;
+    } else {
+      m |= 0x00800000u;
+      int sh = 14 - e;
+      uint hm = m >> uint(sh);
+      uint rem = m & ((1u << uint(sh)) - 1u);
+      uint halfway = 1u << uint(sh - 1);
+      uint rnd = (rem > halfway || (rem == halfway && (hm & 1u) != 0u)) ? 1u : 0u;
+      h = sign | (hm + rnd);
+    }
+  } else {
+    uint rm = m & 0x1fffu;
+    uint hm = m >> 13u;
+    h = sign | (uint(e) << 10u) | hm;
+    if (rm > 0x1000u || (rm == 0x1000u && (hm & 1u) != 0u)) h += 1u;
+  }
+  return h;
+}
+
+uint load_u32_bytewise(uint64_t addr) {
+  return uint(U8R(addr + 0ul).d[0]) |
+         (uint(U8R(addr + 1ul).d[0]) << 8u) |
+         (uint(U8R(addr + 2ul).d[0]) << 16u) |
+         (uint(U8R(addr + 3ul).d[0]) << 24u);
+}
+
+void sync_subgroup() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+uvec4 load_a_scalar(uint gm, uint gk) {
+  float v[8];
+  const uint64_t row_ptr = pc.x + uint64_t(gm) * uint64_t(pc.K) * 2ul;
+  [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+    v[j] = (gm < pc.M && gk + j < pc.K) ? float(F16R(row_ptr + uint64_t(gk + j) * 2ul).d[0]) : 0.0;
+  }
+  return uvec4(packHalf2x16(vec2(v[0], v[1])), packHalf2x16(vec2(v[2], v[3])),
+               packHalf2x16(vec2(v[4], v[5])), packHalf2x16(vec2(v[6], v[7])));
+}
+
+uvec4 load_b_group8(uint n_base, uint g, uint groups, uint tid, bool q_aligned4) {
+  const uint row = tid >> 2u;    // 0..63
+  const uint part = tid & 3u;    // 0..3
+  const uint gn = n_base + row;
+  if (gn >= pc.N || g >= groups) return uvec4(0u);
+
+  const uint64_t grp_idx = uint64_t(gn) * uint64_t(groups) + uint64_t(g);
+  const uint64_t src = pc.q + grp_idx * uint64_t(4 * BITS);
+  const uint low = q_aligned4
+                       ? U32R(src + uint64_t(part) * 4ul).d[0]
+                       : load_u32_bytewise(src + uint64_t(part) * 4ul);
+  uint hi4 = 0u;
+  uint hi5 = 0u;
+  if (BITS == 6) {
+    hi4 = uint(U8R(src + uint64_t(16u + part)).d[0]);
+    hi5 = uint(U8R(src + uint64_t(20u + part)).d[0]);
+  }
+  const vec2 params = unpackHalf2x16(U32R(pc.sm + grp_idx * 4ul).d[0]);
+  const float scale = params.x;
+  const float offset = params.y;
+
+  uint h[8];
+  [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+    uint c = (low >> (4u * j)) & 15u;
+    if (BITS == 6) {
+      c |= ((hi4 >> j) & 1u) << 4u;
+      c |= ((hi5 >> j) & 1u) << 5u;
+    }
+    precise float wj = fma(float(c), scale, offset);
+    h[j] = f32_to_f16_bits(wj);
+  }
+  return uvec4(h[0] | (h[1] << 16u), h[2] | (h[3] << 16u),
+               h[4] | (h[5] << 16u), h[6] | (h[7] << 16u));
+}
+
+void main() {
+  const uint num_m = (pc.M + BM - 1u) / BM;
+  const uint num_n = (pc.N + BN - 1u) / BN;
+  const uint split_idx = gl_WorkGroupID.z;
+  const uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint per_band = num_m * BAND;
+  const uint band = id / per_band;
+  const uint pos = id - band * per_band;
+  const uint width = min(BAND, num_n - band * BAND);
+  const uint m_base = (pos / width) * BM;
+  const uint n_base = (band * BAND + pos % width) * BN;
+
+  const uint groups = pc.K >> 5u;  // (K & 31) == 0 guaranteed by host dispatch
+  const uint groups_per_split = (pc.splits > 1u) ? ((groups + pc.splits - 1u) / pc.splits) : groups;
+  const uint g_begin = min(groups, split_idx * groups_per_split);
+  const uint g_end   = min(groups, g_begin + groups_per_split);
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint sg = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint row0 = (sg >> 1u) * 16u;  // 0, 16, 32, 48
+  const uint col0 = (sg & 1u) * 32u;   // 0 or 32
+
+  const bool fast_a = ((pc.K & 7u) == 0u) && ((pc.x & 15ul) == 0ul);
+  const bool q_aligned4 = (pc.q & 3ul) == 0ul;
+
+  ACC acc[2];
+  acc[0] = ACC(0.0);
+  acc[1] = ACC(0.0);
+
+  const uint at = (tid >> 2u) * ROW + (tid & 3u);
+  for (uint g = g_begin; g < g_end; ++g) {
+    const uint k0 = g * BK;
+    const uint gm = m_base + (tid >> 2u);
+    const uint gk = k0 + ((tid & 3u) << 3u);
+    uvec4 av = uvec4(0u);
+    if (gm < pc.M && gk < pc.K) {
+      av = fast_a
+               ? U32V4R(pc.x + (uint64_t(gm) * uint64_t(pc.K) + uint64_t(gk)) * 2ul).d[0]
+               : load_a_scalar(gm, gk);
+    }
+    smem[at] = av;
+    smem[STAGE + at] = load_b_group8(n_base, g, groups, tid, q_aligned4);
+
+    memoryBarrierShared();
+    barrier();
+
+    [[unroll]] for (uint f = 0u; f < 2u; ++f) {
+      const uint k_vec = f << 1u;
+      FRAG_A fa;
+      FRAG_B fb0, fb1;
+      coopMatLoad(fa, smem, row0 * ROW + k_vec, ROW, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(fb0, smem, STAGE + col0 * ROW + k_vec, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(fb1, smem, STAGE + (col0 + 16u) * ROW + k_vec, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+      acc[0] = coopMatMulAdd(fa, fb0, acc[0]);
+      acc[1] = coopMatMulAdd(fa, fb1, acc[1]);
+    }
+
+    memoryBarrierShared();
+    barrier();
+  }
+
+  const uint sg_base = sg * E_FRAG;
+  const uint frow = lane >> 1u;
+  const uint fcol = (lane & 1u) * 8u;
+  const uint col4 = fcol >> 2u;
+  const uint gm = m_base + row0 + frow;
+  const uint64_t mn = uint64_t(pc.M) * uint64_t(pc.N);
+  const uint64_t split_off = uint64_t(split_idx) * mn;
+  const bool vec_y = ((pc.N & 3u) == 0u) && ((pc.y & 7ul) == 0ul);
+  const bool vec_p = ((pc.N & 3u) == 0u) && ((pc.partial & 15ul) == 0ul);
+
+  [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+    coopMatStore(acc[c], smem, sg_base, E_ROW, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    const uint gn = n_base + col0 + c * 16u + fcol;
+    if (gm < pc.M && gn < pc.N) {
+      const uint eat = sg_base + frow * E_ROW + col4;
+      const vec4 v0 = uintBitsToFloat(smem[eat]);
+      const vec4 v1 = uintBitsToFloat(smem[eat + 1u]);
+      const uint64_t out_idx = uint64_t(gm) * uint64_t(pc.N) + uint64_t(gn);
+      if (gn + 8u <= pc.N) {
+        if (pc.splits == 1u) {
+          if (vec_y) {
+            F16V4W(pc.y + out_idx * 2ul).d[0] = f16vec4(v0);
+            F16V4W(pc.y + (out_idx + 4ul) * 2ul).d[0] = f16vec4(v1);
+          } else {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) F16W(pc.y + (out_idx + uint64_t(j)) * 2ul).d[0] = float16_t(v0[j]);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) F16W(pc.y + (out_idx + uint64_t(4u + j)) * 2ul).d[0] = float16_t(v1[j]);
+          }
+        } else {
+          if (vec_p) {
+            F32V4W(pc.partial + (split_off + out_idx) * 4ul).d[0] = v0;
+            F32V4W(pc.partial + (split_off + out_idx + 4ul) * 4ul).d[0] = v1;
+          } else {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) F32W(pc.partial + (split_off + out_idx + uint64_t(j)) * 4ul).d[0] = v0[j];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) F32W(pc.partial + (split_off + out_idx + uint64_t(4u + j)) * 4ul).d[0] = v1[j];
+          }
+        }
+      } else {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          if (gn + j < pc.N) {
+            const float val = (j < 4u) ? v0[j] : v1[j - 4u];
+            if (pc.splits == 1u) F16W(pc.y + (out_idx + uint64_t(j)) * 2ul).d[0] = float16_t(val);
+            else F32W(pc.partial + (split_off + out_idx + uint64_t(j)) * 4ul).d[0] = val;
+          }
+        }
+      }
+    }
+    if (c == 0u) sync_subgroup();
+  }
+}

@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t accepted;
+  uint64_t ln;
+  uint64_t mixed;
+  uint64_t res;
+  uint64_t shift;
+  uint64_t last_mix;
+  uint64_t last_res;
+  uint width;
+  uint C;
+} pc;
+
+void main() {
+  const uint b = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const int acc = I32In(pc.accepted + uint64_t(b) * 4ul).d[0];
+  const uint64_t row = uint64_t(b) * uint64_t(pc.width) + uint64_t(acc);
+  const uint64_t src_off = row * uint64_t(pc.C) * 2ul;
+  const uint64_t dst_off = uint64_t(b) * uint64_t(pc.C) * 2ul;
+
+  for (uint i = tid; i < pc.C; i += 256u) {
+    const uint64_t cb = uint64_t(i) * 2ul;
+    U16Out(pc.shift + dst_off + cb).d[0] = U16In(pc.ln + src_off + cb).d[0];
+    U16Out(pc.last_mix + dst_off + cb).d[0] = U16In(pc.mixed + src_off + cb).d[0];
+    U16Out(pc.last_res + dst_off + cb).d[0] = U16In(pc.res + src_off + cb).d[0];
+  }
+}
