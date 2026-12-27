@@ -17,21 +17,13 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F3
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankInParams {
-  uint64_t x[4];
-  uint64_t wt[4];
+layout(push_constant, std430) uniform RankInReduceParams {
+  uint64_t partial[4];
   uint64_t y[4];
   uint R[4];
   uint M;
-  uint K;
-  uint64_t partial[4];
-  uint groups;
   uint splits;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+} p;
 
 float safe_tanh(float z) {
   float c = clamp(z, -20.0, 20.0);
@@ -56,7 +48,6 @@ float apply_group_act(float z, uint group) {
 }
 
 void main() {
-  RankInParams p = RankInParams(pc.params);
   const uint group = gl_WorkGroupID.y;
   const uint R = p.R[group];
   const uint M = p.M;

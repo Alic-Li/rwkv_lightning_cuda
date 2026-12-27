@@ -3,7 +3,7 @@
 // y_g[M, R_g] = x_g[M, K] * wt_g[R_g, K]^T for g in 0..2 (WAG) or 0..3 (WAGV).
 // Tile sizes via -DBM/-DBN/-DBK/-DWG (default 32x32x64, WG=128).
 // Spec const 0: PREACT (when true & splits==1, applies safe_tanh on group 0 and safe_sigmoid on group 2).
-// When splits > 1, writes FP32 partials to p.partial[group] + split_idx * M * R * 4 (reuses rank_in_reduce).
+// When splits > 1, writes FP32 partials to p.y[group] + split_idx * M * R * 4 (reuses rank_in_reduce).
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
@@ -34,21 +34,17 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankInParams {
+// With Split-K, y points to the FP32 partial planes.
+layout(push_constant, std430) uniform RankInParams {
   uint64_t x[4];
   uint64_t wt[4];
   uint64_t y[4];
   uint R[4];
   uint M;
   uint K;
-  uint64_t partial[4];
   uint groups;
   uint splits;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+} p;
 
 float safe_tanh(float z) {
   const float c = clamp(z, -20.0, 20.0);
@@ -75,15 +71,26 @@ float apply_group_act_cb(const in uint row, const in uint col, const in float el
 }
 
 void main() {
-  RankInParams p = RankInParams(pc.params);
   const bool split_k = (p.splits > 1u);
-  const uint group = split_k ? (gl_WorkGroupID.z % p.groups) : gl_WorkGroupID.z;
-  const uint split_idx = split_k ? (gl_WorkGroupID.z / p.groups) : 0u;
+  uint tile = gl_WorkGroupID.x;
+  uint group, split_idx;
+  if (gl_NumWorkGroups.z == p.splits) {
+    // Each group starts after the last full or partial tile of its predecessor.
+    const uint a = (p.R[0] + BN - 1u) / BN;
+    const uint b = a + (p.R[1] + BN - 1u) / BN;
+    const uint c = b + (p.R[2] + BN - 1u) / BN;
+    group = uint(tile >= a) + uint(tile >= b) + uint(tile >= c);
+    tile -= tile >= c ? c : (tile >= b ? b : (tile >= a ? a : 0u));
+    split_idx = gl_WorkGroupID.z;
+  } else {
+    group = gl_WorkGroupID.z % p.groups;
+    split_idx = gl_WorkGroupID.z / p.groups;
+  }
   const uint R = p.R[group];
   const uint M = p.M;
   const uint K = p.K;
   const uint m_base = gl_WorkGroupID.y * uint(BM);
-  const uint n_base = gl_WorkGroupID.x * uint(BN);
+  const uint n_base = tile * uint(BN);
   if (R == 0u || m_base >= M || n_base >= R) return;
 
   g_group = group;
@@ -125,7 +132,7 @@ void main() {
       sliceTensorLayoutNV(tlC, m_base, uint(BM), n_base, uint(BN));
 
   if (split_k) {
-    const uint64_t split_base = p.partial[group] + uint64_t(split_idx) * uint64_t(M) * uint64_t(R) * 4ul;
+    const uint64_t split_base = c_base + uint64_t(split_idx) * uint64_t(M) * uint64_t(R) * 4ul;
     coopMatStoreTensorNV(acc, F32Out(split_base).d, 0, tlC_tile);
   } else {
     if (PREACT && (group == 0u || group == 2u)) {

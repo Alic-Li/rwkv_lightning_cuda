@@ -1,4 +1,4 @@
-// Four CoopMat1 subgroups cover 16 or 32 rows and 64 columns.
+// CoopMat1, one to three 16x16 result fragments per subgroup.
 // NK only, K divisible by 32. Keep the original BK=32 split boundaries.
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -10,9 +10,23 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_memory_scope_semantics : require
 
+#ifdef TWO_SUBGROUPS
+layout(local_size_x = 64) in;
+const uint BM = 16u, BN = 32u;
+#elif defined(THREE_BANDS)
 layout(local_size_x = 128) in;
-layout(constant_id = 0) const uint ROWS = 1u;
-layout(constant_id = 1) const bool RELU_SQ = false;
+const uint BM = 48u, BN = 32u;
+#elif defined(TALL96)
+layout(local_size_x = 256) in;
+const uint BM = 96u, BN = 64u;
+#elif defined(DOUBLE_ROWS)
+layout(local_size_x = 256) in;
+const uint BM = 64u, BN = 64u;
+#else
+layout(local_size_x = 128) in;
+const uint BM = 32u, BN = 32u;
+#endif
+layout(constant_id = 0) const bool RELU_SQ = false;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Out { float16_t d[]; };
@@ -34,12 +48,21 @@ layout(push_constant) uniform PC {
 #define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-const uint STAGE = (ROWS * 16u + 64u) * 5u;
-shared uvec4 tile[2 * STAGE];
+// Space consecutive K tiles half a bank cycle apart for interleaved stores.
+const uint STAGE = (BM + BN) * 5u + 4u;
+shared uvec4 tile[2 * STAGE - 4u];
 
 uint i8x2_to_h2(uint x) {
   uint bits = (x & 255u) | ((x & 0xff00u) << 8u) | 0x64006400u;
   return packFloat2x16(unpackFloat2x16(bits) - f16vec2(1152.0hf));
+}
+
+// Five vectors per row keep successive rows in different banks.
+void stage_weights(uint dst, uvec4 w) {
+  tile[dst] = uvec4(i8x2_to_h2(w.x), i8x2_to_h2(w.x >> 16u),
+                    i8x2_to_h2(w.y), i8x2_to_h2(w.y >> 16u));
+  tile[dst + 1u] = uvec4(i8x2_to_h2(w.z), i8x2_to_h2(w.z >> 16u),
+                         i8x2_to_h2(w.w), i8x2_to_h2(w.w >> 16u));
 }
 
 void main() {
@@ -52,67 +75,189 @@ void main() {
   const uint splits = pc.splits, split = z;
 #endif
   const uint lane = gl_SubgroupInvocationID;
-  const uint col = gl_WorkGroupID.x * 64u;
+#if defined(DOUBLE_ROWS) && !defined(SINGLE_TILE) && !defined(TAIL_ROWS)
+#define PAIRED_ROWS
+  // At M=128, adjacent workgroups reuse the same 64 weight rows.
+  // Linearize the grid first so an odd number of column tiles is valid.
+  const uint linear = gl_WorkGroupID.x + gl_WorkGroupID.y * (pc.N / BN);
+  const uint col = (linear >> 1u) * BN;
+#else
+  const uint col = gl_WorkGroupID.x * BN;
+#endif
   const uint tiles = pc.K / 32u;
   const uint span = (tiles + splits - 1u) / splits;
   const uint begin = min(tiles, span * split);
   const uint end = min(tiles, begin + span);
-  const uint tid = gl_LocalInvocationIndex;
+#ifdef PAIRED_ROWS
+  const uint row_base = (linear & 1u) * BM;
+#else
+  const uint row_base = BM == 64u ? gl_WorkGroupID.y * BM : 0u;
+#endif
   const uint sg = gl_SubgroupID;
-  const uint m = ROWS == 1u ? 0u : (sg >> 1u) * 16u;
-  const uint n = ROWS == 1u ? sg * 16u : (sg & 1u) * 32u;
-  const uint64_t qrow = q + uint64_t(col + (tid >> 1u)) * pc.K + (tid & 1u) * 16u;
-  const uint64_t xrow = x + uint64_t(tid >> 2u) * pc.K * 2ul + (tid & 3u) * 16u;
-  const uint adst = (tid >> 2u) * 5u + (tid & 3u);
-  const uint bdst = ROWS * 80u + (tid >> 1u) * 5u + (tid & 1u) * 2u;
-  ACC acc[ROWS];
-  [[unroll]] for (uint c = 0; c < ROWS; ++c) acc[c] = ACC(0.0);
-
-  // A single 16-row fragment leaves more registers for weight prefetch.
-  const uint depth = ROWS == 1u ? 8u : 4u;
-  for (uint t = begin; t < end; t += depth) {
+  const uint m = (sg / (BN / 16u)) * 16u;
+  const uint n = (sg % (BN / 16u)) * 16u;
+  // Adjacent invocations load consecutive 32-wide K tiles. Alternating
+  // between them in the inner loop preserves the original split and sum.
+  const uint id = gl_LocalInvocationIndex >> 1u;
+  const uint block = gl_LocalInvocationIndex & 1u;
+  const uint step = 2u;
+  const uint64_t qrow = q + uint64_t(col + (id >> 1u)) * pc.K + (id & 1u) * 16u;
+#ifdef TAIL_ROWS
+  // Clamp each activation band independently. The final 64-row tile
+  // may have only one valid row. Extra MMA results never reach memory.
+  const uint arow = row_base + (id >> 2u);
+  const uint64_t xrow = x + uint64_t(min(arow, pc.M - 1u)) * pc.K * 2ul + (id & 3u) * 16u;
+#ifdef TALL96
+  // M is 65..96, so the first two 32-row bands are always valid.
+  const uint64_t xlower = x + uint64_t(arow + 32u) * pc.K * 2ul + (id & 3u) * 16u;
+  const uint64_t xlast = x + uint64_t(min(arow + 64u, pc.M - 1u)) * pc.K * 2ul + (id & 3u) * 16u;
+#elif defined(THREE_BANDS)
+  const uint64_t xlower = x + uint64_t(min(arow + 16u, pc.M - 1u)) * pc.K * 2ul + (id & 3u) * 16u;
+  const uint64_t xlast = x + uint64_t(min(arow + 32u, pc.M - 1u)) * pc.K * 2ul + (id & 3u) * 16u;
+#else
+  const uint64_t xlower = x + uint64_t(min(arow + BM / 2u, pc.M - 1u)) * pc.K * 2ul + (id & 3u) * 16u;
+#endif
+#else
+  const uint64_t xrow = x + uint64_t(row_base + (id >> 2u)) * pc.K * 2ul + (id & 3u) * 16u;
+#endif
+  const uint adst = (id >> 2u) * 5u + (id & 3u);
+  const uint bdst = BM * 5u + (id >> 1u) * 5u + (id & 1u) * 2u;
+  // Each subgroup reuses one weight fragment across 32-row bands.
+  // Only the first two subgroups own the last 16 rows when BM=48.
+  const uint bands = (BM + 31u) / 32u;
+  ACC acc[bands];
+  [[unroll]] for (uint r = 0u; r < bands; ++r) acc[r] = ACC(0.0);
+  const uint depth = 4u;
+  for (uint t = begin; t < end; t += step * depth) {
     uvec4 packed[depth], inputs[depth];
+    uvec4 lower[depth];
+#if defined(THREE_BANDS) || defined(TALL96)
+    uvec4 last[depth];
+#endif
+#ifdef TWO_SUBGROUPS
+    // Two subgroups each consume 16 columns. The same lanes stage both weight bands.
+    uvec4 right[depth];
+#endif
     [[unroll]] for (uint i = 0; i < depth; ++i) {
-      if (t + i < end) {
-        packed[i] = V4(qrow + uint64_t(t + i) * 32ul).d[0] ^ uvec4(0x80808080u);
-        if (tid < ROWS * 64u) inputs[i] = V4(xrow + uint64_t(t + i) * 64ul).d[0];
+      const uint k = t + i * step + block;
+      if (k < end) {
+        packed[i] = V4(qrow + uint64_t(k) * 32ul).d[0] ^ uvec4(0x80808080u);
+#ifdef TWO_SUBGROUPS
+        right[i] = V4(qrow + uint64_t(k) * 32ul + uint64_t(pc.K) * 16ul).d[0] ^ uvec4(0x80808080u);
+#endif
+        inputs[i] = V4(xrow + uint64_t(k) * 64ul).d[0];
+#ifdef TAIL_ROWS
+        lower[i] = V4(xlower + uint64_t(k) * 64ul).d[0];
+#if defined(THREE_BANDS) || defined(TALL96)
+        last[i] = V4(xlast + uint64_t(k) * 64ul).d[0];
+#endif
+#else
+        lower[i] = V4(xrow + uint64_t(k) * 64ul + uint64_t(pc.K) * BM).d[0];
+#endif
       }
     }
     [[unroll]] for (uint i = 0; i < depth; ++i) {
-      if (t + i >= end) break;
-      const uvec4 w = packed[i];
-      const uint off = (i & 1u) * STAGE;
-      if (tid < ROWS * 64u) tile[off + adst] = inputs[i];
-      tile[off + bdst] = uvec4(i8x2_to_h2(w.x), i8x2_to_h2(w.x >> 16u),
-                               i8x2_to_h2(w.y), i8x2_to_h2(w.y >> 16u));
-      tile[off + bdst + 1u] = uvec4(i8x2_to_h2(w.z), i8x2_to_h2(w.z >> 16u),
-                                    i8x2_to_h2(w.w), i8x2_to_h2(w.w >> 16u));
+      const uint k = t + i * step;
+      if (k >= end) break;
+      if (k + block < end) {
+        tile[block * STAGE + adst] = inputs[i];
+#ifdef TALL96
+        tile[block * STAGE + adst + 160u] = lower[i];
+        tile[block * STAGE + adst + 320u] = last[i];
+#elif defined(THREE_BANDS)
+        tile[block * STAGE + adst + 80u] = lower[i];
+        tile[block * STAGE + adst + 160u] = last[i];
+#else
+        tile[block * STAGE + adst + BM / 2u * 5u] = lower[i];
+#endif
+        stage_weights(block * STAGE + bdst, packed[i]);
+#ifdef TWO_SUBGROUPS
+        stage_weights(block * STAGE + bdst + 80u, right[i]);
+#endif
+      }
       barrier();
-      [[unroll]] for (uint j = 0; j < 2u; ++j) {
-        FRAG_A a;
-        coopMatLoad(a, tile, off + 5u * m + 2u * j, 5u, gl_CooperativeMatrixLayoutRowMajor);
-        [[unroll]] for (uint c = 0; c < ROWS; ++c) {
-          FRAG_B b;
-          coopMatLoad(b, tile, off + ROWS * 80u + 5u * n + 80u * c + 2u * j, 5u,
-                      gl_CooperativeMatrixLayoutColumnMajor);
-          acc[c] = coopMatMulAdd(a, b, acc[c]);
+#if defined(THREE_BANDS) || defined(SINGLE_TILE)
+      // Group the weight loads when one workgroup covers all input rows.
+      // The 48-row variant checks for the extra band once per K pair.
+      // Skip the last two fragments on an odd final K tile in both loops.
+      FRAG_B weights[2u * step];
+      [[unroll]] for (uint j = 0; j < 2u * step; ++j) {
+        if (k + (j >> 1u) >= end) break;
+        const uint src = (j >> 1u) * STAGE + 2u * (j & 1u);
+        coopMatLoad(weights[j], tile, src + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+      }
+      [[unroll]] for (uint r = 0u; r < bands; ++r) {
+#ifdef THREE_BANDS
+        if (m + r * 32u >= BM) break;
+#endif
+        [[unroll]] for (uint j = 0; j < 2u * step; ++j) {
+          if (k + (j >> 1u) >= end) break;
+          const uint src = (j >> 1u) * STAGE + 2u * (j & 1u);
+          FRAG_A a;
+          coopMatLoad(a, tile, src + 5u * (m + 32u * r), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[r] = coopMatMulAdd(a, weights[j], acc[r]);
         }
       }
+#else
+      [[unroll]] for (uint j = 0; j < 2u * step; ++j) {
+        if (k + (j >> 1u) >= end) break;
+        const uint src = (j >> 1u) * STAGE + 2u * (j & 1u);
+        FRAG_B b;
+        coopMatLoad(b, tile, src + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint r = 0u; r < bands; ++r) {
+          FRAG_A a;
+          coopMatLoad(a, tile, src + 5u * (m + 32u * r), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[r] = coopMatMulAdd(a, b, acc[r]);
+        }
+      }
+#endif
+      barrier();
     }
   }
-  // All subgroups must finish reading the last input stage before reuse.
+#ifdef THREE_BANDS
+  // Six fragments are unevenly distributed across four subgroups.
+  // Assemble the 48x32 result in shared memory with one padding vector
+  // per row. Each subgroup then writes full rows, four rows per round.
+  const uint pitch = BN / 4u + 1u;
+  coopMatStore(acc[0], tile, m * pitch + n / 4u, pitch, gl_CooperativeMatrixLayoutRowMajor);
+  if (m == 0u)
+    coopMatStore(acc[1], tile, 32u * pitch + n / 4u, pitch, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
-  [[unroll]] for (uint c = 0; c < ROWS; ++c)
-    coopMatStore(acc[c], tile, (sg * ROWS + c) * 80u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+  const uint gn = col + lane;
+  const uint store_bands = 1u, rows = BM, row_step = 4u;
+#else
+  const uint band_stride = 8u;
+  // Fit all 24 accumulator fragments of the 96x64 tile in the
+  // staging buffer (1,536 of 1,604 vectors) by dropping row padding.
+  const uint pitch = BM == 96u ? 4u : 5u;
   subgroupBarrier();
-  [[unroll]] for (uint c = 0; c < ROWS; ++c) {
-    const uint gn = col + n + 16u * c + (lane & 15u);
-    const float scale = float(H(scales).d[gn]);
-    [[unroll]] for (uint r = 0; r < 16u; r += 2u) {
+  [[unroll]] for (uint r = 0u; r < bands; ++r) {
+    coopMatStore(acc[r], tile, (sg + r * band_stride) * (pitch * 16u), pitch, gl_CooperativeMatrixLayoutRowMajor);
+  }
+  subgroupBarrier();
+  const uint gn = col + n + (lane & 15u);
+  const uint store_bands = bands, rows = 16u, row_step = 2u;
+#endif
+  const float scale = float(H(scales).d[gn]);
+  [[unroll]] for (uint band = 0u; band < store_bands; ++band) {
+    [[unroll]] for (uint r = 0; r < rows; r += row_step) {
+#ifdef THREE_BANDS
+      const uint output_row = r + sg;
+      if (r >= 32u && output_row >= pc.M) break;
+      const uint at = output_row * pitch + lane / 4u;
+#else
       const uint row = r + (lane >> 4u);
-      const uint at = (sg * ROWS + c) * 80u + row * 5u + ((lane & 15u) >> 2u);
+#ifdef TAIL_ROWS
+      if (row_base + m + 32u * band + row >= pc.M) continue;
+#endif
+      const uint at = (sg + band * band_stride) * (pitch * 16u) + row * pitch + ((lane & 15u) >> 2u);
+#endif
       float val = uintBitsToFloat(tile[at][lane & 3u]) * scale;
-      const uint index = (m + row) * pc.N + gn;
+#ifdef THREE_BANDS
+      const uint index = output_row * pc.N + gn;
+#else
+      const uint index = (row_base + m + 32u * band + row) * pc.N + gn;
+#endif
 #ifndef RKV
       if (splits > 1u) {
         Partial(pc.partial).d[split * pc.M * pc.N + index] = val;

@@ -32,7 +32,8 @@ void rwkv7_wkv_fp16_one_fused_launch(
     half* state, const half* r, const half* w12, const half* w0,
     const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
     const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
-    half* y2, const int* elapsed_t, const std::int32_t* slot_indices = nullptr);
+    half* y2, const int* elapsed_t, const std::int32_t* slot_indices = nullptr,
+    bool w8_output_projection = false);
 
 void rwkv7_wkv_fp16_varlen_w0_launch(
     cudaStream_t stream, int num_seqs, int num_decode_seqs, int max_prefill_len,

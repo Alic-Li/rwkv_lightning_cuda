@@ -17,6 +17,22 @@ static const std::uint32_t kWkvFp16OneFusedSpv[] = {
 #include "rwkv7_wkv_fp16_one_fused.spv.inc"
 };
 
+static const std::uint32_t kWkvFp16OneFusedPushSpv[] = {
+#include "rwkv7_wkv_fp16_one_fused_push.spv.inc"
+};
+
+static const std::uint32_t kWkvPackedSpv[] = {
+#include "rwkv7_wkv_fp16_one_fused_packed.spv.inc"
+};
+
+static const std::uint32_t kWkvPairSpv[] = {
+#include "rwkv7_wkv_fp16_one_fused_pair.spv.inc"
+};
+
+static const std::uint32_t kWkvColumnSpv[] = {
+#include "rwkv7_wkv_fp16_one_fused_column.spv.inc"
+};
+
 struct WkvFusedParams {
   std::uint64_t state;
   std::uint64_t r;
@@ -221,7 +237,8 @@ void rwkv7_wkv_fp16_one_fused_launch(
     half* state, const half* r, const half* w12, const half* w0,
     const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
     const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
-    half* y2, const int* elapsed_t, const std::int32_t* slot_indices) {
+    half* y2, const int* elapsed_t, const std::int32_t* slot_indices,
+    bool w8_output_projection) {
   if (B <= 0 || H <= 0 || C != static_cast<std::int64_t>(H) * kHeadSize ||
       static_cast<std::int64_t>(B) * H > 2147483647LL) {
     throw std::invalid_argument("invalid fused WKV FP16 dimensions or grid size");
@@ -247,6 +264,41 @@ void rwkv7_wkv_fp16_one_fused_launch(
       C,
       H,
   };
+  if (rwkv::vk::caps().max_push_constant_size >= sizeof(params)) {
+    // One complete subgroup owns each head. Both the recurrent state and
+    // V use adjacent half pairs, including when the state is indexed.
+    const auto& caps = rwkv::vk::caps();
+    // At B16 only the W8 graph benefits from switching off the column path.
+    const int first_pair_batch = w8_output_projection ? 16 : 17;
+    if (B >= first_pair_batch && B < 48 && caps.subgroup_size == 32 && caps.subgroup_arithmetic &&
+        (params.state & 3ull) == 0 && (params.v & 3ull) == 0) {
+      static const auto pair = rwkv::vk::get_pipeline(
+          "rwkv7_wkv_fp16_one_fused_pair", kWkvPairSpv,
+          sizeof(kWkvPairSpv) / sizeof(std::uint32_t), sizeof(params), /*require_subgroup_32=*/true);
+      rwkv::vk::dispatch(stream, pair, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
+      return;
+    }
+    if (B <= 16 && rwkv::vk::caps().subgroup_size == 32) {
+      static const auto column = rwkv::vk::get_pipeline(
+          "rwkv7_wkv_fp16_one_fused_column", kWkvColumnSpv,
+          sizeof(kWkvColumnSpv) / sizeof(std::uint32_t), sizeof(params));
+      rwkv::vk::dispatch(stream, column, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
+      return;
+    }
+    // Keep scalar coefficient loads for the smaller shared-state grids.
+    if (B >= 64 && rwkv::vk::caps().subgroup_size == 32) {
+      static const auto packed = rwkv::vk::get_pipeline(
+          "rwkv7_wkv_fp16_one_fused_packed", kWkvPackedSpv,
+          sizeof(kWkvPackedSpv) / sizeof(std::uint32_t), sizeof(params));
+      rwkv::vk::dispatch(stream, packed, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
+      return;
+    }
+    static const auto direct = rwkv::vk::get_pipeline(
+        "rwkv7_wkv_fp16_one_fused_push", kWkvFp16OneFusedPushSpv,
+        sizeof(kWkvFp16OneFusedPushSpv) / sizeof(std::uint32_t), sizeof(params));
+    rwkv::vk::dispatch(stream, direct, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
+    return;
+  }
   struct Push {
     std::uint64_t params;
   } pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};

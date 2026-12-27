@@ -1,5 +1,6 @@
 #include "adapter_table.hpp"
 #include "backend_impl.hpp"
+#include "rwkv/vulkan/vk_dispatch.hpp"
 
 namespace rwkv7_server {
 
@@ -63,7 +64,11 @@ void ModelBackend::forward_decode(
     GenerationState& state,
     DeviceLogits& logits) const {
   forward_decode_async(token_batch, state, logits);
-  if (backend_async_decode_enabled()) sync_backend_workspace(logits);
+  if (backend_async_decode_enabled()) {
+    if (auto stream = backend_workspace_stream(logits)) {
+      rwkv7_fast_v4::check_cuda(rwkv::vk::sync_decode_stream(stream), "sync backend stream");
+    }
+  }
 }
 
 void ModelBackend::forward_decode_async(

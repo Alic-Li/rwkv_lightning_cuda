@@ -12,8 +12,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -220,6 +226,46 @@ struct PendingGraphUpdate {
   std::vector<std::uint8_t> data;
 };
 
+// Learn the duration of this specific decode graph. A change in batch, model
+// or buffers gives a different graph. Always finish with the real fence wait.
+struct DecodeWait {
+  using Clock = std::chrono::steady_clock;
+  using Us = std::chrono::microseconds;
+  Us estimate{};
+  Clock::time_point last{};
+  bool stable = false;
+
+  void wait(VkDevice device, VkFence fence) {
+    const auto start = Clock::now();
+    bool missed = false;
+    if (stable && start - last < Us(50000) && estimate >= Us(1500) && estimate <= Us(12000)) {
+      // Allow for scheduler wakeup latency. Bound polling even on a GPU stall.
+      std::this_thread::sleep_until(start + estimate - Us(110));
+      const auto limit = Clock::now() + Us(100);
+      missed = vkGetFenceStatus(device, fence) != VK_NOT_READY;
+      if (!missed) {
+        while (Clock::now() < limit && vkGetFenceStatus(device, fence) == VK_NOT_READY) {
+#if defined(__x86_64__)
+          __builtin_ia32_pause();
+#endif
+        }
+      }
+    }
+    if (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      throw std::runtime_error("rwkv-vulkan: decode fence wait failed");
+    }
+    // If the first probe was already signalled, the sleep duration says
+    // nothing about GPU time. Relearn from ordinary waits after a speedup.
+    last = Clock::now();
+    const auto elapsed = std::chrono::duration_cast<Us>(last - start);
+    const auto delta = elapsed - estimate;
+    stable = !missed && delta >= Us(-120) && delta <= Us(120);
+    if (missed) estimate = Us{};
+    else if (stable) estimate += delta / 4;
+    else estimate = elapsed;
+  }
+};
+
 struct VkGraph {
   std::uint64_t id = 0;
   VkCtx* ctx = nullptr;
@@ -232,6 +278,8 @@ struct VkGraph {
   bool submitted = false;
   bool valid = false;
   bool capture_failed = false;
+  std::mutex wait_mutex;
+  DecodeWait decode_wait;
 
   VkBuffer param_buf = VK_NULL_HANDLE;
   VkDeviceMemory param_mem = VK_NULL_HANDLE;
@@ -328,6 +376,7 @@ struct VkCtx {
 
   // Profiling state (only populated when RWKV_VULKAN_PROFILE=1).
   bool profile_on = false;
+  bool decode_poll = false;
   float timestamp_period_ns = 1.0f;
   std::mutex profile_mutex;
   std::unordered_map<VkPipeline, std::string> pipeline_names;
@@ -455,6 +504,7 @@ struct VkCtx {
 
   void destroy_graph_handles(VkGraph* g) {
     if (!g) return;
+    std::lock_guard<std::mutex> lk(g->wait_mutex);
     if (g->submitted && g->fence != VK_NULL_HANDLE) {
       vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX);
       g->submitted = false;
@@ -651,7 +701,7 @@ struct VkCtx {
         0, 1, &mb, 0, nullptr, 0, nullptr);
   }
 
-  void submit_locked(RwkvVkStream* s, bool wait_after) {
+  void submit_locked(RwkvVkStream* s, bool wait_after, bool sync_decode = false) {
     if (s->capturing_graph) return;
     if (s->recording) {
       const int slot = s->cur;
@@ -675,30 +725,41 @@ struct VkCtx {
       s->cur = 1 - slot;
     }
     if (wait_after) {
+      const bool predict = sync_decode && decode_poll && !s->submitted[0] && !s->submitted[1];
       const int older = s->cur;
       const int newer = 1 - s->cur;
       wait_slot_locked(s, older);
       wait_slot_locked(s, newer);
       std::vector<VkFence> pending_fences;
+      VkGraph* decode = nullptr;
+      std::unique_lock<std::mutex> wait_lock;
       {
         std::lock_guard<std::mutex> glk(graphs_mutex);
         for (auto& [id, g] : graphs) {
           if (g && g->owner_stream == s && g->submitted && g->fence != VK_NULL_HANDLE) {
             pending_fences.push_back(g->fence);
+            decode = g.get();
             g->submitted = false;
           }
         }
+        // Cache eviction can destroy a graph on a different stream. Pin its
+        // fence across the wait without holding the registry or queue mutex.
+        if (predict && pending_fences.size() == 1) {
+          wait_lock = std::unique_lock<std::mutex>(decode->wait_mutex);
+        }
       }
-      if (!pending_fences.empty()) {
+      if (wait_lock.owns_lock()) {
+        decode->decode_wait.wait(device, pending_fences.front());
+      } else if (!pending_fences.empty()) {
         vkWaitForFences(device, static_cast<std::uint32_t>(pending_fences.size()),
                         pending_fences.data(), VK_TRUE, UINT64_MAX);
       }
     }
   }
 
-  void sync_stream(RwkvVkStream* s) {
+  void sync_stream(RwkvVkStream* s, bool sync_decode = false) {
     std::lock_guard<std::mutex> lk(s->mutex);
-    submit_locked(s, true);
+    submit_locked(s, true, sync_decode);
   }
 
   void sync_all() {
@@ -1021,9 +1082,15 @@ struct GlobalState {
     ctx->caps.discrete = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     ctx->caps.shared_memory_bytes = props.limits.maxComputeSharedMemorySize;
     ctx->caps.max_push_constant_size = props.limits.maxPushConstantsSize;
+    ctx->caps.max_wg_size_x = std::min(props.limits.maxComputeWorkGroupSize[0],
+                                       props.limits.maxComputeWorkGroupInvocations);
     for (int i = 0; i < 3; ++i) ctx->caps.max_wg_count[i] = props.limits.maxComputeWorkGroupCount[i];
     ctx->timestamp_period_ns = props.limits.timestampPeriod > 0.0f ? props.limits.timestampPeriod : 1.0f;
     ctx->profile_on = env_true("RWKV_VULKAN_PROFILE");
+#if defined(__linux__)
+    ctx->decode_poll = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de &&
+                       !env_true("RWKV_VULKAN_DISABLE_DECODE_POLL");
+#endif
 
     // Query queue family.
     std::uint32_t qf_count = 0;
@@ -1265,6 +1332,22 @@ void atexit_shutdown_vulkan() {
   }
 }
 
+#if defined(__linux__) && defined(__GLIBC__)
+// NVVM may lazily register process destructors on its compiler workers
+// on any tier, even after pipeline creation returns. On glibc the exiting
+// thread's TLS destructors run before the process exit list. Put device
+// teardown back at the front of that list so vkDestroyDevice can join the
+// workers while compiler globals are still alive. Never tear down the
+// process-wide device on a worker's exit.
+struct LateVulkanExit {
+  ~LateVulkanExit() {
+    if (::syscall(SYS_gettid) == ::getpid() && g_state_alive.load(std::memory_order_acquire)) {
+      std::atexit(&atexit_shutdown_vulkan);
+    }
+  }
+};
+#endif
+
 RwkvVkStream* resolve_stream(VkCtx* ctx, cudaStream_t stream) {
   return stream ? stream : ctx->default_stream.get();
 }
@@ -1317,6 +1400,10 @@ PipelineHandle get_pipeline(
     const VkSpecializationInfo* spec_info,
     int device) {
   VkCtx* ctx = g_state().get_ctx(device);
+#if defined(__linux__) && defined(__GLIBC__)
+  thread_local LateVulkanExit late_exit;
+  (void)late_exit;
+#endif
   FastPipelineKey fkey;
   const bool use_fast = build_fast_key(
       spv_words, spv_word_count, push_constant_bytes, require_subgroup_32, spec_info, fkey);
@@ -2193,17 +2280,27 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
   return set_err(cudaSuccess);
 }
 
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
+static cudaError_t synchronize_stream(cudaStream_t stream, bool sync_decode) {
   if (!g_state_alive.load(std::memory_order_acquire)) return set_err(cudaSuccess);
   try {
     VkCtx* ctx = stream ? stream->ctx : g_state().get_ctx();
     if (!ctx || ctx->device == VK_NULL_HANDLE) return set_err(cudaSuccess);
-    ctx->sync_stream(resolve_stream(ctx, stream));
+    ctx->sync_stream(resolve_stream(ctx, stream), sync_decode);
     return set_err(cudaSuccess);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "cudaStreamSynchronize: %s\n", e.what());
     return set_err(cudaErrorUnknown);
   }
+}
+
+cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
+  return synchronize_stream(stream, false);
+}
+
+// Only the immediate wait in ModelBackend::forward_decode can assume
+// that the entire replay is still ahead. Deferred sync_decode stays generic.
+cudaError_t rwkv::vk::sync_decode_stream(cudaStream_t stream) {
+  return synchronize_stream(stream, true);
 }
 
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int /*flags*/) {

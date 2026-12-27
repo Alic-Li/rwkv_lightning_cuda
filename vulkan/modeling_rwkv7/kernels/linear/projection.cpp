@@ -92,6 +92,18 @@ static const std::uint32_t kLinearWagvRankInCm2Spv[] = {
 #include "linear_wagv_rank_in_cm2.spv.inc"
 };
 
+static const std::uint32_t kRankOutSmallSpv[] = {
+#include "linear_wagv_rank_out_small.spv.inc"
+};
+
+static const std::uint32_t kRankOutSmallFixedSpv[] = {
+#include "linear_wagv_rank_out_small_fixed.spv.inc"
+};
+
+static const std::uint32_t kLinearWagvRankOutCm2_32x64PushSpv[] = {
+#include "linear_wagv_rank_out_cm2_32x64_push.spv.inc"
+};
+
 static const std::uint32_t kLinearWagvRankOutCm2_32x64Spv[] = {
 #include "linear_wagv_rank_out_cm2_32x64.spv.inc"
 };
@@ -132,6 +144,12 @@ static const std::uint32_t kLinearWagvRankInF16Spv[] = {
 #include "linear_wagv_rank_in_f16.spv.inc"
 };
 
+static const std::uint32_t kRankOutWideSpv[] = {
+#include "linear_wagv_rank_out_wide.spv.inc"
+};
+static const std::uint32_t kLinearWagvRankOutF16PushSpv[] = {
+#include "linear_wagv_rank_out_f16_push.spv.inc"
+};
 static const std::uint32_t kLinearWagvRankOutF16Spv[] = {
 #include "linear_wagv_rank_out_f16.spv.inc"
 };
@@ -142,6 +160,10 @@ static const std::uint32_t kLinearWagvRankInCoopSpv[] = {
 
 static const std::uint32_t kLinearWagvRankInReduceSpv[] = {
 #include "linear_wagv_rank_in_reduce.spv.inc"
+};
+
+static const std::uint32_t kLinearWagvRankOutCoopPushSpv[] = {
+#include "linear_wagv_rank_out_coop_push.spv.inc"
 };
 
 static const std::uint32_t kLinearWagvRankOutCoopSpv[] = {
@@ -234,12 +256,16 @@ struct RankInParams {
   std::uint32_t R[4];
   std::uint32_t M;
   std::uint32_t K;
-  std::uint64_t partial[4];
   std::uint32_t groups;
   std::uint32_t splits;
 };
-static_assert(sizeof(RankInParams) == 160 && offsetof(RankInParams, partial) == 120,
-              "RankInParams layout must match GLSL std430");
+static_assert(sizeof(RankInParams) == 128 && offsetof(RankInParams, groups) == 120,
+              "RankInParams must fit the portable push constant range");
+
+// GEMV uses the prefix before the Split-K metadata.
+constexpr std::uint32_t kRankInGemvBytes = offsetof(RankInParams, groups);
+
+static_assert(sizeof(RankInReduceParams) == 88, "RankInReduceParams must match GLSL std430");
 
 struct RankOutParams {
   std::uint64_t x[4];
@@ -252,6 +278,8 @@ struct RankOutParams {
   std::uint32_t M;
   std::uint32_t C;
 };
+
+static_assert(sizeof(RankOutParams) == 144, "RankOutParams layout must match GLSL std430");
 
 struct PtrPC {
   std::uint64_t params;
@@ -403,7 +431,8 @@ struct PipelineCache {
   rwkv::vk::PipelineHandle cm2_128_bk32[2][2][2]{}; // [transpose_b][out_f32][relu_sq]
   rwkv::vk::PipelineHandle cm2_3way[5]{};           // [32x64, 32x128, 64x64, 64x128, 128x128]
   rwkv::vk::PipelineHandle rank_in_cm2[2]{};        // [preact]
-  rwkv::vk::PipelineHandle rank_out_cm2{};
+  rwkv::vk::PipelineHandle rank_out_cm2[2]{};
+  rwkv::vk::PipelineHandle rank_out_small[2]{};
   rwkv::vk::PipelineHandle gemv_nk_3way[2]{};       // [m1]
   rwkv::vk::PipelineHandle tiled[2][2][2]{};        // [transpose_b][out_f32][relu_sq]
   rwkv::vk::PipelineHandle gemv[2][2][2][2]{};      // [transpose_b][out_f32][m1][relu_sq]
@@ -412,10 +441,11 @@ struct PipelineCache {
   rwkv::vk::PipelineHandle linear_t_act{};
   rwkv::vk::PipelineHandle linear_t_vres{};
   rwkv::vk::PipelineHandle rank_in[2]{};            // [m1]
-  rwkv::vk::PipelineHandle rank_out[2]{};           // [m1]
+  rwkv::vk::PipelineHandle rank_out_wide{};
+  rwkv::vk::PipelineHandle rank_out[2][2]{};        // [m1][direct]
   rwkv::vk::PipelineHandle rank_in_coop[2]{};       // [preact]
   rwkv::vk::PipelineHandle rank_in_reduce[2]{};     // [preact]
-  rwkv::vk::PipelineHandle rank_out_coop[2]{};      // [preact]
+  rwkv::vk::PipelineHandle rank_out_coop[2][2][2]{}; // [preact][direct][full]
   rwkv::vk::PipelineHandle act{};
 };
 
@@ -428,14 +458,33 @@ enum class CoopTile { T64x64, T64x128, T128x128 };
 enum class Cm2Tile { T32x64, T32x128, T64x64, T64x128, T128x64, T128x128, T128x128_bk32 };
 enum class Cm2_3WayTile { T32x64, T32x128, T64x64, T64x128, T128x128 };
 
+// Keep the four specialization entries within the runtime's inline pipeline
+// key. The low three bits select the output type, weight layout and ReLU².
+// A zero row count selects the original dynamic shape, including splits.
+template <class Params>
+rwkv::vk::PipelineHandle cm2_projection_pipe(
+    const char* name, const std::uint32_t* code, std::size_t words,
+    const Params& pc, bool fixed, std::uint32_t flags) {
+  const std::uint32_t data[] = {
+      flags | (fixed ? pc.splits << 3u : 0u),
+      fixed ? pc.M : 0u, fixed ? pc.N : 0u, fixed ? pc.K : 0u};
+  constexpr VkSpecializationMapEntry entries[] = {
+      {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+  const VkSpecializationInfo spec{4, entries, sizeof(data), data};
+  return rwkv::vk::get_pipeline(name, code, words, sizeof(Params), false, &spec);
+}
+
 inline rwkv::vk::PipelineHandle get_cm2_pipe(
-    Cm2Tile tile, bool transpose_b, bool out_f32, bool relu_sq = false) {
+    Cm2Tile tile, bool transpose_b, bool out_f32, bool relu_sq, const GemmPC& pc) {
   const bool is_bk32 = (tile == Cm2Tile::T128x128_bk32);
   const std::size_t idx = is_bk32 ? 6u : static_cast<std::size_t>(tile);
+  // Only specialize the measured decode batches. Shape-specific pipelines
+  // use the device cache so a different N, K or split count cannot alias.
+  const bool fixed = pc.M == 64u || pc.M == 256u;
   auto& slot = is_bk32
       ? pipe_cache().cm2_128_bk32[transpose_b][out_f32][relu_sq]
       : pipe_cache().cm2[idx][transpose_b][out_f32][relu_sq];
-  if (slot.pipeline != VK_NULL_HANDLE) return slot;
+  if (!fixed && slot.pipeline != VK_NULL_HANDLE) return slot;
 
   const std::uint32_t* spv = nullptr;
   std::size_t words = 0;
@@ -470,12 +519,6 @@ inline rwkv::vk::PipelineHandle get_cm2_pipe(
       break;
   }
 
-  Bool3SpecData data{
-      out_f32 ? VK_TRUE : VK_FALSE,
-      transpose_b ? VK_TRUE : VK_FALSE,
-      relu_sq ? VK_TRUE : VK_FALSE};
-  VkSpecializationMapEntry entries[3]{};
-  const VkSpecializationInfo spec = make_bool3_spec(&data, entries);
   static const char* const kNames[7][2][2][2] = {
       {{{"gemm_f16_cm2_32x64_nn_f16", "gemm_f16_cm2_32x64_nn_f16_rsq"},
         {"gemm_f16_cm2_32x64_nn_f32", "gemm_f16_cm2_32x64_nn_f32_rsq"}},
@@ -506,16 +549,18 @@ inline rwkv::vk::PipelineHandle get_cm2_pipe(
        {{"gemm_f16_cm2_128x128_bk32_nt_f16", "gemm_f16_cm2_128x128_bk32_nt_f16_rsq"},
         {"gemm_f16_cm2_128x128_bk32_nt_f32", "gemm_f16_cm2_128x128_bk32_nt_f32_rsq"}}},
   };
-  slot = rwkv::vk::get_pipeline(
-      kNames[idx][transpose_b][out_f32][relu_sq], spv, words, sizeof(GemmPC),
-      /*require_subgroup_32=*/false, &spec);
-  return slot;
+  const std::uint32_t flags = (out_f32 ? 1u : 0u) | (transpose_b ? 2u : 0u) | (relu_sq ? 4u : 0u);
+  const auto pipe = cm2_projection_pipe(
+      kNames[idx][transpose_b][out_f32][relu_sq], spv, words, pc, fixed, flags);
+  if (!fixed) slot = pipe;
+  return pipe;
 }
 
-inline rwkv::vk::PipelineHandle get_cm2_3way_pipe(Cm2_3WayTile tile) {
+inline rwkv::vk::PipelineHandle get_cm2_3way_pipe(Cm2_3WayTile tile, const Rkv3WayPC& pc) {
   const std::size_t idx = static_cast<std::size_t>(tile);
+  const bool fixed = pc.M == 64u || pc.M == 128u || pc.M == 256u;
   auto& slot = pipe_cache().cm2_3way[idx];
-  if (slot.pipeline != VK_NULL_HANDLE) return slot;
+  if (!fixed && slot.pipeline != VK_NULL_HANDLE) return slot;
 
   const std::uint32_t* spv = nullptr;
   std::size_t words = 0;
@@ -547,9 +592,9 @@ inline rwkv::vk::PipelineHandle get_cm2_3way_pipe(Cm2_3WayTile tile) {
       name = "gemm_f16_cm2_3way_128x128";
       break;
   }
-  slot = rwkv::vk::get_pipeline(
-      name, spv, words, sizeof(Rkv3WayPC), /*require_subgroup_32=*/false);
-  return slot;
+  const auto pipe = cm2_projection_pipe(name, spv, words, pc, fixed, 0u);
+  if (!fixed) slot = pipe;
+  return pipe;
 }
 
 inline rwkv::vk::PipelineHandle get_rank_in_cm2_pipe(bool preact) {
@@ -561,17 +606,18 @@ inline rwkv::vk::PipelineHandle get_rank_in_cm2_pipe(bool preact) {
   slot = rwkv::vk::get_pipeline(
       preact ? "linear_wagv_rank_in_cm2_preact" : "linear_wagv_rank_in_cm2",
       kLinearWagvRankInCm2Spv, sizeof(kLinearWagvRankInCm2Spv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
+      sizeof(RankInParams), /*require_subgroup_32=*/false, &spec);
   return slot;
 }
 
-inline rwkv::vk::PipelineHandle get_rank_out_cm2_pipe() {
-  auto& slot = pipe_cache().rank_out_cm2;
+inline rwkv::vk::PipelineHandle get_rank_out_cm2_pipe(bool direct) {
+  auto& slot = pipe_cache().rank_out_cm2[direct];
   if (slot.pipeline == VK_NULL_HANDLE) {
     slot = rwkv::vk::get_pipeline(
         "linear_wagv_rank_out_cm2_32x64_preact",
-        kLinearWagvRankOutCm2_32x64Spv, sizeof(kLinearWagvRankOutCm2_32x64Spv) / sizeof(std::uint32_t),
-        sizeof(PtrPC), /*require_subgroup_32=*/false);
+        direct ? kLinearWagvRankOutCm2_32x64PushSpv : kLinearWagvRankOutCm2_32x64Spv,
+        (direct ? sizeof(kLinearWagvRankOutCm2_32x64PushSpv) : sizeof(kLinearWagvRankOutCm2_32x64Spv)) / sizeof(std::uint32_t),
+        direct ? sizeof(RankOutParams) : sizeof(PtrPC), /*require_subgroup_32=*/false);
   }
   return slot;
 }
@@ -743,20 +789,21 @@ inline rwkv::vk::PipelineHandle get_rank_in_pipe(bool m1) {
   slot = rwkv::vk::get_pipeline(
       m1 ? "linear_wagv_rank_in_f16_m1" : "linear_wagv_rank_in_f16_m4",
       kLinearWagvRankInF16Spv, sizeof(kLinearWagvRankInF16Spv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
+      kRankInGemvBytes, /*require_subgroup_32=*/false, &spec);
   return slot;
 }
 
-inline rwkv::vk::PipelineHandle get_rank_out_pipe(bool m1) {
-  auto& slot = pipe_cache().rank_out[m1];
+inline rwkv::vk::PipelineHandle get_rank_out_pipe(bool m1, bool direct) {
+  auto& slot = pipe_cache().rank_out[m1][direct];
   if (slot.pipeline != VK_NULL_HANDLE) return slot;
   std::uint32_t m_rows = m1 ? 1u : 4u;
   VkSpecializationMapEntry entry{};
   const VkSpecializationInfo spec = make_uint_spec(&m_rows, &entry);
   slot = rwkv::vk::get_pipeline(
       m1 ? "linear_wagv_rank_out_f16_m1" : "linear_wagv_rank_out_f16_m4",
-      kLinearWagvRankOutF16Spv, sizeof(kLinearWagvRankOutF16Spv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
+      direct ? kLinearWagvRankOutF16PushSpv : kLinearWagvRankOutF16Spv,
+      (direct ? sizeof(kLinearWagvRankOutF16PushSpv) : sizeof(kLinearWagvRankOutF16Spv)) / sizeof(std::uint32_t),
+      direct ? sizeof(RankOutParams) : sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
   return slot;
 }
 
@@ -779,7 +826,7 @@ inline rwkv::vk::PipelineHandle get_rank_in_coop_pipe(bool preact) {
   slot = rwkv::vk::get_pipeline(
       preact ? "linear_wagv_rank_in_coop_preact" : "linear_wagv_rank_in_coop",
       kLinearWagvRankInCoopSpv, sizeof(kLinearWagvRankInCoopSpv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/true, &spec);
+      sizeof(RankInParams), /*require_subgroup_32=*/true, &spec);
   return slot;
 }
 
@@ -792,20 +839,22 @@ inline rwkv::vk::PipelineHandle get_rank_in_reduce_pipe(bool preact) {
   slot = rwkv::vk::get_pipeline(
       preact ? "linear_wagv_rank_in_reduce_preact" : "linear_wagv_rank_in_reduce",
       kLinearWagvRankInReduceSpv, sizeof(kLinearWagvRankInReduceSpv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
+      sizeof(RankInReduceParams), /*require_subgroup_32=*/false, &spec);
   return slot;
 }
 
-inline rwkv::vk::PipelineHandle get_rank_out_coop_pipe(bool preact) {
-  auto& slot = pipe_cache().rank_out_coop[preact];
+inline rwkv::vk::PipelineHandle get_rank_out_coop_pipe(bool preact, bool direct, bool full) {
+  auto& slot = pipe_cache().rank_out_coop[preact][direct][full];
   if (slot.pipeline != VK_NULL_HANDLE) return slot;
-  VkBool32 flag = preact ? VK_TRUE : VK_FALSE;
-  VkSpecializationMapEntry entry{};
-  const VkSpecializationInfo spec = make_bool_spec(&flag, &entry);
+  const VkBool32 flags[] = {preact ? VK_TRUE : VK_FALSE, full ? VK_TRUE : VK_FALSE};
+  const VkSpecializationMapEntry entries[] = {
+      {0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+  const VkSpecializationInfo spec{2, entries, sizeof(flags), flags};
   slot = rwkv::vk::get_pipeline(
       preact ? "linear_wagv_rank_out_coop_preact" : "linear_wagv_rank_out_coop",
-      kLinearWagvRankOutCoopSpv, sizeof(kLinearWagvRankOutCoopSpv) / sizeof(std::uint32_t),
-      sizeof(PtrPC), /*require_subgroup_32=*/true, &spec);
+      direct ? kLinearWagvRankOutCoopPushSpv : kLinearWagvRankOutCoopSpv,
+      (direct ? sizeof(kLinearWagvRankOutCoopPushSpv) : sizeof(kLinearWagvRankOutCoopSpv)) / sizeof(std::uint32_t),
+      direct ? sizeof(RankOutParams) : sizeof(PtrPC), /*require_subgroup_32=*/true, &spec);
   return slot;
 }
 
@@ -1098,13 +1147,13 @@ void dispatch_gemm_f16_strided(
   const bool pipe_rsq = relu_sq && (splits == 1u) && !out_f32;
   rwkv::vk::PipelineHandle pipe{};
   switch (plan.kind) {
-    case LinearPlan::Cm2_128x128_bk32: pipe = get_cm2_pipe(Cm2Tile::T128x128_bk32, transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_128x128:      pipe = get_cm2_pipe(Cm2Tile::T128x128,      transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_128x64:       pipe = get_cm2_pipe(Cm2Tile::T128x64,       transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_64x128:       pipe = get_cm2_pipe(Cm2Tile::T64x128,       transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_64x64:        pipe = get_cm2_pipe(Cm2Tile::T64x64,        transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_32x128:       pipe = get_cm2_pipe(Cm2Tile::T32x128,       transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Cm2_32x64:        pipe = get_cm2_pipe(Cm2Tile::T32x64,        transpose_b, out_f32, pipe_rsq); break;
+    case LinearPlan::Cm2_128x128_bk32: pipe = get_cm2_pipe(Cm2Tile::T128x128_bk32, transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_128x128:      pipe = get_cm2_pipe(Cm2Tile::T128x128,      transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_128x64:       pipe = get_cm2_pipe(Cm2Tile::T128x64,       transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_64x128:       pipe = get_cm2_pipe(Cm2Tile::T64x128,       transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_64x64:        pipe = get_cm2_pipe(Cm2Tile::T64x64,        transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_32x128:       pipe = get_cm2_pipe(Cm2Tile::T32x128,       transpose_b, out_f32, pipe_rsq, pc); break;
+    case LinearPlan::Cm2_32x64:        pipe = get_cm2_pipe(Cm2Tile::T32x64,        transpose_b, out_f32, pipe_rsq, pc); break;
     case LinearPlan::Coop128:     pipe = get_coop_pipe(CoopTile::T128x128, transpose_b, out_f32, pipe_rsq); break;
     case LinearPlan::Coop64x128:  pipe = get_coop_pipe(CoopTile::T64x128,  transpose_b, out_f32, pipe_rsq); break;
     case LinearPlan::Coop64:      pipe = get_coop_pipe(CoopTile::T64x64,   transpose_b, out_f32, pipe_rsq); break;
@@ -1303,16 +1352,24 @@ void rwkv7_v3a_linear_t_act_f16_launch(
   rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 1);
 }
 
+void DeferredRankIn::finish(cudaStream_t stream) {
+  if (!pending()) return;
+  const auto pipe = get_rank_in_reduce_pipe(preact);
+  rwkv::vk::dispatch(stream, pipe, &params, sizeof(params), gx, groups, 1u);
+  gx = 0;
+}
+
 void dispatch_wagv_rank_in_coop(
-    cudaStream_t stream, RankInParams& params, std::uint32_t groups,
+    cudaStream_t stream, RankInParams params, std::uint32_t groups,
     int M, int K, std::uint32_t Rmax, bool use_preact,
-    void* workspace, std::size_t workspace_bytes, bool use_cm2 = false) {
+    void* workspace, std::size_t workspace_bytes, bool use_cm2 = false, DeferredRankIn* deferred = nullptr) {
   const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 32u);
   const std::uint32_t k_step = use_cm2 ? 64u : 32u;
-  std::uint32_t active_wgs = 0u;
+  std::uint32_t columns = 0u;
   for (std::uint32_t g = 0u; g < groups; ++g) {
-    if (params.R[g] > 0u) active_wgs += ceil_div_u32(params.R[g], 32u) * gy;
+    columns += ceil_div_u32(params.R[g], 32u);
   }
+  const std::uint32_t active_wgs = columns * gy;
 
   std::uint32_t splits = 1u;
   if (workspace != nullptr && workspace_bytes > 0u && K >= 512 && active_wgs > 0u) {
@@ -1343,14 +1400,17 @@ void dispatch_wagv_rank_in_coop(
     }
   }
 
+  RankInReduceParams reduce{};
   if (splits > 1u) {
+    reduce.M = params.M;
+    reduce.splits = splits;
     std::uint64_t off = align_up_u64(rwkv::vk::bda(workspace), 256ull);
     for (std::uint32_t g = 0u; g < groups; ++g) {
-      if (params.R[g] == 0u) {
-        params.partial[g] = 0ull;
-        continue;
-      }
-      params.partial[g] = off;
+      if (params.R[g] == 0u) continue;
+      reduce.R[g] = params.R[g];
+      reduce.y[g] = params.y[g];
+      reduce.partial[g] = off;
+      params.y[g] = off;
       const std::uint64_t bytes =
           static_cast<std::uint64_t>(splits) * static_cast<std::uint64_t>(M) *
           static_cast<std::uint64_t>(params.R[g]) * sizeof(float);
@@ -1360,12 +1420,15 @@ void dispatch_wagv_rank_in_coop(
   params.groups = groups;
   params.splits = splits;
 
-  const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
   const auto pipe = use_cm2
       ? get_rank_in_cm2_pipe(splits == 1u && use_preact)
       : get_rank_in_coop_pipe(splits == 1u && use_preact);
-  const std::uint32_t gx = ceil_div_u32(Rmax, 32u);
-  rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, groups * splits);
+  // Concatenate the per-group tiles, leaving Z for Split-K alone.
+  const bool compact = use_cm2 && columns <= rwkv::vk::caps().max_wg_count[0];
+  const std::uint32_t gx = compact ? columns : ceil_div_u32(Rmax, 32u);
+  const std::uint32_t gz = compact ? splits : groups * splits;
+  const auto submit = deferred && splits > 1u ? rwkv::vk::dispatch_no_barrier : rwkv::vk::dispatch;
+  submit(stream, pipe, &params, sizeof(params), gx, gy, gz);
 
   if (splits > 1u) {
     std::uint64_t max_items = 0ull;
@@ -1373,13 +1436,14 @@ void dispatch_wagv_rank_in_coop(
       if (params.R[g] == 0u) continue;
       const std::uint64_t total = static_cast<std::uint64_t>(M) * static_cast<std::uint64_t>(params.R[g]);
       const bool vec_ok = ((params.R[g] & 3u) == 0u) &&
-                          ((params.partial[g] & 15ull) == 0ull) &&
-                          ((params.y[g] & 7ull) == 0ull);
+                          ((reduce.partial[g] & 15ull) == 0ull) &&
+                          ((reduce.y[g] & 7ull) == 0ull);
       max_items = std::max(max_items, vec_ok ? (total >> 2u) : total);
     }
     const std::uint32_t rx = static_cast<std::uint32_t>((max_items + 255ull) / 256ull);
-    const auto reduce_pipe = get_rank_in_reduce_pipe(use_preact);
-    rwkv::vk::dispatch(stream, reduce_pipe, &pc, sizeof(pc), rx, groups, 1u);
+    DeferredRankIn work{reduce, rx, groups, use_preact};
+    if (deferred) *deferred = work;
+    else work.finish(stream);
   }
 }
 
@@ -1407,7 +1471,8 @@ void rwkv7_vk_linear_f16_3way_launch(
     const std::uint32_t num_sg = std::max(1u, 128u / sg);
     const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(N), num_sg);
     const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), m1 ? 1u : 4u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
+    const auto submit = defer_rkv_barrier ? rwkv::vk::dispatch_no_barrier : rwkv::vk::dispatch;
+    submit(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
     return;
   }
   const auto& caps = rwkv::vk::caps();
@@ -1453,7 +1518,7 @@ void rwkv7_vk_linear_f16_3way_launch(
 
     pc.splits = splits;
     pc.partial = partial_addr;
-    const auto pipe = get_cm2_3way_pipe(tile);
+    const auto pipe = get_cm2_3way_pipe(tile, pc);
     rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u * splits);
     if (splits > 1u) {
       const auto reduce_pipe = get_reduce_3way_pipe();
@@ -1483,7 +1548,7 @@ void rwkv7_vk_linear_f16_3way_launch(
       tile = Cm2_3WayTile::T32x64;
       bm = 32u;
     }
-    const auto pipe = get_cm2_3way_pipe(tile);
+    const auto pipe = get_cm2_3way_pipe(tile, pc);
     const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(N), 64u);
     const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), bm);
     rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
@@ -1495,12 +1560,23 @@ void rwkv7_vk_linear_f16_3way_launch(
   rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
 }
 
+static void dispatch_rank_in_gemv(cudaStream_t stream, const RankInParams& params, int total_R) {
+  const bool m1 = params.M == 1;
+  const auto pipe = get_rank_in_pipe(m1);
+  const auto sg = rwkv::vk::caps().subgroup_size;
+  const auto num_sg = std::max(1u, 32u / (sg ? sg : 32u));
+  const auto gx = ceil_div_u32(static_cast<std::uint32_t>(total_R), num_sg);
+  const auto gy = ceil_div_u32(params.M, m1 ? 1u : 4u);
+  rwkv::vk::dispatch(stream, pipe, &params, kRankInGemvBytes, gx, gy, 1u);
+}
+
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
     half* w1, half* a1, half* g1, const PointCorrections* point,
-    bool /*coop_f16*/, bool preact, void* workspace, std::size_t workspace_bytes) {
+    bool /*coop_f16*/, bool preact, void* workspace, std::size_t workspace_bytes,
+    DeferredRankIn* deferred) {
   if (M <= 0 || K <= 0) return;
   const int total_R = Rw + Ra + Rg;
   if (total_R > 0) {
@@ -1525,21 +1601,14 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
       const std::uint32_t Rmax = static_cast<std::uint32_t>(std::max({Rw, Ra, Rg}));
       dispatch_wagv_rank_in_coop(
           stream, params, 3u, M, K, Rmax, preact && point == nullptr,
-          workspace, workspace_bytes, /*use_cm2=*/true);
+          workspace, workspace_bytes, /*use_cm2=*/true, point ? nullptr : deferred);
     } else if (rwkv::vk::caps().coop_f16 && M >= 48) {
       const std::uint32_t Rmax = static_cast<std::uint32_t>(std::max({Rw, Ra, Rg}));
       dispatch_wagv_rank_in_coop(
           stream, params, 3u, M, K, Rmax, preact && point == nullptr,
           workspace, workspace_bytes, /*use_cm2=*/false);
     } else {
-      const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
-      const bool m1 = (M == 1);
-      const auto pipe = get_rank_in_pipe(m1);
-      const std::uint32_t sg = rwkv::vk::caps().subgroup_size ? rwkv::vk::caps().subgroup_size : 32u;
-      const std::uint32_t num_sg = std::max(1u, 32u / sg);
-      const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(total_R), num_sg);
-      const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), m1 ? 1u : 4u);
-      rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 1u);
+      dispatch_rank_in_gemv(stream, params, total_R);
     }
   }
   apply_point_corrections(stream, M, K, xw, xa, xg, point);
@@ -1550,7 +1619,8 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1, const PointCorrections* point,
-    bool /*verify4*/, bool /*coop_f16*/, bool preact, void* workspace, std::size_t workspace_bytes) {
+    bool /*verify4*/, bool /*coop_f16*/, bool preact, void* workspace, std::size_t workspace_bytes,
+    DeferredRankIn* deferred) {
   if (M <= 0 || K <= 0) return;
   const int total_R = Rw + Ra + Rg + Rv;
   if (total_R > 0) {
@@ -1578,24 +1648,94 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
       const std::uint32_t Rmax = static_cast<std::uint32_t>(std::max({Rw, Ra, Rg, Rv}));
       dispatch_wagv_rank_in_coop(
           stream, params, 4u, M, K, Rmax, preact && point == nullptr,
-          workspace, workspace_bytes, /*use_cm2=*/true);
+          workspace, workspace_bytes, /*use_cm2=*/true, point ? nullptr : deferred);
     } else if (rwkv::vk::caps().coop_f16 && M >= 48) {
       const std::uint32_t Rmax = static_cast<std::uint32_t>(std::max({Rw, Ra, Rg, Rv}));
       dispatch_wagv_rank_in_coop(
           stream, params, 4u, M, K, Rmax, preact && point == nullptr,
           workspace, workspace_bytes, /*use_cm2=*/false);
     } else {
-      const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
-      const bool m1 = (M == 1);
-      const auto pipe = get_rank_in_pipe(m1);
-      const std::uint32_t sg = rwkv::vk::caps().subgroup_size ? rwkv::vk::caps().subgroup_size : 32u;
-      const std::uint32_t num_sg = std::max(1u, 32u / sg);
-      const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(total_R), num_sg);
-      const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), m1 ? 1u : 4u);
-      rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 1u);
+      dispatch_rank_in_gemv(stream, params, total_R);
     }
   }
   apply_point_corrections(stream, M, K, xw, xa, xg, point);
+}
+
+static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
+                              std::uint32_t groups, bool preact) {
+  const auto M = params.M, C = params.C;
+  const auto& caps = rwkv::vk::caps();
+  const bool preactivated_small = lr_cm2_enabled() && preact && M >= 16 && M < 48;
+  const bool coop = caps.coop_f16 && M >= 48;
+  // The direct CoopMat1 kernel leaves a 64-byte gap between K tiles.
+  const bool direct = caps.max_push_constant_size >= sizeof(params) &&
+      (!coop || caps.shared_memory_bytes >= 20u * 1024u + 64u);
+  std::uint32_t gx, gy;
+  rwkv::vk::PipelineHandle pipe{};
+  const auto aligned = [&]() {
+    bool full = true;
+    for (std::uint32_t i = 0; full && i < groups; ++i) {
+      full = params.K[i] % 32u == 0 && ((params.x[i] | params.wt[i] | params.y[i]) & 15u) == 0;
+    }
+    if (groups == 4) full = full && ((params.v | params.v_first | params.v0) & 15u) == 0;
+    return full;
+  };
+  // On the CM2 tier a pre-activated 16..47-row projection can use
+  // independent 16x16 KHR subgroup tiles when all rows are aligned.
+  if (preactivated_small && caps.coop_f16 && direct && C % 32u == 0 &&
+      C / 32u <= caps.max_wg_count[0] && std::uint64_t(M) * (C / 4u) <= UINT32_MAX && aligned()) {
+    // Keep the smaller loop for projections with three row bands.
+    const bool fixed = M <= 32u;
+    auto& small = pipe_cache().rank_out_small[fixed];
+    if (small.pipeline == VK_NULL_HANDLE) {
+      small = rwkv::vk::get_pipeline(
+          fixed ? "linear_wagv_rank_out_small_fixed" : "linear_wagv_rank_out_small",
+          fixed ? kRankOutSmallFixedSpv : kRankOutSmallSpv,
+          (fixed ? sizeof(kRankOutSmallFixedSpv) : sizeof(kRankOutSmallSpv)) / sizeof(std::uint32_t),
+          sizeof(params), /*require_subgroup_32=*/true);
+    }
+    pipe = small;
+    gx = C / 32u;
+    gy = ceil_div_u32(M, 16u);
+  } else if (preactivated_small) {
+    pipe = get_rank_out_cm2_pipe(direct);
+    gx = ceil_div_u32(C, 64u);
+    gy = ceil_div_u32(M, 32u);
+  } else if (coop) {
+    const bool full = M % 64u == 0 && C % 64u == 0 && aligned();
+    pipe = get_rank_out_coop_pipe(preact, direct, full);
+    gx = ceil_div_u32(C, 64u);
+    gy = ceil_div_u32(M, 64u);
+  } else if (M >= 9 && M <= 15 && direct && C % 32u == 0 && caps.subgroup_size == 32 &&
+             C / 32u <= caps.max_wg_count[0] && aligned() &&
+             std::all_of(params.K, params.K + groups, [](auto k) { return k && k <= 512; }) &&
+             std::any_of(params.K, params.K + groups, [](auto k) { return k > 128; })) {
+    // Three or four row groups supply enough work for a narrower grid.
+    // Long ranks reuse each activation across four columns per subgroup.
+    // Short ranks keep eight lanes per column on the same 32-column grid.
+    auto& wide = pipe_cache().rank_out_wide;
+    if (wide.pipeline == VK_NULL_HANDLE) {
+      wide = rwkv::vk::get_pipeline(
+          "linear_wagv_rank_out_wide", kRankOutWideSpv,
+          sizeof(kRankOutWideSpv) / sizeof(std::uint32_t), sizeof(params),
+          /*require_subgroup_32=*/true);
+    }
+    pipe = wide;
+    gx = C / 32u;
+    gy = ceil_div_u32(M, 4u);
+  } else {
+    const bool m1 = (M == 1);
+    pipe = get_rank_out_pipe(m1, direct);
+    const auto num_sg = std::max(1u, 256u / (caps.subgroup_size ? caps.subgroup_size : 32u));
+    gx = ceil_div_u32(C, num_sg);
+    gy = ceil_div_u32(M, m1 ? 1u : 4u);
+  }
+  if (direct) {
+    rwkv::vk::dispatch(stream, pipe, &params, sizeof(params), gx, gy, groups);
+  } else {
+    const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
+    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, groups);
+  }
 }
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(
@@ -1621,26 +1761,7 @@ void rwkv7_v3a_linear_wag_rank_out_f16_launch(
   params.M = static_cast<std::uint32_t>(M);
   params.C = static_cast<std::uint32_t>(C);
 
-  const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
-  if (lr_cm2_enabled() && preact && M >= 16 && M < 48) {
-    const auto pipe = get_rank_out_cm2_pipe();
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), 64u);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 32u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
-  } else if (rwkv::vk::caps().coop_f16 && M >= 48) {
-    const auto pipe = get_rank_out_coop_pipe(preact);
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), 64u);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 64u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
-  } else {
-    const bool m1 = (M == 1);
-    const auto pipe = get_rank_out_pipe(m1);
-    const std::uint32_t sg = rwkv::vk::caps().subgroup_size ? rwkv::vk::caps().subgroup_size : 32u;
-    const std::uint32_t num_sg = std::max(1u, 256u / sg);
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), num_sg);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), m1 ? 1u : 4u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
-  }
+  dispatch_rank_out(stream, params, 3u, preact);
 }
 
 void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
@@ -1673,26 +1794,7 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
   params.M = static_cast<std::uint32_t>(M);
   params.C = static_cast<std::uint32_t>(C);
 
-  const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
-  if (lr_cm2_enabled() && preact && M >= 16 && M < 48) {
-    const auto pipe = get_rank_out_cm2_pipe();
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), 64u);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 32u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 4u);
-  } else if (rwkv::vk::caps().coop_f16 && M >= 48) {
-    const auto pipe = get_rank_out_coop_pipe(preact);
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), 64u);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 64u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 4u);
-  } else {
-    const bool m1 = (M == 1);
-    const auto pipe = get_rank_out_pipe(m1);
-    const std::uint32_t sg = rwkv::vk::caps().subgroup_size ? rwkv::vk::caps().subgroup_size : 32u;
-    const std::uint32_t num_sg = std::max(1u, 256u / sg);
-    const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(C), num_sg);
-    const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), m1 ? 1u : 4u);
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 4u);
-  }
+  dispatch_rank_out(stream, params, 4u, preact);
 }
 
 void rwkv7_v3a_linear_t_vres_f16_launch(

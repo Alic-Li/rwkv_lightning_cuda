@@ -32,21 +32,7 @@ layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16In { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankOutParams {
-  uint64_t x[4];
-  uint64_t wt[4];
-  uint64_t y[4];
-  uint64_t v;
-  uint64_t v_first;
-  uint64_t v0;
-  uint K[4];
-  uint M;
-  uint C;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+#include "rank_out_params.glsl"
 
 float safe_sigmoid(float z) {
   if (z >= 0.0) {
@@ -77,7 +63,9 @@ float apply_vres_cb(const in uint row, const in uint col, const in float elem) {
 }
 
 void main() {
+#ifndef DIRECT_PARAMS
   RankOutParams p = RankOutParams(pc.params);
+#endif
   const uint group = gl_WorkGroupID.z;
   const uint K = p.K[group];
   const uint M = p.M;

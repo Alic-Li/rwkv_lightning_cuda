@@ -6,7 +6,8 @@
 // local_size_x = 256:
 //   - For K <= 128 aligned to 8 (w/a/v on 2.9B): 8 lanes/col (32 cols/WG), 16B uvec4 loads,
 //     subgroupShuffleXor(4,2,1) reduction -> 100% warp utilization, 8x fewer s_in loads & barriers!
-//   - For K > 128 (g on 2.9B): 1 subgroup/col (8 cols/WG at sg=32), 16B uvec4 loads + subgroupAdd.
+//   - For K > 128 (g on 2.9B): one column per subgroup, or four with WIDE_COLUMNS.
+//     Both paths use 16B uvec4 loads and subgroupAdd.
 // Activated inputs are cached in shared memory when K <= 512 (4 * 512 * 4 = 8 KiB).
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -17,6 +18,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
+#ifdef WIDE_COLUMNS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
@@ -26,21 +31,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankOutParams {
-  uint64_t x[4];
-  uint64_t wt[4];
-  uint64_t y[4];
-  uint64_t v;
-  uint64_t v_first;
-  uint64_t v0;
-  uint K[4];
-  uint M;
-  uint C;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+#include "rank_out_params.glsl"
 
 shared float s_in[4][512];
 
@@ -79,8 +70,11 @@ float dot8_smem(uvec4 wu, uint row, uint k) {
   return s;
 }
 
-void write_col(RankOutParams p, uint group, uint64_t y_ptr, uint m0, uint m_cnt, uint n,
+void write_col(uint group, uint64_t y_ptr, uint m0, uint m_cnt, uint n,
                float acc0, float acc1, float acc2, float acc3) {
+#ifndef DIRECT_PARAMS
+  RankOutParams p = RankOutParams(pc.params);
+#endif
   if (M_ROWS == 1u) {
     float sum = acc0;
     const uint64_t off = (uint64_t(m0) * p.C + n) * 2ul;
@@ -107,7 +101,9 @@ void write_col(RankOutParams p, uint group, uint64_t y_ptr, uint m0, uint m_cnt,
 }
 
 void main() {
+#ifndef DIRECT_PARAMS
   RankOutParams p = RankOutParams(pc.params);
+#endif
   const uint group = gl_WorkGroupID.z;
   const uint m0 = gl_WorkGroupID.y * M_ROWS;
   if (m0 >= p.M) return;
@@ -118,7 +114,11 @@ void main() {
   const bool u4_w_ok = ((K & 7u) == 0u) && ((wt_ptr & 15ul) == 0ul);
   const bool fast_l8 = (K <= 128u) && u4_w_ok && (sg_size >= 8u) && ((sg_size & 7u) == 0u);
 
+#ifdef WIDE_COLUMNS
+  const uint cols_per_wg = 32u;
+#else
   const uint cols_per_wg = fast_l8 ? 32u : gl_NumSubgroups;
+#endif
   if (gl_WorkGroupID.x * cols_per_wg >= p.C) return;
 
   const uint m_cnt = (M_ROWS == 1u) ? 1u : min(M_ROWS, p.M - m0);
@@ -223,11 +223,36 @@ void main() {
     }
 
     if (lane_in_col == 0u && n < p.C) {
-      write_col(p, group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
+      write_col(group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
     }
     return;
   }
 
+#ifdef WIDE_COLUMNS
+  // Each subgroup reuses its four input rows across four columns.
+  // Use the original 32-lane K stripes independently for each column.
+  const uint lane = gl_SubgroupInvocationID;
+  const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID;
+  vec4 acc[4];
+  [[unroll]] for (uint c = 0; c < 4u; ++c) acc[c] = vec4(0.0);
+  for (uint i = lane; i < (K >> 3u); i += 32u) {
+    uvec4 weights[4];
+    [[unroll]] for (uint c = 0; c < 4u; ++c) {
+      const uint64_t row = wt_ptr + uint64_t(n + c * 8u) * K * 2ul;
+      weights[c] = U4R(row).d[i];
+    }
+    [[unroll]] for (uint r = 0; r < 4u; ++r) {
+      if (r < m_cnt) {
+        [[unroll]] for (uint c = 0; c < 4u; ++c)
+          acc[c][r] += dot8_smem(weights[c], r, i << 3u);
+      }
+    }
+  }
+  [[unroll]] for (uint c = 0; c < 4u; ++c) {
+    const vec4 a = subgroupAdd(acc[c]);
+    if (lane == 0u) write_col(group, y_ptr, m0, m_cnt, n + c * 8u, a.x, a.y, a.z, a.w);
+  }
+#else
   // General 1-subgroup-per-column path (g with K=256, or fallback).
   const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
   if (n >= p.C) return;
@@ -315,6 +340,7 @@ void main() {
   }
 
   if (lane == 0u) {
-    write_col(p, group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
+    write_col(group, y_ptr, m0, m_cnt, n, acc0, acc1, acc2, acc3);
   }
+#endif
 }

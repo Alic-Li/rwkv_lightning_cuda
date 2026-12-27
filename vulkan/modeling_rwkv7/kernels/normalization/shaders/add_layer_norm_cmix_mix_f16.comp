@@ -37,6 +37,19 @@ layout(push_constant) uniform PC {
   uint pad;
 } pc;
 
+#ifdef DENSE_ROWS
+// With a single row per workgroup, the mean and variance never reuse storage.
+shared float s_partial[2][8];
+
+float row_sum(float v, uint pass) {
+  float sg = subgroupAdd(v);
+  if (subgroupElect()) s_partial[pass][gl_SubgroupID] = sg;
+  barrier();
+  float total = 0.0;
+  [[unroll]] for (uint i = 0u; i < 8u; ++i) total += s_partial[pass][i];
+  return total;
+}
+#else
 shared float s_partial[64];
 
 float block_sum(float v) {
@@ -48,6 +61,8 @@ float block_sum(float v) {
   barrier();
   return total;
 }
+#define row_sum(v, pass) block_sum(v)
+#endif
 
 vec4 unpack_f16x4(uvec2 p) {
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
@@ -73,6 +88,22 @@ void main() {
   uint64_t step = c64 * pc.rows * 4ul;
   float inv_c = 1.0 / float(pc.C);
 
+#ifdef DENSE_ROWS
+  const uint c_octs = pc.C >> 3;
+  const uint row = gl_WorkGroupID.x;
+  const int slot = int(row);
+  // Read independent inputs before the two row reductions.
+  uvec4 weights[2], biases[2], mixes[2], previous[2];
+  [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+    const uint co = tid + k * 256u;
+    if (co < c_octs) {
+      weights[k] = Uvec4In(pc.weight).d[co];
+      biases[k] = Uvec4In(pc.bias).d[co];
+      mixes[k] = Uvec4In(pc.x_k).d[co];
+      previous[k] = Uvec4RW(pc.shift_state).d[row * c_octs + co];
+    }
+  }
+#else
   uint64_t align_mask =
       pc.x | pc.residual | pc.shift_state | pc.weight | pc.bias |
       pc.x_k | pc.x_out | pc.mixed;
@@ -85,6 +116,7 @@ void main() {
         int slot = (pc.slot_indices != 0ul)
             ? I32In(pc.slot_indices + uint64_t(row) * 4ul).d[0]
             : int(row);
+#endif
         uint64_t base = uint64_t(row) * c64 * 2ul;
         uint64_t x_row = pc.x + base;
         uint64_t xo_row = pc.x_out + base;
@@ -109,7 +141,7 @@ void main() {
             sum += ((lo.x + lo.y) + (lo.z + lo.w)) + ((hi.x + hi.y) + (hi.z + hi.w));
           }
         }
-        float mean = block_sum(sum) * inv_c;
+        float mean = row_sum(sum, 0u) * inv_c;
 
         float sum_var = 0.0;
         [[unroll]] for (uint k = 0u; k < 2u; ++k) {
@@ -120,20 +152,27 @@ void main() {
             sum_var += dot(dl, dl) + dot(dh, dh);
           }
         }
-        float rstd = inversesqrt(block_sum(sum_var) * inv_c + pc.eps);
+        float rstd = inversesqrt(row_sum(sum_var, 1u) * inv_c + pc.eps);
 
         [[unroll]] for (uint k = 0u; k < 2u; ++k) {
           uint co = tid + k * 256u;
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
+#ifdef DENSE_ROWS
+            uvec4 wu = weights[k], bu = biases[k], mu = mixes[k];
+            uvec4 pr = previous[k];
+#else
             uvec4 wu = Uvec4In(pc.weight + off).d[0];
             uvec4 bu = Uvec4In(pc.bias + off).d[0];
             uvec4 mu = Uvec4In(pc.x_k + off).d[0];
+#endif
             uvec2 yb_lo = pack_f16x4((v_lo[k] - mean) * rstd * unpack_f16x4(wu.xy) + unpack_f16x4(bu.xy));
             uvec2 yb_hi = pack_f16x4((v_hi[k] - mean) * rstd * unpack_f16x4(wu.zw) + unpack_f16x4(bu.zw));
             vec4 y_lo = unpack_f16x4(yb_lo);
             vec4 y_hi = unpack_f16x4(yb_hi);
+#ifndef DENSE_ROWS
             uvec4 pr = (slot >= 0) ? Uvec4RW(sh_row + off).d[0] : uvec4(yb_lo, yb_hi);
+#endif
             Uvec4Out(xo_row + off).d[0] = uvec4(pack_f16x4(v_lo[k]), pack_f16x4(v_hi[k]));
             Uvec4Out(mo_row + off).d[0] = uvec4(
                 pack_f16x4(y_lo + (unpack_f16x4(pr.xy) - y_lo) * unpack_f16x4(mu.xy)),
@@ -143,6 +182,7 @@ void main() {
             }
           }
         }
+#ifndef DENSE_ROWS
       }
     } else {
       for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
@@ -370,4 +410,5 @@ void main() {
       }
     }
   }
+#endif
 }

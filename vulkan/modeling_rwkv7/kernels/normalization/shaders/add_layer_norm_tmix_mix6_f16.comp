@@ -21,7 +21,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4RW { u
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In { int d[]; };
 
+#ifdef DENSE_ROWS
+layout(push_constant, std430) uniform TmixParams {
+#else
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer TmixParams {
+#endif
   uint64_t x;
   uint64_t residual;
   uint64_t shift_state;
@@ -45,11 +49,15 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Tmi
   uint C;
   float eps;
   uint pad;
+#ifdef DENSE_ROWS
+} p;
+#else
 };
 
 layout(push_constant) uniform PC {
   uint64_t params_ptr;
 } pc;
+#endif
 
 shared float s_partial[64];
 
@@ -82,12 +90,19 @@ uint16_t to_f16_bits(float v) {
 #include "residual.glsl"
 
 void main() {
+#ifndef DENSE_ROWS
   TmixParams p = TmixParams(pc.params_ptr);
+#endif
   uint tid = gl_LocalInvocationID.x;
   uint64_t c64 = uint64_t(p.C);
   uint64_t step = c64 * p.rows * 4ul;
   float inv_c = 1.0 / float(p.C);
 
+#ifdef DENSE_ROWS
+  const uint c_octs = p.C >> 3;
+  const uint row = gl_WorkGroupID.x;
+  const int slot = int(row);
+#else
   uint64_t align_mask =
       p.x | p.residual | p.shift_state | p.weight | p.bias |
       p.x_r | p.x_w | p.x_k | p.x_v | p.x_a | p.x_g |
@@ -101,6 +116,7 @@ void main() {
         int slot = (p.slot_indices != 0ul)
             ? I32In(p.slot_indices + uint64_t(row) * 4ul).d[0]
             : int(row);
+#endif
         uint64_t base = uint64_t(row) * c64 * 2ul;
         uint64_t x_row = p.x + base;
         uint64_t xo_row = p.x_out + base;
@@ -176,6 +192,7 @@ void main() {
             }
           }
         }
+#ifndef DENSE_ROWS
       }
     } else {
       for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
@@ -474,4 +491,5 @@ void main() {
       }
     }
   }
+#endif
 }

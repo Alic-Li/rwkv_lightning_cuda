@@ -24,21 +24,17 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F3
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4W { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankInParams {
+// With Split-K, y points to the FP32 partial planes.
+layout(push_constant, std430) uniform RankInParams {
   uint64_t x[4];
   uint64_t wt[4];
   uint64_t y[4];
   uint R[4];
   uint M;
   uint K;
-  uint64_t partial[4];
   uint groups;
   uint splits;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+} p;
 
 const uint BM = 32u;
 const uint BN = 32u;
@@ -97,7 +93,6 @@ vec4 staged(uint base, uint row, uint col4) {
 }
 
 void main() {
-  RankInParams p = RankInParams(pc.params);
   const bool split_k = (p.splits > 1u);
   const uint group = split_k ? (gl_WorkGroupID.z % p.groups) : gl_WorkGroupID.z;
   const uint split_idx = split_k ? (gl_WorkGroupID.z / p.groups) : 0u;
@@ -223,7 +218,7 @@ void main() {
     vec4 hi = staged(sg_base, frow, (fcol >> 2u) + 1u);
     const uint64_t at = uint64_t(m) * uint64_t(R) + n;
     if (split_k) {
-      const uint64_t split_base = p.partial[group] + uint64_t(split_idx) * uint64_t(M) * uint64_t(R) * 4ul;
+      const uint64_t split_base = c_base + uint64_t(split_idx) * uint64_t(M) * uint64_t(R) * 4ul;
       const bool p_vec = ((R & 7u) == 0u) && ((split_base & 15ul) == 0ul);
       if (p_vec) {
         F32V4W(split_base + at * 4ul).d[0] = lo;

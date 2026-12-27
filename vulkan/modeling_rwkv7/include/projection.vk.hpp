@@ -39,13 +39,33 @@ struct PointCorrections {
   half* output[3]{};
 };
 
+// A split rank-in writes FP32 partials. Only the reduction needs both
+// the partial addresses and the final FP16 output addresses.
+struct RankInReduceParams {
+  std::uint64_t partial[4];
+  std::uint64_t y[4];
+  std::uint32_t R[4];
+  std::uint32_t M;
+  std::uint32_t splits;
+};
+
+// The caller must issue a compute barrier between the two dispatches
+// and keep the independent rank-in scratch alive until finish().
+struct DeferredRankIn {
+  RankInReduceParams params{};
+  std::uint32_t gx = 0, groups = 0;
+  bool preact = false;
+  bool pending() const { return gx != 0; }
+  void finish(cudaStream_t stream);
+};
+
 void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
     half* w1, half* a1, half* g1, const PointCorrections* point = nullptr,
     bool coop_f16 = false, bool preact = false,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0);
+    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr);
 
 void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
@@ -53,7 +73,7 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1, const PointCorrections* point = nullptr,
     bool verify4 = false, bool coop_f16 = false, bool preact = false,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0);
+    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr);
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg,

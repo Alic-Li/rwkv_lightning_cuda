@@ -1,0 +1,89 @@
+// Pre-activated rank-out for complete 16x16 subgroup tiles.
+// One subgroup owns a tile from the first multiply through the residual.
+#version 460
+#ifdef FIXED_RANKS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#define DIRECT_PARAMS
+#include "rank_out_params.glsl"
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Half4 { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Output { f16vec4 d[]; };
+shared vec4 result[2 * 16 * 5];
+
+float safe_sigmoid(float z) {
+  if (z >= 0.0) {
+    float e = exp(-z);
+    return 1.0 / (1.0 + e);
+  }
+  float e = exp(z);
+  return e / (1.0 + e);
+}
+
+#define PROJECT(STRIDE) \
+  for (uint k = 0; k < STRIDE; k += 2u) { \
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a; \
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b; \
+    coopMatLoad(a, a_tile.d, k, STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(b, b_tile.d, k, STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+    acc = coopMatMulAdd(a, b, acc); \
+  }
+
+void main() {
+  // Schedule the longest rank first.
+  const uint z = gl_WorkGroupID.z;
+  const uint group = gl_NumWorkGroups.z == 4u ? (z ^ 2u) : (z == 0u ? 2u : z - 1u);
+  const uint K = p.K[group];
+  if (K == 0u) return;
+  // Slide the final load up to a full tile. Only its new rows may
+  // access the residual and write output, even if v_out aliases v.
+  const uint first_row = gl_WorkGroupID.y * 16u;
+  const uint m = min(first_row, p.M - 16u);
+  const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID * 16u;
+  const uint step = K / 8u;
+  Input a_tile = Input(p.x[group] + uint64_t(m) * K * 2ul);
+  Input b_tile = Input(p.wt[group] + uint64_t(n) * K * 2ul);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#ifdef FIXED_RANKS
+  // The KHR matrix stride counts eight FP16 values per uvec4.
+  if (K == 320u) {
+    [[unroll]] PROJECT(40u)
+  } else if (K == 96u) {
+    [[unroll]] PROJECT(12u)
+  } else if (K == 64u) {
+    [[unroll]] PROJECT(8u)
+  } else
+#endif
+  {
+    PROJECT(step)
+  }
+  const uint tile = gl_SubgroupID * 80u;
+  coopMatStore(acc, result, tile, 5u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  const uint lane = gl_SubgroupInvocationID;
+  const uint col4 = (n >> 2u) + (lane & 3u);
+  for (uint row = lane >> 2u; row < 16u; row += 8u) {
+    if (m + row < first_row) continue;
+    const uint idx = (m + row) * (p.C >> 2u) + col4;
+    vec4 y = result[tile + row * 5u + (lane & 3u)];
+    if (group == 3u) {
+      const vec4 v = vec4(Half4(p.v).d[idx]);
+      const vec4 first = vec4(Half4(p.v_first).d[idx]);
+      const vec4 t = vec4(Half4(p.v0).d[col4]) + y;
+      y = v + (first - v) * vec4(safe_sigmoid(t.x), safe_sigmoid(t.y), safe_sigmoid(t.z), safe_sigmoid(t.w));
+    }
+    Output(p.y[group]).d[idx] = f16vec4(y);
+  }
+}

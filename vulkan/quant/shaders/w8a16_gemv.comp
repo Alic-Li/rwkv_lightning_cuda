@@ -2,7 +2,7 @@
 //   Y[M, N] = X[M, K] * (Q * scale)^T  (KN == false: Q is [N, K], gx = ceil_div(N, 4))
 //   Y[M, N] = X[M, K] * (Q * scale)    (KN == true : Q is [K, N], gx = ceil_div(N, 128))
 // Spec constants:
-//   M_ROWS: 1 (M == 1 branchless fast path) or 4 (M == 2..4)
+//   M_ROWS: 1 (M == 1 branchless fast path) or 4 (M >= 2)
 //   KN:     false (NK row-major Q) or true (KN coalesced-N Q)
 // Supports split-K when pc.splits > 1 (writes FP32 partial[split, M, N]).
 #version 460
@@ -16,11 +16,21 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+#ifndef COLS
+#define COLS 2
+#endif
+#if COLS == 4
+// Two sets of three subgroups each cover four columns and up to 12 rows.
+// Each subgroup still owns one independent group of up to four rows.
+layout(local_size_x = 192) in;
+#else
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(constant_id = 0) const int M_ROWS = 4;
 layout(constant_id = 1) const bool KN = false;
 layout(constant_id = 2) const bool RELU_SQ = false;
+layout(constant_id = 3) const bool PAIR_N = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
@@ -79,6 +89,14 @@ uint i8x2_to_h2(uint pair_u8) {
 }
 
 void unpack_i8_vec16(uvec4 qv, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
+#if COLS == 4
+  // Signed unpacking shortens the four-column path. Keep the packed
+  // half conversion below for the two-column and generic pipelines.
+  w0 = vec4(unpack8(int(qv.x)));
+  w1 = vec4(unpack8(int(qv.y)));
+  w2 = vec4(unpack8(int(qv.z)));
+  w3 = vec4(unpack8(int(qv.w)));
+#else
   const uint x0 = qv.x ^ 0x80808080u;
   const uint x1 = qv.y ^ 0x80808080u;
   const uint x2 = qv.z ^ 0x80808080u;
@@ -87,6 +105,84 @@ void unpack_i8_vec16(uvec4 qv, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w
   w1 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x1))), vec2(unpackFloat2x16(i8x2_to_h2(x1 >> 16u))));
   w2 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x2))), vec2(unpackFloat2x16(i8x2_to_h2(x2 >> 16u))));
   w3 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x3))), vec2(unpackFloat2x16(i8x2_to_h2(x3 >> 16u))));
+#endif
+}
+
+// Match the generic NK reduction exactly. A full group uses even and odd
+// accumulators, while the final one to three rows use a single running sum.
+#ifdef TAIL_ROWS
+void run_pair(uint rows) {
+#else
+void run_pair() {
+  const uint rows = 4u;
+#endif
+  const uint lane = gl_SubgroupInvocationID;
+#if COLS == 4
+  const uint m = (gl_SubgroupID % 3u) * 4u;
+  const uint n = (gl_WorkGroupID.x * 2u + gl_SubgroupID / 3u) * COLS;
+#else
+  const uint m = gl_WorkGroupID.x * 4u;
+#endif
+#ifdef TAIL_ROWS
+  const bool tail = rows < 4u;
+#endif
+#if COLS != 4
+  const uint n = gl_WorkGroupID.y * (4u * COLS) + gl_SubgroupID * COLS;
+#endif
+  const uint64_t x = pc.x + (uint64_t(m) * pc.K + lane * 16u) * 2ul;
+  const uint64_t q = pc.q + uint64_t(n) * pc.K + lane * 16u;
+  vec4 even[COLS], odd[COLS];
+  [[unroll]] for (uint c = 0; c < COLS; ++c) {
+    even[c] = vec4(0);
+    odd[c] = vec4(0);
+  }
+  for (uint t = 0; t < pc.K; t += 2560u) {
+    uvec4 weights[5][COLS];
+    [[unroll]] for (uint i = 0; i < 5; ++i)
+      [[unroll]] for (uint c = 0; c < COLS; ++c)
+        weights[i][c] = U32V4R(q + uint64_t(c) * pc.K + t + i * 512u).d[0];
+    [[unroll]] for (uint i = 0; i < 5; ++i) {
+      const uint k = t + i * 512u;
+      uvec4 lo[4], hi[4];
+      [[unroll]] for (uint r = 0; r < rows; ++r) {
+        const uint64_t addr = x + (uint64_t(r) * pc.K + k) * 2ul;
+        lo[r] = U32V4R(addr).d[0];
+        hi[r] = U32V4R(addr).d[1];
+      }
+      [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        vec4 w0, w1, w2, w3, v;
+#ifdef TAIL_ROWS
+        v = vec4(0.0);
+#endif
+        unpack_i8_vec16(weights[i][c], w0, w1, w2, w3);
+        [[unroll]] for (uint r = 0; r < rows; ++r)
+          v[r] = dot16_unpacked(w0, w1, w2, w3, lo[r], hi[r]);
+#ifdef TAIL_ROWS
+        if (tail) { even[c] += v; continue; }
+#endif
+        if ((i & 1u) == 0) even[c] += v;
+        else odd[c] += v;
+      }
+    }
+    // Five chunks reverse the parity of the next stripe.
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+#ifdef TAIL_ROWS
+      if (tail) continue;
+#endif
+      vec4 temp = even[c]; even[c] = odd[c]; odd[c] = temp;
+    }
+  }
+  [[unroll]] for (uint c = 0; c < COLS; ++c) {
+    const float scale = float(F16R(pc.scales).d[n + c]);
+    vec4 result = subgroupAdd(even[c] + odd[c]) * scale;
+    if (lane == 0u) {
+      if (RELU_SQ) { result = max(result, vec4(0)); result *= result; }
+      [[unroll]] for (uint r = 0; r < rows; ++r) {
+        const uint64_t pos = uint64_t(m + r) * pc.N + n + c;
+        F16W(pc.y + pos * 2ul).d[0] = float16_t(result[r]);
+      }
+    }
+  }
 }
 
 void run_kn() {
@@ -162,6 +258,25 @@ void run_kn() {
 }
 
 void main() {
+  if (PAIR_N) {
+#ifdef TAIL_ROWS
+    // Select a fixed trip count per subgroup. Complete groups keep
+    // their even/odd accumulators even when the last group is partial.
+#if COLS == 4
+    switch (pc.M - (gl_SubgroupID % 3u) * 4u) {
+#else
+    switch (pc.M - gl_WorkGroupID.x * 4u) {
+#endif
+      case 1u: run_pair(1u); break;
+      case 2u: run_pair(2u); break;
+      case 3u: run_pair(3u); break;
+      default: run_pair(4u); break;
+    }
+#else
+    run_pair();
+#endif
+    return;
+  }
   if (KN) {
     run_kn();
     return;

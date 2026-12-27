@@ -573,17 +573,29 @@ void run_backend_forward(
     half* v_base = layer == 0 ? v_first : v_scratch;
     // RKV reduction reads lt_workspace. Rank-in uses independent inputs and
     // can borrow the idle FFN hidden buffer for up to four FP32 splits.
-    // Its first dispatch supplies the barrier before rank-out consumes V.
+    // The two projections must finish before rank-out consumes V.
     const std::size_t hid_bytes = static_cast<std::size_t>(rows) * F * sizeof(half);
     const int rank_sum = Rw + Ra + Rg + Rv;
+    const bool rkv_fp16 = !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() &&
+                          !w.att_value_w->is_quantized();
+    const bool rkv_w8 = w.att_receptance_w->is_int8() && w.att_key_w->is_int8() && w.att_value_w->is_int8();
     const bool overlap_rkv = !adapter_present && weights.coop_f16 && rwkv::vk::caps().coop_mat2 &&
-        rows >= 64 && rows <= 128 && C >= kLowrankFusedMinC && rank_sum > 0 &&
-        !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() && !w.att_value_w->is_quantized() &&
-        hid_bytes >= 4ull * rows * rank_sum * sizeof(float) + 4u * 256u;
-    if (!adapter_present) {
+        rows <= 128 && C >= kLowrankFusedMinC && rank_sum > 0 && (rkv_fp16 || rkv_w8) &&
+        // Below 16 rows the fused rank-in GEMV has no scratch requirement.
+        (rows < 16 || hid_bytes >= 4ull * rows * rank_sum * sizeof(float) + 4u * 256u);
+    // With independent scratch, record rank-in partials before the FP16
+    // RKV multiply. Its barrier covers both sets of partials. The rank-in
+    // reduction then supplies the barrier for both disjoint reductions.
+    const bool group_splits = overlap_rkv && rkv_fp16 && rows >= 16 &&
+        rwkv::vk::caps().cm2_max_wg_size >= 256u;
+    DeferredRankIn rank_reduce{};
+    auto launch_rkv = [&](bool defer) {
       linear_rkv_weight_launch(stream, weights.coop_f16, rows, C, C, xr, xk, xv,
                                w.att_receptance_w, w.att_key_w, w.att_value_w,
-                               lt_workspace, r, k, v_base, overlap_rkv);
+                               lt_workspace, r, k, v_base, defer);
+    };
+    if (!adapter_present) {
+      if (!group_splits) launch_rkv(overlap_rkv);
     } else {
       linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
       miss_add(0, xr, r);
@@ -618,7 +630,7 @@ void run_backend_forward(
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
           w1, a1, g1, v1, nullptr, false, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
-          lowrank_in_splitk ? rank_bytes : 0);
+          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr);
       v1_ready = true;
     } else if (lowrank_in_fused) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
@@ -626,11 +638,16 @@ void run_backend_forward(
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
           w1, a1, g1, nullptr, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
-          lowrank_in_splitk ? rank_bytes : 0);
+          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr);
     } else {
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rg, xg, hp(w.att_g1), hp(w.att_g1_t), g1);
+    }
+
+    if (group_splits) {
+      launch_rkv(rank_reduce.pending());
+      rank_reduce.finish(stream);
     }
 
     if (lowrank_out_fused && layer != 0 && v1_ready) {
@@ -669,7 +686,7 @@ void run_backend_forward(
           stream, B, C, H, layer_state16, r, w12, hp(w.att_w0),
           k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-          y2, state.elapsed.p, nullptr);
+          y2, state.elapsed.p, nullptr, w.att_output_w->is_int8());
     } else {
       rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
                                   hp(w.att_k_a), k2, neg_kk, kka);
@@ -687,7 +704,9 @@ void run_backend_forward(
                                       hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
     }
     // Partials live in lt_workspace only until the next projection.
-    const bool fold_split4 = !adapter_present && rows == 128 && rwkv::vk::caps().coop_mat2;
+    const bool fold_split4 = !adapter_present && rows >= 8 && rwkv::vk::caps().coop_mat2 &&
+        (rows <= 128 || (T == 1 && rows == 256 && !w.att_output_w->is_quantized() &&
+                         !w.ffn_value_w->is_quantized()));
     std::uint64_t att_split4 = 0, ffn_split4 = 0;
     linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w,
                          lt_workspace, att_out, nullptr, fold_split4 ? &att_split4 : nullptr);
@@ -717,7 +736,8 @@ void run_backend_forward(
         rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
       }
       linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C, hid,
-                           w.ffn_value_w, lt_workspace, cmix_out);
+                           w.ffn_value_w, lt_workspace, cmix_out, nullptr,
+                           fold_split4 && layer + 1 < dims.layers ? &ffn_split4 : nullptr);
     } else if (sparse_ffn && rows > 1) {
       rwkv7_cmix_sparse_multi_launch(
           stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out,
@@ -1179,7 +1199,7 @@ void run_backend_forward_indexed_decode(
           stream, B, C, H, layer_state16, r, w12, hp(w.att_w0),
           k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-          y2, state.elapsed.p, workspace->d_slot_indices.p);
+          y2, state.elapsed.p, workspace->d_slot_indices.p, w.att_output_w->is_int8());
     } else {
       rwkv7_tmix_kk_a_gate_launch(stream, B, 1, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
                                   hp(w.att_k_a), k2, neg_kk, kka);

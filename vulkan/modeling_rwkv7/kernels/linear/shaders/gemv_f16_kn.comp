@@ -41,7 +41,7 @@ layout(push_constant) uniform PC {
 const uint BK = 32u;
 const uint COLS_PER_WG = 512u;
 
-shared float s_x[4][36];
+shared float s_x[4][516];
 
 void main() {
   const uint tid = gl_LocalInvocationIndex;
@@ -72,6 +72,47 @@ void main() {
   vec4 acc1 = vec4(0.0);
   vec4 acc2 = vec4(0.0);
   vec4 acc3 = vec4(0.0);
+
+  // Reuse the same shared tile for long splits. Never combine partial
+  // sums at a tile boundary: each column keeps its original FP32 FMA order.
+  if (split_k && fast_n && (pc.N % COLS_PER_WG) == 0u &&
+      (pc.lda & 3u) == 0u && (a_base & 7ul) == 0ul && (pc.partial & 15ul) == 0ul &&
+      (pc.K % BK) == 0u) {
+    uint64_t ptr = b_base + (uint64_t(k_begin) * pc.ldb + n_col) * 2ul;
+    for (uint base = k_begin; base < k_end; base += 512u) {
+      if (base != k_begin) barrier();
+      const uint len = min(512u, k_end - base);
+      for (uint idx = tid; idx < (len / 4u) * M_ROWS; idx += 128u) {
+        const uint row = idx % M_ROWS;
+        const uint k = (idx / M_ROWS) * 4u;
+        const uint64_t pos = uint64_t(m0 + min(row, m_cnt - 1u)) * pc.lda + base + k;
+        const vec4 x = vec4(F16V4R(a_base + pos * 2ul).d[0]);
+        [[unroll]] for (uint j = 0; j < 4u; ++j) s_x[row][k + j] = x[j];
+      }
+      barrier();
+      for (uint k = 0; k < len; k += BK) {
+        f16vec4 w[BK];
+        [[unroll]] for (uint j = 0; j < BK; ++j)
+          w[j] = F16V4R(ptr + j * w_step).d[0];
+        ptr += BK * w_step;
+        [[unroll]] for (uint j = 0; j < BK; ++j) {
+          const vec4 weight = vec4(w[j]);
+          acc0 = fma(vec4(s_x[0][k+j]), weight, acc0);
+          if (M_ROWS == 4u) {
+            acc1 = fma(vec4(s_x[1][k+j]), weight, acc1);
+            acc2 = fma(vec4(s_x[2][k+j]), weight, acc2);
+            acc3 = fma(vec4(s_x[3][k+j]), weight, acc3);
+          }
+        }
+      }
+    }
+    const uint64_t dst = pc.partial + ((uint64_t(split_idx) * pc.M + m0) * pc.N + n_col) * 4ul;
+    F32V4W(dst).d[0] = acc0;
+    if (m_cnt >= 2u) F32V4W(dst + 4ul * pc.N).d[0] = acc1;
+    if (m_cnt >= 3u) F32V4W(dst + 8ul * pc.N).d[0] = acc2;
+    if (m_cnt == 4u) F32V4W(dst + 12ul * pc.N).d[0] = acc3;
+    return;
+  }
 
   if (fast_n) {
     uint64_t w_ptr = b_base + (uint64_t(k_begin) * pc.ldb + n_col) * 2ul;

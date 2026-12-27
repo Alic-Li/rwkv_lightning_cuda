@@ -43,8 +43,12 @@ float dot8(uvec4 wu, uvec4 xu) {
 }
 
 void main() {
-  const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-  const uint m0 = gl_WorkGroupID.y * M_ROWS;
+  // Pair the two row groups of a column tile so they can reuse cached weights.
+  const bool pair_rows = M_ROWS == 4u && gl_NumWorkGroups.y == 2u && (gl_NumWorkGroups.x & 1u) == 0u;
+  const uint col = pair_rows ? (gl_WorkGroupID.x >> 1u) + gl_WorkGroupID.y * (gl_NumWorkGroups.x >> 1u)
+                             : gl_WorkGroupID.x;
+  const uint n = col * gl_NumSubgroups + gl_SubgroupID;
+  const uint m0 = (pair_rows ? (gl_WorkGroupID.x & 1u) : gl_WorkGroupID.y) * M_ROWS;
   if (n >= pc.N || m0 >= pc.M) return;
 
   const uint group = gl_WorkGroupID.z;

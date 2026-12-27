@@ -7,6 +7,9 @@ set(_vk_spirv_outputs "")
 function(_rwkv_vk_shader source_abs out_name target_env)
   set(_out "${_vk_spirv_dir}/${out_name}.spv.inc")
   set(_extra_deps "")
+  if(out_name MATCHES "^linear_wagv_rank_out_")
+    list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/rank_out_params.glsl")
+  endif()
   if(out_name MATCHES "^add_layer_norm_")
     list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/residual.glsl")
   endif()
@@ -49,6 +52,11 @@ foreach(_s IN ITEMS
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
 
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_cmix_mix_f16.comp"
+    add_layer_norm_cmix_mix_f16_dense vulkan1.2 -DDENSE_ROWS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_tmix_mix6_f16.comp"
+    add_layer_norm_tmix_mix6_f16_dense vulkan1.2 -DDENSE_ROWS)
+
 # Mixing & sparse FFN
 foreach(_s IN ITEMS
     tmix_mix6
@@ -75,7 +83,20 @@ foreach(_s IN ITEMS rwkv7_wkv_fp16_v2 rwkv7_wkv_fp16_one_fused rwkv7_wkv_fp32_v2
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
 
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_push vulkan1.2 -DDIRECT_PARAMS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_packed vulkan1.2 -DDIRECT_PARAMS -DPACKED_COEFFS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_column vulkan1.2 -DDIRECT_PARAMS -DCOLUMN_STATE)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_pair vulkan1.2 -DDIRECT_PARAMS -DPAIR_STATE)
+
 # Linear / GEMM / GEMV
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
+                linear_wagv_rank_out_f16_push vulkan1.2 -DDIRECT_PARAMS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
+                linear_wagv_rank_out_wide vulkan1.2 -DDIRECT_PARAMS -DWIDE_COLUMNS)
 foreach(_s IN ITEMS
     gemm_f16_coop_nt
     gemm_f16_coop_nn
@@ -101,7 +122,14 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_64x128 vulkan1.3 -DBM=64 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_128x128 vulkan1.3 -DBM=128 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp" linear_wagv_rank_in_cm2 vulkan1.3 -DBM=32 -DBN=32 -DBK=64 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
+                linear_wagv_rank_out_small vulkan1.3)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
+                linear_wagv_rank_out_small_fixed vulkan1.3 -DFIXED_RANKS)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_cm2.comp" linear_wagv_rank_out_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=32 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_cm2.comp" linear_wagv_rank_out_cm2_32x64_push vulkan1.3 -DBM=32 -DBN=64 -DBK=32 -DWG=128 -DDIRECT_PARAMS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_coop.comp"
+                linear_wagv_rank_out_coop_push vulkan1.3 -DDIRECT_PARAMS)
 foreach(_s IN ITEMS
     gemv_f16_nk
     gemv_f16_nk_3way
@@ -133,6 +161,7 @@ foreach(_s IN ITEMS
     asym_linear)
   _rwkv_vk_shader("${_vk_root}/quant/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_four_cols vulkan1.2 -DCOLS=4)
 foreach(_s IN ITEMS
     w8a16_gemm_coop
     w8a16_gemm_coop_small
@@ -142,7 +171,27 @@ foreach(_s IN ITEMS
     asym_gemm_coop)
   _rwkv_vk_shader("${_vk_root}/quant/shaders/${_s}.comp" "${_s}" vulkan1.3)
 endforeach()
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_bands vulkan1.3 -DDOUBLE_ROWS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_bands_3way vulkan1.3 -DDOUBLE_ROWS -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_16x32 vulkan1.3 -DTWO_SUBGROUPS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_16x32_3way vulkan1.3 -DTWO_SUBGROUPS -DRKV)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_narrow_3way vulkan1.3 -DRKV)
+# Compile bounds checks out of full row tiles before SPIR-V generation.
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_tail vulkan1.2 -DTAIL_ROWS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_four_cols_tail vulkan1.2 -DTAIL_ROWS -DCOLS=4)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_16x32_tail vulkan1.3 -DTAIL_ROWS -DTWO_SUBGROUPS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_narrow_tail vulkan1.3 -DTAIL_ROWS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_narrow_3way_tail vulkan1.3 -DTAIL_ROWS -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_bands_tail vulkan1.3 -DTAIL_ROWS -DDOUBLE_ROWS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_bands_3way_tail vulkan1.3 -DTAIL_ROWS -DDOUBLE_ROWS -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_tall96 vulkan1.3 -DTAIL_ROWS -DTALL96)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_tall96_3way vulkan1.3 -DTAIL_ROWS -DTALL96 -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_single64 vulkan1.3 -DDOUBLE_ROWS -DSINGLE_TILE)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_single64_3way vulkan1.3 -DDOUBLE_ROWS -DSINGLE_TILE -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_single64_tail vulkan1.3 -DTAIL_ROWS -DDOUBLE_ROWS -DSINGLE_TILE)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_single64_3way_tail vulkan1.3 -DTAIL_ROWS -DDOUBLE_ROWS -DSINGLE_TILE -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_48x32_tail vulkan1.3 -DTAIL_ROWS -DTHREE_BANDS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_48x32_3way_tail vulkan1.3 -DTAIL_ROWS -DTHREE_BANDS -DRKV)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_cm2.comp" w8a16_gemm_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_cm2.comp" w8a16_gemm_cm2_64x64 vulkan1.3 -DBM=64 -DBN=64 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_cm2.comp" w8a16_gemm_cm2_64x128 vulkan1.3 -DBM=64 -DBN=128 -DBK=64 -DWG=128)
@@ -225,8 +274,9 @@ target_include_directories(rwkv7_fast_backend_core PRIVATE
 )
 
 if(RWKV7_FAST_BUILD_TESTS)
-  foreach(_test IN ITEMS w8a16_projection prefill_replay)
+  foreach(_test IN ITEMS fp16_projection w8a16_projection wkv_decode prefill_replay tmix_decode cmix_decode)
     add_executable(rwkv_vulkan_${_test}_test EXCLUDE_FROM_ALL "${_vk_root}/test/${_test}_test.cpp")
     target_link_libraries(rwkv_vulkan_${_test}_test PRIVATE rwkv7_fast_backend_core)
+    target_include_directories(rwkv_vulkan_${_test}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   endforeach()
 endif()

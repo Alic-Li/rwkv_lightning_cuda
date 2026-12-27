@@ -8,6 +8,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -19,18 +20,15 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankInParams {
+// Non-split GEMV uses only the first 120 bytes of RankInParams.
+layout(push_constant, std430) uniform RankInParams {
   uint64_t x[4];
   uint64_t wt[4];
   uint64_t y[4];
   uint R[4];
   uint M;
   uint K;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+} p;
 
 float dot8(uvec4 wu, uvec4 xu) {
   float s = 0.0;
@@ -46,7 +44,6 @@ float dot8(uvec4 wu, uvec4 xu) {
 }
 
 void main() {
-  RankInParams p = RankInParams(pc.params);
   const uint total_R = p.R[0] + p.R[1] + p.R[2] + p.R[3];
   const uint c = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
   const uint m0 = gl_WorkGroupID.y * M_ROWS;
@@ -104,6 +101,21 @@ void main() {
         acc0 += dot8(U4R(w_row).d[i], U4R(x0).d[i]);
       }
       acc0 += acc0_b;
+    } else if (m_cnt == 4u && sg_size == 32u && k8 % 320u == 0u) {
+      // Fetch ten consecutive weight vectors per lane. Preserve the
+      // ascending dot8 accumulation order in every row.
+      for (uint i = lane; i < k8; i += 320u) {
+        uvec4 w[10];
+        [[unroll]] for (uint j = 0; j < 10; ++j)
+          w[j] = U4R(w_row).d[i + j * 32u];
+        [[unroll]] for (uint j = 0; j < 10; ++j) {
+          const uint idx = i + j * 32u;
+          acc0 += dot8(w[j], U4R(x0).d[idx]);
+          acc1 += dot8(w[j], U4R(x1).d[idx]);
+          acc2 += dot8(w[j], U4R(x2).d[idx]);
+          acc3 += dot8(w[j], U4R(x3).d[idx]);
+        }
+      }
     } else if (m_cnt == 4u) {
       for (uint i = lane; i < k8; i += sg_size) {
         const uvec4 wu = U4R(w_row).d[i];

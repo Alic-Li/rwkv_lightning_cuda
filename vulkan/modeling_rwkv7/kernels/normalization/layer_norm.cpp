@@ -28,6 +28,14 @@ static const std::uint32_t kAddLayerNormTmixMix6F16Spv[] = {
 #include "add_layer_norm_tmix_mix6_f16.spv.inc"
 };
 
+static const std::uint32_t kDenseCmixSpv[] = {
+#include "add_layer_norm_cmix_mix_f16_dense.spv.inc"
+};
+
+static const std::uint32_t kDenseTmixSpv[] = {
+#include "add_layer_norm_tmix_mix6_f16_dense.spv.inc"
+};
+
 constexpr std::uint32_t kMaxGrid = 65535u;
 
 inline std::uint32_t grid_rows(int rows) {
@@ -68,6 +76,7 @@ struct TmixMix6Params {
   float eps;
   std::uint32_t pad;
 };
+static_assert(sizeof(TmixMix6Params) == 168);
 
 }  // namespace
 
@@ -247,6 +256,24 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
       0u,
   };
   static_assert(sizeof(pc) <= 128, "push constants must fit in 128 bytes");
+  // Prefetch both eight-channel vectors for short batches only. Larger
+  // batches ran faster with the generic shader in full decode sweeps.
+  const auto mask = pc.x | pc.residual | pc.shift_state | pc.weight | pc.bias | pc.x_k | pc.x_out | pc.mixed;
+  const auto& caps = rwkv::vk::caps();
+  if (rows <= 16 && !slot_indices && C % 8 == 0 && C <= 4096 && (mask & 15u) == 0 &&
+      caps.subgroup_size == 32u && caps.min_subgroup == 32u && caps.max_subgroup == 32u) {
+    if (split4) {
+      static const auto fused = split4_pipeline(
+          "rwkv7_add_layer_norm_cmix_mix_dense_split4", kDenseCmixSpv, sizeof(pc));
+      rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), pc.rows);
+    } else {
+      static const auto dense = rwkv::vk::get_pipeline(
+          "rwkv7_add_layer_norm_cmix_mix_dense", kDenseCmixSpv,
+          sizeof(kDenseCmixSpv) / sizeof(std::uint32_t), sizeof(pc));
+      rwkv::vk::dispatch(stream, dense, &pc, sizeof(pc), pc.rows);
+    }
+    return;
+  }
   if (split4) {
     static const auto fused = split4_pipeline(
         "rwkv7_add_layer_norm_cmix_mix_f16_split4", kAddLayerNormCmixMixF16Spv, sizeof(pc));
@@ -305,6 +332,20 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
       eps,
       0u,
   };
+  // Each row has one workgroup with 256 lanes and at most two
+  // eight-channel vectors per lane. Preserve the original reduction order.
+  const auto mask = params.x | params.residual | params.shift_state | params.weight | params.bias |
+      params.x_r | params.x_w | params.x_k | params.x_v | params.x_a | params.x_g |
+      params.x_out | params.out_r | params.out_w | params.out_k | params.out_v | params.out_a | params.out_g;
+  if (!split4 && !slot_indices && C % 8 == 0 && C <= 4096 &&
+      std::uint32_t(rows) <= kMaxGrid && (mask & 15u) == 0 &&
+      rwkv::vk::caps().max_push_constant_size >= sizeof(params)) {
+    static const auto dense = rwkv::vk::get_pipeline(
+        "rwkv7_add_layer_norm_tmix_mix6_dense", kDenseTmixSpv,
+        sizeof(kDenseTmixSpv) / sizeof(std::uint32_t), sizeof(params));
+    rwkv::vk::dispatch(stream, dense, &params, sizeof(params), grid_rows(rows));
+    return;
+  }
   struct Push {
     std::uint64_t params_ptr;
   } pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};

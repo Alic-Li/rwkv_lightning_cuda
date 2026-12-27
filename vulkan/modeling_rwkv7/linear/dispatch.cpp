@@ -116,10 +116,10 @@ void linear_weight_launch(
     if (workspace.n < kBaseW8WorkspaceBytes) {
       workspace.resize(kBaseW8WorkspaceBytes, "alloc W8 workspace");
     }
-    rwkv7_w8a16_linear_launch(
+    rwkv7_w8a16_linear_ex_launch(
         stream, M, K, N, x, w->i8.p,
         reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK,
-        y, workspace.p, workspace.n);
+        y, workspace.p, workspace.n, 0, false, true, split4);
     return;
   }
 
@@ -189,7 +189,8 @@ void linear_rkv_weight_launch(
   if (!wr->is_quantized() && !wk->is_quantized() && !wv->is_quantized()) {
     if (M >= 1 && M < 8 && K >= 16) {
       rwkv7_vk_linear_f16_3way_launch(
-          stream, M, K, N, xr, xk, xv, hp(wr), hp(wk), hp(wv), r, k, v);
+          stream, M, K, N, xr, xk, xv, hp(wr), hp(wk), hp(wv), r, k, v,
+          nullptr, 0, defer_rkv_barrier);
       return;
     }
     if (rwkv::vk::caps().coop_mat2 && M <= 256 && K >= 16) {
@@ -243,7 +244,7 @@ void linear_rkv_weight_launch(
           reinterpret_cast<const half*>(wr->scale.p),
           reinterpret_cast<const half*>(wk->scale.p),
           reinterpret_cast<const half*>(wv->scale.p),
-          r, k, v, workspace.p, workspace.n);
+          r, k, v, workspace.p, workspace.n, defer_rkv_barrier);
       return;
     }
     const std::uint32_t base_wgs = rwkv7_w8a16_base_wgs(M, N, W8BLayout::NK);

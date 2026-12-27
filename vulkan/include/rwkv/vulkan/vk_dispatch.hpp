@@ -27,6 +27,7 @@ struct DeviceCaps {
   std::uint32_t min_subgroup = 32;
   std::uint32_t max_subgroup = 32;
   std::uint32_t max_push_constant_size = 128;
+  std::uint32_t max_wg_size_x = 128;  // also bounded by maxComputeWorkGroupInvocations
   std::uint32_t max_wg_count[3] = {65535, 65535, 65535};
   std::string device_name;
   std::uint32_t vendor_id = 0;
@@ -113,6 +114,7 @@ bool graph_end_capture(cudaStream_t stream, std::uint64_t graph_id);
 void graph_update_buffer(
     std::uint64_t graph_id, void* dev_dst, const void* host_src, std::size_t bytes);
 bool graph_replay(cudaStream_t stream, std::uint64_t graph_id);
+cudaError_t sync_decode_stream(cudaStream_t stream);
 void graph_destroy(std::uint64_t graph_id);
 
 }  // namespace rwkv::vk

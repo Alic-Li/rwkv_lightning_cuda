@@ -3,8 +3,9 @@
 // Group 1 (a): a1 @ a2_t^T -> a
 // Group 2 (g): sigmoid(g1) @ g2_t^T -> g (or g1 pre-activated when PREACT=true)
 // Group 3 (v): v + (v_first - v) * sigmoid(v0 + v1 @ v2_t^T) -> v_out
-// 2-stage double-buffered bank-padded shared uvec4 (20 KiB SMEM -> 2 WGs/SM), LDG -> HMMA -> STS pipeline.
-// Dedicated fast_k32 path with precomputed 64-bit pointers. Spec const: PREACT (0).
+// Two 32-wide K tiles in 20 KiB, plus a 64-byte gap on the direct path.
+// Paired lanes then write the two stages half a shared bank cycle apart.
+// The aligned path publishes up to 64 K values per barrier pair.
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -18,38 +19,31 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool PREACT = false;
+// The host checks whole 64x64 tiles, K multiples of 32 and vector alignment.
+layout(constant_id = 1) const bool FULL = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4W { uvec4 d[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RankOutParams {
-  uint64_t x[4];
-  uint64_t wt[4];
-  uint64_t y[4];
-  uint64_t v;
-  uint64_t v_first;
-  uint64_t v0;
-  uint K[4];
-  uint M;
-  uint C;
-};
-
-layout(push_constant) uniform PC {
-  uint64_t params;
-} pc;
+#include "rank_out_params.glsl"
 
 const uint BM = 64u;
 const uint BN = 64u;
 const uint BK = 32u;
 const uint ROW = 5u;
 const uint STAGE = BM * ROW;       // 320 uvec4 (5120 B)
-const uint PER_STAGE = 2u * STAGE; // 640 uvec4 (10240 B)
+#ifdef DIRECT_PARAMS
+const uint PAD = 4u;
+#else
+const uint PAD = 0u;
+#endif
+const uint PER_STAGE = 2u * STAGE + PAD;
 const uint E_ROW = 5u;
 const uint E_FRAG = 16u * E_ROW;   // 80 uvec4
 
-shared uvec4 smem[2u * PER_STAGE]; // 20480 B
+shared uvec4 smem[2u * PER_STAGE - PAD];
 
 #define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -121,8 +115,12 @@ vec4 staged(uint base, uint row, uint col4) {
 }
 
 void main() {
+#ifndef DIRECT_PARAMS
   RankOutParams p = RankOutParams(pc.params);
-  const uint group = gl_WorkGroupID.z;
+#endif
+  // Issue the wider gate and the residual before the shorter projections.
+  const uint z = gl_WorkGroupID.z;
+  const uint group = gl_NumWorkGroups.z == 4u ? (z ^ 2u) : (z == 0u ? 2u : z - 1u);
   const uint K = p.K[group];
   const uint M = p.M;
   const uint C = p.C;
@@ -152,43 +150,34 @@ void main() {
   const uint steps = (K + BK - 1u) / BK;
 
   if (steps > 0u) {
-    if (fast_k32) {
-      const uint m0 = m_base + r0_loc, m1 = m0 + 32u;
-      const uint n0 = n_base + r0_loc, n1 = n0 + 32u;
-      const bool m0_ok = (m0 < M), m1_ok = (m1 < M);
-      const bool n0_ok = (n0 < C), n1_ok = (n1 < C);
-      const uint k_off = chunk << 3u;
-      uint64_t pa0 = a_base + (uint64_t(m0) * uint64_t(K) + k_off) * 2ul;
-      uint64_t pa1 = a_base + (uint64_t(m1) * uint64_t(K) + k_off) * 2ul;
-      uint64_t pb0 = b_base + (uint64_t(n0) * uint64_t(K) + k_off) * 2ul;
-      uint64_t pb1 = b_base + (uint64_t(n1) * uint64_t(K) + k_off) * 2ul;
-      const uint64_t k_step_bytes = uint64_t(BK) * 2ul;
-      const uint off0 = r0_loc * ROW + chunk;
-      const uint off1 = (r0_loc + 32u) * ROW + chunk;
-
-      uvec4 ra0 = m0_ok ? U4R(pa0).d[0] : uvec4(0u);
-      uvec4 ra1 = m1_ok ? U4R(pa1).d[0] : uvec4(0u);
-      uvec4 rb0 = n0_ok ? U4R(pb0).d[0] : uvec4(0u);
-      uvec4 rb1 = n1_ok ? U4R(pb1).d[0] : uvec4(0u);
-      pa0 += k_step_bytes; pa1 += k_step_bytes; pb0 += k_step_bytes; pb1 += k_step_bytes;
-      smem[off0] = apply_act_u4(ra0, group);
-      smem[off1] = apply_act_u4(ra1, group);
-      smem[STAGE + off0] = rb0;
-      smem[STAGE + off1] = rb1;
-      barrier();
-
-      for (uint step = 0u; step < steps; ++step) {
-        const uint cur_base = (step & 1u) * PER_STAGE;
-        const uint nxt_base = ((step & 1u) ^ 1u) * PER_STAGE;
-        const bool more = (step + 1u) < steps;
-        if (more) {
-          ra0 = m0_ok ? U4R(pa0).d[0] : uvec4(0u);
-          ra1 = m1_ok ? U4R(pa1).d[0] : uvec4(0u);
-          rb0 = n0_ok ? U4R(pb0).d[0] : uvec4(0u);
-          rb1 = n1_ok ? U4R(pb1).d[0] : uvec4(0u);
-          pa0 += k_step_bytes; pa1 += k_step_bytes; pb0 += k_step_bytes; pb1 += k_step_bytes;
+    if (FULL || fast_k32) {
+      // Pairs of invocations read consecutive K tiles. Publish both
+      // halves of the shared buffer together before the ordered MMA loop.
+      const uint block = tid & 1u;
+      const uint row = tid >> 3u;
+      const uint part = (tid >> 1u) & 3u;
+      const uint dst = block * PER_STAGE + row * ROW + part;
+      const uint64_t src = (uint64_t(row) * K + block * BK + part * 8u) * 2ul;
+      const uint64_t ap = a_base + uint64_t(m_base) * K * 2ul + src;
+      const uint64_t bp = b_base + uint64_t(n_base) * K * 2ul + src;
+      for (uint step = 0u; step < steps; step += 2u) {
+        if (step + block < steps) {
+          uvec4 ra[4], rb[4];
+          [[unroll]] for (uint j = 0; j < 4u; ++j) {
+            const uint64_t off = (uint64_t(j * 16u) * K + step * BK) * 2ul;
+            ra[j] = (FULL || m_base + row + j * 16u < M) ? U4R(ap + off).d[0] : uvec4(0u);
+            rb[j] = (FULL || n_base + row + j * 16u < C) ? U4R(bp + off).d[0] : uvec4(0u);
+          }
+          [[unroll]] for (uint j = 0; j < 4u; ++j) {
+            smem[dst + j * 16u * ROW] = apply_act_u4(ra[j], group);
+            smem[dst + STAGE + j * 16u * ROW] = rb[j];
+          }
         }
-        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+        barrier();
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          if (step + (k >> 1u) >= steps) break;
+          const uint cur_base = (k >> 1u) * PER_STAGE;
+          const uint kk = k & 1u;
           FRAG_A fa[2];
           FRAG_B fb[2];
           [[unroll]] for (uint r = 0u; r < 2u; ++r) {
@@ -200,12 +189,6 @@ void main() {
           [[unroll]] for (uint r = 0u; r < 2u; ++r) {
             [[unroll]] for (uint c = 0u; c < 2u; ++c) acc[r][c] = coopMatMulAdd(fa[r], fb[c], acc[r][c]);
           }
-        }
-        if (more) {
-          smem[nxt_base + off0] = apply_act_u4(ra0, group);
-          smem[nxt_base + off1] = apply_act_u4(ra1, group);
-          smem[nxt_base + STAGE + off0] = rb0;
-          smem[nxt_base + STAGE + off1] = rb1;
         }
         barrier();
       }
@@ -250,7 +233,7 @@ void main() {
     }
   }
 
-  // The two input stages fit all 4 x 4 output fragments exactly.
+  // Reuse the input stages for all 4 x 4 output fragments.
   // Give every fragment its own slot so a single subgroup barrier suffices.
   const uint sg_base = sg * 4u * E_FRAG;
   const uint lane = gl_SubgroupInvocationID;
@@ -267,16 +250,16 @@ void main() {
   sync_subgroup();
   [[unroll]] for (uint r = 0u; r < 2u; ++r) {
     const uint m = m_base + row0 + r * 16u + frow;
-    if (m < M) {
+    if (FULL || m < M) {
       [[unroll]] for (uint c = 0u; c < 2u; ++c) {
         const uint n = n_base + col0 + c * 16u + fcol;
-        if (n < C) {
+        if (FULL || n < C) {
           const uint b0 = sg_base + (2u * r + c) * E_FRAG;
           vec4 lo = staged(b0, frow, fcol >> 2u);
           vec4 hi = staged(b0, frow, (fcol >> 2u) + 1u);
           const uint64_t at = uint64_t(m) * uint64_t(C) + n;
           if (group == 3u) {
-            if (v_vec) {
+            if (FULL || v_vec) {
               const uvec4 vu = U4R(p.v + at * 2ul).d[0];
               const uvec4 vfu = U4R(p.v_first + at * 2ul).d[0];
               const uvec4 v0u = U4R(p.v0 + uint64_t(n) * 2ul).d[0];
@@ -312,7 +295,7 @@ void main() {
               }
             }
           } else {
-            if (c_vec) {
+            if (FULL || c_vec) {
               U4W(c_base + at * 2ul).d[0] = uvec4(
                   packHalf2x16(lo.xy), packHalf2x16(lo.zw),
                   packHalf2x16(hi.xy), packHalf2x16(hi.zw));

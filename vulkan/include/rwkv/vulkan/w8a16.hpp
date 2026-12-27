@@ -11,17 +11,21 @@ enum class W8BLayout {
   PackedNK,
 };
 
-// Returns the base workgroup count (gx * gy) that rwkv7_w8a16_linear_ex_launch selects.
+// Base workgroup count for Split-K planning. Aligned NK kernels may
+// subdivide these logical tiles into smaller physical workgroups.
 std::uint32_t rwkv7_w8a16_base_wgs(int M, int N, W8BLayout layout);
 
 // Vulkan accepts positive K/N and raw NK/KN layouts. PackedNK is rejected.
 // Concurrent launches require separate output and split-K workspace.
+// With split4 requested, a nonzero return address replaces y. Its four
+// contiguous FP32 planes must be consumed before workspace reuse.
 void rwkv7_w8a16_linear_ex_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0,
-    bool relu_sq = false, bool emit_barrier = true);
+    bool relu_sq = false, bool emit_barrier = true,
+    std::uint64_t* split4 = nullptr);
 
 void rwkv7_w8a16_linear_launch(
     cudaStream_t stream, int M, int K, int N,
@@ -29,6 +33,7 @@ void rwkv7_w8a16_linear_launch(
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0);
 
+// Deferred launches require a compute barrier before reading R, K or V.
 // Fused 3-way NK launch for R/K/V projections (single dispatch on coop_f16 && M >= 16).
 void rwkv7_w8a16_linear_3way_launch(
     cudaStream_t stream, int M, int K, int N,
@@ -36,7 +41,8 @@ void rwkv7_w8a16_linear_3way_launch(
     const std::int8_t* qr, const std::int8_t* qk, const std::int8_t* qv,
     const half* sr, const half* sk, const half* sv,
     half* r, half* k, half* v,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0);
+    void* workspace = nullptr, std::size_t workspace_bytes = 0,
+    bool defer_rkv_barrier = false);
 
 void rwkv7_w8a16_dequant_nk_launch(
     cudaStream_t stream, int K, int N,
