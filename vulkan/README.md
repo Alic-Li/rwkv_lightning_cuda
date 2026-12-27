@@ -33,6 +33,8 @@ cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan
 
 ## Benchmarks
 
+See the [2.9B Vulkan and CUDA HTTP comparison](doc/HTTP_E2E.md) for first text latency, end-to-end throughput, concurrent requests and sampling results. The [HTTP client](test/bench_http.py) checks token counts and completion reasons. [Wave 43](doc/WAVE43.md) covers model-only decode and numerical validation.
+
 See [Wave 28 decode measurements](doc/WAVE28.md), [Wave 27 decode measurements](doc/WAVE27.md), [Wave 26 decode measurements](doc/WAVE26.md), [Wave 25 decode measurements](doc/WAVE25.md), [Wave 24 decode measurements](doc/WAVE24.md), [Wave 23 small-batch decode](doc/WAVE23.md), [Wave 22 decode measurements](doc/WAVE22.md), [Wave 21 decode measurements](doc/WAVE21.md) and [Wave 20 prefill and numerical checks](doc/WAVE20.md).
 
 Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=VULKAN`:
