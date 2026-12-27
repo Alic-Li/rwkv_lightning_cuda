@@ -8,9 +8,12 @@ cmake --build build-nora-config --parallel
 ctest --test-dir build-nora-config --output-on-failure
 ```
 
-Pinned header-only `CLI11` (v2.7.2) and `toml++` (v3.4.0) are vendored under
+Pinned single-header `CLI11` (v2.7.2) and `toml++` (v3.4.0) are vendored under
 `third_party/cli11` and `third_party/tomlplusplus`, so builds work offline
-with no configure-time downloads.
+with no configure-time downloads. `third_party/cli11/CLI11.hpp` carries a
+one-line patch in `Option::_add_result` restricting `[[...]]` vector-escape
+decoding to multi-value options so scalar paths like `[[xx]]` are preserved
+verbatim.
 
 ```sh
 build-nora-config/nora_config_dp --config configs/training/nora-mi250.toml \

@@ -2,8 +2,8 @@
 #include "rwkv/bf16_training/opt_in.hpp"
 #include "rwkv/bf16_training/format.hpp"
 #include "rwkv/version.hpp"
-#include <CLI/CLI.hpp>
-#include <toml++/toml.hpp>
+#include <CLI11.hpp>
+#include <toml.hpp>
 #include <cctype>
 #include <filesystem>
 #include <iostream>
