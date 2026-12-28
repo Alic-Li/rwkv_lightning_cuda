@@ -4,6 +4,7 @@ Install a Vulkan-capable graphics driver. No CUDA, Python or Vulkan SDK required
 Place one .pth or .rwkvq model beside this file (weights are not included).
 Linux: ./start.sh
 Windows: double-click start.cmd or drag a model onto it.
+Windows CLI: start.cmd "D:\models\my model.pth" --port 8001
 Test endpoint: http://127.0.0.1:8000/v1/models
 For custom options run rwkv_lighting_cuda --help from this directory.
 

@@ -4,8 +4,35 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import build_vulkan
 from build_release import ROOT
+
+
+class VulkanSmokeEnvironmentTests(unittest.TestCase):
+    def test_rebuild_preserves_models_and_session_databases(self):
+        with tempfile.TemporaryDirectory() as work:
+            bundle = Path(work) / "bundle"
+            for name in ("weights.PTH", "model.rwkvq", "rwkv_sessions.db"):
+                bundle.mkdir()
+                (bundle / name).touch()
+                build_vulkan.clean_staging_directory(bundle)
+                self.assertFalse(bundle.exists())
+                self.assertEqual(len(list(Path(work).glob(f"previous-*/bundle/{name}"))), 1)
+            bundle.mkdir()
+            build_vulkan.clean_staging_directory(bundle)
+            self.assertFalse(bundle.exists())
+
+    @patch.object(build_vulkan, "WINDOWS", True)
+    def test_windows_copied_environment_has_uppercase_keys(self):
+        root = r"D:\Windows"
+        with patch.dict(os.environ, {"SYSTEMROOT": root, "PATH": "sdk", "VULKAN_SDK": "sdk"},
+                        clear=True):
+            env = build_vulkan.smoke_environment()
+            self.assertEqual(env["PATH"], str(Path(root) / "System32"))
+            self.assertNotIn("VULKAN_SDK", env)
+            self.assertEqual(os.environ["PATH"], "sdk")
 
 
 @unittest.skipUnless(os.name == "posix", "Linux startup script")
