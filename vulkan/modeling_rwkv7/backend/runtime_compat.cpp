@@ -29,6 +29,12 @@ static const std::uint32_t kByteFillSpv[] = {
 };
 
 constexpr std::uint64_t kDefaultSlabSize = 64ull << 20;      // 64 MiB
+// Keep mapped guard bytes past the logical end of every BDA slab. On Windows
+// NVIDIA drivers (e.g. 581.80 / Blackwell), the SPIR-V compiler can software-
+// pipeline or speculatively prefetch strided PhysicalStorageBuffer loops past
+// the loop bound (observed +512 B in emb_ln0_bf16_to_f16 on exact 2 MiB-aligned
+// 320 MiB buffers), faulting on an unmapped trailing GPU page.
+constexpr std::uint64_t kSlabGuardBytes = 16ull << 10;       // 16 KiB
 constexpr std::uint64_t kStagingBufferSize = 64ull << 20;    // 64 MiB
 constexpr std::uint64_t kParamRingSize = 4ull << 20;         // 4 MiB
 constexpr std::uint64_t kGraphParamSize = 4ull << 20;        // 4 MiB (lazy per graph)
@@ -76,6 +82,7 @@ struct Slab {
   VkDeviceMemory memory = VK_NULL_HANDLE;
   std::uint64_t base_bda = 0;
   std::uint64_t size = 0;
+  std::uint64_t backing_size = 0;
   bool dedicated = false;
   std::vector<FreeRange> free_list;
 };
@@ -236,7 +243,7 @@ struct DecodeWait {
   Clock::time_point last{};
   bool stable = false;
 
-  void wait(VkDevice device, VkFence fence) {
+  VkResult wait(VkDevice device, VkFence fence) {
     const auto start = Clock::now();
     bool missed = false;
     if (stable && start - last < Us(50000) && estimate >= Us(1500) && estimate <= Us(12000)) {
@@ -252,8 +259,9 @@ struct DecodeWait {
         }
       }
     }
-    if (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-      throw std::runtime_error("rwkv-vulkan: decode fence wait failed");
+    const VkResult wr = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (wr != VK_SUCCESS) {
+      return wr;
     }
     // If the first probe was already signalled, the sleep duration says
     // nothing about GPU time. Relearn from ordinary waits after a speedup.
@@ -264,6 +272,7 @@ struct DecodeWait {
     if (missed) estimate = Us{};
     else if (stable) estimate += delta / 4;
     else estimate = elapsed;
+    return VK_SUCCESS;
   }
 };
 
@@ -339,7 +348,17 @@ struct VkCtx {
   rwkv::vk::DeviceCaps caps;
   bool has_memory_budget = false;
   bool has_pci_bus_info = false;
+  std::atomic<bool> device_lost{false};
   std::string pci_bus_id;
+
+  void check_vk(VkResult res, const char* what) {
+    if (res == VK_SUCCESS) return;
+    if (res == VK_ERROR_DEVICE_LOST) {
+      device_lost.store(true, std::memory_order_release);
+    }
+    throw std::runtime_error(std::string("rwkv-vulkan: ") + what +
+                             " failed (VkResult=" + std::to_string(static_cast<int>(res)) + ")");
+  }
 
   std::mutex queue_mutex;
   std::mutex alloc_mutex;
@@ -506,8 +525,12 @@ struct VkCtx {
   void destroy_graph_handles(VkGraph* g) {
     if (!g) return;
     std::lock_guard<std::mutex> lk(g->wait_mutex);
-    if (g->submitted && g->fence != VK_NULL_HANDLE) {
-      vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX);
+    if (!device_lost.load(std::memory_order_acquire) &&
+        g->submitted && g->fence != VK_NULL_HANDLE) {
+      const VkResult wr = vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX);
+      if (wr == VK_ERROR_DEVICE_LOST) {
+        device_lost.store(true, std::memory_order_release);
+      }
       g->submitted = false;
     }
     if (g->param_buf != VK_NULL_HANDLE) {
@@ -639,9 +662,10 @@ struct VkCtx {
 
   void wait_slot_locked(RwkvVkStream* s, int slot) {
     if (!s->submitted[slot]) return;
-    vkWaitForFences(device, 1, &s->fence[slot], VK_TRUE, UINT64_MAX);
-    vkResetFences(device, 1, &s->fence[slot]);
+    const VkResult wr = vkWaitForFences(device, 1, &s->fence[slot], VK_TRUE, UINT64_MAX);
     s->submitted[slot] = false;
+    check_vk(wr, "vkWaitForFences");
+    vkResetFences(device, 1, &s->fence[slot]);
     if (s->slot_seq[slot] > s->completed_seq) s->completed_seq = s->slot_seq[slot];
     harvest_queries_locked(s, slot);
     vkResetCommandPool(device, s->pool[slot], 0);
@@ -729,9 +753,7 @@ struct VkCtx {
       {
         std::lock_guard<std::mutex> qlk(queue_mutex);
         vkResetFences(device, 1, &s->fence[slot]);
-        if (vkQueueSubmit(queue, 1, &si, s->fence[slot]) != VK_SUCCESS) {
-          throw std::runtime_error("rwkv-vulkan: vkQueueSubmit failed");
-        }
+        check_vk(vkQueueSubmit(queue, 1, &si, s->fence[slot]), "vkQueueSubmit");
       }
       s->submitted[slot] = true;
       s->cur = 1 - slot;
@@ -761,10 +783,11 @@ struct VkCtx {
         }
       }
       if (wait_lock.owns_lock()) {
-        decode->decode_wait.wait(device, pending_fences.front());
+        check_vk(decode->decode_wait.wait(device, pending_fences.front()), "decode fence wait");
       } else if (!pending_fences.empty()) {
-        vkWaitForFences(device, static_cast<std::uint32_t>(pending_fences.size()),
-                        pending_fences.data(), VK_TRUE, UINT64_MAX);
+        check_vk(vkWaitForFences(device, static_cast<std::uint32_t>(pending_fences.size()),
+                                 pending_fences.data(), VK_TRUE, UINT64_MAX),
+                 "vkWaitForFences");
       }
     }
   }
@@ -785,13 +808,13 @@ struct VkCtx {
     }
     {
       std::lock_guard<std::mutex> qlk(queue_mutex);
-      vkQueueWaitIdle(queue);
+      check_vk(vkQueueWaitIdle(queue), "vkQueueWaitIdle");
     }
     std::lock_guard<std::mutex> glk(graphs_mutex);
     for (auto& [id, g] : graphs) {
       if (g && g->submitted) {
-        vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX);
         g->submitted = false;
+        check_vk(vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
       }
     }
   }
@@ -856,11 +879,13 @@ struct VkCtx {
     // Allocate a new slab.
     const bool dedicated = size > kDefaultSlabSize / 2;
     const std::uint64_t slab_size = dedicated ? size : kDefaultSlabSize;
+    const std::uint64_t backing_size = slab_size + kSlabGuardBytes;
     auto slab = std::make_unique<Slab>();
     slab->size = slab_size;
+    slab->backing_size = backing_size;
     slab->dedicated = dedicated;
     create_buffer_bda(
-        slab_size, 0,
+        backing_size, 0,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
         slab->buffer, slab->memory, slab->base_bda);
     const std::size_t si = slabs.size();
@@ -872,14 +897,14 @@ struct VkCtx {
     slabs.push_back(std::move(slab));
     allocs[bda] = {si, 0, size};
     total_allocated_bytes += size;
-    total_slab_bytes += slab_size;
+    total_slab_bytes += backing_size;
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(bda));
   }
 
   void free_device(void* ptr) {
     if (!ptr) return;
     const std::uint64_t bda = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
-    if (any_stream_pending()) {
+    if (!device_lost.load(std::memory_order_acquire) && any_stream_pending()) {
       sync_all();
     }
     std::lock_guard<std::mutex> lk(alloc_mutex);
@@ -892,7 +917,7 @@ struct VkCtx {
     if (!slab) return;
     if (slab->dedicated) {
       slabs_by_bda.erase(slab->base_bda);
-      total_slab_bytes -= slab->size;
+      total_slab_bytes -= slab->backing_size;
       vkDestroyBuffer(device, slab->buffer, nullptr);
       vkFreeMemory(device, slab->memory, nullptr);
       slab.reset();
@@ -916,11 +941,18 @@ struct VkCtx {
 
   void destroy_all() {
     if (device == VK_NULL_HANDLE) return;
-    sync_all();
-    if (auto pfn_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
-            vkGetDeviceProcAddr(device, "vkDeviceWaitIdle"))) {
-      std::lock_guard<std::mutex> qlk(queue_mutex);
-      pfn_wait_idle(device);
+    if (!device_lost.load(std::memory_order_acquire)) {
+      try {
+        sync_all();
+      } catch (...) {
+      }
+      if (!device_lost.load(std::memory_order_acquire)) {
+        if (auto pfn_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
+                vkGetDeviceProcAddr(device, "vkDeviceWaitIdle"))) {
+          std::lock_guard<std::mutex> qlk(queue_mutex);
+          pfn_wait_idle(device);
+        }
+      }
     }
     if (profile_on) {
       profile_dump_locked("exit");
@@ -1848,8 +1880,9 @@ bool graph_replay(cudaStream_t stream, std::uint64_t graph_id) {
   ctx->submit_locked(s, false);
 
   if (g->submitted) {
-    vkWaitForFences(ctx->device, 1, &g->fence, VK_TRUE, UINT64_MAX);
     g->submitted = false;
+    ctx->check_vk(vkWaitForFences(ctx->device, 1, &g->fence, VK_TRUE, UINT64_MAX),
+                  "graph vkWaitForFences");
   }
 
   VkCommandBuffer cmds[2];
@@ -1876,9 +1909,7 @@ bool graph_replay(cudaStream_t stream, std::uint64_t graph_id) {
   {
     std::lock_guard<std::mutex> qlk(ctx->queue_mutex);
     vkResetFences(ctx->device, 1, &g->fence);
-    if (vkQueueSubmit(ctx->queue, 1, &si, g->fence) != VK_SUCCESS) {
-      throw std::runtime_error("rwkv-vulkan: graph vkQueueSubmit failed");
-    }
+    ctx->check_vk(vkQueueSubmit(ctx->queue, 1, &si, g->fence), "graph vkQueueSubmit");
   }
   g->submitted = true;
   return true;
@@ -2261,7 +2292,12 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
   if (g_state_alive.load(std::memory_order_acquire)) {
     VkCtx* ctx = stream->ctx;
     if (ctx && ctx->device != VK_NULL_HANDLE) {
-      ctx->sync_stream(stream);
+      if (!ctx->device_lost.load(std::memory_order_acquire)) {
+        try {
+          ctx->sync_stream(stream);
+        } catch (...) {
+        }
+      }
       std::vector<std::unique_ptr<VkGraph>> dead_graphs;
       {
         std::lock_guard<std::mutex> glk(ctx->graphs_mutex);

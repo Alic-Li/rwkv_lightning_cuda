@@ -545,6 +545,49 @@ int main() {
       expect_vector_near(copy_half_buffer(out_dev, "copy emb out"), expect_out, 3.0e-2f);
     }
 
+    // Regression: reading the final row of an exact page-multiple dedicated slab
+    // (64 MiB = 16384 * 2048 * 2 B) must not fault on drivers that speculatively
+    // prefetch strided buffer-reference reduction loops past the loop bound.
+    {
+      constexpr int kGuardRows = 16384;
+      constexpr int kGuardCols = 2048;
+      constexpr std::size_t kGuardElems = static_cast<std::size_t>(kGuardRows) * kGuardCols;
+      std::size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (256ULL << 20)) {
+        std::vector<float> last_row(kGuardCols), weight(kGuardCols), bias(kGuardCols);
+        for (int c = 0; c < kGuardCols; ++c) {
+          last_row[c] = pattern_value(c + 907, 0.14f, 0.02f);
+          weight[c] = pattern_value(c + 101, 0.04f, 1.0f);
+          bias[c] = pattern_value(c + 109, 0.02f, 0.0f);
+        }
+        std::vector<float> expect_last;
+        cpu_emb_ln0(1, kGuardCols, last_row, weight, bias, expect_last);
+
+        DeviceBuffer<std::uint16_t> emb_dev, weight_dev, bias_dev, out_dev;
+        emb_dev.resize(kGuardElems, "alloc page-aligned emb bf16");
+        out_dev.resize(kGuardElems, "alloc page-aligned emb out");
+        std::vector<std::uint16_t> last_bf16(kGuardCols);
+        for (int c = 0; c < kGuardCols; ++c) last_bf16[c] = float_to_bf16_bits(last_row[c]);
+        const std::size_t last_off = static_cast<std::size_t>(kGuardRows - 1) * kGuardCols;
+        rwkv_test::require_cuda(
+            cudaMemcpy(emb_dev.p + last_off, last_bf16.data(),
+                       last_bf16.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice),
+            "copy page-aligned emb last row");
+        copy_bf16_to_device(weight, weight_dev, "alloc page-aligned ln0 weight", "copy page-aligned ln0 weight");
+        copy_bf16_to_device(bias, bias_dev, "alloc page-aligned ln0 bias", "copy page-aligned ln0 bias");
+        rwkv7_v4_emb_ln0_bf16_to_f16_launch(
+            nullptr, 1, kGuardCols, emb_dev.p + last_off, weight_dev.p, bias_dev.p,
+            out_dev.p + last_off, kEps);
+        rwkv_test::require_cuda(cudaDeviceSynchronize(), "sync page-aligned emb ln0 tail row");
+        std::vector<std::uint16_t> got_bits(kGuardCols);
+        rwkv_test::require_cuda(
+            cudaMemcpy(got_bits.data(), out_dev.p + last_off,
+                       got_bits.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+            "copy page-aligned emb out tail row");
+        expect_vector_near(from_half_bits(got_bits), expect_last, 3.0e-2f);
+      }
+    }
+
     // Exercise the 512-element sparse tile with different masks in each
     // half of a wave64. Identity weights make each selected index observable.
     {
