@@ -38,16 +38,23 @@ compile for SM 75, 80, 86, 87, 89, 90, 100 and 120. Toolkit and architecture cha
 should be made together in `.github/workflows/ci.yml` and `tools/ci/build_release.py`.
 HIP/ROCm and ARM builds are not included in this workflow.
 
-## Package contents and use
+## Vulkan x64 inference packages
 
-Each archive contains a single `bundle/` directory, staged at
+CI also builds `*-linux-x64-vulkan.tar.gz` on Ubuntu 24.04 and `*-windows-x64-vulkan.zip` on Windows Server 2022 and publishes both with SHA-256 checksums.
+`tools/ci/build_vulkan.py` packages the inference server, vocabulary, runtime libraries, startup script and notices. CI extracts each archive and checks the version and startup script with `--help`. Inference requires a Vulkan graphics driver and a model.
+
+Put one `.pth` or `.rwkvq` model in the extracted `bundle/`. Run `./start.sh` on Linux or double-click `start.cmd` on Windows. You can also run `./start.sh /path/to/model.pth --port 8001` or drag a model onto `start.cmd`. Check `http://127.0.0.1:8000/v1/models` with the default settings. No CUDA, Python or Vulkan SDK installation is required.
+See the [Vulkan README](../vulkan/README.md) for local builds.
+
+## CUDA package contents and use
+
+Each CUDA archive contains a single `bundle/` directory, staged at
 `build/bundle/`:
 
 ```text
 bundle/
 ├── README.md
 ├── README_zh.md
-├── RWKV-Infer4CUDA-LICENSE.txt
 ├── assets/
 ├── .agents/skills/rwkv-lightning-cuda/
 │   ├── SKILL.md
@@ -76,7 +83,7 @@ bundle/
 └── rwkv_vocab_v20230424.txt
 ```
 
-The two READMEs use the images in `assets/`. The project skill and its reference guides are in the hidden `.agents/skills/rwkv-lightning-cuda/` directory. The archive includes the full `docs/` directory and module guides at their original relative paths. Links to source code and tests require the matching repository checkout.
+The two READMEs use the images in `assets/`. The project skill and its reference guides are in the hidden `.agents/skills/rwkv-lightning-cuda/` directory. The archive includes the guides in `docs/` and module guides at their original relative paths. Links to source code and tests require the matching repository checkout.
 
 CI installs frontend dependencies from `bun.lock`, runs lint/tests, and rebuilds
 `dist/` before compiling the launcher. The same frontend is embedded in the Go

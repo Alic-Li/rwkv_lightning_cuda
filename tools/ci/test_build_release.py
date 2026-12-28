@@ -33,8 +33,10 @@ class ReleaseResourceTests(unittest.TestCase):
                     self.assertTrue((out / skill / "SKILL.md").is_file())
                     for ref in (ROOT / skill / "references").glob("*.md"):
                         self.assertEqual((out / ref.relative_to(ROOT)).read_bytes(), ref.read_bytes())
+                    excluded = "RWKV-Infer4CUDA-LICENSE.txt"
+                    self.assertFalse(list(out.rglob(excluded)))
                     for doc in (ROOT / "docs").rglob("*"):
-                        if doc.is_file():
+                        if doc.is_file() and doc.name != excluded:
                             self.assertEqual((out / doc.relative_to(ROOT)).read_bytes(), doc.read_bytes())
                     for page in [out / "README.md", out / "README_zh.md", *(out / skill).rglob("*.md")]:
                         for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", page.read_text(encoding="utf-8")):
@@ -45,9 +47,6 @@ class ReleaseResourceTests(unittest.TestCase):
                             packaged = out / image.relative_to(ROOT)
                             self.assertEqual(packaged.read_bytes(), image.read_bytes(), image.name)
                     self.assertTrue((out / "rwkv_vocab_v20230424.txt").is_file())
-                    license_name = "RWKV-Infer4CUDA-LICENSE.txt"
-                    self.assertEqual((out / license_name).read_bytes(),
-                                     (ROOT / "docs/licenses" / license_name).read_bytes())
                     self.assertTrue((out / "src/mtp_train/README.md").is_file())
 
     def test_mtp_trainer_is_always_packaged(self):

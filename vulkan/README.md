@@ -4,6 +4,15 @@ Full-featured native Vulkan compute inference backend mirroring `hip/`'s layout 
 
 Seeded from `AIGCPP/mossimage.cpp/vulkan/` (Apache-2.0, see [NOTICE](NOTICE) and root [LICENSE](../LICENSE)). Bundled Khronos Vulkan headers in `third_party/include/` are Apache-2.0.
 
+## Standalone inference bundle
+
+See [release packages](../docs/releasing.md#vulkan-x64-inference-packages) for Linux and Windows x64.
+For a local build, configure as below with Drogon and SQLite available, then run
+`cmake --build build-vulkan --config Release --target bundle_rwkv_lighting_cuda`.
+Place one `.pth` or `.rwkvq` file under `build-vulkan/bundle/` and run `start.sh` or `start.cmd` there.
+Linux bundles include the Vulkan loader when available at build time. Windows uses the system loader.
+Both require a compatible Vulkan driver.
+
 ## Build & Test
 
 ```sh

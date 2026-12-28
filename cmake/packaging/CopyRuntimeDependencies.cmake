@@ -88,6 +88,10 @@ function(copy_dep_with_symlinks dep destination_dir)
   file(COPY_FILE "${dep_real}" "${destination_dir}/${dep_name}" ONLY_IF_DIFFERENT)
 endfunction()
 
+if(VULKAN_LOADER)
+  copy_dep_with_symlinks("${VULKAN_LOADER}" "${LIB_OUTPUT_DIR}")
+endif()
+
 foreach(dep IN LISTS resolved_deps)
   should_skip_dep("${dep}" skip_dep)
   if(skip_dep)

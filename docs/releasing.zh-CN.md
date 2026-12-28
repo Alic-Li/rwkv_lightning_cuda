@@ -32,15 +32,22 @@ PR 只编译 SM 86，以缩小评审构建。主分支和手动构建编译 SM 7
 修改工具链和架构时，应同时更新 `.github/workflows/ci.yml` 和 `tools/ci/build_release.py`。
 此工作流不包含 HIP/ROCm 或 ARM 构建。
 
-## 安装包内容与使用
+## Vulkan x64 推理包
 
-每个压缩包包含一个 `bundle/` 目录，暂存于 `build/bundle/`：
+CI 还在 Ubuntu 24.04 和 Windows Server 2022 上分别构建 `*-linux-x64-vulkan.tar.gz` 和 `*-windows-x64-vulkan.zip`，随同版本发布 SHA-256 校验文件。
+`tools/ci/build_vulkan.py` 只打包推理服务、词表、运行库、启动脚本和许可说明。CI 解压后检查版本和启动脚本的 `--help`，实际推理需要支持 Vulkan 的驱动和模型。
+
+将一个 `.pth` 或 `.rwkvq` 模型放进解压后的 `bundle/`，Linux 运行 `./start.sh`，Windows 双击 `start.cmd`。也可以执行 `./start.sh /path/to/model.pth --port 8001` 或将模型拖到 `start.cmd` 上。默认地址为 `http://127.0.0.1:8000/v1/models`。无需安装 CUDA、Python 或 Vulkan SDK。
+本地构建见 [Vulkan README](../vulkan/README.md)。
+
+## CUDA 安装包内容与使用
+
+每个 CUDA 压缩包包含一个 `bundle/` 目录，暂存于 `build/bundle/`：
 
 ```text
 bundle/
 ├── README.md
 ├── README_zh.md
-├── RWKV-Infer4CUDA-LICENSE.txt
 ├── assets/
 ├── .agents/skills/rwkv-lightning-cuda/
 │   ├── SKILL.md
@@ -69,7 +76,7 @@ bundle/
 └── rwkv_vocab_v20230424.txt
 ```
 
-两份 README 的配图位于 `assets/`。项目技能及其参考页位于隐藏目录 `.agents/skills/rwkv-lightning-cuda/`。发布包保留完整的 `docs/` 目录和模块指南的原始相对路径。查看源码和测试链接时，请使用对应版本的仓库。
+两份 README 的配图位于 `assets/`。项目技能及其参考页位于隐藏目录 `.agents/skills/rwkv-lightning-cuda/`。发布包保留`docs/` 中的指南和模块指南的原始相对路径。查看源码和测试链接时，请使用对应版本的仓库。
 
 CI 根据 `bun.lock` 安装前端依赖，执行 lint/测试，并在编译启动器之前重新构建 `dist/`。
 同一份前端既嵌入 Go 可执行文件，也复制到压缩包中。资源哈希和库名称随构建及 CUDA 版本

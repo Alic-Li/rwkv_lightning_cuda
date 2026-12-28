@@ -23,12 +23,27 @@ function(rwkv_configure_runtime_bundle target_name)
     endif()
   endif()
 
+  set(bundle_lib_dir "${PROJECT_BINARY_DIR}/bundle/lib")
+  if(WIN32 AND RWKV_GPU_BACKEND STREQUAL "VULKAN")
+    set(bundle_lib_dir "${PROJECT_BINARY_DIR}/bundle")
+  endif()
+  # dlopen dependencies are invisible to GET_RUNTIME_DEPENDENCIES.
+  set(bundle_loader "")
+  if(RWKV_GPU_BACKEND STREQUAL "VULKAN" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND target_name STREQUAL "rwkv_lighting_cuda")
+    find_library(RWKV_VULKAN_LOADER NAMES libvulkan.so.1 HINTS "$ENV{VULKAN_SDK}/lib")
+    if(RWKV_VULKAN_LOADER)
+      set(bundle_loader "${RWKV_VULKAN_LOADER}")
+    endif()
+  endif()
   string(JOIN "|" rwkv_asset_files ${RWKV_BUNDLE_ASSETS})
   add_custom_target(bundle_${target_name}
     COMMAND ${CMAKE_COMMAND}
       -DINPUT_FILE=$<TARGET_FILE:${target_name}>
       -DOUTPUT_DIR=${PROJECT_BINARY_DIR}/bundle
-      -DLIB_OUTPUT_DIR=${PROJECT_BINARY_DIR}/bundle/lib
+      -DLIB_OUTPUT_DIR=${bundle_lib_dir}
+      -DSTRICT_RUNTIME_DEPS=$<STREQUAL:${RWKV_GPU_BACKEND},VULKAN>
+      -DVULKAN_LOADER=${bundle_loader}
       -DLOCK_FILE=${PROJECT_BINARY_DIR}/CMakeFiles/rwkv-bundle.lock
       -DASSET_FILES=${rwkv_asset_files}
       -DCOPY_BINARY=ON

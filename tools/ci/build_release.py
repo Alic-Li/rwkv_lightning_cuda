@@ -52,8 +52,8 @@ def release_binaries(include_peft):
 def stage_release_resources(bundle):
     for readme in ("README.md", "README_zh.md"):
         shutil.copy2(ROOT / readme, bundle)
-    shutil.copytree(ROOT / "docs", bundle / "docs")
-    shutil.copy2(ROOT / "docs/licenses/RWKV-Infer4CUDA-LICENSE.txt", bundle)
+    shutil.copytree(ROOT / "docs", bundle / "docs",
+                    ignore=shutil.ignore_patterns("RWKV-Infer4CUDA-LICENSE.txt"))
     # Keep module guides at their original paths for relative Markdown links.
     for pattern in (
         "rwkv_lightning_api_doc*.md", "RWKV_Lightning_CUDA_Launcher/README*.md",
@@ -234,6 +234,10 @@ def main():
         for flag in ("--version", "-v"):
             check_version(bundle / (binary + SUFFIX), flag, expected, bundle, smoke_env)
 
+    archive_bundle(bundle, name)
+
+
+def archive_bundle(bundle, name):
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     archive = Path(shutil.make_archive(str(dist / name), "zip" if WINDOWS else "gztar",
@@ -245,6 +249,7 @@ def main():
     archive.with_name(archive.name + ".sha256").write_bytes(
         f"{digest}  {archive.name}\n".encode("ascii"))
     print(f"Package: {archive}")
+    return archive
 
 
 if __name__ == "__main__":

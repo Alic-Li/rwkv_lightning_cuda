@@ -251,10 +251,75 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
+  vulkan:
+    name: Vulkan inference / ${{ matrix.os }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    env:
+      RWKV_RELEASE_VERSION: ${{ needs.version.outputs.tag }}
+      VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite'
+      SDK_VERSION: '1.4.363.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ef7dbf94b9198bc58f45951adcf1f041fcbc5ea0
+          path: third_party/vcpkg
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: vulkan-${{ matrix.os }}-2025.06.13-${{ hashFiles('tools/ci/vcpkg.json') }}
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c
+        with:
+          arch: x64
+      - name: Install Linux build dependencies and Vulkan SDK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config zip unzip autoconf automake libtool libvulkan1
+          curl -fLsS --retry 3 "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/linux/vulkansdk-linux-x86_64-$SDK_VERSION.tar.xz" -o sdk.tar.xz
+          echo '197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43  sdk.tar.xz' | sha256sum -c -
+          tar -xf sdk.tar.xz -C "$RUNNER_TEMP" "$SDK_VERSION/x86_64"
+          echo "VULKAN_SDK=$RUNNER_TEMP/$SDK_VERSION/x86_64" >> "$GITHUB_ENV"
+      - name: Install Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:SDK_VERSION
+          $sdk = "$env:RUNNER_TEMP\VulkanSDK"
+          curl.exe -fLsS --retry 3 "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -o sdk.exe
+          if ((Get-FileHash sdk.exe).Hash -ne '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141') { throw 'SDK checksum mismatch' }
+          $install = Start-Process .\sdk.exe -Wait -PassThru -ArgumentList "--root $sdk --accept-licenses --default-answer --confirm-command install"
+          if ($install.ExitCode -ne 0) { throw 'SDK installation failed' }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Build and smoke test extracted Vulkan server
+        run: python tools/ci/build_vulkan.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.os }}-vulkan
+          path: dist/*-x64-vulkan.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
   release:
     name: Publish GitHub Release
     if: needs.version.outputs.should_release == 'true'
-    needs: [version, build]
+    needs: [version, build, vulkan]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

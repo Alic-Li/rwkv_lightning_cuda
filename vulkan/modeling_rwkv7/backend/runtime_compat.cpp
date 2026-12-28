@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2061,17 +2062,12 @@ cudaError_t cudaHostAlloc(void** pHost, std::size_t size, unsigned int /*flags*/
     *pHost = nullptr;
     return set_err(cudaSuccess);
   }
-  void* p = nullptr;
-  if (posix_memalign(&p, 64, align_up(size, 64)) != 0) {
-    *pHost = nullptr;
-    return set_err(cudaErrorMemoryAllocation);
-  }
-  *pHost = p;
-  return set_err(cudaSuccess);
+  *pHost = ::operator new(size, std::align_val_t{64}, std::nothrow);
+  return set_err(*pHost ? cudaSuccess : cudaErrorMemoryAllocation);
 }
 
 cudaError_t cudaFreeHost(void* ptr) {
-  std::free(ptr);
+  ::operator delete(ptr, std::align_val_t{64});
   return set_err(cudaSuccess);
 }
 

@@ -133,9 +133,26 @@ if(Drogon_FOUND)
   endif()
   rwkv_optimize_target(rwkv_lighting_cuda)
   rwkv_strip_release_binary(rwkv_lighting_cuda)
+  set(server_assets "")
+  if(RWKV_GPU_BACKEND STREQUAL "VULKAN")
+    list(APPEND server_assets
+      ${PROJECT_SOURCE_DIR}/LICENSE
+      ${PROJECT_SOURCE_DIR}/vulkan/NOTICE
+      ${PROJECT_SOURCE_DIR}/vulkan/package/README.txt)
+    if(WIN32)
+      list(APPEND server_assets ${PROJECT_SOURCE_DIR}/vulkan/package/start.cmd)
+      if(MSVC)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+        include(InstallRequiredSystemLibraries)
+        list(APPEND server_assets ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+      endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      list(APPEND server_assets ${PROJECT_SOURCE_DIR}/vulkan/package/start.sh)
+    endif()
+  endif()
   rwkv_configure_runtime_bundle(rwkv_lighting_cuda
     ASSETS ${PROJECT_SOURCE_DIR}/assets/rwkv_vocab_v20230424.txt
-           ${PROJECT_SOURCE_DIR}/docs/licenses/RWKV-Infer4CUDA-LICENSE.txt
+           ${server_assets}
   )
 else()
   message(WARNING "Drogon not found. 'rwkv_lighting_cuda' target will not be built.")
