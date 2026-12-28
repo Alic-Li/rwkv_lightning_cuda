@@ -1,26 +1,468 @@
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
+#include "linear.hpp"
+#include "packed_projection.vk.hpp"
 #include "projection_buffer.hpp"
 #include "projection.vk.hpp"
+#include "sparse_ffn.vk.hpp"
+#include "transform.vk.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
+#include "weights.hpp"
 
 std::uint32_t rwkv7_vk_linear_f16_plan_splits(
     int M, int K, int N, bool transpose_b, std::size_t workspace_bytes);
-void rwkv7_vk_linear_f16_ws_launch(
-    cudaStream_t stream, int M, int K, int N, const half* x, const half* weight, bool transpose_b,
-    void* workspace, std::size_t workspace_bytes, half* y, std::uint64_t* split4);
 
-void rwkv7_vk_linear_f16_3way_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* xr, const half* xk, const half* xv,
-    const half* wr, const half* wk, const half* wv,
-    half* r, half* k, half* v, void* workspace, std::size_t workspace_bytes, bool defer_rkv_barrier);
+void rwkv7_vk_linear_f16_ws_relu_sq_launch(
+    cudaStream_t stream, int M, int K, int N, const half* x, const half* weight, bool transpose_b,
+    void* workspace, std::size_t workspace_bytes, half* y);
+
+static void check_finite_weights() {
+  using rwkv7_server::modeling::bf16_fits_finite_f16;
+  std::uint16_t bits[] = {0, 0x8000, 0x477f, 0xc77f, 0};
+  if (!bf16_fits_finite_f16(bits, 5)) throw std::runtime_error("finite BF16 values rejected");
+  for (auto bad : {0x4780, 0xc780, 0x7f80, 0xff80, 0x7fc1, 0xffff}) {
+    bits[4] = static_cast<std::uint16_t>(bad);
+    if (bf16_fits_finite_f16(bits, 5)) throw std::runtime_error("unsafe BF16 weight accepted");
+  }
+}
+
+static void check_packed_projection(rwkv7_server::modeling::PackedLayout layout) {
+  using namespace rwkv7_server::modeling;
+  if (!packed_projection_supported(layout)) return;
+  const bool gemm = layout == PackedLayout::Fragment;
+  const int group = gemm ? 16 : 1;
+  constexpr int k = 4096, n = 4096, stride = 17 * n;
+  std::array<PackedProjection, 3> cache;
+  Buffer<half> w(3 * k * n), x(3 * stride), y(3 * stride);
+  Buffer<float> logits(stride);
+  std::mt19937 rng(39057);
+  for (auto& h : x.v) h = half((int(rng() % 16384) - 8192) / 4096.f);
+  x.send();
+  // Cover all retained bits, including tiny subnormals and signed zero.
+  for (auto& h : w.v) {
+    const auto r = rng();
+    const std::uint16_t bits = (r & 0x8000) | ((r >> 16) % 13 << 10) | (r & 0x3f8);
+    h = half(__half_raw{bits});
+  }
+  for (int g = 0; g < 3; ++g) {
+    auto* row = w.v.data() + g * n * k;
+    row[0] = half(0x1p-24f);
+    row[1] = half(-0.f);
+    row[2] = half(-0x1.fep-3f);
+    row[group * k] = half(0.25f);
+    row[2 * group * k + 256] = half(-0.5f);
+    row[3 * group * k + 512] = half(0.125f + 0x1p-13f);
+    row[n * k - 1] = half(1.f);
+  }
+  w.send();
+  for (int g = 0; g < 3; ++g) {
+    pack_projection_f16(cache[g], w.p + g * n * k, n, layout);
+    std::vector<std::uint32_t> flags(n / group);
+    ok(cudaMemcpy(flags.data(), cache[g].data.p + n * PackedProjection::kPayloadWords,
+                  flags.size() * sizeof(flags[0]), cudaMemcpyDeviceToHost));
+    for (int j = 0; j < n / group; ++j)
+      if (flags[j] != ((j >= 1 && j <= 3) || j == n / group - 1))
+        throw std::runtime_error("incorrect packed projection fallback");
+  }
+  // Compare the complete outputs and their guards with the ordinary kernels.
+  auto compare = [](auto& out, auto reference, auto packed) {
+    using T = std::decay_t<decltype(out.v[0])>;
+    auto run = [&](auto fn) {
+      std::fill(out.v.begin(), out.v.end(), T(-123.f));
+      out.send();
+      fn();
+      out.receive();
+    };
+    run(reference);
+    const auto expected = out.v;
+    run(packed);
+    if (std::memcmp(expected.data(), out.v.data(), expected.size() * sizeof(expected[0])))
+      throw std::runtime_error("packed projection output mismatch");
+  };
+  for (int m : {7, 1, 5, 2, 4, 3, 6, 16, 8, 11, 12, 10, 9, 15, 13, 14}) {
+    if (gemm != (m >= 8)) continue;
+    if (gemm) {
+      Buffer<float> planes(4 * stride);
+      compare(planes, [&] {
+        SplitKResidual parts;
+        rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, w.p, true,
+            planes.p, planes.v.size() * sizeof(float), y.p, &parts);
+        if (parts.address != rwkv::vk::bda(planes.p))
+          throw std::runtime_error("missing reference FP32 partials");
+      }, [&] { packed_projection_launch(nullptr, m, x.p, cache[0], planes.p, PackedOutput::Partial4); });
+    }
+    compare(logits, [&] {
+      rwkv7_v3a_linear_f16_orig_f32out_launch(nullptr, m, k, n, x.p, w.p, nullptr, 0, logits.p);
+    }, [&] { packed_projection_launch(nullptr, m, x.p, cache[0], logits.p, PackedOutput::Float); });
+    compare(y, [&] {
+      rwkv7_vk_linear_f16_ws_relu_sq_launch(nullptr, m, k, n, x.p, w.p, true, nullptr, 0, y.p);
+    }, [&] { packed_projection_launch(nullptr, m, x.p, cache[0], y.p, PackedOutput::ReluSquare); });
+    compare(y, [&] {
+      rwkv7_vk_linear_f16_3way_launch(nullptr, m, k, n, x.p, x.p + stride, x.p + 2 * stride,
+          w.p, w.p + n * k, w.p + 2 * n * k, y.p, y.p + stride, y.p + 2 * stride);
+    }, [&] {
+      packed_rkv_launch(nullptr, m, x.p, x.p + stride, x.p + 2 * stride, cache,
+                        y.p, y.p + stride, y.p + 2 * stride, false);
+    });
+  }
+  // A nonfinite row must stay on the raw path, regardless of NaN payload.
+  w.v[0] = half(std::numeric_limits<float>::infinity());
+  w.v[k * 4 * group] = half(std::numeric_limits<float>::quiet_NaN());
+  w.send();
+  pack_projection_f16(cache[0], w.p, n, layout);
+  std::uint32_t flags[5];
+  ok(cudaMemcpy(flags, cache[0].data.p + n * PackedProjection::kPayloadWords, sizeof(flags), cudaMemcpyDeviceToHost));
+  if (!flags[0] || !flags[4]) throw std::runtime_error("nonfinite packed projection weight accepted");
+  std::cout << (gemm ? "36 bitwise packed GEMM" : "21 bitwise packed GEMV") << " comparisons with fallback\n";
+}
+
+// Compare every partial and result with the original GEMV or CM2 kernel.
+// Include empty and dense tiles, signed zeros and single active rows.
+static void check_ffn_compaction(Buffer<half>& matrix) {
+  const auto* weight = matrix.p;
+  constexpr int k = 16384, n = 4096;
+  Buffer<half> x(32 * k), y(33 * n);
+  Buffer<float> ws(5 * 32 * n + 64);
+  std::mt19937 rng(914);
+  for (int r = 0; r < 32; ++r) {
+    for (int j = 0; j < k; ++j) {
+      // Exercise empty and full tiles, both sides of an unroll boundary,
+      // then sparse tiles with a different pattern for each batch row.
+      constexpr int counts[] = {0, 256, 1, 15, 16, 17, 255, 0};
+      const bool active = j < 2048 ? j % 256 < counts[j / 256] : (j % 41 == r || (j > 4096 && j < 4608));
+      const float value = (int(rng() % 8192) - 4095.5f) / 4096.f;
+      x.v[r * k + j] = half(active ? value : (j & 1 ? -0.f : 0.f));
+    }
+    // The smallest nonzero half must still read the original weight row.
+    x.v[r * k + k - 1 - r] = half(0x1p-24f);
+  }
+  x.send();
+  for (int m : {1, 4, 2, 3, 7, 5, 6, 8, 16, 17, 9, 32, 15, 10, 14, 11, 13, 12,
+                18, 31, 19, 30, 20, 29, 21, 28, 22, 27, 23, 26, 24, 25}) {
+    const auto bytes = ws.v.size() * sizeof(float);
+    const auto splits = rwkv7_vk_linear_f16_plan_splits(m, k, n, false, bytes);
+    auto run = [&](bool finite, SplitKResidual* parts = nullptr) {
+      std::fill(y.v.begin(), y.v.end(), half(-123));
+      std::fill(ws.v.begin(), ws.v.end(), -321.f);
+      y.send();
+      ws.send();
+      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, y.p, parts, finite);
+      y.receive();
+      ws.receive();
+      if (float(y.v[m * n]) != -123.f || ws.v[splits * m * n] != -321.f)
+        throw std::runtime_error("FFN value guard overwritten");
+    };
+    run(false);
+    const auto direct = y.v;
+    const auto partials = ws.v;
+    run(true);
+    if (std::memcmp(direct.data(), y.v.data(), direct.size() * sizeof(half)) ||
+        std::memcmp(partials.data(), ws.v.data(), bytes))
+      throw std::runtime_error("FFN value projection mismatch");
+    if (m >= 8 && splits == 5) {
+      SplitKResidual parts{0, 5};
+      run(true, &parts);
+      if (parts.address != rwkv::vk::bda(ws.p) || std::memcmp(partials.data(), ws.v.data(), bytes))
+        throw std::runtime_error("deferred FFN value partials mismatch");
+    }
+    if (m == 8) {
+      // The final output can overlap the activation when the reduction
+      // is separate. Staging offsets there would overwrite unread data.
+      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, x.p, nullptr, true);
+      ok(cudaMemcpy(y.v.data(), x.p, m * n * sizeof(half), cudaMemcpyDeviceToHost));
+      if (std::memcmp(direct.data(), y.v.data(), m * n * sizeof(half)))
+        throw std::runtime_error("in-place FFN value fallback mismatch");
+      x.send();
+    }
+  }
+  std::cout << "32 bitwise FFN value and Split-K workspace comparisons\n";
+
+  // The sparse path rounds each of 64 partials to FP16. A two-row
+  // launch uses the original kernel, so its first row is a reference.
+  constexpr int plane = 64 * n;
+  Buffer<half> tiles(2 * plane);
+  // Padding refers to weight row zero. A padded FMA with infinity would
+  // produce NaN even though the first activation tile is entirely zero.
+  const half inf(std::numeric_limits<float>::infinity());
+  ok(cudaMemcpy(matrix.p, &inf, sizeof(half), cudaMemcpyHostToDevice));
+  rwkv7_cmix_sparse_multi_launch(nullptr, 2, n, k, x.p, weight, y.p, tiles.p);
+  tiles.receive();
+  y.receive();
+  const auto reference = tiles.v;
+  const auto output = y.v;
+  std::fill(tiles.v.begin(), tiles.v.end(), half(-321));
+  std::fill(y.v.begin(), y.v.end(), half(-123));
+  tiles.send();
+  y.send();
+  rwkv7_cmix_sparse_down_relu_one_launch(nullptr, n, k, x.p, weight, y.p, true, nullptr, tiles.p);
+  tiles.receive();
+  y.receive();
+  ok(cudaMemcpy(matrix.p, matrix.v.data(), sizeof(half), cudaMemcpyHostToDevice));
+  if (std::memcmp(tiles.v.data(), reference.data(), plane * sizeof(half)) ||
+      std::memcmp(y.v.data(), output.data(), n * sizeof(half)) ||
+      float(tiles.v[plane]) != -321.f || float(y.v[n]) != -123.f)
+    throw std::runtime_error("sparse FFN partial or reduction mismatch");
+  std::cout << "64 bitwise sparse FFN partials and final reduction matched\n";
+}
+
+// Compare the optional NK weights against the original KN path, including
+// the entire FP32 workspace and the guard rows. Use dense inputs so that a
+// change in dot product order or partition boundaries is observable.
+static void check_ffn_transpose(const Buffer<half>& kn) {
+  constexpr int k = 16384, n = 4096;
+  rwkv7_fast_v4::DeviceBuffer<std::uint16_t> nk;
+  nk.resize(k * n, "test FFN transpose");
+  rwkv7_v4_f16_transpose_launch(nullptr, reinterpret_cast<const std::uint16_t*>(kn.p), nk.p, k, n);
+  Buffer<half> x(256 * k), y(257 * n);
+  // Deliberately large enough for four partitions at 33..64 rows.
+  // The cached path must still use the original KN partition count.
+  constexpr std::size_t bytes = (2 * 256 * n + 64) * sizeof(float);
+  rwkv7_fast_v4::DeviceBuffer<unsigned char> ws;
+  ws.resize(bytes, "test FFN workspace");
+  std::vector<unsigned char> partials(bytes);
+  std::mt19937 rng(923);
+  for (auto& v : x.v) v = half((int(rng() % 8192) - 4095.5f) / 4096.f);
+  x.send();
+  // The 256-row plan already splits at K=8192. Use its first m rows
+  // as an independent reference for all shorter two-plane projections.
+  const char* option = std::getenv("RWKV_VULKAN_FFN_SPLIT_K");
+  const bool opt_in = option && std::strcmp(option, "2") == 0;
+  const auto pad = (0ull - rwkv::vk::bda(ws.p)) & 255ull;
+  rwkv7_vk_linear_f16_ws_launch(nullptr, 256, k, n, x.p, kn.p, false, ws.p, bytes, y.p, nullptr);
+  y.receive();
+  const auto padded = y.v;
+  std::vector<unsigned char> planes(bytes);
+  ok(cudaMemcpy(planes.data(), ws.p, bytes, cudaMemcpyDeviceToHost));
+  int checks = 0;
+  for (int m : {33, 48, 63, 64, 65, 79, 80, 95, 96, 97, 112, 127, 128, 129, 144, 159, 160,
+                161, 192, 193, 208, 223, 224, 225, 255, 256}) {
+    for (bool direct : {false, true}) {
+      auto run = [&](bool transpose) {
+        std::fill(y.v.begin(), y.v.end(), half(-123));
+        y.send();
+        ok(cudaMemset(ws.p, 0x5a, bytes));
+        const auto* cached = reinterpret_cast<const half*>(nk.p);
+        if (direct) {
+          rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, transpose ? cached : kn.p,
+                                       transpose, nullptr, 0, y.p, nullptr);
+        } else {
+          rwkv7_server::modeling::linear_ffn_value_dense_launch(
+              nullptr, true, m, k, n, x.p, kn.p, ws, y.p, nullptr, true, transpose ? cached : nullptr);
+        }
+        y.receive();
+        ok(cudaMemcpy(partials.data(), ws.p, bytes, cudaMemcpyDeviceToHost));
+      };
+      run(false);
+      const auto ref = y.v;
+      const auto ref_partials = partials;
+      run(true);
+      if (std::memcmp(y.v.data(), ref.data(), ref.size() * sizeof(half)) || partials != ref_partials)
+        throw std::runtime_error("FFN transpose changed partials or output");
+      if (!direct) {
+        const bool default_split = m <= 128 || m == 256;
+        const bool split = default_split || opt_in;
+        const std::size_t plane = m * n * sizeof(float);
+        const std::size_t two_planes = 2 * plane + 256;
+        const auto need = rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false, true);
+        if (need != (split ? two_planes : 0) ||
+            rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false) != (default_split ? two_planes : 0))
+          throw std::runtime_error("FFN decode workspace size mismatch");
+        const auto guard = [](unsigned char b) { return b == 0x5a; };
+        if (!std::all_of(partials.begin(), partials.begin() + pad, guard) ||
+            !std::all_of(partials.begin() + pad + (split ? 2 * plane : 0), partials.end(), guard) ||
+            !std::all_of(y.v.begin() + m * n, y.v.end(), [](half v) { return float(v) == -123.f; }))
+          throw std::runtime_error("FFN decode guard overwritten");
+        if (split && (std::memcmp(y.v.data(), padded.data(), m * n * sizeof(half)) ||
+                      std::memcmp(partials.data() + pad, planes.data() + pad, plane) ||
+                      std::memcmp(partials.data() + pad + plane,
+                                  planes.data() + pad + 256 * n * sizeof(float), plane)))
+          throw std::runtime_error("FFN decode changed the two-part reference");
+      }
+      if (direct && (m == 65 || m == 96 || m == 97 || m == 128 || m == 129 || m == 159 || m == 193)) {
+        // A workspace one byte short after alignment must fall back to
+        // direct output. Above 128 rows the generic path never splits.
+        for (bool finite_decode : {false, true}) {
+          const auto limit = (finite_decode || m <= 128) ? pad + 2 * m * n * sizeof(float) - 1 : bytes;
+          std::fill(y.v.begin(), y.v.end(), half(-123));
+          y.send();
+          rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, kn.p, false, ws.p, limit, y.p,
+                                       nullptr, finite_decode);
+          y.receive();
+          ok(cudaMemcpy(partials.data(), ws.p, bytes, cudaMemcpyDeviceToHost));
+          if (std::memcmp(y.v.data(), ref.data(), ref.size() * sizeof(half)) || partials != ref_partials)
+            throw std::runtime_error("FFN decode workspace fallback mismatch");
+        }
+      }
+      ++checks;
+    }
+  }
+  std::cout << checks << " bitwise FFN transpose and workspace comparisons\n";
+}
+
+// A limited workspace can force three splits instead of four. The new
+// BK=128 tile must still split K at 22 and 44 logical tiles of 64.
+static void check_attention_three_splits(const Buffer<half>& weight) {
+  constexpr int c = 4096, first = 22 * 64, second = 44 * 64;
+  for (int m : {8, 33}) {
+    const int plane = m * c;
+    Buffer<half> x(plane), y(plane);
+    Buffer<float> ws(3 * plane + 64);
+    const auto bytes = ws.v.size() * sizeof(float);
+    if (rwkv7_vk_linear_f16_plan_splits(m, c, c, true, bytes) != 3)
+      throw std::runtime_error("expected three attention splits");
+    std::fill(x.v.begin(), x.v.end(), half(0));
+    for (int r = 0; r < m; ++r) {
+      x.v[r * c + first - 1 - r] = x.v[r * c + second - 1 - r] = half(1);
+      x.v[r * c + first + r] = x.v[r * c + second + r] = half(-1);
+    }
+    x.send();
+    rwkv7_vk_linear_f16_ws_launch(nullptr, m, c, c, x.p, weight.p, true,
+                                 ws.p, bytes, y.p, nullptr);
+    ws.receive();
+    y.receive();
+    const auto pad = ((0ull - rwkv::vk::bda(ws.p)) & 255ull) / sizeof(float);
+    const float* partial = ws.v.data() + pad;
+    for (int i = 0; i < plane; ++i) {
+      const int r = i / c;
+      const half* w = weight.v.data() + (i % c) * c;
+      const float a = float(w[first - 1 - r]);
+      const float b = float(w[second - 1 - r]) - float(w[first + r]);
+      const float d = -float(w[second + r]);
+      if (partial[i] != a || partial[plane + i] != b || partial[2 * plane + i] != d ||
+          float(y.v[i]) != float(half(a + b + d)))
+        throw std::runtime_error("attention split boundary mismatch");
+    }
+  }
+}
+
+// Use two nonzero inputs per row so we can check every column at the real
+// 7.2B dimensions without doing a full CPU GEMM. The two terms lie on
+// opposite sides of the value projection's Split-K boundary.
+static void check_wide_cm2() {
+  const auto& caps = rwkv::vk::caps();
+  if (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u) return;
+  constexpr int c = 4096, f = 4 * c, rows = 256;
+  Buffer<half> weight(c * f), x(rows * f), y((rows + 1) * f);
+  Buffer<float> ws(5 * rows * c + 64);
+  std::mt19937 rng(351);
+  for (auto& w : weight.v) w = half((int(rng() % 31) - 15) / 16.f);
+  weight.send();
+  check_ffn_compaction(weight);
+  check_ffn_transpose(weight);
+  check_attention_three_splits(weight);
+  enum class Projection { Key, Value, ValueNoWorkspace, Rkv, Attention };
+  for (auto op : {Projection::Key, Projection::Value, Projection::ValueNoWorkspace,
+                  Projection::Rkv, Projection::Attention}) {
+    const bool value = op == Projection::Value || op == Projection::ValueNoWorkspace;
+    const int k = value ? f : c;
+    const int n = op == Projection::Key ? f : c;
+    const int groups = op == Projection::Rkv ? 3 : 1;
+    std::fill(x.v.begin(), x.v.end(), half(0));
+    for (int r = 0; r < rows; ++r) {
+      // Exercise both ends of the K loop as well as the split boundary.
+      // Dyadic coefficients keep the reference dot products exact.
+      for (int g = 0; g < groups; ++g) {
+        const int base = (g * rows + r) * k;
+        x.v[base] = half(0.5f * (g + 1));
+        x.v[base + k / 2 - 1 - r] = half(1);
+        x.v[base + k / 2 + r] = half(-1);
+        x.v[base + k - 1] = half(-0.25f);
+      }
+    }
+    x.send();
+    for (int m : {8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 97, 127, 128, 129, 144,
+                  159, 160, 161, 176, 191, 192, 193, 208, 223, 224, 225, 240, 255, 256}) {
+      // At M=256 test both the FP32 partial planes and direct FP16 store.
+      const bool direct = op == Projection::ValueNoWorkspace;
+      if (direct && m != 256) continue;
+      const int stride = (m + 1) * n;
+      std::fill(y.v.begin(), y.v.end(), half(-123));
+      y.send();
+      if (op == Projection::Rkv) {
+        rwkv7_vk_linear_f16_3way_launch(nullptr, m, c, c, x.p, x.p + rows * c, x.p + 2 * rows * c,
+            weight.p, weight.p + c * c, weight.p + 2 * c * c,
+            y.p, y.p + stride, y.p + 2 * stride);
+      } else if (op == Projection::Key) {
+        rwkv7_vk_linear_f16_ws_relu_sq_launch(
+            nullptr, m, c, f, x.p, weight.p, true, nullptr, 0, y.p);
+      } else {
+        rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, c, x.p, weight.p, op == Projection::Attention,
+                                     direct ? nullptr : ws.p, direct ? 0 : ws.v.size() * sizeof(float), y.p, nullptr);
+      }
+      y.receive();
+      for (int g = 0; g < groups; ++g) {
+        auto w = [&](int j, int col) {
+          return float(weight.v[value ? j * c + col : (g * c + col) * c + j]);
+        };
+        for (int r = 0; r <= m; ++r) {
+          for (int col = 0; col < n; ++col) {
+            float ref = -123.f;
+            if (r < m) {
+              ref = 0.5f * (g + 1) * w(0, col) + w(k / 2 - 1 - r, col)
+                  - w(k / 2 + r, col) - 0.25f * w(k - 1, col);
+              if (op == Projection::Key) ref = ref > 0.f ? ref * ref : 0.f;
+            }
+            if (float(y.v[g * stride + r * n + col]) != float(half(ref))) {
+              std::cerr << "M=" << m << " K=" << k << " N=" << n << " group=" << g
+                        << " row=" << r << " column=" << col << '\n';
+              throw std::runtime_error("wide CM2 projection or guard mismatch");
+            }
+          }
+        }
+      }
+    }
+  }
+  std::cout << "Wide CM2 FFN, RKV and attention projections matched all rows and guards\n";
+}
+
+// Exercise the actual vocabulary width, including a partial 96-column
+// tile. A small term at K-1 distinguishes FP32 output from an FP16 round trip.
+static void check_vocabulary_head() {
+  const auto& caps = rwkv::vk::caps();
+  if (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u) return;
+  constexpr int k = 4096, n = 65536, rows = 256, chunk = 1024;
+  rwkv7_fast_v4::DeviceBuffer<half> w;
+  w.resize(n * k, "test vocabulary head");
+  Buffer<half> x(rows * k);
+  Buffer<float> y((rows + 1) * n);
+  std::vector<half> block(chunk * k, half(0));
+  auto leading = [](int r, int j) { return 1 + (73 * j + 17 * r) % chunk; };
+  for (int j = 0; j < chunk; ++j)
+    for (int r = 0; r < rows; ++r) block[j * k + r] = half(leading(r, j));
+  for (int col = 0; col < n; col += chunk) {
+    for (int j = 0; j < chunk; ++j) block[j * k + k - 1] = half(1 + col / chunk);
+    ok(cudaMemcpy(w.p + col * k, block.data(), block.size() * sizeof(half), cudaMemcpyHostToDevice));
+  }
+  std::fill(x.v.begin(), x.v.end(), half(0));
+  for (int r = 0; r < rows; ++r) {
+    x.v[r * k + r] = half(1);
+    x.v[r * k + k - 1] = half(1.f / 8192);
+  }
+  x.send();
+  for (int m : {128, 129, 159, 160, 161, 192, 193, 255, 256}) {
+    std::fill(y.v.begin(), y.v.end(), -123.f);
+    y.send();
+    rwkv7_v3a_linear_f16_orig_f32out_launch(nullptr, m, k, n, x.p, w.p, nullptr, 0, y.p);
+    y.receive();
+    for (int r = 0; r <= m; ++r) {
+      for (int j = 0; j < n; ++j) {
+        const float ref = r == m ? -123.f : leading(r, j) + (1 + j / chunk) / 8192.f;
+        if (y.v[r * n + j] != ref) throw std::runtime_error("vocabulary head or guard mismatch");
+      }
+    }
+  }
+  std::cout << "9 exact FP32 vocabulary heads and guard rows\n";
+}
 
 // Two four-row groups share a weight tile. Check both halves of the
 // column grid, the last partial subgroup and the unused row after each output.
@@ -36,7 +478,7 @@ static void check_nk(std::mt19937& rng, int m, int k, int n) {
   y.send();
   rwkv7_vk_linear_f16_3way_launch(
       nullptr, m, k, n, x.p, x.p + m * k, x.p + 2 * m * k, w.p, w.p + n * k, w.p + 2 * n * k,
-      y.p, y.p + stride, y.p + 2 * stride, nullptr, 0, false);
+      y.p, y.p + stride, y.p + 2 * stride);
   rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, w.p, true, ws.p,
                                ws.v.size() * sizeof(float), y.p + 3 * stride, nullptr);
   y.receive();
@@ -58,10 +500,10 @@ static void check_nk(std::mt19937& rng, int m, int k, int n) {
 // The same inputs must survive routing to FP16 outputs or FP32 Split-K
 // planes. Offset the second output by one half when using scratch so
 // the scalar reducer runs alongside the vectorized groups.
-static void check_rank_in(std::mt19937& rng, int m, int k, bool gaps = false) {
-  constexpr int width = 96;
-  const int rank[] = {gaps ? 0 : 32, 36, gaps ? 0 : width, 64};
-  Buffer<half> x(4 * m * k), w(4 * width * k), y(4 * m * width);
+static void check_rank_in(std::mt19937& rng, int m, int k, const std::array<int, 4>& rank) {
+  const int width = *std::max_element(rank.begin(), rank.end());
+  const int pitch = m * width + 64;  // Leave a full column tile after the largest output.
+  Buffer<half> x(4 * m * k), w(4 * width * k), y(4 * pitch);
   Buffer<float> ws(4 * 4 * m * width + 256);
   for (auto& a : x.v) a = half((int(rng() % 15) - 7) / 16.f);
   for (auto& a : w.v) a = half((int(rng() % 15) - 7) / 16.f);
@@ -74,7 +516,7 @@ static void check_rank_in(std::mt19937& rng, int m, int k, bool gaps = false) {
   for (const auto [planes, defer] : cases) {
     DeferredRankIn reduction{};
     const bool shifted = planes != 0;
-    auto offset = [&](int g) { return g * m * width + (g == 1 && shifted ? 1 : 0); };
+    auto offset = [&](int g) { return g * pitch + (g == 1 && shifted ? 1 : 0); };
     auto output = [&](int g) { return y.p + offset(g); };
     const int bytes = (planes * m * (rank[0] + rank[1] + rank[2] + rank[3]) + 256) * sizeof(float);
     for (auto& a : y.v) a = half(-123.f);
@@ -83,7 +525,8 @@ static void check_rank_in(std::mt19937& rng, int m, int k, bool gaps = false) {
         nullptr, m, k, rank[0], rank[1], rank[2], rank[3],
         input(0), input(1), input(2), input(3), weight(0), weight(1), weight(2), weight(3),
         output(0), output(1), output(2), output(3), nullptr, false, false, false,
-        planes ? ws.p : nullptr, planes ? bytes : 0, defer ? &reduction : nullptr);
+        planes ? ws.p : nullptr, planes ? bytes : 0, defer ? &reduction : nullptr,
+        m == 8 && k == 4096 ? DecodeProjection::PackedGemm : DecodeProjection::Standard);
     const char* flag = std::getenv("RWKV_VULKAN_LR_CM2");
     if (defer && m == 16 && rwkv::vk::caps().coop_mat2 && (!flag || *flag != '0') && !reduction.pending())
       throw std::runtime_error("missing deferred rank-in reduction");
@@ -94,10 +537,9 @@ static void check_rank_in(std::mt19937& rng, int m, int k, bool gaps = false) {
     }
     y.receive();
     for (int g = 0; g < 4; ++g) {
-      if (rank[g] == 0) {
-        for (int i = 0; i < m * width; ++i)
-          if (float(y.v[offset(g) + i]) != -123.f)
-            throw std::runtime_error("rank-in wrote an empty group");
+      for (int i = g * pitch; i < (g + 1) * pitch; ++i) {
+        if (i >= offset(g) && i < offset(g) + m * rank[g]) continue;
+        if (float(y.v[i]) != -123.f) throw std::runtime_error("rank-in guard overwritten");
       }
       for (int row = 0; row < m; ++row) {
         for (int col = 0; col < rank[g]; ++col) {
@@ -156,8 +598,8 @@ static void check_rank_out(std::mt19937& rng, int m, int n, bool preact = false,
 
 // The extra column forces the generic rank-out path. Keep non-saturated
 // activations and random weights so changes in rounding or K order surface.
-static void compare_rank_out_columns(std::mt19937& rng, int m, int gate) {
-  constexpr int n = 64, stride = 512;
+static void compare_rank_out_columns(std::mt19937& rng, int m, int gate, int n = 64) {
+  constexpr int stride = 512;
   Buffer<half> x(3 * m * stride), w(3 * (n + 1) * stride);
   Buffer<half> actual(3 * m * n + 32), reference(3 * m * (n + 1));
   std::uniform_real_distribution<float> sample(-1.f, 1.f);
@@ -171,7 +613,8 @@ static void compare_rank_out_columns(std::mt19937& rng, int m, int gate) {
     rwkv7_v3a_linear_wag_rank_out_f16_launch(
         nullptr, m, c, 96, 64, gate, x.p, x.p + m * stride, x.p + 2 * m * stride,
         w.p, w.p + (n + 1) * stride, w.p + 2 * (n + 1) * stride,
-        dst.p, dst.p + m * c, dst.p + 2 * m * c, false, false);
+        dst.p, dst.p + m * c, dst.p + 2 * m * c, false, false,
+        m == 8 && c == 4096 ? DecodeProjection::PackedGemm : DecodeProjection::Standard);
     dst.receive();
   };
   project(actual, n);
@@ -182,6 +625,61 @@ static void compare_rank_out_columns(std::mt19937& rng, int m, int gate) {
   }
   for (int i = 3 * m * n; i < 3 * m * n + 32; ++i)
     if (float(actual.v[i]) != -123.f) throw std::runtime_error("rank-out guard overwritten");
+}
+
+// Keep the reference on the generic rank-out shaders with 32 extra
+// columns. The first 4096 columns have identical inputs in each row.
+static void check_wide_gate() {
+  if (!rwkv::vk::caps().coop_mat2 || !rank_in_preact(16)) return;
+  constexpr int n = 4096, padded = n + 32, rows = 64;
+  constexpr int v_offset = 128 + 128 + 480, ranks = v_offset + 96;
+  Buffer<half> x(rows * ranks), w(padded * ranks), bias(padded);
+  Buffer<half> actual(4 * rows * n + 32), reference(4 * rows * padded + 32);
+  Buffer<half> first(rows * padded);
+  std::mt19937 rng(54);
+  std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+  for (auto* buf : {&x, &w, &bias}) {
+    for (auto& v : buf->v) v = half(sample(rng));
+    buf->send();
+  }
+  for (int m : {33, 47, 48, 63, 64}) {
+    for (int groups : {3, 4}) {
+      auto run = [&](Buffer<half>& y, int c) {
+        const int plane = m * c;
+        std::fill(y.v.begin(), y.v.end(), half(-123));
+        if (groups == 4) {
+          for (int i = 0; i < plane; ++i) {
+            y.v[3 * plane + i] = half((i / c + (i % c) % 23) / 128.f);
+            first.v[i] = half((i / c - (i % c) % 17) / 32.f);
+          }
+          first.send();
+        }
+        y.send();
+        if (groups == 3) {
+          rwkv7_v3a_linear_wag_rank_out_f16_launch(
+              nullptr, m, c, 128, 128, 480, x.p, x.p + m * 128, x.p + m * 256,
+              w.p, w.p + padded * 128, w.p + padded * 256,
+              y.p, y.p + plane, y.p + 2 * plane, true, true);
+        } else {
+          auto* v = y.p + 3 * plane;
+          rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+              nullptr, m, c, 128, 128, 480, 96, x.p, x.p + m * 128, x.p + m * 256, x.p + m * v_offset,
+              w.p, w.p + padded * 128, w.p + padded * 256, w.p + padded * v_offset,
+              v, first.p, bias.p, y.p, y.p + plane, y.p + 2 * plane, v, false, true, true);
+        }
+        y.receive();
+        for (int i = groups * plane; i < groups * plane + 32; ++i)
+          if (float(y.v[i]) != -123.f) throw std::runtime_error("wide gate guard overwritten");
+      };
+      run(actual, n);
+      run(reference, padded);
+      for (int r = 0; r < groups * m; ++r) {
+        if (std::memcmp(actual.v.data() + r * n, reference.v.data() + r * padded, n * sizeof(half)))
+          throw std::runtime_error("wide gate rank-out mismatch");
+      }
+    }
+  }
+  std::cout << "10 bitwise 480-wide gate comparisons including in-place residuals\n";
 }
 
 // Set the fourth bias to cancel the dot product exactly. The residual
@@ -207,7 +705,7 @@ static void check_rank_out_residual(std::mt19937& rng, int m, int n, int k = 96,
   rwkv7_v3a_linear_wagv_rank_out_f16_launch(
       nullptr, m, n, k, k, k, k, x.p, x.p, x.p, x.p, w.p, w.p, w.p, w.p,
       v.p, first.p, bias.p + bias_offset, y.p, y.p + m * n, y.p + 2 * m * n, in_place ? v.p : y.p + 3 * m * n,
-      false, true, preact);
+      false, true, preact, m == 8 && n == 4096 ? DecodeProjection::PackedGemm : DecodeProjection::Standard);
   y.receive();
   if (in_place)
     ok(cudaMemcpy(y.v.data() + 3 * m * n, v.p, m * n * sizeof(half), cudaMemcpyDeviceToHost));
@@ -222,6 +720,12 @@ static void check_rank_out_residual(std::mt19937& rng, int m, int n, int k = 96,
 }
 
 int main() {
+  check_finite_weights();
+  check_packed_projection(rwkv7_server::modeling::PackedLayout::Row);
+  check_packed_projection(rwkv7_server::modeling::PackedLayout::Fragment);
+  check_wide_cm2();
+  check_vocabulary_head();
+  check_wide_gate();
   std::mt19937 rng(816);
   struct Shape { int m, k, n; bool scratch = true; };
   // With 32 splits, K=1056 has empty trailing splits. K=16384 fills
@@ -268,10 +772,18 @@ int main() {
     ++cases;
   }
   std::cout << cases << " exact FP16 KN projections\n";
-  for (int m : {16, 64, 128}) check_rank_in(rng, m, 640);
-  for (int m : {4, 8, 12}) check_rank_in(rng, m, 2560);
-  for (int m : {32, 256}) check_rank_in(rng, m, 640, true);
+  for (int m : {16, 64, 128}) check_rank_in(rng, m, 640, {32, 36, 96, 64});
+  for (int m : {4, 8, 12}) check_rank_in(rng, m, 2560, {32, 36, 96, 64});
+  for (int m : {32, 256}) check_rank_in(rng, m, 640, {0, 36, 0, 64});
   std::cout << "32 exact FP16 rank-in comparisons\n";
+  if (rwkv::vk::caps().coop_mat2 && rwkv::vk::caps().cm2_max_wg_size >= 256u) {
+    // Check the real hidden width with both full and partial row tiles.
+    for (int m : {16, 17, 32, 33, 127, 128, 129, 256, 257}) check_rank_in(rng, m, 4096, {32, 32, 96, 64});
+    check_rank_in(rng, 65, 4096, {0, 32, 0, 64});
+    // The 7.2B gate and value end on half tiles with 64-column groups.
+    for (int m : {8, 16, 32, 33}) check_rank_in(rng, m, 4096, {128, 128, 480, 96});
+    std::cout << "56 exact wide FP16 rank-in comparisons\n";
+  }
   for (int m : {1, 4, 8, 12, 65, 128}) check_rank_out(rng, m, 72);
   for (int m : {16, 32, 33, 64, 128, 256}) check_rank_out_residual(rng, m, 72);
   // Alternate complete tiles with tails so a cached pipeline cannot
@@ -307,6 +819,13 @@ int main() {
     check_nk(rng, m, 97, 123);
   }
   std::cout << "12 exact FP16 NK and three-way comparisons\n";
+  if (rwkv::vk::caps().coop_mat2) {
+    for (int m : {2, 8, 3, 4, 5, 6, 7}) {
+      compare_rank_out_columns(rng, m, 320, 4096);
+      check_rank_out_residual(rng, m, 4096, 192, 0, true);
+    }
+    std::cout << "7 bitwise 4096-wide rank-out comparisons and 7 in-place residuals\n";
+  }
   for (int m = 9; m <= 15; ++m) {
     for (int gate : {160, 256, 288, 320, 512}) compare_rank_out_columns(rng, m, gate);
     check_rank_out_residual(rng, m, 96, 320, 0, true);

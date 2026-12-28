@@ -20,22 +20,86 @@ RWKV_VULKAN_DISABLE_COOP=1 ctest --test-dir build-vulkan --output-on-failure
 - Loads `libvulkan.so.1` dynamically at runtime via `dlopen` (no hard link dependency on Vulkan loader).
 - Automatically prefers discrete GPUs and excludes integrated GPUs when a discrete GPU is present.
 
-Four optional tests cover FP16 KN and low-rank projections, W8A16 projections, one-step WKV decode and repeated prefill. The projection checks exercise shape and Split-K changes, three workspace sizes, aligned and offset outputs, partial tiles, empty rank groups and the value residual. The decode test compares state and outputs across batch sizes, including indexed and unaligned state. The prefill test compares logits, shift, WKV state and elapsed counters after each chunk against fresh workspaces. Pass a real model to it.
+Optional tests cover FP16 and W8A16 projections, TimeMix, ChannelMix, WKV decode and repeated prefill. The projection checks exercise shape and Split-K changes, three workspace sizes, aligned and offset outputs, partial tiles, empty rank groups and the value residual. The decode test compares state and outputs across batch sizes, including indexed and unaligned state. The prefill test compares logits, shift, WKV state and elapsed counters after each chunk against fresh workspaces. Pass a real model to it.
 
 ```sh
-cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan_w8a16_projection_test rwkv_vulkan_wkv_decode_test rwkv_vulkan_prefill_replay_test
+cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan_w8a16_projection_test rwkv_vulkan_wkv_decode_test rwkv_vulkan_prefill_replay_test rwkv_vulkan_tmix_decode_test rwkv_vulkan_cmix_decode_test
 ./build-vulkan/rwkv_vulkan_fp16_projection_test
 ./build-vulkan/rwkv_vulkan_w8a16_projection_test
 ./build-vulkan/rwkv_vulkan_wkv_decode_test
+./build-vulkan/rwkv_vulkan_tmix_decode_test
+./build-vulkan/rwkv_vulkan_cmix_decode_test
 ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth
 ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.rwkvq
+# Optional extended FP16 test. Requires sufficient VRAM for 256 rows and several GiB of host RAM.
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --state-sweep
+# Compare 52 full-vocabulary decode outputs across the large projection tiles
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --wide-sweep
+# Hash three full-vocabulary outputs per batch from 32 through 129
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --mid-sweep
+# Hash six consecutive full-vocabulary outputs for each batch from 7 through 33
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --ffn-sweep
+# Rotate active decode slots and hash all logits and final state tensors
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --indexed-sweep
+# Fixed batch (1 to 256 rows). The optional step count defaults to 360.
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --decode-soak 128
+# Use a longer run to expose late stalls. Compare digests at identical batch and step counts.
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --decode-soak 256 1080
+# The soak test defaults to off. Measure the default model's sparse routing separately.
+./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --decode-soak 1 1080 no-fc
+# Load once and run each batch from 1 through 16 with fresh state.
+RWKV_VULKAN_GEMV_CACHE=1 RWKV_VULKAN_GEMM_CACHE=1 \
+  ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --decode-soak 1-16 1080 no-fc
 ```
 
 ## Benchmarks
 
+The [7.2B end-to-end report](doc/HTTP_7B.md) compares the Vulkan and CUDA Release servers with the same model, vocabulary and request limits. It separates streaming latency, independent concurrent requests, batched generation, model prefill and decode. The [2.9B comparison](doc/HTTP_E2E.md) also covers W8A16.
+
+<details>
+<summary>Earlier measurements and kernel experiments</summary>
+
+[Wave 65](doc/WAVE65.md) tunes the Tier 1 FP16 FFN value multiply without extra weight storage. With dense FFN on the 7.2B checkpoint and RTX PRO 6000 Blackwell, B97, B112 and B128 gained 4.7–4.8% over Wave 64. B128 reached 8,869 tok/s versus 9,610 on CUDA. B96 reached 97.8% of CUDA throughput with a small p95 increase. Use `--mid-sweep` to check every batch from 32 through 129.
+
+[Wave 64](doc/WAVE64.md) tunes Tier 1 FP16 feed-forward projections on the 7.2B checkpoint without extra weight storage. On RTX PRO 6000 Blackwell with dense FFN, sustained throughput improved 1.6–2.0% at B129 and B160 and 2.6–2.7% at B193 and B224. B224 reached 10,154 tok/s versus 13,172 on CUDA. All six measured large batches remain below CUDA.
+
+[Wave 63](doc/WAVE63.md) tunes the Tier 1 FP16 FFN at 8–64 decode rows. On the 7.2B checkpoint and RTX PRO 6000 Blackwell, Vulkan led CUDA by 4.6–8.1% across B17–32 with ordinary weights and `no-fc`. With dense FFN and ordinary weights, B48 and B64 remained 1.9% and 0.9% behind CUDA. The optional 4 GiB transpose cache brought B64 to 5,580 tok/s versus 5,538 on CUDA.
+
+[Wave 62](doc/WAVE62.md) tunes the Tier 1 FP16 RKV and FFN value projections at 129–160 and 193–256 rows. With ordinary weights and dense FFN on the 7.2B checkpoint and RTX PRO 6000 Blackwell, B224 improved from 9,533 to 9,989 tok/s and B256 from 11,039 to 11,398 tok/s. CUDA reached 13,312 and 13,746 tok/s. The new schedules require no extra weight cache. Use `--wide-sweep` to check large-batch outputs.
+
+[Wave 61](doc/WAVE61.md) groups WKV heads at B8–15 and specializes the low-rank projections at B8. With `RWKV_VULKAN_GEMM_CACHE=1` and `no-fc`, the 7.2B model on RTX PRO 6000 Blackwell reached 1,088 tok/s at B8 and 1,232 tok/s at B9. CUDA measured 1,079 and 1,196 tok/s. B8 is close to parity. The new schedules use the existing cache and apply only to ordinary Tier 1 FP16 decode.
+
+[Wave 60](doc/WAVE60.md) adds an independent projection cache for Tier 1 FP16 decode at B8–16. With `RWKV_VULKAN_GEMM_CACHE=1` and `no-fc`, B12 rose from 1,392 to 1,547 tok/s on the same 7.2B model and RTX PRO 6000 Blackwell. CUDA reached 1,558 tok/s. The cache costs 6,529 MiB on this checkpoint.
+
+[Wave 59](doc/WAVE59.md) adds an optional lossless weight cache for Tier 1 FP16 decode at B1–7. With `RWKV_VULKAN_GEMV_CACHE=1` and `no-fc`, the 7.2B model on RTX PRO 6000 Blackwell sustained 186.0 tok/s at B1 and 1,041.5 tok/s at B7. CUDA measured 151.3 and 951.4 tok/s. The cache uses an extra 6.38 GiB on this model. The full logit comparisons matched the previous Vulkan build byte for byte.
+
+[Wave 58](doc/WAVE58.md) fuses existing two-part FP32 reductions into the next normalization at B97–128 and B256 for the 4096-wide Tier 1 FP16 decode path. An opt-in split at B129–255 can change token selection. With this option and ordinary weights, B192 on the 7.2B checkpoint and RTX PRO 6000 Blackwell rose from 9,090 to 10,133 tok/s. CUDA reached 12,088 tok/s.
+
+[Wave 57](doc/WAVE57.md) tunes the Tier 1 FFN and RKV projections at 161–256 rows. On the 7.2B checkpoint and RTX PRO 6000 Blackwell, B256 sustained 11,061 tok/s with ordinary FP16 weights and 11,347 tok/s with the optional 4 GiB cache. CUDA reached 13,841 tok/s. All three runs used `--cmix-sparse off`.
+
+[Wave 56](doc/WAVE56.md) tunes the Tier 1 FFN value and FP32 vocabulary output projections above 128 rows. On the 7.2B checkpoint and RTX PRO 6000 Blackwell, sustained throughput with ordinary weights and `--cmix-sparse off` improved 6.0% at B129 and 4.5% at B160. CUDA still led at both sizes.
+
+[Wave 55](doc/WAVE55.md) tunes Tier 1 FP16 projections at B33–96. On the 7.2B model with the optional 4 GiB FFN transpose cache, two B64 runs sustained 5,575–5,576 tok/s with `--cmix-sparse off`. CUDA measured about 5,538 tok/s. CUDA still led at B80 and B96.
+
+[Wave 54](doc/WAVE54.md) widens the Tier 1 WAG and WAGV input tile at 16–32 and 128–256 rows and processes the FFN key in a single row tile at 193–224 rows. Both changes target FP16 models with 4096 channels and preserve the original Split-K partitions.
+
+[Wave 53](doc/WAVE53.md) tunes the 4096-wide Tier 1 projections at B8–64 and B97–256. On the 7.2B model and RTX PRO 6000 Blackwell, sustained throughput with `off` led CUDA at B8, B16 and B24 and was within 1% at B32. CUDA led at B8 with `no-fc` and at B64 and above with `off`. The optional FFN transpose cache costs 4 GiB on this model.
+
+[Wave 52](doc/WAVE52.md) extends FP16 FFN weight reuse to B17–32. On the 7.2B checkpoint and RTX PRO 6000 Blackwell, B1 with `no-fc` and B17 with `off` were within 0.1% of CUDA in sustained throughput. CUDA still led at B8 with `no-fc` and at B32 with `off`. See the individual reports for tail latency, test inputs and precision comparisons.
+
+[Wave 51](doc/WAVE51.md) covers B1 TimeMix prefetch. [Wave 50](doc/WAVE50.md) covers weight reuse for B8–16 and compares both FFN modes with CUDA on the 7.2B checkpoint.
+
+[Wave 49](doc/WAVE49.md) measures activation compaction, the single-row sparse reduction and low-rank output at small batches. See the separate `off` and `no-fc` comparisons. Both process exact zeros with data-dependent memory traffic.
+
+[Wave 48](doc/WAVE48.md) covers FFN weight reuse for exact zero inputs at B1–7, overlapping projections, indexed decode and CUDA comparisons. The FFN optimization applies to the dense path. Use `--cmix-sparse off` to benchmark it at B1.
+
+[Wave 47](doc/WAVE47.md) measures the FFN projection changes and the B256 slowdown beyond 360 steps. [Wave 46](doc/WAVE46.md) covers clamped tensor addressing, wider RKV tiles and sustained decode. [Wave 45](doc/WAVE45.md) covers the low-rank input optimization and full state regression. [Wave 44](doc/WAVE44.md) compares FP16 Vulkan and CUDA on the G1n 7.2B checkpoint.
+
 See the [2.9B Vulkan and CUDA HTTP comparison](doc/HTTP_E2E.md) for first text latency, end-to-end throughput, concurrent requests and sampling results. The [HTTP client](test/bench_http.py) checks token counts and completion reasons. [Wave 43](doc/WAVE43.md) covers model-only decode and numerical validation.
 
 See [Wave 28 decode measurements](doc/WAVE28.md), [Wave 27 decode measurements](doc/WAVE27.md), [Wave 26 decode measurements](doc/WAVE26.md), [Wave 25 decode measurements](doc/WAVE25.md), [Wave 24 decode measurements](doc/WAVE24.md), [Wave 23 small-batch decode](doc/WAVE23.md), [Wave 22 decode measurements](doc/WAVE22.md), [Wave 21 decode measurements](doc/WAVE21.md) and [Wave 20 prefill and numerical checks](doc/WAVE20.md).
+
+</details>
 
 Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=VULKAN`:
 
@@ -48,7 +112,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 ## Optimization Architecture
 
 - **3-Tier Runtime Compatibility Architecture (Linear / GEMM / GEMV, FP16 & W8A16)**:
-  - **Tier 1 — NVIDIA Blackwell/Hopper `VK_NV_cooperative_matrix2`** (`coop_mat2=1`): single-path `gl_CooperativeMatrixClampModeConstantNV` workgroup-scope tensor-addressing GEMMs (`gemm_f16_cm2_{32x64,32x128,64x64,64x128,128x64,128x128,128x128_bk32}`), floor wave-quantization Split-K, fused Split-K 3-way RKV (`gemm_f16_cm2_3way_{32x64,32x128,64x64,64x128,128x128}` + `gemv_f16_reduce_3way`), CM2 low-rank (`linear_wagv_rank_{in,out}_cm2`), and opt-in W8A16 CM2 (`w8a16_gemm_cm2[_3way]`, enabled via `RWKV_VULKAN_W8_CM2=1`).
+  - **Tier 1** uses workgroup-scope `VK_NV_cooperative_matrix2` where supported. The [projection dispatcher](modeling_rwkv7/kernels/linear/projection.cpp) selects matrix tiles, three-way RKV, low-rank projections and Split-K counts. [CMake](modeling_rwkv7/CMakeLists.txt) lists the compiled variants. W8A16 CM2 is opt-in via `RWKV_VULKAN_W8_CM2=1`.
   - **Tier 2 — Portable Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`require_subgroup_32=true`, forced via `RWKV_VULKAN_DISABLE_COOP2=1`): 2-stage double-buffered `shared uvec4` tiles (`64x64x32`, `64x128x32`, `128x128x32`) with `fast_k32` incremental-pointer `LDG -> HMMA -> STS` software pipelining, L2 CTA swizzling (`BAND=8`), Split-K with vectorized reducers (`gemv_f16_reduce`, `quant_reduce`), fused 3-way R/K/V dispatch (`gemm_f16_coop_nt_3way`, `w8a16_gemm_coop_3way`), the default fused W8A16 `i8x2_to_h2` CoopMat1 path, and SB6 W4/W6 `asym_gemm_coop`.
   - **Tier 3 — Universal Vulkan 1.2 non-coop fallback** (when cooperative matrix is unavailable or `RWKV_VULKAN_DISABLE_COOP=1`): portable subgroup-size GEMV (`gemv_f16_{nk,kn,nk_3way}`, `w8a16_gemv[_3way]` with `uvec4` 16B loads, exact `i8x2_to_h2`, and `M_ROWS=1/4` spec constants) and tiled `64x64x32` register-blocked GEMMs (`gemm_f16_tiled`, `w8a16_gemm`).
   - **W8A16 decode** uses one subgroup per 16×16 tile or eight per 32×64 or 64×64 tile for aligned NK projections with K divisible by 32 and N divisible by 64. Single and 3-way RKV variants share one shader. The single projection keeps the existing Split-K plan.
@@ -58,7 +122,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 - **Kernel Fusions & Vectorization**:
   - **3-in-1 fused decode WKV7**: `rwkv7_wkv_fp16_one_fused` fuses `tmix_kk_a_gate` + WKV7 `T=1` + `tmix_lnx_rkvres_xg` (16B `uvec4` state staging into bank-padded SMEM, exact FP16 FMA order and `rotator1` dither).
   - **Prefill WKV7 `SPLIT_V` pipelining**: `rwkv7_wkv_fp16_v2` uses subgroup shuffle for the first dot product and a 512-byte shared array for packed B/K/W/R coefficients when `SPLIT_V && gl_SubgroupSize == 32`. Other shapes keep the portable workgroup path. The long-sequence W0 addition explicitly rounds to FP16.
-  - **Residual fusion** consumes eligible four-way FP32 Split-K results from FP16 and W8A16 projections with 8–128 rows in add + layer norm, including the decode mix variants. The reduction tree and intermediate FP16 rounding match the standalone reduction.
+  - **Residual fusion** lets add + layer norm consume two, four or five FP32 partial planes on eligible paths. [SplitKResidual](modeling_rwkv7/include/split_k.hpp) tracks the workspace address and plane count. Each reduction preserves the standalone addition order and intermediate FP16 rounding.
   - **Shift updates** for uniform prefill run inside the two mix kernels. The invocation reading the previous shift replaces it with the final token when state updates are enabled.
   - **Fused norm+mix**: `add_layer_norm_tmix_mix6_f16` enabled for `T == 1 && B <= 512`; single-read register-cached `uvec4`/`uvec2` vector paths across normalization, mixing, and `rwkv7_elementwise` (specialized by `SPEC_OP`).
   - **SB6 W4/W6**: fused `asym_gemm_coop` (`vulkan1.3`) preserving exact IEEE binary16 bit-level rounding.
@@ -78,6 +142,10 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_ALLOW_INTEGRATED` | `0` | Set `1` to allow integrated GPUs even when discrete GPUs exist |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 Vulkan 1.2 fallbacks |
+| `RWKV_VULKAN_FFN_SPLIT_K` | unset | Set exactly `2` before startup to split eligible dense 16384 → 4096 FFN value projections at B129–255 during Tier 1 decode. Works with either weight layout. Changes FP32 summation order. Leave unset to reproduce previous results. See [accuracy](doc/WAVE58.md#accuracy). |
+| `RWKV_VULKAN_GEMM_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B8–16 decode. The loader checks for room for the cache plus a 4 GiB reserve. Can be enabled together with the B1–7 cache. See [eligibility](doc/WAVE60.md) and [measurements](doc/WAVE61.md). |
+| `RWKV_VULKAN_GEMV_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B1–7 decode. Keeps the original weights for fallback. Requires room for the cache plus a 4 GiB reserve. See [eligibility and measurements](doc/WAVE59.md). |
+| `RWKV_VULKAN_FFN_TRANSPOSE` | `0` | Set `1` before loading the 4096-wide FP16 PTH model to cache transposed FFN value weights for Tier 1 decode at B33–256. Uses an extra 128 MiB per layer. See [memory requirements](doc/WAVE53.md#optional-ffn-cache) and [dispatch](doc/WAVE55.md#dispatch). |
 | `RWKV_VULKAN_LR_CM2` | `1` | Enable `VK_NV_cooperative_matrix2` low-rank `wag`/`wagv` projections (`0` falls back to CoopMat1) |
 | `RWKV_VULKAN_W8_CM2` | `0` | Opt-in `VK_NV_cooperative_matrix2` W8A16 path (`0` uses faster default CoopMat1 `i8x2_to_h2` path) |
 | `RWKV_W8A16_DEQUANT_MIN_M` | `0` | Diagnostic override for eligible projections at or above this row count. Unpack to FP16, project to FP32, then apply scales. |
@@ -104,12 +172,12 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
   - `normalization/` — `layer_norm.cpp` + fused add/LN/mix shaders
   - `mixing/` — `time_channel_mix.cpp`, `sparse_ffn.cpp` + RWKV7 mix/GroupNorm/sparse FFN shaders
   - `wkv/` — `rwkv7_wkv_fp16_v2.cpp`, `rwkv7_wkv_fp32_v2.cpp` (64-lane/head coalesced `uvec4` staging + `SPLIT_V` prefill mode, fused `rwkv7_wkv_fp16_one_fused`, exact `rotator1` dither)
-  - `linear/` — `projection.cpp` + Tier 1 `VK_NV_cooperative_matrix2` GEMMs (`gemm_f16_cm2_{32x64,32x128,64x64,64x128,128x64,128x128,128x128_bk32}`, `gemm_f16_cm2_3way_{32x64,32x128,64x64,64x128,128x128}`, `linear_wagv_rank_{in,out}_cm2`), Tier 2 `VK_KHR_cooperative_matrix` GEMMs (`gemm_f16_coop_{nt,nn}[_64x128|_128]`, `gemm_f16_coop_nt_3way`), Tier 3 Vulkan 1.2 `gemm_f16_tiled`, subgroup GEMV (`gemv_f16_{nk,kn,nk_3way}`), Split-K reducers (`gemv_f16_reduce`, `gemv_f16_reduce_3way`), and fused WAGV low-rank shaders (`linear_wagv_rank_{in,out}_{f16,coop}`, `linear_wagv_rank_in_reduce`)
+  - `linear/` — [projection dispatch](modeling_rwkv7/kernels/linear/projection.cpp), [optional packed weights](modeling_rwkv7/kernels/linear/packed_projection.cpp), [CM2 multiply](modeling_rwkv7/kernels/linear/shaders/cm2_product.glsl), portable GEMM and GEMV, Split-K reducers and low-rank shaders
 - `modeling_rwkv7/adapters/` — `table.cpp`, `miss/miss_kernels.cpp`, `nora/nora_kernels.cpp` + shaders
 - `modeling_rwkv7/mtp/` — OpenMOSE MTP (`weights.cpp`, `kernels.cpp`, `attention.cpp`, `drafter.cpp`, `speculative_decode.cpp` + 14 shaders)
 - `quant/` — W8A16 (`rwkv_quantized.cpp`, opt-in CM2 `w8a16_gemm_cm2[_3way]`, default coopmat `w8a16_gemm_coop[_64x64|_small|_narrow|_3way]`, `w8a16_gemv[_3way]`, `w8a16_gemm`, `quant_reduce`) and SB6 W4/W6 (`rwkv_asym_a16.{cpp,vk.hpp}`, `asym_gemm_coop`, `asym_linear`)
 - `sampling.{h,cpp}` + `shaders/sampling/` — Albatross GPU sampling (pure Vulkan 1.2 16-way radix top-k/top-p)
 - `rwkv7_fast_v4.cpp` — `ModelBackend` entry points
 - `third_party/include/` — pure Khronos Vulkan C headers (`vulkan/`, `vk_video/`, Apache-2.0)
-- `test/` — optional projection and model replay tests
+- `test/` — projection, mixing, state and replay tests, plus [completion benchmarks](test/bench_http.py) and [batch streaming latency](test/bench_stream.py)
 - `doc/` — backend handoff and benchmark reports

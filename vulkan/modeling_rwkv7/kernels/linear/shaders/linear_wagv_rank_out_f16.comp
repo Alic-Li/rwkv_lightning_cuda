@@ -6,7 +6,7 @@
 // local_size_x = 256:
 //   - For K <= 128 aligned to 8 (w/a/v on 2.9B): 8 lanes/col (32 cols/WG), 16B uvec4 loads,
 //     subgroupShuffleXor(4,2,1) reduction -> 100% warp utilization, 8x fewer s_in loads & barriers!
-//   - For K > 128 (g on 2.9B): one column per subgroup, or four with WIDE_COLUMNS.
+//   - For K > 128 (g on 2.9B): one column per subgroup, or two to four with WIDE_COLUMNS.
 //     Both paths use 16B uvec4 loads and subgroupAdd.
 // Activated inputs are cached in shared memory when K <= 512 (4 * 512 * 4 = 8 KiB).
 #version 460
@@ -24,7 +24,12 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef WIDE_COLUMNS
+const uint M_ROWS = 4u;
+layout(constant_id = 0) const uint COLS = 4u;  // long-rank columns per subgroup
+#else
 layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
@@ -34,6 +39,16 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F1
 #include "rank_out_params.glsl"
 
 shared float s_in[4][512];
+
+#ifdef BATCH8
+uint shared_index(uint k) {
+  // Store the eight elements of each vector in separate 64-float rows.
+  // At a fixed dot8 component, adjacent lanes read adjacent floats.
+  return (k % 8u) * 64u + k / 8u;
+}
+#else
+#define shared_index(k) (k)
+#endif
 
 float safe_tanh(float z) {
   float c = clamp(z, -20.0, 20.0);
@@ -60,13 +75,13 @@ float apply_group_act(float z, uint group) {
 float dot8_smem(uvec4 wu, uint row, uint k) {
   float s = 0.0;
   vec2 w0 = unpackHalf2x16(wu.x);
-  s = fma(s_in[row][k + 0u], w0.x, s); s = fma(s_in[row][k + 1u], w0.y, s);
+  s = fma(s_in[row][shared_index(k + 0u)], w0.x, s); s = fma(s_in[row][shared_index(k + 1u)], w0.y, s);
   vec2 w1 = unpackHalf2x16(wu.y);
-  s = fma(s_in[row][k + 2u], w1.x, s); s = fma(s_in[row][k + 3u], w1.y, s);
+  s = fma(s_in[row][shared_index(k + 2u)], w1.x, s); s = fma(s_in[row][shared_index(k + 3u)], w1.y, s);
   vec2 w2 = unpackHalf2x16(wu.z);
-  s = fma(s_in[row][k + 4u], w2.x, s); s = fma(s_in[row][k + 5u], w2.y, s);
+  s = fma(s_in[row][shared_index(k + 4u)], w2.x, s); s = fma(s_in[row][shared_index(k + 5u)], w2.y, s);
   vec2 w3 = unpackHalf2x16(wu.w);
-  s = fma(s_in[row][k + 6u], w3.x, s); s = fma(s_in[row][k + 7u], w3.y, s);
+  s = fma(s_in[row][shared_index(k + 6u)], w3.x, s); s = fma(s_in[row][shared_index(k + 7u)], w3.y, s);
   return s;
 }
 
@@ -104,7 +119,13 @@ void main() {
 #ifndef DIRECT_PARAMS
   RankOutParams p = RankOutParams(pc.params);
 #endif
+#ifdef BATCH8
+  // Assign the long gate projection to the first slice of the grid.
+  const uint z = gl_WorkGroupID.z;
+  const uint group = z == 0u ? 2u : z == 2u ? 0u : z;
+#else
   const uint group = gl_WorkGroupID.z;
+#endif
   const uint m0 = gl_WorkGroupID.y * M_ROWS;
   if (m0 >= p.M) return;
 
@@ -115,7 +136,7 @@ void main() {
   const bool fast_l8 = (K <= 128u) && u4_w_ok && (sg_size >= 8u) && ((sg_size & 7u) == 0u);
 
 #ifdef WIDE_COLUMNS
-  const uint cols_per_wg = 32u;
+  const uint cols_per_wg = fast_l8 ? 32u : COLS * 8u;
 #else
   const uint cols_per_wg = fast_l8 ? 32u : gl_NumSubgroups;
 #endif
@@ -136,10 +157,10 @@ void main() {
       if (tid < k4) {
         const uint k = tid << 2u;
         const vec4 zv = vec4(F16V4R(x_ptr + (uint64_t(m0) * K + k) * 2ul).d[0]);
-        s_in[0][k + 0u] = apply_group_act(zv.x, group);
-        s_in[0][k + 1u] = apply_group_act(zv.y, group);
-        s_in[0][k + 2u] = apply_group_act(zv.z, group);
-        s_in[0][k + 3u] = apply_group_act(zv.w, group);
+        s_in[0][shared_index(k + 0u)] = apply_group_act(zv.x, group);
+        s_in[0][shared_index(k + 1u)] = apply_group_act(zv.y, group);
+        s_in[0][shared_index(k + 2u)] = apply_group_act(zv.z, group);
+        s_in[0][shared_index(k + 3u)] = apply_group_act(zv.w, group);
       }
     } else if (vec_x_ok) {
       const uint k4 = K >> 2u;
@@ -149,10 +170,10 @@ void main() {
         const uint c4 = idx4 - r * k4;
         const uint k = c4 << 2u;
         const vec4 zv = vec4(F16V4R(x_ptr + (uint64_t(m0 + r) * K + k) * 2ul).d[0]);
-        s_in[r][k + 0u] = apply_group_act(zv.x, group);
-        s_in[r][k + 1u] = apply_group_act(zv.y, group);
-        s_in[r][k + 2u] = apply_group_act(zv.z, group);
-        s_in[r][k + 3u] = apply_group_act(zv.w, group);
+        s_in[r][shared_index(k + 0u)] = apply_group_act(zv.x, group);
+        s_in[r][shared_index(k + 1u)] = apply_group_act(zv.y, group);
+        s_in[r][shared_index(k + 2u)] = apply_group_act(zv.z, group);
+        s_in[r][shared_index(k + 3u)] = apply_group_act(zv.w, group);
       }
     } else {
       const uint total = m_cnt * K;
@@ -160,7 +181,7 @@ void main() {
         const uint r = idx / K;
         const uint k = idx - r * K;
         const float z = float(F16R(x_ptr + (uint64_t(m0 + r) * K + k) * 2ul).d[0]);
-        s_in[r][k] = apply_group_act(z, group);
+        s_in[r][shared_index(k)] = apply_group_act(z, group);
       }
     }
     memoryBarrierShared();
@@ -229,26 +250,26 @@ void main() {
   }
 
 #ifdef WIDE_COLUMNS
-  // Each subgroup reuses its four input rows across four columns.
+  // Each subgroup reuses its input rows across adjacent column groups.
   // Use the original 32-lane K stripes independently for each column.
   const uint lane = gl_SubgroupInvocationID;
-  const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID;
-  vec4 acc[4];
-  [[unroll]] for (uint c = 0; c < 4u; ++c) acc[c] = vec4(0.0);
+  const uint n = gl_WorkGroupID.x * cols_per_wg + gl_SubgroupID;
+  vec4 acc[COLS];
+  [[unroll]] for (uint c = 0; c < COLS; ++c) acc[c] = vec4(0.0);
   for (uint i = lane; i < (K >> 3u); i += 32u) {
-    uvec4 weights[4];
-    [[unroll]] for (uint c = 0; c < 4u; ++c) {
+    uvec4 weights[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
       const uint64_t row = wt_ptr + uint64_t(n + c * 8u) * K * 2ul;
       weights[c] = U4R(row).d[i];
     }
     [[unroll]] for (uint r = 0; r < 4u; ++r) {
       if (r < m_cnt) {
-        [[unroll]] for (uint c = 0; c < 4u; ++c)
+        [[unroll]] for (uint c = 0; c < COLS; ++c)
           acc[c][r] += dot8_smem(weights[c], r, i << 3u);
       }
     }
   }
-  [[unroll]] for (uint c = 0; c < 4u; ++c) {
+  [[unroll]] for (uint c = 0; c < COLS; ++c) {
     const vec4 a = subgroupAdd(acc[c]);
     if (lane == 0u) write_col(group, y_ptr, m0, m_cnt, n + c * 8u, a.x, a.y, a.z, a.w);
   }

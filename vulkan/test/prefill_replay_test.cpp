@@ -1,10 +1,19 @@
 #include "rwkv/runtime/rwkv_server_backend.hpp"
 
+#include <openssl/sha.h>
+
+#include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
+#include <numeric>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -17,6 +26,159 @@ void compare(const rwkv7_fast_v4::DeviceBuffer<T>& a, const rwkv7_fast_v4::Devic
       cudaMemcpy(y.data(), b.p, y.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
     throw std::runtime_error("device read failed");
   if (x != y) throw std::runtime_error(std::string(name) + " mismatch at step " + std::to_string(step));
+}
+
+// Keep the full readbacks in this opt-in regression. Shortening them or
+// restarting the model before the single-row chunks can hide GPU faults.
+template <class T>
+void snapshot(const rwkv7_fast_v4::DeviceBuffer<T>& buffer, std::size_t count,
+              std::vector<unsigned char>& hashes, std::size_t start = 0) {
+  if (!count || start > buffer.n || count > buffer.n - start) throw std::runtime_error("invalid snapshot size");
+  std::vector<T> data(count);
+  const std::size_t bytes = count * sizeof(T);
+  if (cudaMemcpy(data.data(), buffer.p + start, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+    throw std::runtime_error("snapshot read failed");
+  if constexpr (std::is_same_v<T, float>) {
+    for (float value : data) {
+      if (!std::isfinite(value)) throw std::runtime_error("nonfinite snapshot");
+    }
+  }
+  const auto offset = hashes.size();
+  hashes.resize(offset + SHA256_DIGEST_LENGTH);
+  if (!SHA256(reinterpret_cast<const unsigned char*>(data.data()), bytes, hashes.data() + offset))
+    throw std::runtime_error("snapshot digest failed");
+}
+
+void save_state(const rwkv7_server::GenerationState& state, std::vector<unsigned char>& hashes) {
+  snapshot(state.shift, state.shift.n, hashes);
+  snapshot(state.wkv_state, state.wkv_state.n, hashes);
+  snapshot(state.elapsed, state.elapsed.n, hashes);
+}
+
+void print_digest(const char* label, const std::vector<unsigned char>& hashes) {
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+  if (!SHA256(hashes.data(), hashes.size(), digest.data())) throw std::runtime_error("snapshot digest failed");
+  constexpr char hex[] = "0123456789abcdef";
+  std::cout << label << "=";
+  for (auto value : digest) std::cout << hex[value >> 4] << hex[value & 15];
+  std::cout << '\n';
+}
+
+std::vector<std::int64_t> random_tokens(std::mt19937& rng, int vocab_size, int count) {
+  std::vector<std::int64_t> ids(count);
+  for (auto& id : ids) id = rng() % vocab_size;
+  return ids;
+}
+
+// Use one state throughout. Generate the next tokens before timing and read
+// back only at the end so that copies do not interrupt a run of slow steps.
+void check_decode_soak(rwkv7_server::ModelBackend& model, int batch, int steps) {
+  std::mt19937 rng(1380668983u);
+  auto state = model.create_state(batch);
+  rwkv7_server::DeviceLogits logits;
+  std::vector<std::vector<std::int64_t>> prompt(batch);
+  for (auto& row : prompt) row = random_tokens(rng, model.vocab_size(), 32);
+  model.forward_prefill(prompt, state, logits);
+  for (int i = 0; i < 12; ++i) model.forward_decode(random_tokens(rng, model.vocab_size(), batch), state, logits);
+
+  using Clock = std::chrono::steady_clock;
+  std::vector<double> ms(steps);
+  for (auto& sample : ms) {
+    const auto ids = random_tokens(rng, model.vocab_size(), batch);
+    const auto start = Clock::now();
+    model.forward_decode(ids, state, logits);
+    sample = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  }
+  std::sort(ms.begin(), ms.end());
+  const double mean = std::accumulate(ms.begin(), ms.end(), 0.0) / ms.size();
+  const auto last = ms.size() - 1;
+  const auto p95 = ms.size() - ms.size() / 20 - 1;
+  std::cout << "batch=" << batch << " steps=" << ms.size()
+            << " median_ms=" << (ms[last / 2] + ms[ms.size() / 2]) / 2 << " mean_ms=" << mean
+            << " p95_ms=" << ms[p95] << " max_ms=" << ms.back()
+            << " tok_s=" << 1000.0 * batch / mean << std::endl;
+
+  std::vector<unsigned char> hashes;
+  snapshot(logits.values, static_cast<std::size_t>(batch) * model.vocab_size(), hashes);
+  save_state(state, hashes);
+  print_digest("decode_soak_sha256", hashes);
+}
+
+// Rotate the selected slots across graph replays. Include the inactive
+// slots in the final state snapshot to catch stray recurrent updates.
+void check_indexed_sweep(rwkv7_server::ModelBackend& model) {
+  std::mt19937 rng(1380668983u);
+  std::vector<unsigned char> hashes;
+  for (int batch : {1, 2, 3, 4, 5, 6, 7, 8, 16, 65, 160}) {
+    const int capacity = batch + 2;
+    auto state = model.create_state(capacity);
+    rwkv7_server::DeviceLogits logits;
+    std::vector<std::int32_t> slots(batch);
+    for (int step = 0; step < 12; ++step) {
+      for (int row = 0; row < batch; ++row) slots[row] = (capacity - 1 - row + step) % capacity;
+      model.forward_decode_indexed_async(random_tokens(rng, model.vocab_size(), batch), slots, state, logits);
+      model.sync_decode(logits);
+      // The output is a slot-indexed pool. Its first batch rows may
+      // contain inactive slots that have never been written.
+      const std::size_t vocab = model.vocab_size();
+      for (auto slot : slots) snapshot(logits.values, vocab, hashes, slot * vocab);
+    }
+    save_state(state, hashes);
+  }
+  print_digest("indexed_sweep_sha256", hashes);
+}
+
+// Replay the large-batch projection boundaries with a single token stream.
+// Hash each full FP32 output before the next replay reuses its storage.
+void check_logits_sweep(rwkv7_server::ModelBackend& model, const std::vector<int>& batches,
+                        int prompt_length, int steps, const char* label) {
+  std::mt19937 rng(1380668983u);
+  std::vector<unsigned char> hashes;
+  for (int batch : batches) {
+    auto state = model.create_state(batch);
+    rwkv7_server::DeviceLogits logits;
+    std::vector<std::vector<std::int64_t>> prompt(batch);
+    for (auto& row : prompt) row = random_tokens(rng, model.vocab_size(), prompt_length);
+    model.forward_prefill(prompt, state, logits);
+    for (int step = 0; step < steps; ++step) {
+      model.forward_decode(random_tokens(rng, model.vocab_size(), batch), state, logits);
+      if (logits.rows != batch || logits.vocab_size != model.vocab_size())
+        throw std::runtime_error("unexpected decode output shape");
+      snapshot(logits.values, static_cast<std::size_t>(batch) * model.vocab_size(), hashes);
+    }
+  }
+  print_digest(label, hashes);
+}
+
+void check_state_sweep(rwkv7_server::ModelBackend& model) {
+  std::mt19937 rng(1380668983u);
+  std::vector<unsigned char> hashes;
+  for (int batch : {1, 8, 32, 48, 63, 64, 65, 80, 96, 127, 128, 129, 192, 255, 256}) {
+    std::cerr << "Checking batch " << batch << '\n';
+    auto state = model.create_state(batch);
+    rwkv7_server::DeviceLogits logits;
+    std::vector<std::vector<std::int64_t>> prompt(batch);
+    for (auto& row : prompt) row = random_tokens(rng, model.vocab_size(), batch == 1 ? 128 : 2);
+    const auto count = static_cast<std::size_t>(batch) * model.vocab_size();
+    model.forward_prefill(prompt, state, logits);
+    snapshot(logits.values, count, hashes);
+    for (int step = 0; step < 6; ++step) {
+      model.forward_decode(random_tokens(rng, model.vocab_size(), batch), state, logits);
+      snapshot(logits.values, count, hashes);
+    }
+    save_state(state, hashes);
+  }
+  for (int length : {64, 65, 96, 128, 128, 129, 192, 256}) {
+    std::cerr << "Checking chunk length " << length << '\n';
+    auto state = model.create_state(1);
+    rwkv7_server::DeviceLogits logits;
+    for (int step = 0; step < 3; ++step) {
+      model.forward_prefill({random_tokens(rng, model.vocab_size(), length)}, state, logits);
+      snapshot(logits.values, model.vocab_size(), hashes);
+      save_state(state, hashes);
+    }
+  }
+  print_digest("state_sweep_sha256", hashes);
 }
 
 // Alternate cached graphs with different durations. The reference always
@@ -64,18 +226,80 @@ void check_decode_waits(rwkv7_server::ModelBackend& model, std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::cerr << "usage: rwkv_vulkan_prefill_replay_test MODEL\n";
+  const bool sweep = argc == 3 && std::string(argv[2]) == "--state-sweep";
+  const bool wide = argc == 3 && std::string(argv[2]) == "--wide-sweep";
+  const bool mid = argc == 3 && std::string(argv[2]) == "--mid-sweep";
+  const bool ffn = argc == 3 && std::string(argv[2]) == "--ffn-sweep";
+  const bool indexed = argc == 3 && std::string(argv[2]) == "--indexed-sweep";
+  int first_batch = 0, last_batch = 0;
+  int steps = 360;
+  std::string mode = "off";
+  if (argc >= 4 && argc <= 6 && std::string(argv[2]) == "--decode-soak") {
+    const auto positive = [](const std::string& arg) {
+      int value = 0;
+      const char* end = arg.data() + arg.size();
+      const auto result = std::from_chars(arg.data(), end, value);
+      return result.ec == std::errc{} && result.ptr == end && value > 0 ? value : 0;
+    };
+    const std::string range = argv[3];
+    const auto dash = range.find('-');
+    first_batch = positive(range.substr(0, dash));
+    last_batch = dash == std::string::npos ? first_batch : positive(range.substr(dash + 1));
+    if (argc >= 5) steps = positive(argv[4]);
+    if (argc == 6) mode = argv[5];
+    if (last_batch < first_batch || last_batch > 256 || !steps || (mode != "off" && mode != "no-fc"))
+      first_batch = 0;
+  }
+  if (argc != 2 && !sweep && !wide && !mid && !ffn && !indexed && !first_batch) {
+    std::cerr << "usage: rwkv_vulkan_prefill_replay_test MODEL [--state-sweep | --wide-sweep | --mid-sweep | --ffn-sweep | --indexed-sweep | "
+                 "--decode-soak FIRST[-LAST] [STEPS [off|no-fc]]] (1 <= FIRST <= LAST <= 256)\n";
     return 2;
   }
-  rwkv7_server::ModelBackend model(argv[1], false, true, "off");
+  rwkv7_server::ModelBackend model(argv[1], false, true, mode);
+  if (mid) {
+    // Include every partial row tile and both ends of the two-plane range.
+    std::vector<int> batches(129 - 32 + 1);
+    std::iota(batches.begin(), batches.end(), 32);
+    check_logits_sweep(model, batches, 2, 3, "mid_sweep_sha256");
+    return 0;
+  }
+  if (wide) {
+    check_logits_sweep(model, {128, 129, 144, 159, 160, 161, 176, 192, 193, 224, 225, 255, 256},
+                       2, 4, "wide_sweep_sha256");
+    return 0;
+  }
+  if (ffn) {
+    // Include both neighbors of the five-plane FFN decode path.
+    std::vector<int> batches(27);
+    std::iota(batches.begin(), batches.end(), 7);
+    check_logits_sweep(model, batches, 32, 6, "ffn_sweep_sha256");
+    return 0;
+  }
+  if (indexed) {
+    check_indexed_sweep(model);
+    return 0;
+  }
+  if (first_batch) {
+    std::cout << "cmix_sparse=" << mode << "\n";
+    // Reuse the loaded weights. Each batch starts from fresh state and the same seed.
+    for (int batch = first_batch; batch <= last_batch; ++batch)
+      check_decode_soak(model, batch, steps);
+    return 0;
+  }
+  if (sweep) {
+    check_state_sweep(model);
+    return 0;
+  }
   auto a = model.create_state(1);
   auto b = model.create_state(1);
   rwkv7_server::DeviceLogits reused;
   std::mt19937 rng(1380668983u);
   int step = 0;
   // Distinct token IDs on each replay. Exercise a short tail, recapture and decode.
-  for (int length : {128, 128, 128, 128, 128, 128, 128, 128, 17, 128, 128, 128, 1}) {
+  // Switching from 64 to 65 introduces a one-row edge in the second
+  // RKV workgroup. Also exercise both larger row-grid transitions.
+  for (int length : {128, 128, 128, 128, 128, 128, 128, 128, 17, 128, 128, 128, 1,
+                     64, 64, 64, 65, 65, 65, 129, 193}) {
     std::vector<std::int64_t> tokens(length);
     for (auto& t : tokens) t = rng() % model.vocab_size();
     rwkv7_server::DeviceLogits fresh;

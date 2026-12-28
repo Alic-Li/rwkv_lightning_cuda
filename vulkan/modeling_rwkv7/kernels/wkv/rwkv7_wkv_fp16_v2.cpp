@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 
 #include "rwkv/vulkan/vk_dispatch.hpp"
@@ -31,6 +32,14 @@ static const std::uint32_t kWkvPairSpv[] = {
 
 static const std::uint32_t kWkvColumnSpv[] = {
 #include "rwkv7_wkv_fp16_one_fused_column.spv.inc"
+};
+
+static const std::uint32_t kWkvPair8Spv[] = {
+#include "rwkv7_wkv_fp16_one_fused_pair8.spv.inc"
+};
+
+static const std::uint32_t kWkvColumn4Spv[] = {
+#include "rwkv7_wkv_fp16_one_fused_column4.spv.inc"
 };
 
 struct WkvFusedParams {
@@ -238,7 +247,7 @@ void rwkv7_wkv_fp16_one_fused_launch(
     const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
     const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
     half* y2, const int* elapsed_t, const std::int32_t* slot_indices,
-    bool w8_output_projection) {
+    DecodeProjection projection) {
   if (B <= 0 || H <= 0 || C != static_cast<std::int64_t>(H) * kHeadSize ||
       static_cast<std::int64_t>(B) * H > 2147483647LL) {
     throw std::invalid_argument("invalid fused WKV FP16 dimensions or grid size");
@@ -265,11 +274,30 @@ void rwkv7_wkv_fp16_one_fused_launch(
       H,
   };
   if (rwkv::vk::caps().max_push_constant_size >= sizeof(params)) {
-    // One complete subgroup owns each head. Both the recurrent state and
-    // V use adjacent half pairs, including when the state is indexed.
     const auto& caps = rwkv::vk::caps();
+    // The packed attention path uses 64 heads per sequence. All heads
+    // in a workgroup belong to one row and participate in the same barriers.
+    if (projection == DecodeProjection::PackedGemm && B >= 8 && B <= 15 && H == 64 && !slot_indices &&
+        caps.coop_mat2 && caps.cm2_max_wg_size >= 256 && caps.max_wg_size_x >= 256 &&
+        caps.subgroup_size == 32 && caps.subgroup_size_control && caps.subgroup_arithmetic &&
+        caps.shared_memory_bytes >= 8192) {
+      if (B == 8 && ((params.state | params.v) & 3ull) == 0) {
+        static const auto pair8 = rwkv::vk::get_pipeline(
+            "rwkv7_wkv_fp16_one_fused_pair8", kWkvPair8Spv, std::size(kWkvPair8Spv), sizeof(params), true);
+        rwkv::vk::dispatch(stream, pair8, &params, sizeof(params), B * H / 8, 1u, 1u);
+        return;
+      }
+      if (B > 8) {
+        static const auto column4 = rwkv::vk::get_pipeline(
+            "rwkv7_wkv_fp16_one_fused_column4", kWkvColumn4Spv, std::size(kWkvColumn4Spv), sizeof(params), true);
+        rwkv::vk::dispatch(stream, column4, &params, sizeof(params), B * H / 4, 1u, 1u);
+        return;
+      }
+    }
+    // The single-head pair kernel also handles indexed state. Both V and
+    // the recurrent state must support aligned half pairs.
     // At B16 only the W8 graph benefits from switching off the column path.
-    const int first_pair_batch = w8_output_projection ? 16 : 17;
+    const int first_pair_batch = projection == DecodeProjection::W8 ? 16 : 17;
     if (B >= first_pair_batch && B < 48 && caps.subgroup_size == 32 && caps.subgroup_arithmetic &&
         (params.state & 3ull) == 0 && (params.v & 3ull) == 0) {
       static const auto pair = rwkv::vk::get_pipeline(

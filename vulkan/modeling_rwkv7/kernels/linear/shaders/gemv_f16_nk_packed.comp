@@ -1,0 +1,90 @@
+// SG32, K=4096. Keep the lane assignment, dot8 FMAs and reduction
+// order of gemv_f16_nk and gemv_f16_nk_3way for 1..7 decode rows.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint ROWS = 1u;
+layout(constant_id = 1) const uint OUTPUT_MODE = 0u;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Flags { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer HalfOut { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatOut { float d[]; };
+layout(push_constant) uniform PC {
+  uint64_t x[3], weight[3], packed[3], y[3];
+  uint N, pad;
+} pc;
+
+#include "packed_decode.glsl"
+
+float dot8(uvec4 w, uvec4 x) {
+  float s = 0.0;
+  [[unroll]] for (uint j = 0; j < 4; ++j) {
+    const vec2 weight = unpackHalf2x16(w[j]);
+    const vec2 value = unpackHalf2x16(x[j]);
+    s = fma(value.x, weight.x, s);
+    s = fma(value.y, weight.y, s);
+  }
+  return s;
+}
+
+// Match the unpacked kernels. The last 1..3 rows of a partial group
+// have one accumulator, even for the fifth row of a five-row batch.
+bool dual_chain(uint r) {
+  return ROWS == 1u || (ROWS >= 4u && r < 4u);
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.z;
+  const uint n = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint64_t packed = pc.packed[group];
+  const bool raw = Flags(packed).d[pc.N * 1536u + n] != 0u;
+  const float scale = raw ? 1.0 : 0.125;
+  float first[ROWS], second[ROWS];
+  [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+    first[r] = 0.0;
+    second[r] = 0.0;
+  }
+  for (uint tile = 0u; tile < 4u; ++tile) {
+    const uint i = tile * 128u + lane;
+    uvec4 w[4];
+    if (raw) {
+      [[unroll]] for (uint j = 0; j < 4; ++j)
+        w[j] = Input(pc.weight[group]).d[n * 512u + i + 32u * j];
+    } else {
+      const uint k = n * 384u + tile * 96u + lane;
+      unpack_group(packed, k, w);
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        const uvec4 x = Input(pc.x[group]).d[r * 512u + i + j * 32u];
+        const float term = dot8(w[j], x);
+        if (dual_chain(r) && (j & 1u) != 0u) second[r] += term;
+        else first[r] += term;
+      }
+    }
+  }
+  [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+    float v = subgroupAdd(dual_chain(r) ? first[r] + second[r] : first[r]);
+    if (lane == 0u) {
+      const uint out_idx = r * pc.N + n;
+      // For finite half inputs, every partial is a multiple of 2^-48
+      // and even 8 * 4096 * 65504^2 fits easily in FP32. Scaling by
+      // 2^3 commutes with rounding, so undo it once before the epilogue.
+      v *= scale;
+      if (OUTPUT_MODE == 1u) {
+        v = max(v, 0.0);
+        v *= v;
+      }
+      if (OUTPUT_MODE == 2u) FloatOut(pc.y[group]).d[out_idx] = v;
+      else HalfOut(pc.y[group]).d[out_idx] = float16_t(v);
+    }
+  }
+}

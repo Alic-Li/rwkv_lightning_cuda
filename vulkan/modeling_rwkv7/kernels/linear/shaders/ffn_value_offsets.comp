@@ -1,0 +1,50 @@
+// Build one table for every column group of the 16384 x 4096 projection.
+// The final FP16 output is idle until the Split-K reduction. At M >= 8
+// it has room for K uints. Offsets count 16-byte vectors of eight halves.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+#ifdef TWO_ROW_TILES
+layout(local_size_x = 32) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+layout(push_constant) uniform PC {
+  uint64_t a, b, c, partial, stride_a, stride_b, stride_c;
+  uint M, N, K, lda, ldb, ldc, splits, _pad;
+} pc;
+
+// With verified finite weights both signs of zero may use row zero.
+// Keep the real weight row if any activation has a nonzero magnitude.
+#ifdef TWO_ROW_TILES
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Pair { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Offsets { uvec2 d[]; };
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  // OR two packed halves across all rows without converting to float.
+  uint bits = 0u;
+  for (uint row = 0u; row < pc.M; ++row)
+    bits |= Pair(pc.a).d[row * 8192u + i];
+
+  const uvec2 k = i * 2u + uvec2(0u, 1u);
+  const uvec2 magnitude = bits & uvec2(0x7fffu, 0x7fff0000u);
+  Offsets(pc.c).d[i] = mix(uvec2(0u), k * 512u, notEqual(magnitude, uvec2(0u)));
+}
+#else
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Offsets { uvec4 d[]; };
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  uvec4 bits = uvec4(0u);
+  for (uint row = 0u; row < pc.M; ++row)
+    bits |= floatBitsToUint(vec4(F16V4R(pc.a).d[row * 4096u + i]));
+
+  const uvec4 k = i * 4u + uvec4(0, 1, 2, 3);
+  Offsets(pc.c).d[i] = mix(uvec4(0u), k * 512u, notEqual(bits << 1u, uvec4(0u)));
+}
+#endif

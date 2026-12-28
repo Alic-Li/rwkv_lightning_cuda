@@ -21,6 +21,7 @@ struct DeviceCaps {
   bool shader_i8 = false;
   bool storage_8bit = false;
   bool subgroup_arithmetic = false;
+  bool subgroup_ballot = false;
   bool subgroup_size_control = false;
   std::uint32_t shared_memory_bytes = 0;
   std::uint32_t subgroup_size = 32;

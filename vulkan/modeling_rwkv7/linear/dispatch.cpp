@@ -26,14 +26,9 @@ void rwkv7_asym_linear_launch(
 // Defined in projection.cpp.
 void rwkv7_vk_act_f16_launch(
     cudaStream_t stream, const half* x, half* y, std::uint64_t n, int act);
-std::size_t rwkv7_vk_linear_f16_splitk_bytes(int M, int K, int N, bool transpose_b);
 std::uint32_t rwkv7_vk_linear_f16_base_wgs(int M, int K, int N, bool transpose_b);
 std::uint32_t rwkv7_vk_linear_f16_plan_splits(
     int M, int K, int N, bool transpose_b, std::size_t workspace_bytes);
-void rwkv7_vk_linear_f16_ws_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* x, const half* weight, bool transpose_b,
-    void* workspace, std::size_t workspace_bytes, half* y, std::uint64_t* split4);
 void rwkv7_vk_linear_f16_ws_relu_sq_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight, bool transpose_b,
@@ -42,12 +37,6 @@ void rwkv7_vk_linear_f16_ws_nb_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight, bool transpose_b,
     void* workspace, std::size_t workspace_bytes, half* y, bool force_no_split = false);
-void rwkv7_vk_linear_f16_3way_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* xr, const half* xk, const half* xv,
-    const half* wr, const half* wk, const half* wv,
-    half* r, half* k, half* v,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0, bool defer_rkv_barrier = false);
 
 namespace rwkv7_server::modeling {
 
@@ -69,8 +58,8 @@ void linear_weight_launch(
     cudaStream_t stream, bool coop_f16, LinearGroup /*group*/,
     int M, int K, int N, const half* x, const GpuTensor* w,
     DeviceBuffer<unsigned char>& workspace, half* y,
-    const ProjectionAdapter* adapter, std::uint64_t* split4) {
-  if (split4) *split4 = 0;
+    const ProjectionAdapter* adapter, SplitKResidual* deferred) {
+  if (deferred) deferred->address = 0;
   if (w->is_quantized() && (w->shape.size() != 2 || w->shape[0] != N || w->shape[1] != K)) {
     throw std::runtime_error("quantized projection shape mismatch: " + w->name);
   }
@@ -119,7 +108,8 @@ void linear_weight_launch(
     rwkv7_w8a16_linear_ex_launch(
         stream, M, K, N, x, w->i8.p,
         reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK,
-        y, workspace.p, workspace.n, 0, false, true, split4);
+        y, workspace.p, workspace.n, 0, false, true,
+        deferred && deferred->planes == 4 ? &deferred->address : nullptr);
     return;
   }
 
@@ -129,7 +119,7 @@ void linear_weight_launch(
   }
   rwkv7_vk_linear_f16_ws_launch(
       stream, M, K, N, x, hp(w), /*transpose_b=*/true,
-      workspace.p, workspace.n, y, split4);
+      workspace.p, workspace.n, y, deferred);
 }
 
 void linear_weight_relu_sq_launch(
@@ -185,12 +175,12 @@ void linear_rkv_weight_launch(
     const half* xr, const half* xk, const half* xv,
     const GpuTensor* wr, const GpuTensor* wk, const GpuTensor* wv,
     DeviceBuffer<unsigned char>& workspace,
-    half* r, half* k, half* v, bool defer_rkv_barrier) {
+    half* r, half* k, half* v, RkvBarrier barrier) {
   if (!wr->is_quantized() && !wk->is_quantized() && !wv->is_quantized()) {
     if (M >= 1 && M < 8 && K >= 16) {
       rwkv7_vk_linear_f16_3way_launch(
           stream, M, K, N, xr, xk, xv, hp(wr), hp(wk), hp(wv), r, k, v,
-          nullptr, 0, defer_rkv_barrier);
+          nullptr, 0, barrier);
       return;
     }
     if (rwkv::vk::caps().coop_mat2 && M <= 256 && K >= 16) {
@@ -204,7 +194,7 @@ void linear_rkv_weight_launch(
       }
       rwkv7_vk_linear_f16_3way_launch(
           stream, M, K, N, xr, xk, xv, hp(wr), hp(wk), hp(wv), r, k, v,
-          workspace.p, workspace.n, defer_rkv_barrier);
+          workspace.p, workspace.n, barrier);
       return;
     }
     if (rwkv::vk::caps().coop_f16 && M >= 16 && M <= 256 && K >= 16) {
@@ -244,7 +234,7 @@ void linear_rkv_weight_launch(
           reinterpret_cast<const half*>(wr->scale.p),
           reinterpret_cast<const half*>(wk->scale.p),
           reinterpret_cast<const half*>(wv->scale.p),
-          r, k, v, workspace.p, workspace.n, defer_rkv_barrier);
+          r, k, v, workspace.p, workspace.n, barrier == RkvBarrier::DeferOutput);
       return;
     }
     const std::uint32_t base_wgs = rwkv7_w8a16_base_wgs(M, N, W8BLayout::NK);
@@ -279,15 +269,19 @@ void linear_ffn_value_dense_launch(
     int M, int K, int N, const half* x,
     const half* weight_kn,
     DeviceBuffer<unsigned char>& workspace,
-    half* y, std::uint64_t* split4) {
-  if (split4) *split4 = 0;
-  const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false);
+    half* y, SplitKResidual* deferred, bool finite_weight, const half* weight_nk) {
+  if (deferred) deferred->address = 0;
+  // At 33..64 rows the NK grid alone would choose four K partitions.
+  // Expose only the workspace for the original KN plan (two partitions),
+  // even when another projection has already grown the shared buffer.
+  const bool nk = weight_nk && K == 16384 && N == 4096 && M >= 33 && M <= 256;
+  const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false, finite_weight);
   if (need > workspace.n) {
     workspace.resize(need, "alloc FP16 KN Split-K workspace");
   }
   rwkv7_vk_linear_f16_ws_launch(
-      stream, M, K, N, x, weight_kn, /*transpose_b=*/false,
-      workspace.p, workspace.n, y, split4);
+      stream, M, K, N, x, nk ? weight_nk : weight_kn, nk,
+      workspace.p, nk ? need : workspace.n, y, deferred, finite_weight);
 }
 
 void linear_rank_in_launch(

@@ -7,6 +7,15 @@ set(_vk_spirv_outputs "")
 function(_rwkv_vk_shader source_abs out_name target_env)
   set(_out "${_vk_spirv_dir}/${out_name}.spv.inc")
   set(_extra_deps "")
+  if(out_name MATCHES "^(pack_gemm_f16|gemm_f16_nk_packed)$")
+    list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/fragment_offset.glsl")
+  endif()
+  if(out_name MATCHES "^gem[vm]_f16_nk_packed")
+    list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/packed_decode.glsl")
+  endif()
+  if(out_name MATCHES "^gemm_f16_cm2")
+    list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/cm2_product.glsl")
+  endif()
   if(out_name MATCHES "^linear_wagv_rank_out_")
     list(APPEND _extra_deps "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/rank_out_params.glsl")
   endif()
@@ -57,6 +66,9 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_l
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_tmix_mix6_f16.comp"
     add_layer_norm_tmix_mix6_f16_dense vulkan1.2 -DDENSE_ROWS)
 
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_tmix_mix6_f16.comp"
+    add_layer_norm_tmix_mix6_f16_prefetch vulkan1.2 -DDENSE_ROWS -DPREFETCH_4096)
+
 # Mixing & sparse FFN
 foreach(_s IN ITEMS
     tmix_mix6
@@ -74,9 +86,13 @@ foreach(_s IN ITEMS
     cmix_sparse_down_t512
     cmix_sparse_down_partials
     cmix_sparse_sum_tiles
+    cmix_sparse_sum64
     cmix_sparse_adapter)
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/mixing/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
+
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemv_f16_kn_compact.comp"
+                cmix_sparse_down_compact vulkan1.2 -DSPARSE_PREACT)
 
 # WKV7 FP16 v2 & FP32 v2
 foreach(_s IN ITEMS rwkv7_wkv_fp16_v2 rwkv7_wkv_fp16_one_fused rwkv7_wkv_fp32_v2)
@@ -91,15 +107,25 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_
                 rwkv7_wkv_fp16_one_fused_column vulkan1.2 -DDIRECT_PARAMS -DCOLUMN_STATE)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
                 rwkv7_wkv_fp16_one_fused_pair vulkan1.2 -DDIRECT_PARAMS -DPAIR_STATE)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_pair8 vulkan1.2 -DDIRECT_PARAMS -DPAIR_STATE -DHEADS_PER_WG=8)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
+                rwkv7_wkv_fp16_one_fused_column4 vulkan1.2 -DDIRECT_PARAMS -DCOLUMN_STATE -DHEADS_PER_WG=4)
 
 # Linear / GEMM / GEMV
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
                 linear_wagv_rank_out_f16_push vulkan1.2 -DDIRECT_PARAMS)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
                 linear_wagv_rank_out_wide vulkan1.2 -DDIRECT_PARAMS -DWIDE_COLUMNS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
+                linear_wagv_rank_out_b8 vulkan1.2 -DDIRECT_PARAMS -DWIDE_COLUMNS -DBATCH8)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_f16.comp"
+                linear_wagv_rank_in_b8 vulkan1.2 -DBATCH8)
 foreach(_s IN ITEMS
     gemm_f16_coop_nt
     gemm_f16_coop_nn
+    gemm_f16_coop_nn_offsets
+    gemm_f16_nk_packed
     gemm_f16_coop_nt_64x128
     gemm_f16_coop_nn_64x128
     gemm_f16_coop_nt_128
@@ -109,31 +135,69 @@ foreach(_s IN ITEMS
     gemm_f16_coop_nt_3way)
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/${_s}.comp" "${_s}" vulkan1.3)
 endforeach()
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/pack_gemv_f16.comp"
+                pack_gemm_f16 vulkan1.3 -DCOOP_PACK)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_coop_nn_offsets.comp"
+                gemm_f16_coop_nn_offsets_32 vulkan1.3 -DTWO_ROW_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/ffn_value_offsets.comp"
+                ffn_value_offsets_32 vulkan1.2 -DTWO_ROW_TILES)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=64 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x96_bk128 vulkan1.3 -DBM=32 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x128 vulkan1.3 -DBM=32 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x64 vulkan1.3 -DBM=64 -DBN=64 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x128 vulkan1.3 -DBM=64 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x64 vulkan1.3 -DBM=128 -DBN=64 -DBK=64 -DWG=256)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x64_bk128 vulkan1.3 -DBM=64 -DBN=64 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x96_bk128 vulkan1.3 -DBM=64 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x96_value_t vulkan1.3 -DBM=64 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_VALUE_SPLITS=1 -DSHIFT_VALUE_TAIL -DTRANSPOSE_PRODUCT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_64x96_value_split_t vulkan1.3 -DBM=64 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_VALUE_SPLITS=2 -DSHIFT_VALUE_TAIL -DTRANSPOSE_PRODUCT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x64_bk128 vulkan1.3 -DBM=96 -DBN=64 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x64_value vulkan1.3 -DBM=96 -DBN=64 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DSLICE_VALUE_WEIGHT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x64_value_full vulkan1.3 -DBM=96 -DBN=64 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DSLICE_VALUE_WEIGHT -DFIXED_FFN_VALUE_SPLITS=1 -DFULL_VALUE_WEIGHT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x64_value_split_t vulkan1.3 -DBM=96 -DBN=64 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_VALUE_SPLITS=2 -DFULL_VALUE_WEIGHT -DTRANSPOSE_PRODUCT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x96 vulkan1.3 -DBM=96 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x96 vulkan1.3 -DBM=128 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_160x96 vulkan1.3 -DBM=160 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x128_bk128 vulkan1.3 -DBM=32 -DBN=128 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x128_value vulkan1.3 -DBM=32 -DBN=128 -DBK=128 -DWG=256 -DLOCAL_K_TILES -DSLICE_VALUE_WEIGHT -DFIXED_FFN_VALUE_SPLITS=1 -DFULL_VALUE_WEIGHT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_96x128_head vulkan1.3 -DBM=96 -DBN=128 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DHEAD_COLUMN_BAND)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x96_value_split_t vulkan1.3 -DBM=128 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_VALUE_SPLITS=2 -DTRANSPOSE_PRODUCT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_192x96_key vulkan1.3 -DBM=192 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_KEY)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_224x96_key vulkan1.3 -DBM=224 -DBN=96 -DBK=64 -DWG=256 -DFIXED_FFN_KEY)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x192_key vulkan1.3 -DBM=128 -DBN=192 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DFIXED_FFN_KEY)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x128 vulkan1.3 -DBM=128 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_128x128_bk32 vulkan1.3 -DBM=128 -DBN=128 -DBK=32 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=64 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_32x96_bk128 vulkan1.3 -DBM=32 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_32x128 vulkan1.3 -DBM=32 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_64x64 vulkan1.3 -DBM=64 -DBN=64 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_64x128 vulkan1.3 -DBM=64 -DBN=128 -DBK=64 -DWG=256)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_64x96 vulkan1.3 -DBM=64 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_96x96 vulkan1.3 -DBM=96 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_128x96 vulkan1.3 -DBM=128 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_96x160 vulkan1.3 -DBM=96 -DBN=160 -DBK=64 -DWG=256 -DLOCAL_K_TILES)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_160x96 vulkan1.3 -DBM=160 -DBN=96 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DTRANSPOSE_PRODUCT)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_128x160 vulkan1.3 -DBM=128 -DBN=160 -DBK=64 -DWG=256 -DLOCAL_K_TILES -DFIXED_RKV_4096 -DTRANSPOSE_PRODUCT)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_128x128 vulkan1.3 -DBM=128 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp" linear_wagv_rank_in_cm2 vulkan1.3 -DBM=32 -DBN=32 -DBK=64 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp" linear_wagv_rank_in_cm2_bk128 vulkan1.3 -DBM=32 -DBN=64 -DBK=128 -DWG=256 -DFIXED_INNER=4096)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
                 linear_wagv_rank_out_small vulkan1.3)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
                 linear_wagv_rank_out_small_fixed vulkan1.3 -DFIXED_RANKS)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_cm2.comp" linear_wagv_rank_out_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=32 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_cm2.comp" linear_wagv_rank_out_cm2_32x64_push vulkan1.3 -DBM=32 -DBN=64 -DBK=32 -DWG=128 -DDIRECT_PARAMS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_cm2.comp" linear_wagv_rank_out_cm2_32x64_gate480 vulkan1.3 -DBM=32 -DBN=64 -DBK=128 -DWG=128 -DDIRECT_PARAMS -DGATE_480)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_coop.comp"
                 linear_wagv_rank_out_coop_push vulkan1.3 -DDIRECT_PARAMS)
 foreach(_s IN ITEMS
+    pack_gemv_f16
+    gemv_f16_nk_packed
     gemv_f16_nk
     gemv_f16_nk_3way
     gemv_f16_kn
+    gemv_f16_kn_compact
+    ffn_value_offsets
     gemv_f16_reduce
     gemv_f16_reduce_3way
     gemm_f16_tiled
@@ -249,6 +313,7 @@ target_sources(rwkv7_fast_backend_core PRIVATE
   backend/runtime_compat.cpp
   backend/lifecycle.cpp
   forward/forward.cpp
+  kernels/linear/packed_projection.cpp
   kernels/linear/projection.cpp
   kernels/mixing/sparse_ffn.cpp
   kernels/mixing/time_channel_mix.cpp

@@ -15,9 +15,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-// Defined in projection.cpp.
-std::size_t rwkv7_vk_linear_f16_splitk_bytes(int M, int K, int N, bool transpose_b);
-
 namespace rwkv7_server::modeling {
 
 namespace {
@@ -32,6 +29,19 @@ void validate_slots(const std::vector<std::int32_t>& slots, int capacity) {
     if (used[slot]) throw std::runtime_error("duplicate destination slot");
     used[slot] = true;
   }
+}
+
+// At 4096 channels the FP16 RKV multiply uses a single K partition.
+// Submit it before rank-in so both can share the latter's barrier.
+bool direct_rkv_first(const LayerWeights& w, int rows, int channels) {
+  return channels == 4096 && rows <= 256 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
+      !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() && !w.att_value_w->is_quantized();
+}
+
+// The FFN hidden buffer is idle here. Reserve room for four FP32 partial
+// planes per rank and alignment padding for the four independent outputs.
+bool rank_scratch_fits(int rows, int rank_sum, std::size_t hid_bytes) {
+  return rank_sum > 0 && (rows < 16 || hid_bytes >= 4ull * rows * rank_sum * sizeof(float) + 4u * 256u);
 }
 
 bool use_sparse_ffn(const std::string& mode, int rows, int C, int F, bool adapter) {
@@ -69,6 +79,56 @@ half* sparse_partials_for(DeviceBuffer<half>& buf, int rows, int C, int F) {
   const std::size_t need = static_cast<std::size_t>(rows) * (F / 256) * C;
   buf.resize(need, "sparse ffn partials");
   return buf.p;
+}
+
+// Both contiguous and indexed forwards use the same projections. Only the
+// contiguous path can defer its final reduction to the next layer norm.
+template <typename MissAdd>
+void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const PackedLayer* packed,
+             int rows, int tokens_per_row, bool adapter_present, bool sparse_ffn,
+             const half* mixed, half* hid, half* cmix_out, ForwardWorkspace& workspace,
+             const MissAdd& miss_add, SplitKResidual* deferred) {
+  const auto& w = weights.layers[layer];
+  const int C = weights.dims.channels;
+  const int F = weights.dims.ffn;
+  const bool quantized = w.ffn_value_w->is_quantized();
+  const bool fuse_relu = !adapter_present && (quantized || !sparse_ffn);
+  if (packed) {
+    packed_projection_launch(stream, rows, mixed, packed->key, hid,
+                             fuse_relu ? PackedOutput::ReluSquare : PackedOutput::Half);
+  } else if (fuse_relu) {
+    linear_weight_relu_sq_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F,
+                                 mixed, w.ffn_key_w, workspace.lt, hid);
+  } else {
+    linear_weight_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F,
+                         mixed, w.ffn_key_w, workspace.lt, hid);
+    miss_add(4, mixed, hid);
+  }
+
+  // Sparse kernels apply ReLU² themselves. The adapter needs the same
+  // activation as the projection it augments.
+  const bool sparse_value = !quantized && sparse_ffn;
+  if (!sparse_value && !fuse_relu)
+    rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
+
+  if (quantized) {
+    linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C,
+                         hid, w.ffn_value_w, workspace.lt, cmix_out, nullptr, deferred);
+  } else if (sparse_value) {
+    auto* partials = sparse_partials_for(workspace.sparse_partials, rows, C, F);
+    if (rows > 1) {
+      rwkv7_cmix_sparse_multi_launch(stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out, partials);
+    } else {
+      rwkv7_cmix_sparse_down_relu_one_launch(stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
+                                            weights.coop_f16, nullptr, partials);
+    }
+  } else {
+    const bool decode = tokens_per_row == 1 && !adapter_present;
+    const half* cached = decode && !weights.ffn_value_nk.empty() ? weights.ffn_value_nk[layer] : nullptr;
+    linear_ffn_value_dense_launch(stream, weights.coop_f16, rows, F, C, hid, hp(w.ffn_value_w),
+                                  workspace.lt, cmix_out, deferred, decode && weights.finite_ffn_value, cached);
+  }
+  miss_add(5, hid, cmix_out, sparse_value);
 }
 
 }  // namespace
@@ -285,13 +345,6 @@ void run_backend_forward(
     }
     workspace = prefill_ws.get();
   }
-  auto& arena = workspace->arena;
-  arena.allocate(static_cast<std::size_t>(row_capacity) * C * 31 +
-                 static_cast<std::size_t>(output_capacity) * C +
-                 static_cast<std::size_t>(row_capacity) * F +
-                 static_cast<std::size_t>(row_capacity) * kLowrankMax * 4 +
-                 static_cast<std::size_t>(output_capacity) * V);
-
   auto& adapter_latent = workspace->adapter_latent;
   auto& uniform_table = workspace->uniform_adapter_table;
   std::vector<std::uint8_t> uniform_present;
@@ -368,15 +421,27 @@ void run_backend_forward(
   }
   const bool adapter_present = packed_adapters || uniform_adapter != nullptr;
 
+  const auto* projection_cache = T == 1 && !adapter_present && !verify ? weights.decode_cache(rows) : nullptr;
+  // Fragment loads read a full 16-row input. Reserve private padding
+  // for R, K, V, attention output, FFN mixed input and the vocabulary
+  // input. Only real rows are stored. Other routes keep the original layout.
+  const std::size_t pad = projection_cache && rows >= 8 ? std::size_t(16 - rows) * C : 0;
+  auto& arena = workspace->arena;
+  arena.allocate(6 * pad + static_cast<std::size_t>(row_capacity) * C * 31 +
+                 static_cast<std::size_t>(output_capacity) * C +
+                 static_cast<std::size_t>(row_capacity) * F +
+                 static_cast<std::size_t>(row_capacity) * kLowrankMax * 4 +
+                 static_cast<std::size_t>(output_capacity) * V);
+
   const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
   half* x0 = arena.take(row_elems, "x0");
   half* x1 = arena.take(row_elems, "x1");
   half* xx0 = arena.take(row_elems, "xx0");
   half* xx1 = arena.take(row_elems, "xx1");
-  half* xr = arena.take(row_elems, "xr");
+  half* xr = arena.take(row_elems + pad, "xr");
   half* xw = arena.take(row_elems, "xw");
-  half* xk = arena.take(row_elems, "xk");
-  half* xv = arena.take(row_elems, "xv");
+  half* xk = arena.take(row_elems + pad, "xk");
+  half* xv = arena.take(row_elems + pad, "xv");
   half* xa = arena.take(row_elems, "xa");
   half* xg = arena.take(row_elems, "xg");
   half* r = arena.take(row_elems, "r");
@@ -396,14 +461,14 @@ void run_backend_forward(
   half* kka = arena.take(row_elems, "kka");
   half* w_raw = arena.take(row_elems, "w_raw");
   half* y = arena.take(row_elems, "wkv_y");
-  half* y2 = arena.take(row_elems, "tmix_out");
+  half* y2 = arena.take(row_elems + pad, "tmix_out");
   half* att_out = arena.take(row_elems, "att_out");
   half* x_after_att = arena.take(row_elems, "x_after_att");
   half* ln2_out = arena.take(row_elems, "ln2_out");
-  half* mixed = arena.take(row_elems, "cmix_mixed");
+  half* mixed = arena.take(row_elems + pad, "cmix_mixed");
   half* hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
   half* cmix_out = arena.take(row_elems, "cmix_out");
-  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
+  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C + pad, "final_x");
   half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
 
   out.rows = output_rows;
@@ -523,6 +588,7 @@ void run_backend_forward(
 
   for (int layer = 0; layer < dims.layers; ++layer) {
     const LayerWeights& w = weights.layers[layer];
+    const auto* packed = projection_cache ? &projection_cache->layers[layer] : nullptr;
     const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
       const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
       const int* row_slot = nullptr;
@@ -579,23 +645,28 @@ void run_backend_forward(
     const bool rkv_fp16 = !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() &&
                           !w.att_value_w->is_quantized();
     const bool rkv_w8 = w.att_receptance_w->is_int8() && w.att_key_w->is_int8() && w.att_value_w->is_int8();
-    const bool overlap_rkv = !adapter_present && weights.coop_f16 && rwkv::vk::caps().coop_mat2 &&
-        rows <= 128 && C >= kLowrankFusedMinC && rank_sum > 0 && (rkv_fp16 || rkv_w8) &&
-        // Below 16 rows the fused rank-in GEMV has no scratch requirement.
-        (rows < 16 || hid_bytes >= 4ull * rows * rank_sum * sizeof(float) + 4u * 256u);
+    const auto& caps = rwkv::vk::caps();
+    const bool rkv_first = direct_rkv_first(w, rows, C);
+    const bool overlap_rkv = !adapter_present && weights.coop_f16 && caps.coop_mat2 &&
+        (rows <= 128 || rkv_first) && C >= kLowrankFusedMinC && (rkv_fp16 || rkv_w8) &&
+        rank_scratch_fits(rows, rank_sum, hid_bytes);
     // With independent scratch, record rank-in partials before the FP16
     // RKV multiply. Its barrier covers both sets of partials. The rank-in
     // reduction then supplies the barrier for both disjoint reductions.
-    const bool group_splits = overlap_rkv && rkv_fp16 && rows >= 16 &&
-        rwkv::vk::caps().cm2_max_wg_size >= 256u;
+    const bool group_splits = overlap_rkv && !rkv_first && rkv_fp16 && rows >= 16 &&
+        caps.cm2_max_wg_size >= 256u;
     DeferredRankIn rank_reduce{};
-    auto launch_rkv = [&](bool defer) {
+    auto launch_rkv = [&](RkvBarrier barrier) {
+      if (packed) {
+        packed_rkv_launch(stream, rows, xr, xk, xv, packed->rkv, r, k, v_base, barrier == RkvBarrier::DeferOutput);
+        return;
+      }
       linear_rkv_weight_launch(stream, weights.coop_f16, rows, C, C, xr, xk, xv,
                                w.att_receptance_w, w.att_key_w, w.att_value_w,
-                               lt_workspace, r, k, v_base, defer);
+                               lt_workspace, r, k, v_base, barrier);
     };
     if (!adapter_present) {
-      if (!group_splits) launch_rkv(overlap_rkv);
+      if (!group_splits) launch_rkv(overlap_rkv ? RkvBarrier::DeferOutput : RkvBarrier::Full);
     } else {
       linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
       miss_add(0, xr, r);
@@ -606,6 +677,8 @@ void run_backend_forward(
     }
 
     const bool use_coop_lowrank = weights.coop_f16 && rwkv::vk::caps().coop_f16;
+    const auto projection = packed && rows >= 8 ? DecodeProjection::PackedGemm :
+        w.att_output_w->is_int8() ? DecodeProjection::W8 : DecodeProjection::Standard;
     const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankInRowsMax);
     const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
     const int lr_coop_min_rows = rwkv::vk::caps().coop_mat2 ? 16 : 48;
@@ -630,7 +703,7 @@ void run_backend_forward(
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
           w1, a1, g1, v1, nullptr, false, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
-          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr);
+          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr, projection);
       v1_ready = true;
     } else if (lowrank_in_fused) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
@@ -638,7 +711,7 @@ void run_backend_forward(
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
           w1, a1, g1, nullptr, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
-          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr);
+          lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr, projection);
     } else {
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -646,7 +719,7 @@ void run_backend_forward(
     }
 
     if (group_splits) {
-      launch_rkv(rank_reduce.pending());
+      launch_rkv(rank_reduce.pending() ? RkvBarrier::DeferReduction : RkvBarrier::Full);
       rank_reduce.finish(stream);
     }
 
@@ -654,14 +727,14 @@ void run_backend_forward(
       rwkv7_v3a_linear_wagv_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.coop_f16, use_lowrank_preact);
+          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.coop_f16, use_lowrank_preact, projection);
       v_use = v_out;
       v_done = true;
     } else if (lowrank_out_fused) {
       rwkv7_v3a_linear_wag_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, w1, a1, g1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t),
-          w12, a12, g, weights.coop_f16, use_lowrank_preact);
+          w12, a12, g, weights.coop_f16, use_lowrank_preact, projection);
     } else {
       linear_rank_out_act_launch(stream, weights.coop_f16, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
       linear_rank_out_launch(stream, weights.coop_f16, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
@@ -686,7 +759,7 @@ void run_backend_forward(
           stream, B, C, H, layer_state16, r, w12, hp(w.att_w0),
           k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-          y2, state.elapsed.p, nullptr, w.att_output_w->is_int8());
+          y2, state.elapsed.p, nullptr, projection);
     } else {
       rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
                                   hp(w.att_k_a), k2, neg_kk, kka);
@@ -707,55 +780,47 @@ void run_backend_forward(
     const bool fold_split4 = !adapter_present && rows >= 8 && rwkv::vk::caps().coop_mat2 &&
         (rows <= 128 || (T == 1 && rows == 256 && !w.att_output_w->is_quantized() &&
                          !w.ffn_value_w->is_quantized()));
-    std::uint64_t att_split4 = 0, ffn_split4 = 0;
-    linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w,
-                         lt_workspace, att_out, nullptr, fold_split4 ? &att_split4 : nullptr);
+    const bool fold_split2 = T == 1 && !save_prefixes && !adapter_present &&
+        rows >= 97 && rows <= 256 && C == 4096 && F == 16384 &&
+        rwkv::vk::caps().coop_mat2 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
+        !w.att_output_w->is_quantized() && !w.ffn_value_w->is_quantized();
+    const bool defer = fold_split4 || fold_split2;
+    SplitKResidual att_parts{}, ffn_parts{};
+    if (fold_split2) att_parts.planes = ffn_parts.planes = 2;
+    // Attention keeps four planes. Request the FFN's own split count
+    // only when the next TimeMix can consume the partials directly.
+    // Packed B16 was faster with the standalone reduction.
+    if (fold_split4 && T == 1 && rows <= 64 && !(packed && rows == 16) && C == 4096 && F == 16384 &&
+        !sparse_ffn && !w.ffn_value_w->is_quantized() && rwkv::vk::caps().cm2_max_wg_size >= 256u)
+      ffn_parts.planes = rows <= 32 ? 5 : 2;
+    if (packed && fold_split4) {
+      // Match the original four 1024-wide K partitions. Layer norm
+      // consumes the workspace directly and preserves the pairwise sum.
+      lt_workspace.resize(4 * row_elems * sizeof(float), "alloc packed attention partials");
+      packed_projection_launch(stream, rows, y2, packed->output, lt_workspace.p, PackedOutput::Partial4);
+      att_parts.address = rwkv::vk::bda(lt_workspace.p);
+    } else if (packed) {
+      packed_projection_launch(stream, rows, y2, packed->output, att_out);
+    } else {
+      linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w,
+                           lt_workspace, att_out, nullptr, defer ? &att_parts : nullptr);
+    }
     miss_add(3, y2, att_out);
 
     if (T == 1) {
       rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
           stream, rows, C, x_cur, att_out, shift1, hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k),
-          x_after_att, mixed, kLnEps, att_split4);
+          x_after_att, mixed, kLnEps, att_parts);
     } else {
       half* norm = save_prefixes ? verify->shifts + (layer * 2 + 1) * row_elems : ln2_out;
       rwkv7_v3a_add_layer_norm_f16_launch(
-          stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, norm, kLnEps, att_split4);
+          stream, rows, C, x_cur, att_out, hp(w.ln2_w), hp(w.ln2_b), x_after_att, norm, kLnEps, att_parts.address);
       rwkv7_cmix_mix_launch(stream, B, T, C, norm, shift1, hp(w.ffn_x_k), mixed, !save_prefixes);
     }
 
-    const bool fuse_ffn_relu_sq = !adapter_present && (w.ffn_value_w->is_quantized() || !sparse_ffn);
-    if (fuse_ffn_relu_sq) {
-      linear_weight_relu_sq_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
-    } else {
-      linear_weight_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
-      miss_add(4, mixed, hid);
-    }
-
-    if (w.ffn_value_w->is_quantized()) {
-      if (!fuse_ffn_relu_sq) {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      }
-      linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C, hid,
-                           w.ffn_value_w, lt_workspace, cmix_out, nullptr,
-                           fold_split4 && layer + 1 < dims.layers ? &ffn_split4 : nullptr);
-    } else if (sparse_ffn && rows > 1) {
-      rwkv7_cmix_sparse_multi_launch(
-          stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out,
-          sparse_partials_for(workspace->sparse_partials, rows, C, F));
-    } else if (sparse_ffn) {
-      rwkv7_cmix_sparse_down_relu_one_launch(
-          stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
-          weights.coop_f16, nullptr,
-          sparse_partials_for(workspace->sparse_partials, 1, C, F));
-    } else {
-      if (!fuse_ffn_relu_sq) {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      }
-      linear_ffn_value_dense_launch(stream, weights.coop_f16, rows, F, C, hid,
-                                    hp(w.ffn_value_w), lt_workspace, cmix_out,
-                                    fold_split4 && layer + 1 < dims.layers ? &ffn_split4 : nullptr);
-    }
-    miss_add(5, hid, cmix_out, !w.ffn_value_w->is_quantized() && sparse_ffn);
+    run_ffn(stream, weights, layer, packed, rows, T, adapter_present, sparse_ffn,
+            mixed, hid, cmix_out, *workspace, miss_add,
+            defer && layer + 1 < dims.layers ? &ffn_parts : nullptr);
 
     if (layer + 1 < dims.layers) {
       const LayerWeights& next = weights.layers[layer + 1];
@@ -765,14 +830,14 @@ void run_backend_forward(
             stream, rows, C, x_after_att, cmix_out, next_shift0, hp(next.ln1_w), hp(next.ln1_b),
             hp(next.att_x_r), hp(next.att_x_w), hp(next.att_x_k),
             hp(next.att_x_v), hp(next.att_x_a), hp(next.att_x_g),
-            x_next, xr, xw, xk, xv, xa, xg, kLnEps, ffn_split4);
+            x_next, xr, xw, xk, xv, xa, xg, kLnEps, ffn_parts);
         xx_next = x_next;
         pre_mix_ready = true;
       } else {
         if (save_prefixes) xx_next = verify->shifts + (layer + 1) * 2 * row_elems;
         rwkv7_v3a_add_layer_norm_f16_launch(
             stream, rows, C, x_after_att, cmix_out, hp(next.ln1_w), hp(next.ln1_b),
-            x_next, xx_next, kLnEps, ffn_split4);
+            x_next, xx_next, kLnEps, ffn_parts.address);
       }
       if (verify && (layer == mtp::FirstTap || layer == mtp::SecondTap)) {
         check_cuda(cudaMemcpyAsync(
@@ -803,7 +868,9 @@ void run_backend_forward(
                                cudaMemcpyDeviceToDevice, stream),
                "copy backend hidden out");
   }
-  if (use_f32_head) {
+  if (projection_cache) {
+    packed_projection_launch(stream, output_rows, final_x, projection_cache->head, out.values.p, PackedOutput::Float);
+  } else if (use_f32_head) {
     rwkv7_v3a_linear_f16_orig_f32out_launch(
         stream, output_rows, C, V, final_x, hp(weights.head_w),
         lt_workspace.p, lt_workspace.n, out.values.p);
@@ -915,8 +982,13 @@ void run_backend_forward_indexed_decode(
   const int output_rows = B;
   const bool sparse_ffn = use_sparse_ffn(cmix_sparse, rows, C, F, packed_adapters || uniform_adapter);
 
+  const auto* projection_cache = !packed_adapters && !uniform_adapter ? weights.decode_cache(rows) : nullptr;
+  // Fragment loads read a full 16-row input. Reserve private padding
+  // for R, K, V, FFN mixed input and the vocabulary input. Only real
+  // rows are stored. Other routes keep the original arena layout.
+  const std::size_t pad = projection_cache && rows >= 8 ? std::size_t(16 - rows) * C : 0;
   auto& arena = workspace->arena;
-  arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
+  arena.allocate(5 * pad + static_cast<std::size_t>(rows) * C * 21 +
                  static_cast<std::size_t>(output_rows) * C +
                  static_cast<std::size_t>(rows) * F +
                  static_cast<std::size_t>(rows) * kLowrankMax * 4 +
@@ -941,14 +1013,14 @@ void run_backend_forward_indexed_decode(
   half* x1 = arena.take(row_elems, "x1");
   half* xx0 = arena.take(row_elems, "xx0");
   half* xx1 = arena.take(row_elems, "xx1");
-  half* xr = arena.take(row_elems, "xr");
+  half* xr = arena.take(row_elems + pad, "xr");
   half* xw = arena.take(row_elems, "xw");
-  half* xk = arena.take(row_elems, "xk");
-  half* xv = arena.take(row_elems, "xv");
+  half* xk = arena.take(row_elems + pad, "xk");
+  half* xv = arena.take(row_elems + pad, "xv");
   half* xa = arena.take(row_elems, "xa");
   half* xg = arena.take(row_elems, "xg");
   half* r = arena.take(row_elems, "r");
-  half* k = arena.take(row_elems, "k");
+  half* k = arena.take(row_elems + pad, "k");  // Also used as mixed.
   half* v_base = arena.take(row_elems, "v_base");
   half* v_first = arena.take(row_elems, "v_first");
   half* v_out = arena.take(row_elems, "v_out");
@@ -970,7 +1042,7 @@ void run_backend_forward_indexed_decode(
   half* mixed = k;
   half* hid = arena.take(static_cast<std::size_t>(rows) * F, "ffn_hid");
   half* cmix_out = v_base;
-  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
+  half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C + pad, "final_x");
   half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
 
   out.rows = S;
@@ -1064,6 +1136,7 @@ void run_backend_forward_indexed_decode(
 
   for (int layer = 0; layer < dims.layers; ++layer) {
     const LayerWeights& w = weights.layers[layer];
+    const auto* packed = projection_cache ? &projection_cache->layers[layer] : nullptr;
     const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
       const std::size_t index = static_cast<std::size_t>(layer) * rwkv7_miss::TargetCount + target;
       const int* row_slot = nullptr;
@@ -1108,10 +1181,17 @@ void run_backend_forward_indexed_decode(
       pre_mix_ready = false;
     }
 
-    if (!packed_adapters && !uniform_adapter) {
+    const bool adapter_present = packed_adapters || uniform_adapter != nullptr;
+    const std::size_t hid_bytes = static_cast<std::size_t>(rows) * F * sizeof(half);
+    const bool overlap_rkv = !adapter_present && weights.coop_f16 && rwkv::vk::caps().coop_mat2 &&
+        direct_rkv_first(w, rows, C) && rank_scratch_fits(rows, Rw + Ra + Rg + Rv, hid_bytes);
+    if (packed) {
+      packed_rkv_launch(stream, rows, xr, xk, xv, packed->rkv, r, k, v_base, overlap_rkv);
+    } else if (!adapter_present) {
       linear_rkv_weight_launch(stream, weights.coop_f16, rows, C, C, xr, xk, xv,
                                w.att_receptance_w, w.att_key_w, w.att_value_w,
-                               lt_workspace, r, k, v_base);
+                               lt_workspace, r, k, v_base,
+                               overlap_rkv ? RkvBarrier::DeferOutput : RkvBarrier::Full);
     } else {
       linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
       miss_add(0, xr, r);
@@ -1121,7 +1201,6 @@ void run_backend_forward_indexed_decode(
       miss_add(2, xv, v_base);
     }
 
-    const bool adapter_present = packed_adapters || uniform_adapter != nullptr;
     const bool use_coop_lowrank = weights.coop_f16 && rwkv::vk::caps().coop_f16;
     const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankInRowsMax);
     const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
@@ -1133,27 +1212,29 @@ void run_backend_forward_indexed_decode(
     bool v_done = false;
     bool v1_ready = false;
     const bool lowrank_in_splitk = lowrank_in_fused && use_coop_lowrank && rows >= lr_coop_min_rows;
-    if (lowrank_in_splitk) {
+    if (lowrank_in_splitk && !overlap_rkv) {
       constexpr std::size_t kMinLowrankWsBytes = std::size_t(8) << 20;
       if (lt_workspace.n < kMinLowrankWsBytes) {
         lt_workspace.resize(kMinLowrankWsBytes, "alloc lowrank rank_in splitk workspace");
       }
     }
+    void* rank_scratch = overlap_rkv ? static_cast<void*>(hid) : static_cast<void*>(lt_workspace.p);
+    const std::size_t rank_bytes = overlap_rkv ? hid_bytes : lt_workspace.n;
     if (lowrank_in_fused && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
           w1, a1, g1, v1, nullptr, false, weights.coop_f16, use_lowrank_preact,
-          lowrank_in_splitk ? lt_workspace.p : nullptr,
-          lowrank_in_splitk ? lt_workspace.n : 0);
+          lowrank_in_splitk ? rank_scratch : nullptr,
+          lowrank_in_splitk ? rank_bytes : 0);
       v1_ready = true;
     } else if (lowrank_in_fused) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
           w1, a1, g1, nullptr, weights.coop_f16, use_lowrank_preact,
-          lowrank_in_splitk ? lt_workspace.p : nullptr,
-          lowrank_in_splitk ? lt_workspace.n : 0);
+          lowrank_in_splitk ? rank_scratch : nullptr,
+          lowrank_in_splitk ? rank_bytes : 0);
     } else {
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -1199,7 +1280,8 @@ void run_backend_forward_indexed_decode(
           stream, B, C, H, layer_state16, r, w12, hp(w.att_w0),
           k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
-          y2, state.elapsed.p, workspace->d_slot_indices.p, w.att_output_w->is_int8());
+          y2, state.elapsed.p, workspace->d_slot_indices.p,
+          w.att_output_w->is_int8() ? DecodeProjection::W8 : DecodeProjection::Standard);
     } else {
       rwkv7_tmix_kk_a_gate_launch(stream, B, 1, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
                                   hp(w.att_k_a), k2, neg_kk, kka);
@@ -1210,44 +1292,19 @@ void run_backend_forward_indexed_decode(
       rwkv7_tmix_lnx_rkvres_xg_launch(stream, B, 1, C, H, y, r, k2, v_use, hp(w.att_r_k),
                                       hp(w.att_ln_x_w), hp(w.att_ln_x_b), g, y2);
     }
-    linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace, att_out);
+    if (packed && rows <= 7) {
+      packed_projection_launch(stream, rows, y2, packed->output, att_out);
+    } else {
+      linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, y2, w.att_output_w, lt_workspace, att_out);
+    }
     miss_add(3, y2, att_out);
 
     rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
         stream, rows, C, x_cur, att_out, shift1, workspace->d_slot_indices.p,
         hp(w.ln2_w), hp(w.ln2_b), hp(w.ffn_x_k), x_after_att, mixed, kLnEps);
 
-    const bool fuse_ffn_relu_sq = !adapter_present && (w.ffn_value_w->is_quantized() || !sparse_ffn);
-    if (fuse_ffn_relu_sq) {
-      linear_weight_relu_sq_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
-    } else {
-      linear_weight_launch(stream, weights.coop_f16, LinearGroup::FfnKey, rows, C, F, mixed, w.ffn_key_w, lt_workspace, hid);
-      miss_add(4, mixed, hid);
-    }
-
-    if (w.ffn_value_w->is_quantized()) {
-      if (!fuse_ffn_relu_sq) {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      }
-      linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C, hid,
-                           w.ffn_value_w, lt_workspace, cmix_out);
-    } else if (sparse_ffn && rows > 1) {
-      rwkv7_cmix_sparse_multi_launch(
-          stream, rows, C, F, hid, hp(w.ffn_value_w), cmix_out,
-          sparse_partials_for(workspace->sparse_partials, rows, C, F));
-    } else if (sparse_ffn) {
-      rwkv7_cmix_sparse_down_relu_one_launch(
-          stream, C, F, hid, hp(w.ffn_value_w), cmix_out,
-          weights.coop_f16, nullptr,
-          sparse_partials_for(workspace->sparse_partials, 1, C, F));
-    } else {
-      if (!fuse_ffn_relu_sq) {
-        rwkv7_relu_square_launch(stream, hid, hid, static_cast<long long>(rows) * F);
-      }
-      linear_ffn_value_dense_launch(stream, weights.coop_f16, rows, F, C, hid,
-                                    hp(w.ffn_value_w), lt_workspace, cmix_out);
-    }
-    miss_add(5, hid, cmix_out, !w.ffn_value_w->is_quantized() && sparse_ffn);
+    run_ffn(stream, weights, layer, packed, rows, /*tokens_per_row=*/1, adapter_present, sparse_ffn,
+            mixed, hid, cmix_out, *workspace, miss_add, nullptr);
 
     if (layer + 1 < dims.layers) {
       const LayerWeights& next = weights.layers[layer + 1];
@@ -1274,8 +1331,12 @@ void run_backend_forward_indexed_decode(
   }
 
   rwkv7_v3a_advance_i32_indexed_launch(stream, state.elapsed.p, workspace->d_slot_indices.p, 1, B);
-  linear_weight_launch(stream, weights.coop_f16, LinearGroup::Head, output_rows, C, V, final_x,
-                       weights.head_w, lt_workspace, logits_f16);
+  if (projection_cache) {
+    packed_projection_launch(stream, output_rows, final_x, projection_cache->head, logits_f16);
+  } else {
+    linear_weight_launch(stream, weights.coop_f16, LinearGroup::Head, output_rows, C, V, final_x,
+                         weights.head_w, lt_workspace, logits_f16);
+  }
   rwkv7_v4_f16_to_f32_indexed_launch(stream, output_rows, V, logits_f16, out.values.p, workspace->d_slot_indices.p);
   if (capturing_gid != 0) {
     const bool ok = rwkv::vk::graph_end_capture(stream, capturing_gid);

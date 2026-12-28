@@ -88,7 +88,11 @@ void main() {
   }
   const uint R = p.R[group];
   const uint M = p.M;
+#ifdef FIXED_INNER
+  const uint K = uint(FIXED_INNER);
+#else
   const uint K = p.K;
+#endif
   const uint m_base = gl_WorkGroupID.y * uint(BM);
   const uint n_base = tile * uint(BN);
   if (R == 0u || m_base >= M || n_base >= R) return;

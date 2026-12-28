@@ -1,0 +1,88 @@
+// Pack 4096-wide rows. One fallback flag covers a full GEMV row or
+// sixteen GEMM rows, the width of a cooperative matrix fragment.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifdef COOP_PACK
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "fragment_offset.glsl"
+#endif
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Output { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Flags { uint d[]; };
+layout(push_constant) uniform PC {
+  uint64_t source, packed, flags;
+} pc;
+
+shared uint fallback;
+
+uvec4 encode(uvec4 bits) {
+  // Scaling by 8 moves the last three significant bits of subnormals
+  // out of the reserved positions. Check the inverse, including zero sign.
+  uvec4 scaled, restored;
+  [[unroll]] for (uint i = 0; i < 4; ++i) {
+    scaled[i] = packHalf2x16(unpackHalf2x16(bits[i]) * 8.0);
+#ifdef COOP_PACK
+    restored[i] = packFloat2x16(unpackFloat2x16(scaled[i]) * float16_t(0.125));
+#else
+    restored[i] = packHalf2x16(unpackHalf2x16(scaled[i]) * 0.125);
+#endif
+  }
+  if (any(notEqual((scaled & 0x40074007u) | (restored ^ bits), uvec4(0))))
+    atomicOr(fallback, 1u);
+  return scaled;
+}
+
+void store_group(uint j, uvec4 a, uvec4 b, uvec4 c, uvec4 d) {
+  // Store the fourth vector in bits 0..2 and 14 of the other three.
+  Output(pc.packed).d[j]       = a | ((d >> 3) & 0x00070007u) | ((d << 2) & 0x40004000u);
+  Output(pc.packed).d[j + 32u] = b | ((d >> 6) & 0x00070007u) | ((d << 1) & 0x40004000u);
+  Output(pc.packed).d[j + 64u] = c | ((d >> 9) & 0x00070007u) | ((d >> 1) & 0x40004000u);
+}
+
+void main() {
+  if (gl_LocalInvocationID.x == 0u) fallback = 0u;
+  barrier();
+#ifdef COOP_PACK
+  // Load through the same subgroup matrix type used by the consumer.
+  // The implementation controls which lane owns each fragment element.
+  const uint row = gl_WorkGroupID.x;
+  for (uint tile = gl_SubgroupID; tile < 64u; tile += gl_NumSubgroups) {
+    uvec4 w[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(b, Input(pc.source).d, row * 8192u + tile * 8u + j * 2u,
+                  512u, gl_CooperativeMatrixLayoutColumnMajor);
+      if (b.length() != 8) {
+        atomicOr(fallback, 1u);
+        w[j] = uvec4(0);
+        continue;
+      }
+      uvec4 bits;
+      [[unroll]] for (uint i = 0; i < 4; ++i)
+        bits[i] = packFloat2x16(f16vec2(b[2*i], b[2*i+1]));
+      w[j] = encode(bits);
+    }
+    store_group(fragment_offset(row, tile), w[0], w[1], w[2], w[3]);
+  }
+#else
+  const uint row = gl_WorkGroupID.x + 32768u * gl_WorkGroupID.y;
+  const uint lane = gl_LocalInvocationID.x % 32u;
+  const uint tile = gl_LocalInvocationID.x / 32u;
+  const uint i = row * 512u + tile * 128u + lane;
+  const uvec4 a = encode(Input(pc.source).d[i]);
+  const uvec4 b = encode(Input(pc.source).d[i + 32u]);
+  const uvec4 c = encode(Input(pc.source).d[i + 64u]);
+  const uvec4 d = encode(Input(pc.source).d[i + 96u]);
+  store_group(row * 384u + tile * 96u + lane, a, b, c, d);
+#endif
+  barrier();
+  if (gl_LocalInvocationID.x == 0u) Flags(pc.flags).d[row] = fallback;
+}

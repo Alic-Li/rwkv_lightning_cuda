@@ -1,5 +1,5 @@
 // Y[b, M, N] = X[b, M, K] * W[b, ...] using VK_NV_cooperative_matrix2 (workgroup scope + tensor addressing).
-// Single-path gl_CooperativeMatrixClampModeConstantNV so NVVM preserves TMA/workgroup-scope pipelining.
+// Use a single load path per shader variant to preserve workgroup-scope pipelining.
 // Flexible tile sizes via -DBM/-DBN/-DBK/-DWG (default 64x64x64, WG=128).
 // CONFIG stores OUT_F32, TRANSPOSE_B and RELU_SQ in bits 0..2.
 // For fixed shapes the remaining bits store the host-selected Split-K count.
@@ -59,7 +59,16 @@ layout(push_constant) uniform PC {
   uint _pad;
 } pc;
 
-const uint BAND = 8u;
+#include "cm2_product.glsl"
+
+#ifdef HEAD_COLUMN_BAND
+// Put the two vocabulary row tiles next to each other for weight reuse.
+const uint BAND = 1u;
+#else
+// In the 96x96 NN projection two neighboring groups reuse the same
+// FFN weight tile for consecutive sets of rows. NT keeps eight columns.
+const uint BAND = BM == 96 && BN == 96 && !TRANSPOSE_B ? 1u : 8u;
+#endif
 
 float apply_relu_sq(const in uint row, const in uint col, const in float elem) {
   const float v = max(elem, 0.0);
@@ -68,9 +77,20 @@ float apply_relu_sq(const in uint row, const in uint col, const in float elem) {
 
 void main() {
   const uint M = ROWS != 0u ? ROWS : pc.M;
+  // Keep M dynamic for the fixed FFN projections.
+#ifdef FIXED_FFN_KEY
+  const uint N = 16384u;
+  const uint K = 4096u;
+  const uint splits = 1u;
+#elif defined(FIXED_FFN_VALUE_SPLITS)
+  const uint N = 4096u;
+  const uint K = 16384u;
+  const uint splits = uint(FIXED_FFN_VALUE_SPLITS);
+#else
   const uint N = ROWS != 0u ? COLS : pc.N;
   const uint K = ROWS != 0u ? INNER : pc.K;
   const uint splits = ROWS != 0u ? (CONFIG >> 3u) : pc.splits;
+#endif
   const uint num_m = (M + uint(BM) - 1u) / uint(BM);
   const uint num_n = (N + uint(BN) - 1u) / uint(BN);
 
@@ -80,7 +100,15 @@ void main() {
   const uint pos = id - band * per_band;
   const uint width = min(BAND, num_n - band * BAND);
   const uint m_base = (pos / width) * uint(BM);
+#ifdef SHIFT_VALUE_TAIL
+  // At N=4096, BN=96 the last two tiles read [3936,4032) and
+  // [4000,4096). Clip the earlier store at 4000 so no writes overlap.
+  const uint col = band * BAND + pos % width;
+  const uint n_base = min(col * uint(BN), N - uint(BN));
+  const uint limit = col + 1u == num_n ? N : N - uint(BN);
+#else
   const uint n_base = (band * BAND + pos % width) * uint(BN);
+#endif
 
   if (m_base >= M || n_base >= N) return;
 
@@ -97,54 +125,33 @@ void main() {
   const uint k_start = split_idx * tiles_per_split * uint(BK);
   const uint k_end = min(K, k_start + tiles_per_split * uint(BK));
 
-  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlA =
-      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
-  tlA = setTensorLayoutDimensionNV(tlA, M, K);
-
-  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlB =
-      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
-  if (TRANSPOSE_B) {
-    tlB = setTensorLayoutDimensionNV(tlB, N, K);
-  } else {
-    tlB = setTensorLayoutDimensionNV(tlB, K, N);
-  }
-  const tensorViewNV<2, false, 1, 0> tvBT = createTensorViewNV(2, false, 1, 0);
-
-  coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
-      coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
-
-  for (uint k = k_start; k < k_end; k += uint(BK)) {
-    coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
-    coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mb;
-
-    coopMatLoadTensorNV(ma, F16In(a_base).d, 0, sliceTensorLayoutNV(tlA, m_base, uint(BM), k, uint(BK)));
-    if (TRANSPOSE_B) {
-      coopMatLoadTensorNV(mb, F16In(b_base).d, 0, sliceTensorLayoutNV(tlB, n_base, uint(BN), k, uint(BK)), tvBT);
-    } else {
-      coopMatLoadTensorNV(mb, F16In(b_base).d, 0, sliceTensorLayoutNV(tlB, k, uint(BK), n_base, uint(BN)));
-    }
-    acc = coopMatMulAdd(ma, mb, acc);
-  }
+  coopmat<float, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator> acc =
+      cm2_product(a_base, b_base, M, N, K, m_base, n_base, k_start, k_end);
 
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+#ifdef SHIFT_VALUE_TAIL
+  tlC = setTensorLayoutDimensionNV(tlC, M, limit);
+  tlC = setTensorLayoutStrideNV(tlC, N, 1);
+#else
   tlC = setTensorLayoutDimensionNV(tlC, M, N);
+#endif
   const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC_tile =
       sliceTensorLayoutNV(tlC, m_base, uint(BM), n_base, uint(BN));
 
   if (split_k) {
     const uint64_t split_base = pc.partial + uint64_t(split_idx) * uint64_t(M) * uint64_t(N) * 4ul;
-    coopMatStoreTensorNV(acc, F32Out(split_base).d, 0, tlC_tile);
+    CM2_STORE(acc, F32Out(split_base).d, tlC_tile);
   } else {
     if (RELU_SQ) {
       coopMatPerElementNV(acc, acc, apply_relu_sq);
     }
     if (OUT_F32) {
-      coopMatStoreTensorNV(acc, F32Out(c_base).d, 0, tlC_tile);
+      CM2_STORE(acc, F32Out(c_base).d, tlC_tile);
     } else {
-      const coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc16 =
-          coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
-      coopMatStoreTensorNV(acc16, F16Out(c_base).d, 0, tlC_tile);
+      const coopmat<float16_t, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator> acc16 =
+          coopmat<float16_t, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator>(acc);
+      CM2_STORE(acc16, F16Out(c_base).d, tlC_tile);
     }
   }
 }

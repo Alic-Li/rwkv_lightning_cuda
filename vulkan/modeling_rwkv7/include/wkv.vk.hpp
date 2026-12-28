@@ -1,5 +1,6 @@
 #pragma once
 
+#include "decode_projection.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -33,7 +34,7 @@ void rwkv7_wkv_fp16_one_fused_launch(
     const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
     const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
     half* y2, const int* elapsed_t, const std::int32_t* slot_indices = nullptr,
-    bool w8_output_projection = false);
+    DecodeProjection projection = DecodeProjection::Standard);
 
 void rwkv7_wkv_fp16_varlen_w0_launch(
     cudaStream_t stream, int num_seqs, int num_decode_seqs, int max_prefill_len,

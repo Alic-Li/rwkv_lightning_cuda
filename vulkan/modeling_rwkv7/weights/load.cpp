@@ -104,7 +104,21 @@ struct HostBuf {
   }
 };
 
+bool bf16_fits_finite_f16(const void* data, std::size_t count) {
+  // 0x4780 is 65536 in BF16. The preceding BF16 value is 65280.
+  // This also rejects both infinities and every NaN encoding.
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
+  std::uint16_t largest = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint16_t bits;
+    std::memcpy(&bits, bytes + i * sizeof(bits), sizeof(bits));
+    largest = std::max(largest, static_cast<std::uint16_t>(bits & 0x7fffu));
+  }
+  return largest < 0x4780u;
+}
+
 struct WeightLoadPipeline {
+  bool finite_ffn_value = false;
   DeviceBuffer<std::uint16_t> staging;
   cudaStream_t stream = nullptr;
   HostBuf host;
@@ -166,6 +180,7 @@ void upload_tensor_f16_like_v3a(
     WeightLoadPipeline& pipeline) {
   const TensorStorageSource source = tensor_storage_source(archive, rec);
   const bool transpose = should_transpose_like_v3a(rec.name);
+  const bool check_value = pipeline.finite_ffn_value && ends_with(rec.name, ".ffn.value.weight");
   if (archive.chunk_load()) {
     if (transpose) {
       const int rows = static_cast<int>(rec.shape[0]);
@@ -183,6 +198,8 @@ void upload_tensor_f16_like_v3a(
             source.byte_offset + static_cast<std::uint64_t>(row_offset) * row_bytes,
             pipeline.host.p, chunk_bytes);
         require_result(status.ok_status(), status.message());
+        if (check_value && !bf16_fits_finite_f16(pipeline.host.p, chunk_bytes / sizeof(std::uint16_t)))
+          pipeline.finite_ffn_value = false;
         check_cuda(cudaMemcpyAsync(pipeline.staging.p, pipeline.host.p, chunk_bytes,
                                    cudaMemcpyHostToDevice, pipeline.stream),
                    "copy bf16 weight chunk");
@@ -204,6 +221,8 @@ void upload_tensor_f16_like_v3a(
             source.byte_offset + elem_offset * sizeof(std::uint16_t),
             pipeline.host.p, chunk_bytes);
         require_result(status.ok_status(), status.message());
+        if (check_value && !bf16_fits_finite_f16(pipeline.host.p, chunk_bytes / sizeof(std::uint16_t)))
+          pipeline.finite_ffn_value = false;
         check_cuda(cudaMemcpyAsync(pipeline.staging.p, pipeline.host.p, chunk_bytes,
                                    cudaMemcpyHostToDevice, pipeline.stream),
                    "copy bf16 weight chunk");
@@ -215,6 +234,7 @@ void upload_tensor_f16_like_v3a(
     }
   } else {
     const RawBf16TensorView raw = raw_bf16_tensor_view(archive, rec);
+    if (check_value && !bf16_fits_finite_f16(raw.data, raw.elems)) pipeline.finite_ffn_value = false;
     pipeline.staging.resize(static_cast<std::size_t>(raw.elems), "alloc bf16 staging");
     check_cuda(cudaMemcpyAsync(pipeline.staging.p, raw.data, raw.elems * sizeof(std::uint16_t),
                                cudaMemcpyHostToDevice, pipeline.stream),
@@ -319,6 +339,15 @@ void VulkanWeights::launch_t_copy(const std::string& key) {
 std::size_t VulkanWeights::bytes() const {
   std::size_t total = gpu_emb_ln0_f16.n * sizeof(half);
   for (const auto& kv : tensors) total += kv.second->bytes();
+  return total + gemv_cache.bytes() + gemm_cache.bytes();
+}
+
+std::size_t PackedCache::bytes() const {
+  std::size_t total = head.data.n * sizeof(std::uint32_t);
+  for (const auto& layer : layers) {
+    for (const auto& w : layer.rkv) total += w.data.n * sizeof(std::uint32_t);
+    total += (layer.output.data.n + layer.key.data.n) * sizeof(std::uint32_t);
+  }
   return total;
 }
 
@@ -497,6 +526,77 @@ void for_each_layer_t_copy(int layer, Fn&& fn) {
   }
 }
 
+void maybe_cache_ffn_value_nk(VulkanWeights& weights) {
+  const char* env = std::getenv("RWKV_VULKAN_FFN_TRANSPOSE");
+  if (!env || std::strcmp(env, "1") != 0) return;
+  const auto& caps = rwkv::vk::caps();
+  const auto& dims = weights.dims;
+  if (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u || dims.channels != 4096 || dims.ffn != 16384) return;
+  // The cache costs 128 MiB per layer. Check the budget after the
+  // mandatory weights and embedding table, keeping the same reserve
+  // as maybe_upload_gpu_emb_ln0_f16.
+  const std::size_t bytes = weights.layers.size() * dims.channels * dims.ffn * sizeof(half);
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b <= bytes + (std::size_t{4} << 30)) {
+    std::cerr << "[rwkv-vulkan] insufficient memory for FFN transpose cache, using KN weights\n";
+    return;
+  }
+  for (const auto& layer : weights.layers) {
+    const auto& shape = layer.ffn_value_w->shape;
+    if (shape.size() != 2 || shape[0] != dims.ffn || shape[1] != dims.channels) return;
+  }
+  weights.ffn_value_nk.reserve(weights.layers.size());
+  for (const auto& layer : weights.layers) {
+    const auto& key = layer.ffn_value_w->name;
+    weights.allocate_t_copy(key);
+    weights.launch_t_copy(key);
+    weights.ffn_value_nk.push_back(hp(weights.require(key + ".t")));
+  }
+  sync_device_guarded("sync FFN transpose cache");
+  std::cout << "load_model ffn_value_nk_mib=" << mib(bytes) << std::endl;
+}
+
+static void maybe_cache_projections(VulkanWeights& weights, PackedLayout layout) {
+  const bool gemm = layout == PackedLayout::Fragment;
+  const char* env = std::getenv(gemm ? "RWKV_VULKAN_GEMM_CACHE" : "RWKV_VULKAN_GEMV_CACHE");
+  const auto& dims = weights.dims;
+  if (!env || std::strcmp(env, "1") != 0 || dims.channels != 4096 || dims.ffn != 16384 ||
+      dims.vocab != 65536 || !packed_projection_supported(layout)) return;
+
+  const auto eligible = [](const GpuTensor* w, int columns) {
+    return w && !w->is_quantized() && w->shape.size() == 2 && w->shape[0] == columns &&
+           w->shape[1] == 4096 && w->f16.n == std::size_t(columns) * 4096 &&
+           (rwkv::vk::bda(hp(w)) & 15u) == 0;
+  };
+  if (!eligible(weights.head_w, dims.vocab)) return;
+  for (const auto& w : weights.layers) {
+    if (!eligible(w.att_receptance_w, 4096) || !eligible(w.att_key_w, 4096) ||
+        !eligible(w.att_value_w, 4096) || !eligible(w.att_output_w, 4096) ||
+        !eligible(w.ffn_key_w, dims.ffn)) return;
+  }
+  const std::size_t columns = weights.layers.size() * (4 * dims.channels + dims.ffn) + dims.vocab;
+  const std::size_t bytes = PackedProjection::words(columns, layout) * sizeof(std::uint32_t);
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b <= bytes + (std::size_t{4} << 30)) {
+    std::cerr << "[rwkv-vulkan] insufficient memory for packed projection cache, using FP16 weights\n";
+    return;
+  }
+  auto& cache = gemm ? weights.gemm_cache : weights.gemv_cache;
+  cache.layers.resize(weights.layers.size());
+  for (std::size_t i = 0; i < weights.layers.size(); ++i) {
+    const auto& w = weights.layers[i];
+    auto& layer = cache.layers[i];
+    pack_projection_f16(layer.rkv[0], hp(w.att_receptance_w), dims.channels, layout);
+    pack_projection_f16(layer.rkv[1], hp(w.att_key_w), dims.channels, layout);
+    pack_projection_f16(layer.rkv[2], hp(w.att_value_w), dims.channels, layout);
+    pack_projection_f16(layer.output, hp(w.att_output_w), dims.channels, layout);
+    pack_projection_f16(layer.key, hp(w.ffn_key_w), dims.ffn, layout);
+  }
+  pack_projection_f16(cache.head, hp(weights.head_w), dims.vocab, layout);
+  sync_device_guarded("sync packed projection cache");
+  std::cout << (gemm ? "load_model packed_gemm_mib=" : "load_model packed_gemv_mib=") << mib(bytes) << std::endl;
+}
+
 VulkanWeights load_model_weights(
     const ModelDims& dims,
     const llm_infer::PthArchive& archive,
@@ -508,6 +608,7 @@ VulkanWeights load_model_weights(
   auto emb = by_name.find("emb.weight");
   if (emb != by_name.end()) weights.cpu_emb_bytes = numel(emb->second->shape) * 2;
   WeightLoadPipeline pipeline(archive.chunk_load());
+  pipeline.finite_ffn_value = dims.channels == 4096 && dims.ffn == 16384 && rwkv::vk::caps().coop_mat2;
   auto load_globals = [&]() {
     const char* globals[] = {"ln_out.weight", "ln_out.bias", "head.weight"};
     for (const char* key : globals) weights.allocate(by_name, key, true);
@@ -535,10 +636,14 @@ VulkanWeights load_model_weights(
   if (archive.chunk_load()) load_globals();
   pipeline.sync();
   pipeline.release_buffers();
+  weights.finite_ffn_value = pipeline.finite_ffn_value;
   sync_device_guarded("sync model weight load");
   weights.build_global_view();
   build_cpu_emb_ln0_f16(weights, dims, archive, by_name);
   maybe_upload_gpu_emb_ln0_f16(weights);
+  maybe_cache_ffn_value_nk(weights);
+  maybe_cache_projections(weights, PackedLayout::Row);
+  maybe_cache_projections(weights, PackedLayout::Fragment);
   std::cout << "load_model (vulkan) done layers=" << weights.layers.size()
             << " tensors=" << weights.tensors.size()
             << " gpu_mib=" << mib(weights.bytes())

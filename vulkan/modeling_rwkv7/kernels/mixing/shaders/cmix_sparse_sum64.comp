@@ -1,0 +1,24 @@
+// One row, C=4096. One invocation per channel preserves the original
+// FP32 addition order and spreads the 64-plane reduction over 128 groups.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
+layout(push_constant) uniform PC {
+  uint64_t partials, out_;
+  uint C, num_tiles;
+} pc;
+
+void main() {
+  const uint channel = gl_GlobalInvocationID.x;
+  float sum = 0.0;
+  [[unroll]] for (uint tile = 0u; tile < 64u; ++tile)
+    sum += float(F16R(pc.partials).d[tile * 4096u + channel]);
+  F16W(pc.out_).d[channel] = float16_t(sum);
+}

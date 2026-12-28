@@ -1,11 +1,35 @@
 #pragma once
 
+#include "decode_projection.hpp"
 #include "adapter_projection.hpp"
+#include "split_k.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
 #include "rwkv/vulkan/runtime_compat.hpp"
+
+// Match the eligibility flag passed to the workspace-backed launch below.
+std::size_t rwkv7_vk_linear_f16_splitk_bytes(
+    int M, int K, int N, bool transpose_b, bool finite_weight = false);
+
+void rwkv7_vk_linear_f16_ws_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const half* weight, bool transpose_b,
+    void* workspace, std::size_t workspace_bytes, half* y, SplitKResidual* deferred,
+    bool finite_weight = false);
+
+// DeferOutput lets an independent rank-in supply the final barrier.
+// DeferReduction keeps the multiply barrier even for direct stores, since
+// rank-in partials recorded before RKV must be visible to their reduction.
+enum class RkvBarrier { Full, DeferOutput, DeferReduction };
+
+void rwkv7_vk_linear_f16_3way_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* xr, const half* xk, const half* xv,
+    const half* wr, const half* wk, const half* wv,
+    half* r, half* k, half* v,
+    void* workspace = nullptr, std::size_t workspace_bytes = 0, RkvBarrier barrier = RkvBarrier::Full);
 
 void rwkv7_v3a_linear_t_f16_launch(
     cudaStream_t stream, int M, int K, int N,
@@ -65,7 +89,8 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     const half* w1_t, const half* a1_t, const half* g1_t,
     half* w1, half* a1, half* g1, const PointCorrections* point = nullptr,
     bool coop_f16 = false, bool preact = false,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr);
+    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr,
+    DecodeProjection projection = DecodeProjection::Standard);
 
 void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
@@ -73,13 +98,15 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
     half* w1, half* a1, half* g1, half* v1, const PointCorrections* point = nullptr,
     bool verify4 = false, bool coop_f16 = false, bool preact = false,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr);
+    void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr,
+    DecodeProjection projection = DecodeProjection::Standard);
 
 void rwkv7_v3a_linear_wag_rank_out_f16_launch(
     cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg,
     const half* w1, const half* a1, const half* g1,
     const half* w2_t, const half* a2_t, const half* g2_t,
-    half* w, half* a, half* g, bool coop_f16 = false, bool preact = false);
+    half* w, half* a, half* g, bool coop_f16 = false, bool preact = false,
+    DecodeProjection projection = DecodeProjection::Standard);
 
 void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     cudaStream_t stream, int M, int C, int Kw, int Ka, int Kg, int Kv,
@@ -87,7 +114,8 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     const half* w2_t, const half* a2_t, const half* g2_t, const half* v2_t,
     const half* v, const half* v_first, const half* v0,
     half* w, half* a, half* g, half* v_out, bool wave64 = false, bool coop_f16 = false,
-    bool preact = false);
+    bool preact = false,
+    DecodeProjection projection = DecodeProjection::Standard);
 
 void rwkv7_v3a_linear_t_vres_f16_launch(
     cudaStream_t stream, int M, int K, int N,

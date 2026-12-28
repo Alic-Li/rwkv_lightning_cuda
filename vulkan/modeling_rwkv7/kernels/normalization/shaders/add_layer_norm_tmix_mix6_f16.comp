@@ -59,6 +59,20 @@ layout(push_constant) uniform PC {
 } pc;
 #endif
 
+#ifdef PREFETCH_4096
+// One workgroup per row. Keep both reductions in separate storage so
+// the variance writes never need to wait for the last read of the mean.
+shared float s_partial[2][64];
+
+float row_sum(float v, uint pass) {
+  float sg = subgroupAdd(v);
+  if (subgroupElect()) s_partial[pass][gl_SubgroupID] = sg;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_partial[pass][i];
+  return total;
+}
+#else
 shared float s_partial[64];
 
 float block_sum(float v) {
@@ -70,6 +84,9 @@ float block_sum(float v) {
   barrier();
   return total;
 }
+
+#define row_sum(v, pass) block_sum(v)
+#endif
 
 vec4 unpack_f16x4(uvec2 p) {
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
@@ -87,6 +104,7 @@ uint16_t to_f16_bits(float v) {
   return uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xffffu);
 }
 
+#define TMIX_FFN_RESIDUAL
 #include "residual.glsl"
 
 void main() {
@@ -94,12 +112,20 @@ void main() {
   TmixParams p = TmixParams(pc.params_ptr);
 #endif
   uint tid = gl_LocalInvocationID.x;
+#ifdef PREFETCH_4096
+  const uint64_t c64 = 4096ul;
+#else
   uint64_t c64 = uint64_t(p.C);
+#endif
   uint64_t step = c64 * p.rows * 4ul;
   float inv_c = 1.0 / float(p.C);
 
 #ifdef DENSE_ROWS
+#ifdef PREFETCH_4096
+  const uint c_octs = 512u;
+#else
   const uint c_octs = p.C >> 3;
+#endif
   const uint row = gl_WorkGroupID.x;
   const int slot = int(row);
 #else
@@ -128,6 +154,11 @@ void main() {
         uint64_t og_row = p.out_g + base;
         uint64_t sh_row = (slot >= 0) ? (p.shift_state + uint64_t(slot) * c64 * 2ul) : 0ul;
 
+#ifdef PREFETCH_4096
+        // Every lane covers two complete vectors at C=4096.
+        uvec4 weights[2], biases[2], previous[2];
+        uvec4 mix_r[2], mix_w[2], mix_k[2], mix_v[2], mix_a[2], mix_g[2];
+#endif
         vec4 v_lo[2];
         vec4 v_hi[2];
         float sum = 0.0;
@@ -135,8 +166,19 @@ void main() {
           uint co = tid + k * 256u;
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
+#ifdef PREFETCH_4096
+            weights[k] = Uvec4In(p.weight + off).d[0];
+            biases[k] = Uvec4In(p.bias + off).d[0];
+            previous[k] = Uvec4RW(sh_row + off).d[0];
+            mix_r[k] = Uvec4In(p.x_r + off).d[0];
+            mix_w[k] = Uvec4In(p.x_w + off).d[0];
+            mix_k[k] = Uvec4In(p.x_k + off).d[0];
+            mix_v[k] = Uvec4In(p.x_v + off).d[0];
+            mix_a[k] = Uvec4In(p.x_a + off).d[0];
+            mix_g[k] = Uvec4In(p.x_g + off).d[0];
+#endif
             uvec4 xv = Uvec4In(x_row + off).d[0];
-            uvec4 rv = SPLIT4
+            uvec4 rv = FUSED
                 ? uvec4(residual4(p.residual, base + off, step), residual4(p.residual, base + off + 8ul, step))
                 : Uvec4In(p.residual + base + off).d[0];
             vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);
@@ -146,7 +188,7 @@ void main() {
             sum += ((lo.x + lo.y) + (lo.z + lo.w)) + ((hi.x + hi.y) + (hi.z + hi.w));
           }
         }
-        float mean = block_sum(sum) * inv_c;
+        float mean = row_sum(sum, 0u) * inv_c;
 
         float sum_var = 0.0;
         [[unroll]] for (uint k = 0u; k < 2u; ++k) {
@@ -157,28 +199,38 @@ void main() {
             sum_var += dot(dl, dl) + dot(dh, dh);
           }
         }
-        float rstd = inversesqrt(block_sum(sum_var) * inv_c + p.eps);
+        float rstd = inversesqrt(row_sum(sum_var, 1u) * inv_c + p.eps);
 
         [[unroll]] for (uint k = 0u; k < 2u; ++k) {
           uint co = tid + k * 256u;
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
+#ifdef PREFETCH_4096
+            uvec4 wu = weights[k], bu = biases[k], pr = previous[k];
+            uvec4 mr = mix_r[k], mw = mix_w[k], mk = mix_k[k];
+            uvec4 mv = mix_v[k], ma = mix_a[k], mg = mix_g[k];
+#else
             uvec4 wu = Uvec4In(p.weight + off).d[0];
             uvec4 bu = Uvec4In(p.bias + off).d[0];
+#endif
             uvec2 yb_lo = pack_f16x4((v_lo[k] - mean) * rstd * unpack_f16x4(wu.xy) + unpack_f16x4(bu.xy));
             uvec2 yb_hi = pack_f16x4((v_hi[k] - mean) * rstd * unpack_f16x4(wu.zw) + unpack_f16x4(bu.zw));
             vec4 y_lo = unpack_f16x4(yb_lo);
             vec4 y_hi = unpack_f16x4(yb_hi);
+#ifndef PREFETCH_4096
             uvec4 pr = (slot >= 0) ? Uvec4RW(sh_row + off).d[0] : uvec4(yb_lo, yb_hi);
+#endif
             vec4 dx_lo = unpack_f16x4(pr.xy) - y_lo;
             vec4 dx_hi = unpack_f16x4(pr.zw) - y_hi;
 
+#ifndef PREFETCH_4096
             uvec4 mr = Uvec4In(p.x_r + off).d[0];
             uvec4 mw = Uvec4In(p.x_w + off).d[0];
             uvec4 mk = Uvec4In(p.x_k + off).d[0];
             uvec4 mv = Uvec4In(p.x_v + off).d[0];
             uvec4 ma = Uvec4In(p.x_a + off).d[0];
             uvec4 mg = Uvec4In(p.x_g + off).d[0];
+#endif
 
             Uvec4Out(xo_row + off).d[0] = uvec4(pack_f16x4(v_lo[k]), pack_f16x4(v_hi[k]));
             Uvec4Out(or_row + off).d[0] = uvec4(pack_f16x4(y_lo + dx_lo * unpack_f16x4(mr.xy)), pack_f16x4(y_hi + dx_hi * unpack_f16x4(mr.zw)));
@@ -218,7 +270,7 @@ void main() {
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
             uvec4 xv = Uvec4In(x_row + off).d[0];
-            uvec4 rv = SPLIT4
+            uvec4 rv = FUSED
                 ? uvec4(residual4(p.residual, base + off, step), residual4(p.residual, base + off + 8ul, step))
                 : Uvec4In(p.residual + base + off).d[0];
             vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);

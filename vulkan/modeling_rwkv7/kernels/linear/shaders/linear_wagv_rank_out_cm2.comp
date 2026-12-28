@@ -66,8 +66,14 @@ void main() {
 #ifndef DIRECT_PARAMS
   RankOutParams p = RankOutParams(pc.params);
 #endif
+#ifdef GATE_480
+  const uint z = gl_WorkGroupID.z;
+  const uint group = gl_NumWorkGroups.z == 4u ? (z ^ 2u) : (z == 0u ? 2u : z - 1u);
+  const uint K = group == 2u ? 480u : group == 3u ? 96u : 128u;
+#else
   const uint group = gl_WorkGroupID.z;
   const uint K = p.K[group];
+#endif
   const uint M = p.M;
   const uint C = p.C;
   const uint m_base = gl_WorkGroupID.y * uint(BM);
@@ -86,13 +92,26 @@ void main() {
   const uint64_t b_base = p.wt[group];
   const uint64_t c_base = p.y[group];
 
+#ifdef GATE_480
+  // Clip the input rows at the last tile. The K dimension clamps
+  // independently for the 480-wide gate and the 96-wide value.
+  const uint rows = min(M - m_base, uint(BM));
+  const uint cols = min(C - n_base, uint(BN));
+  const uint a_offset = m_base;
+  const uint b_offset = n_base;
+#else
+  const uint rows = M;
+  const uint cols = C;
+  const uint a_offset = 0u;
+  const uint b_offset = 0u;
+#endif
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlA =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
-  tlA = setTensorLayoutDimensionNV(tlA, M, K);
+  tlA = setTensorLayoutDimensionNV(tlA, rows, K);
 
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlB =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
-  tlB = setTensorLayoutDimensionNV(tlB, C, K);
+  tlB = setTensorLayoutDimensionNV(tlB, cols, K);
   const tensorViewNV<2, false, 1, 0> tvBT = createTensorViewNV(2, false, 1, 0);
 
   coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
@@ -102,8 +121,8 @@ void main() {
     coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
     coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mb;
 
-    coopMatLoadTensorNV(ma, F16In(a_base).d, 0, sliceTensorLayoutNV(tlA, m_base, uint(BM), k, uint(BK)));
-    coopMatLoadTensorNV(mb, F16In(b_base).d, 0, sliceTensorLayoutNV(tlB, n_base, uint(BN), k, uint(BK)), tvBT);
+    coopMatLoadTensorNV(ma, F16In(a_base).d, a_offset * K, sliceTensorLayoutNV(tlA, m_base - a_offset, uint(BM), k, uint(BK)));
+    coopMatLoadTensorNV(mb, F16In(b_base).d, b_offset * K, sliceTensorLayoutNV(tlB, n_base - b_offset, uint(BN), k, uint(BK)), tvBT);
     acc = coopMatMulAdd(ma, mb, acc);
   }
 

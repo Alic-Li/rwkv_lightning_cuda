@@ -30,6 +30,14 @@ static const std::uint32_t kCmixSparseDownPartialsSpv[] = {
 #include "cmix_sparse_down_partials.spv.inc"
 };
 
+static const std::uint32_t kCmixSparseDownCompactSpv[] = {
+#include "cmix_sparse_down_compact.spv.inc"
+};
+
+static const std::uint32_t kCmixSparseSum64Spv[] = {
+#include "cmix_sparse_sum64.spv.inc"
+};
+
 static const std::uint32_t kCmixSparseSumTilesSpv[] = {
 #include "cmix_sparse_sum_tiles.spv.inc"
 };
@@ -135,6 +143,27 @@ void launch_down_partials_and_sum(
       C,
       F,
   };
+  const SparseSumTilesPC spc{
+      rwkv::vk::bda(partials),
+      rwkv::vk::bda(out),
+      C,
+      num_tiles,
+  };
+  const auto& caps = rwkv::vk::caps();
+  if (rows == 1 && C == 4096 && F == 16384 && caps.coop_mat2 && caps.subgroup_ballot &&
+      caps.subgroup_size_control && caps.subgroup_size == 32u &&
+      ((ppc.value_fc | ppc.partials) & 7ull) == 0) {
+    static const auto compact = rwkv::vk::get_pipeline(
+        "cmix_sparse_down_compact", kCmixSparseDownCompactSpv,
+        sizeof(kCmixSparseDownCompactSpv) / sizeof(std::uint32_t), sizeof(ppc), /*require_subgroup_32=*/true);
+    static const auto sum = rwkv::vk::get_pipeline(
+        "cmix_sparse_sum64", kCmixSparseSum64Spv,
+        sizeof(kCmixSparseSum64Spv) / sizeof(std::uint32_t), sizeof(spc));
+    rwkv::vk::dispatch(stream, compact, &ppc, sizeof(ppc), C / 128u, 1, num_tiles);
+    rwkv::vk::dispatch(stream, sum, &spc, sizeof(spc), C / 32u, 1, 1);
+    return;
+  }
+
   static const auto ppipe = rwkv::vk::get_pipeline(
       "cmix_sparse_down_partials",
       kCmixSparseDownPartialsSpv,
@@ -146,12 +175,6 @@ void launch_down_partials_and_sum(
       static_cast<std::uint32_t>(C / 256),
       static_cast<std::uint32_t>(num_tiles));
 
-  const SparseSumTilesPC spc{
-      rwkv::vk::bda(partials),
-      rwkv::vk::bda(out),
-      C,
-      num_tiles,
-  };
   static const auto spipe = rwkv::vk::get_pipeline(
       "cmix_sparse_sum_tiles",
       kCmixSparseSumTilesSpv,

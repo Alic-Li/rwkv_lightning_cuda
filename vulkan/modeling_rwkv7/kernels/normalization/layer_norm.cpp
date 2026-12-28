@@ -36,6 +36,10 @@ static const std::uint32_t kDenseTmixSpv[] = {
 #include "add_layer_norm_tmix_mix6_f16_dense.spv.inc"
 };
 
+static const std::uint32_t kPrefetchTmixSpv[] = {
+#include "add_layer_norm_tmix_mix6_f16_prefetch.spv.inc"
+};
+
 constexpr std::uint32_t kMaxGrid = 65535u;
 
 inline std::uint32_t grid_rows(int rows) {
@@ -44,10 +48,10 @@ inline std::uint32_t grid_rows(int rows) {
 
 // Keep the unfused norm pipelines free of partial reads and extra register pressure.
 template <std::size_t N>
-auto split4_pipeline(const char* name, const std::uint32_t (&spv)[N], std::uint32_t push_bytes) {
-  const VkBool32 enabled = VK_TRUE;
-  const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
-  const VkSpecializationInfo spec{1, &entry, sizeof(enabled), &enabled};
+auto split_pipeline(const char* name, const std::uint32_t (&spv)[N],
+                    std::uint32_t push_bytes, std::uint32_t planes = 4) {
+  const VkSpecializationMapEntry entry{0, 0, sizeof(planes)};
+  const VkSpecializationInfo spec{1, &entry, sizeof(planes), &planes};
   return rwkv::vk::get_pipeline(name, spv, N, push_bytes, false, &spec);
 }
 
@@ -137,7 +141,7 @@ void rwkv7_v3a_add_layer_norm_f16_launch(
       0u,
   };
   if (split4) {
-    static const auto fused = split4_pipeline(
+    static const auto fused = split_pipeline(
         "rwkv7_add_layer_norm_f16_split4", kAddLayerNormF16Spv, sizeof(pc));
     rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
     return;
@@ -223,7 +227,7 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
     cudaStream_t stream, int rows, int C,
     const half* x, const half* residual, half* shift_state, const std::int32_t* slot_indices,
     const half* weight, const half* bias, const half* x_k,
-    half* x_out, half* mixed, float eps, std::uint64_t split4) {
+    half* x_out, half* mixed, float eps, SplitKResidual parts) {
   if (rows <= 0) return;
   if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
   struct Push {
@@ -242,7 +246,7 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
     std::uint32_t pad;
   } pc{
       rwkv::vk::bda(x),
-      split4 ? split4 : rwkv::vk::bda(residual),
+      parts.address ? parts.address : rwkv::vk::bda(residual),
       rwkv::vk::bda(shift_state),
       rwkv::vk::bda(slot_indices),
       rwkv::vk::bda(weight),
@@ -260,10 +264,16 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
   // batches ran faster with the generic shader in full decode sweeps.
   const auto mask = pc.x | pc.residual | pc.shift_state | pc.weight | pc.bias | pc.x_k | pc.x_out | pc.mixed;
   const auto& caps = rwkv::vk::caps();
+  if (parts.address && parts.planes == 2) {
+    static const auto fused = split_pipeline(
+        "rwkv7_add_layer_norm_cmix_mix_f16_split2", kAddLayerNormCmixMixF16Spv, sizeof(pc), 2);
+    rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
   if (rows <= 16 && !slot_indices && C % 8 == 0 && C <= 4096 && (mask & 15u) == 0 &&
       caps.subgroup_size == 32u && caps.min_subgroup == 32u && caps.max_subgroup == 32u) {
-    if (split4) {
-      static const auto fused = split4_pipeline(
+    if (parts.address) {
+      static const auto fused = split_pipeline(
           "rwkv7_add_layer_norm_cmix_mix_dense_split4", kDenseCmixSpv, sizeof(pc));
       rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), pc.rows);
     } else {
@@ -274,8 +284,8 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
     }
     return;
   }
-  if (split4) {
-    static const auto fused = split4_pipeline(
+  if (parts.address) {
+    static const auto fused = split_pipeline(
         "rwkv7_add_layer_norm_cmix_mix_f16_split4", kAddLayerNormCmixMixF16Spv, sizeof(pc));
     rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
     return;
@@ -292,9 +302,9 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(
     cudaStream_t stream, int rows, int C,
     const half* x, const half* residual, half* shift_state,
     const half* weight, const half* bias, const half* x_k,
-    half* x_out, half* mixed, float eps, std::uint64_t split4) {
+    half* x_out, half* mixed, float eps, SplitKResidual parts) {
   rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
-      stream, rows, C, x, residual, shift_state, nullptr, weight, bias, x_k, x_out, mixed, eps, split4);
+      stream, rows, C, x, residual, shift_state, nullptr, weight, bias, x_k, x_out, mixed, eps, parts);
 }
 
 void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
@@ -304,12 +314,12 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
     const half* x_r, const half* x_w, const half* x_k,
     const half* x_v, const half* x_a, const half* x_g,
     half* x_out, half* out_r, half* out_w, half* out_k,
-    half* out_v, half* out_a, half* out_g, float eps, std::uint64_t split4) {
+    half* out_v, half* out_a, half* out_g, float eps, SplitKResidual parts) {
   if (rows <= 0) return;
   if (C <= 0 || (C & 1)) throw std::invalid_argument("fused norm requires positive even channels");
   const TmixMix6Params params{
       rwkv::vk::bda(x),
-      split4 ? split4 : rwkv::vk::bda(residual),
+      parts.address ? parts.address : rwkv::vk::bda(residual),
       rwkv::vk::bda(shift_state),
       rwkv::vk::bda(slot_indices),
       rwkv::vk::bda(weight),
@@ -337,9 +347,36 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
   const auto mask = params.x | params.residual | params.shift_state | params.weight | params.bias |
       params.x_r | params.x_w | params.x_k | params.x_v | params.x_a | params.x_g |
       params.x_out | params.out_r | params.out_w | params.out_k | params.out_v | params.out_a | params.out_g;
-  if (!split4 && !slot_indices && C % 8 == 0 && C <= 4096 &&
+  const bool prefetch_parts = parts.address && C == 4096 &&
+      (parts.planes == 5 || (parts.planes == 2 && rows >= 33 && rows <= 64));
+  if ((!parts.address || parts.planes == 2 || prefetch_parts) && !slot_indices && C % 8 == 0 && C <= 4096 &&
       std::uint32_t(rows) <= kMaxGrid && (mask & 15u) == 0 &&
       rwkv::vk::caps().max_push_constant_size >= sizeof(params)) {
+    if (prefetch_parts && parts.planes == 2) {
+      static const auto fused = split_pipeline(
+          "rwkv7_add_layer_norm_tmix_mix6_prefetch_split2", kPrefetchTmixSpv, sizeof(params), 2);
+      rwkv::vk::dispatch(stream, fused, &params, sizeof(params), grid_rows(rows));
+      return;
+    }
+    if (prefetch_parts) {
+      static const auto fused = split_pipeline(
+          "rwkv7_add_layer_norm_tmix_mix6_prefetch_split5", kPrefetchTmixSpv, sizeof(params), 5);
+      rwkv::vk::dispatch(stream, fused, &params, sizeof(params), grid_rows(rows));
+      return;
+    }
+    if (parts.address) {
+      static const auto fused = split_pipeline(
+          "rwkv7_add_layer_norm_tmix_mix6_dense_split2", kDenseTmixSpv, sizeof(params), 2);
+      rwkv::vk::dispatch(stream, fused, &params, sizeof(params), grid_rows(rows));
+      return;
+    }
+    if (rows == 1 && C == 4096 && rwkv::vk::caps().coop_mat2) {
+      static const auto prefetch = rwkv::vk::get_pipeline(
+          "rwkv7_add_layer_norm_tmix_mix6_prefetch", kPrefetchTmixSpv,
+          sizeof(kPrefetchTmixSpv) / sizeof(std::uint32_t), sizeof(params));
+      rwkv::vk::dispatch(stream, prefetch, &params, sizeof(params), 1u);
+      return;
+    }
     static const auto dense = rwkv::vk::get_pipeline(
         "rwkv7_add_layer_norm_tmix_mix6_dense", kDenseTmixSpv,
         sizeof(kDenseTmixSpv) / sizeof(std::uint32_t), sizeof(params));
@@ -349,8 +386,20 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
   struct Push {
     std::uint64_t params_ptr;
   } pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
-  if (split4) {
-    static const auto fused = split4_pipeline(
+  if (parts.address && parts.planes == 5) {
+    static const auto fused = split_pipeline(
+        "rwkv7_add_layer_norm_tmix_mix6_f16_split5", kAddLayerNormTmixMix6F16Spv, sizeof(pc), 5);
+    rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
+  if (parts.address && parts.planes == 2) {
+    static const auto fused = split_pipeline(
+        "rwkv7_add_layer_norm_tmix_mix6_f16_split2", kAddLayerNormTmixMix6F16Spv, sizeof(pc), 2);
+    rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
+  if (parts.address) {
+    static const auto fused = split_pipeline(
         "rwkv7_add_layer_norm_tmix_mix6_f16_split4", kAddLayerNormTmixMix6F16Spv, sizeof(pc));
     rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
     return;
@@ -370,9 +419,9 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_f16_launch(
     const half* x_r, const half* x_w, const half* x_k,
     const half* x_v, const half* x_a, const half* x_g,
     half* x_out, half* out_r, half* out_w, half* out_k,
-    half* out_v, half* out_a, half* out_g, float eps, std::uint64_t split4) {
+    half* out_v, half* out_a, half* out_g, float eps, SplitKResidual parts) {
   rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
       stream, rows, C, x, residual, shift_state, nullptr, weight, bias,
       x_r, x_w, x_k, x_v, x_a, x_g,
-      x_out, out_r, out_w, out_k, out_v, out_a, out_g, eps, split4);
+      x_out, out_r, out_w, out_k, out_v, out_a, out_g, eps, parts);
 }

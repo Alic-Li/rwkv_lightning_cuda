@@ -131,7 +131,7 @@ void main() {
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
             uvec4 xv = Uvec4In(x_row + off).d[0];
-            uvec4 rv = SPLIT4
+            uvec4 rv = FUSED
                 ? uvec4(residual4(pc.residual, base + off, step), residual4(pc.residual, base + off + 8ul, step))
                 : Uvec4In(pc.residual + base + off).d[0];
             vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);
@@ -203,7 +203,7 @@ void main() {
           if (co < c_octs) {
             uint64_t off = uint64_t(co) * 16ul;
             uvec4 xv = Uvec4In(x_row + off).d[0];
-            uvec4 rv = SPLIT4
+            uvec4 rv = FUSED
                 ? uvec4(residual4(pc.residual, base + off, step), residual4(pc.residual, base + off + 8ul, step))
                 : Uvec4In(pc.residual + base + off).d[0];
             vec4 lo = unpack_f16x4(xv.xy) + unpack_f16x4(rv.xy);

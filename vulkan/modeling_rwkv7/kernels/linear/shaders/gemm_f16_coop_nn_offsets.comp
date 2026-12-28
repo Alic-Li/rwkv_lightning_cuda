@@ -1,0 +1,94 @@
+// One subgroup computes 16 x 32 or 32 x 32 FP32 partials. Gather finite FFN weights
+// through ffn_value_offsets, preserving the positions of all 16-wide MMAs.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PC {
+  uint64_t a, b, c, partial, stride_a, stride_b, stride_c;
+  uint M, N, K, lda, ldb, ldc, splits, _pad;
+} pc;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Offsets { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Partial { uvec4 d[]; };
+
+#define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Keep eight activation vectors per lane. With two row tiles, halving
+// BK also halves the staged weights and the number of live weight loads.
+// All strides below count uvec4 units.
+const uint COLS = 32u;
+#ifdef TWO_ROW_TILES
+const uint ROWS = 32u, BK = 64u;
+#else
+const uint ROWS = 16u, BK = 128u;
+#endif
+const uint MR = ROWS / 16u, NR = COLS / 16u;
+const uint XV = BK / 8u, WV = COLS / 8u, OUT_V = COLS / 4u;
+const uint W_LOADS = BK * WV / 32u;
+const uint X_STRIDE = XV + 1u, W_STRIDE = WV + 1u;
+shared uvec4 weights[BK * W_STRIDE];
+shared uvec4 inputs[ROWS * X_STRIDE];
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint col = gl_WorkGroupID.x * WV;
+  const uint part = gl_WorkGroupID.z;
+  // Five logical CM2 partitions of 52, 52, 52, 52 and 48 tiles of 64.
+  const uint begin = part * 3328u;
+  const uint end = min(16384u, begin + 3328u);
+  ACC acc[MR * NR];
+  [[unroll]] for (uint i = 0u; i < MR * NR; ++i) acc[i] = ACC(0.0);
+
+  for (uint base = begin; base < end; base += BK) {
+    uvec4 w[W_LOADS];
+    [[unroll]] for (uint i = 0u; i < W_LOADS; ++i) {
+      const uint k = base + (lane + 32u * i) / WV;
+      const uint offset = Offsets(pc.c).d[k];
+      w[i] = Input(pc.b).d[offset + col + lane % WV];
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+      const uint row = (lane + i * 32u) / XV;
+      const uint k = lane % XV;
+      const uint src = min(row, pc.M - 1u) * 2048u + base / 8u + k;
+      inputs[row * X_STRIDE + k] = Input(pc.a).d[src];
+    }
+    [[unroll]] for (uint i = 0u; i < W_LOADS; ++i)
+      weights[((lane + 32u * i) / WV) * W_STRIDE + lane % WV] = w[i];
+    barrier();
+
+    [[unroll]] for (uint k = 0u; k < BK; k += 16u) {
+      FRAG_A a[MR];
+      [[unroll]] for (uint r = 0u; r < MR; ++r)
+        coopMatLoad(a[r], inputs, r * 16u * X_STRIDE + k / 8u, X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint i = 0u; i < NR; ++i) {
+        FRAG_B b;
+        coopMatLoad(b, weights, k * W_STRIDE + 2u * i, W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint r = 0u; r < MR; ++r)
+          acc[r * NR + i] = coopMatMulAdd(a[r], b, acc[r * NR + i]);
+      }
+    }
+    barrier();
+  }
+
+  // Both output tiles fit in the weight staging area. Discard padded rows.
+  [[unroll]] for (uint i = 0u; i < NR; ++i)
+    [[unroll]] for (uint r = 0u; r < MR; ++r)
+      coopMatStore(acc[r * NR + i], weights, r * 16u * OUT_V + 4u * i, OUT_V, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+  [[unroll]] for (uint i = 0u; i < ROWS * OUT_V / 32u; ++i) {
+    const uint p = i * 32u + lane;
+    const uint row = p / OUT_V;
+    if (row < pc.M)
+      Partial(pc.partial).d[(part * pc.M + row) * 1024u + col * 2u + p % OUT_V] = weights[p];
+  }
+}

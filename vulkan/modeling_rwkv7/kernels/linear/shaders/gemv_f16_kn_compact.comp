@@ -1,0 +1,95 @@
+// FFN value, K=16384 and N=4096. Each workgroup owns one row and 128
+// columns. Dense mode requires finite weights. SPARSE_PREACT preserves
+// the sparse FFN's separate activation, ordering and FP16 partial format.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
+#ifdef SPARSE_PREACT
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+layout(push_constant) uniform PC {
+  uint64_t a, b, partial;
+  uint N, K;
+} pc;
+#else
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
+layout(push_constant) uniform PC {
+  uint64_t a, b, c, partial, stride_a, stride_b, stride_c;
+  uint M, N, K, lda, ldb, ldc, splits, _pad;
+} pc;
+#endif
+
+const uint TILE = 256u;
+const uint BK = 16u;
+shared uint entries[TILE];
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint col = gl_WorkGroupID.x * 32u + lane;
+  const uint row = gl_WorkGroupID.y;
+  const uint part = gl_WorkGroupID.z;
+#ifdef SPARSE_PREACT
+  const uint length_k = TILE;
+#else
+  const uint length_k = 16384u / pc.splits;
+#endif
+  const uint begin = part * length_k;
+  vec4 sum = vec4(0.0);
+
+  for (uint base = begin; base < begin + length_k; base += TILE) {
+    if (base != begin) barrier();
+    uint count = 0u;
+    // Ballot ranks preserve the order in each tile. Store the half in
+    // the low bits and its weight row in the high bits.
+    [[unroll]] for (uint t = 0u; t < TILE; t += 32u) {
+#ifdef SPARSE_PREACT
+      // Match cmix_sparse_down_partials on SG32. The first subgroup
+      // emits its four stripes before the second subgroup emits its four.
+      const uint k = base + (t % 128u) * 2u + (t / 128u) * 32u + lane;
+      const float z = max(float(F16R(pc.a).d[k]), 0.0);
+      const float x = float(float16_t(z * z));
+#else
+      const uint k = base + t + lane;
+      const float x = float(F16R(pc.a).d[row * 16384u + k]);
+#endif
+      const bool keep = (floatBitsToUint(x) << 1u) != 0u;
+      const uvec4 mask = subgroupBallot(keep);
+      const uint pos = count + subgroupBallotExclusiveBitCount(mask);
+      if (keep) entries[pos] = packHalf2x16(vec2(x, 0.0)) | (k << 16u);
+      count += subgroupBallotBitCount(mask);
+    }
+    // The last vector may need up to BK-1 zero products with weight
+    // row zero. Whole tiles and both supported splits divide evenly.
+    if (lane < BK - 1u && count + lane < TILE) entries[count + lane] = 0u;
+    barrier();
+
+    for (uint i = 0u; i < count; i += BK) {
+      f16vec4 weights[BK];
+      uint items[BK];
+      [[unroll]] for (uint j = 0u; j < BK; ++j) {
+        items[j] = entries[i + j];
+        weights[j] = F16V4R(pc.b).d[(items[j] >> 16u) * 1024u + col];
+      }
+      [[unroll]] for (uint j = 0u; j < BK; ++j) {
+#ifdef SPARSE_PREACT
+        // Sparse callers make no guarantee that row zero is finite.
+        if (items[j] == 0u) continue;
+#endif
+        sum = fma(vec4(unpackHalf2x16(items[j]).x), vec4(weights[j]), sum);
+      }
+    }
+  }
+#ifdef SPARSE_PREACT
+  F16V4W(pc.partial).d[part * 1024u + col] = f16vec4(sum);
+#else
+  F32V4W(pc.partial).d[(part * pc.M + row) * 1024u + col] = sum;
+#endif
+}

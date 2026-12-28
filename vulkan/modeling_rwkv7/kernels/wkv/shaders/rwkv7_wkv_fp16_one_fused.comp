@@ -10,20 +10,25 @@
 // 3-in-1 fused T=1 Decode kernel:
 //   tmix_kk_a_gate + rwkv7_wkv_fp16_v2 (T=1) + tmix_lnx_rkvres_xg
 // Matches cuda/modeling_rwkv7/kernels/wkv/rwkv7_wkv_fp16_v2.cu wkv_fp16_one_fused_kernel:
-// - 1 workgroup per (b, h) head (gx = B * H). PAIR_STATE uses 32 lanes,
-//   with two adjacent state columns per lane. Other variants use 64 lanes.
+// - Each workgroup owns contiguous heads. PAIR_STATE uses 32 lanes per head,
+//   with two adjacent state columns per lane. Other variants use 64 lanes per head.
 // - Small batches keep a column of state per invocation. Larger batches
 //   load/store [64, 64] FP16 state via 8x 16B uvec4 (LDG.128/STG.128) through
 //   bank-padded shared f16vec2 s_smem[32][68] (8704 B).
 // - Preserves exact FP32 kk_a_gate + FP16 intermediate rounding, exact compute_w_delta
 //   with rotator1(elapsed_t[slot] + c_off), exact f16vec2 FMA recurrence, and exact
 //   GroupNorm (eps = 64.0e-5, + rkv * v, * g).
-// - Portable across gl_SubgroupSize = 16, 32, 64 (and any size <= 64 subgroups).
+// - Paired columns and grouped heads require 32-lane subgroups. The single-head
+//   column and shared-state variants also support other subgroup sizes.
+
+#ifndef HEADS_PER_WG
+#define HEADS_PER_WG 1
+#endif
 
 #ifdef PAIR_STATE
-layout(local_size_x = 32) in;
+layout(local_size_x = 32 * HEADS_PER_WG) in;
 #else
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64 * HEADS_PER_WG, local_size_y = 1, local_size_z = 1) in;
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t d[]; };
@@ -89,12 +94,13 @@ float16_t compute_w_delta(float16_t w_raw, uint64_t w0_ptr, int c, int phase) {
 // Each lane owns two adjacent state columns. Keep the original two independent
 // 32-column reduction trees for key normalization, the residual and GroupNorm.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Pair { f16vec2 d[]; };
-shared f16vec4 coeff[N];
-shared float16_t neg_kk[N];
-shared f16vec2 y_pair[HALF2_N];
+shared f16vec4 coeff[HEADS_PER_WG][N];
+shared float16_t neg_kk[HEADS_PER_WG][N];
+shared f16vec2 y_pair[HEADS_PER_WG][HALF2_N];
 
 void main() {
-  const int bh = int(gl_WorkGroupID.x);
+  const uint head = gl_SubgroupID;
+  const int bh = int(gl_WorkGroupID.x * HEADS_PER_WG + head);
   const int H = p.H;
   const int C = p.C;
   const int b_id = bh / H;
@@ -132,24 +138,29 @@ void main() {
     const int i = lane + 32 * j;
     const float kk = u[j] * inv_d;
     const float16_t k2 = float16_t(kv[j] * fma(av[j], ka[j], 1.0 - ka[j]));
-    neg_kk[i] = float16_t(-kk);
-    coeff[i] = f16vec4(float16_t(kk * av[j]), k2, w[j], r[j]);
+    neg_kk[head][i] = float16_t(-kk);
+    coeff[head][i] = f16vec4(float16_t(kk * av[j]), k2, w[j], r[j]);
     dot_rk[j] = subgroupAdd(float(r[j]) * float(k2) * rk[j]);
   }
   const float rkv = dot_rk[0] + dot_rk[1];
+#if HEADS_PER_WG > 1
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+#else
   barrier();
+#endif
 
   // The original half2 dot products reduce even and odd K independently.
   // Here each component tracks a separate column, with the same K order.
   f16vec2 even = f16vec2(0), odd = f16vec2(0);
   [[unroll]] for (int j = 0; j < N; j += 2) {
-    even = fma(f16vec2(neg_kk[j]), state[j], even);
-    odd = fma(f16vec2(neg_kk[j + 1]), state[j + 1], odd);
+    even = fma(f16vec2(neg_kk[head][j]), state[j], even);
+    odd = fma(f16vec2(neg_kk[head][j + 1]), state[j + 1], odd);
   }
   const f16vec2 sa = even + odd;
   even = odd = f16vec2(0);
   [[unroll]] for (int j = 0; j < N; ++j) {
-    const f16vec4 t = coeff[j];
+    const f16vec4 t = coeff[head][j];
     const f16vec2 s = state[j];
     const f16vec2 t0 = fma(sa, f16vec2(t.x), s);
     const f16vec2 t1 = fma(f16vec2(t.y), v, t0);
@@ -159,10 +170,15 @@ void main() {
     else odd = fma(out_s, f16vec2(t.w), odd);
   }
   // Return from adjacent column pairs to the two 32-column reduction groups.
-  y_pair[lane] = even + odd;
+  y_pair[head][lane] = even + odd;
+#if HEADS_PER_WG > 1
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+#else
   barrier();
-  const float x0 = float(y_pair[lane / 2][lane & 1]);
-  const float x1 = float(y_pair[lane / 2 + 16][lane & 1]);
+#endif
+  const float x0 = float(y_pair[head][lane / 2][lane & 1]);
+  const float x1 = float(y_pair[head][lane / 2 + 16][lane & 1]);
   const float mean = (subgroupAdd(x0) + subgroupAdd(x1)) * (1.0 / 64.0);
   const float d0 = x0 - mean, d1 = x1 - mean;
   const float var_sum = subgroupAdd(d0 * d0) + subgroupAdd(d1 * d1);
@@ -183,22 +199,26 @@ void main() {
 shared f16vec2 s_smem[HALF2_N][68];
 #endif
 #ifndef PACKED_COEFFS
-shared float16_t s_r[N];
-shared float16_t s_w[N];
-shared float16_t s_k[N];
-shared float16_t s_a[N];
-shared float16_t s_b[N];
+shared float16_t s_r[HEADS_PER_WG][N];
+shared float16_t s_w[HEADS_PER_WG][N];
+shared float16_t s_k[HEADS_PER_WG][N];
+shared float16_t s_a[HEADS_PER_WG][N];
+shared float16_t s_b[HEADS_PER_WG][N];
 #else
 // The second recurrence consumes all four coefficients for each K.
-shared f16vec4 s_bkwr[N];
-shared float16_t s_a[N];
+shared f16vec4 s_bkwr[HEADS_PER_WG][N];
+shared float16_t s_a[HEADS_PER_WG][N];
 #endif
 shared float s_red0[64];
 shared float s_red1[64];
 
 float sum_red0() {
   if (gl_SubgroupSize == 32u) {
+#if HEADS_PER_WG > 1
+    return s_red0[gl_SubgroupID & ~1u] + s_red0[gl_SubgroupID | 1u];
+#else
     return s_red0[0] + s_red0[1];
+#endif
   }
   float s = 0.0;
   for (uint idx = 0u; idx < gl_NumSubgroups; ++idx) {
@@ -209,7 +229,11 @@ float sum_red0() {
 
 float sum_red1() {
   if (gl_SubgroupSize == 32u) {
+#if HEADS_PER_WG > 1
+    return s_red1[gl_SubgroupID & ~1u] + s_red1[gl_SubgroupID | 1u];
+#else
     return s_red1[0] + s_red1[1];
+#endif
   }
   float s = 0.0;
   for (uint idx = 0u; idx < gl_NumSubgroups; ++idx) {
@@ -222,12 +246,20 @@ void main() {
 #ifndef DIRECT_PARAMS
   WkvFusedParams p = WkvFusedParams(pc.params);
 #endif
+#if HEADS_PER_WG > 1
+  // Consecutive subgroups own the low and high 32 columns of a head.
+  const uint head = gl_SubgroupID / 2u;
+  const int bh = int(gl_WorkGroupID.x * HEADS_PER_WG + head);
+  const int i = int((gl_SubgroupID % 2u) * 32u + gl_SubgroupInvocationID);
+#else
+  const uint head = 0u;
   const int bh = int(gl_WorkGroupID.x);
+  const int i = int(gl_LocalInvocationID.x);
+#endif
   const int H = p.H;
   const int C = p.C;
   const int b_id = bh / H;
   const int h = bh - b_id * H;
-  const int i = int(gl_LocalInvocationID.x);  // 0..63
 
   const uint64_t token_bytes = (uint64_t(b_id) * uint64_t(C) + uint64_t(h * N)) * 2ul;
   const uint64_t tok_i_bytes = token_bytes + uint64_t(i) * 2ul;
@@ -312,14 +344,14 @@ void main() {
   const float16_t kka_h = float16_t(kk * av);
 
 #ifndef PACKED_COEFFS
-  s_r[i] = r_h;
-  s_w[i] = w_h;
-  s_k[i] = k2_h;
-  s_a[i] = neg_kk_h;
-  s_b[i] = kka_h;
+  s_r[head][i] = r_h;
+  s_w[head][i] = w_h;
+  s_k[head][i] = k2_h;
+  s_a[head][i] = neg_kk_h;
+  s_b[head][i] = kka_h;
 #else
-  s_bkwr[i] = f16vec4(kka_h, k2_h, w_h, r_h);
-  s_a[i] = neg_kk_h;
+  s_bkwr[head][i] = f16vec4(kka_h, k2_h, w_h, r_h);
+  s_a[head][i] = neg_kk_h;
 #endif
 
   // Precompute rkv dot product before the shared state/vector barrier.
@@ -342,7 +374,7 @@ void main() {
   f16vec2 sa2 = f16vec2(float16_t(0.0), float16_t(0.0));
   [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
     const f16vec2 sj = STATE_PAIR(j);
-    const f16vec2 aj = f16vec2(s_a[2 * j], s_a[2 * j + 1]);
+    const f16vec2 aj = f16vec2(s_a[head][2 * j], s_a[head][2 * j + 1]);
     sa2 = fma(aj, sj, sa2);
   }
   const float16_t sa = sa2.x + sa2.y;
@@ -353,13 +385,13 @@ void main() {
   [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
     f16vec2 s = STATE_PAIR(j);
 #ifndef PACKED_COEFFS
-    const f16vec2 bj = f16vec2(s_b[2 * j], s_b[2 * j + 1]);
-    const f16vec2 kj = f16vec2(s_k[2 * j], s_k[2 * j + 1]);
-    const f16vec2 wj = f16vec2(s_w[2 * j], s_w[2 * j + 1]);
-    const f16vec2 rj = f16vec2(s_r[2 * j], s_r[2 * j + 1]);
+    const f16vec2 bj = f16vec2(s_b[head][2 * j], s_b[head][2 * j + 1]);
+    const f16vec2 kj = f16vec2(s_k[head][2 * j], s_k[head][2 * j + 1]);
+    const f16vec2 wj = f16vec2(s_w[head][2 * j], s_w[head][2 * j + 1]);
+    const f16vec2 rj = f16vec2(s_r[head][2 * j], s_r[head][2 * j + 1]);
 #else
-    const f16vec4 lo = s_bkwr[2 * j];
-    const f16vec4 hi = s_bkwr[2 * j + 1];
+    const f16vec4 lo = s_bkwr[head][2 * j];
+    const f16vec4 hi = s_bkwr[head][2 * j + 1];
     const f16vec2 bj = f16vec2(lo.x, hi.x);
     const f16vec2 kj = f16vec2(lo.y, hi.y);
     const f16vec2 wj = f16vec2(lo.z, hi.z);
@@ -368,7 +400,13 @@ void main() {
     f16vec2 t0 = fma(sa_v, bj, s);
     f16vec2 t1 = fma(kj, vv2, t0);
     s = fma(s, wj, t1);
+#if defined(COLUMN_STATE) && HEADS_PER_WG > 1
+    // The recurrence only needs this updated pair once more, in y2_acc.
+    F16Buf(col).d[(2 * j) * N] = s.x;
+    F16Buf(col).d[(2 * j + 1) * N] = s.y;
+#else
     STATE_PAIR(j) = s;
+#endif
     y2_acc = fma(s, rj, y2_acc);
   }
 #undef STATE_PAIR
@@ -396,12 +434,12 @@ void main() {
 
   F16Buf(p.y2 + tok_i_bytes).d[0] = float16_t((d * rstd * ln_w + ln_b + rkv * float(v_h)) * gv);
 
-#ifdef COLUMN_STATE
+#if defined(COLUMN_STATE) && HEADS_PER_WG == 1
   [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
     F16Buf(col).d[(2 * j) * N] = state_reg[j].x;
     F16Buf(col).d[(2 * j + 1) * N] = state_reg[j].y;
   }
-#else
+#elif !defined(COLUMN_STATE)
   // Reverse the pair transpose for coalesced 16-byte state stores.
   if (aligned16) {
     [[unroll]] for (int chunk = 0; chunk < 4; ++chunk) {

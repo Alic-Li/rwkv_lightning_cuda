@@ -13,7 +13,11 @@
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef BATCH8
+const uint M_ROWS = 4u;
+#else
 layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4R { f16vec4 d[]; };
@@ -63,6 +67,23 @@ void main() {
   const uint R = p.R[group];
 
   const uint lane = gl_SubgroupInvocationID;
+#ifdef BATCH8
+  // Two complete four-row tiles. Each lane visits the same K stripes
+  // as the aligned GEMV loop below, sharing one weight across four rows.
+  const uint stride = 4096u / 8u;
+  float acc[M_ROWS];
+  [[unroll]] for (uint j = 0u; j < M_ROWS; ++j) acc[j] = 0.0;
+  for (uint i = lane; i < stride; i += 32u) {
+    const uvec4 w = U4R(p.wt[group]).d[r * stride + i];
+    [[unroll]] for (uint j = 0u; j < M_ROWS; ++j)
+      acc[j] += dot8(w, U4R(p.x[group]).d[(m0 + j) * stride + i]);
+  }
+  [[unroll]] for (uint j = 0u; j < M_ROWS; ++j) acc[j] = subgroupAdd(acc[j]);
+  if (lane == 0u) {
+    [[unroll]] for (uint j = 0u; j < M_ROWS; ++j)
+      F16W(p.y[group]).d[(m0 + j) * R + r] = float16_t(acc[j]);
+  }
+#else
   const uint sg_size = gl_SubgroupSize;
   const uint m_cnt = (M_ROWS == 1u) ? 1u : min(M_ROWS, p.M - m0);
 
@@ -186,4 +207,5 @@ void main() {
       if (m_cnt > 3u) F16W(y_ptr + (uint64_t(m0 + 3u) * R + r) * 2ul).d[0] = float16_t(acc3);
     }
   }
+#endif
 }

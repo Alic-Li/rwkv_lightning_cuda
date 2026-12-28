@@ -10,9 +10,11 @@ namespace {
 // Compare the first B independent rows of the 65-row packed path with
 // the smaller kernels, including indexed state and the dispatch boundaries.
 void compare_decode(std::mt19937& rng, int batch, bool indexed, int offset, int v_offset,
-                    bool w8_output = false) {
-  constexpr int rows = 65, heads = 3, channels = heads * 64;
-  constexpr int state_size = channels * 64, stride = rows * channels;
+                    DecodeProjection projection = DecodeProjection::Standard) {
+  constexpr int rows = 65;
+  const int heads = projection == DecodeProjection::PackedGemm ? 64 : 3;
+  const int channels = heads * 64;
+  const int state_size = channels * 64, stride = rows * channels;
   Buffer<half> inputs(13 * stride + 8), initial(rows * state_size + offset);
   Buffer<half> state(initial.v.size()), reference(initial.v.size());
   Buffer<half> y(batch * channels), expected(stride);
@@ -35,7 +37,7 @@ void compare_decode(std::mt19937& rng, int batch, bool indexed, int offset, int 
     rwkv7_wkv_fp16_one_fused_launch(
         nullptr, b, channels, heads, s.p + offset, x(0), x(1), indexed ? nullptr : x(2),
         x(3), x(4), x(5), x(6), x(7), x(8) + v_offset, x(9), x(10), x(11), x(12),
-        output.p, elapsed.p, indexed ? slots.p : nullptr, w8_output);
+        output.p, elapsed.p, indexed ? slots.p : nullptr, projection);
     output.receive();
     s.receive();
   };
@@ -66,6 +68,10 @@ int main() {
       compare_decode(rng, batch, indexed, 0, 1);
     }
   for (bool indexed : {false, true})
-    for (int batch : {15, 16}) compare_decode(rng, batch, indexed, 0, 0, true);
-  std::cout << "124 bitwise WKV decode state and output matches\n";
+    for (int batch : {15, 16}) compare_decode(rng, batch, indexed, 0, 0, DecodeProjection::W8);
+  for (int batch = 7; batch <= 16; ++batch)
+    compare_decode(rng, batch, false, 0, 0, DecodeProjection::PackedGemm);
+  compare_decode(rng, 8, false, 1, 0, DecodeProjection::PackedGemm);
+  compare_decode(rng, 8, false, 0, 1, DecodeProjection::PackedGemm);
+  std::cout << "136 bitwise WKV decode state and output matches\n";
 }

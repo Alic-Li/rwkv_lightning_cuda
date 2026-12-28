@@ -1,0 +1,85 @@
+// Small-batch NK projections with one subgroup per 16 output columns.
+// Keep the original K order of the FP16 cooperative multiply within each partition.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint ROWS = 16u;
+layout(constant_id = 1) const uint OUTPUT_MODE = 0u;
+layout(push_constant) uniform PC {
+  uint64_t x[3], weight[3], packed[3], y[3];
+  uint N, pad;
+} pc;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Flags { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer HalfOut { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer FloatOut { float d[]; };
+
+#include "packed_decode.glsl"
+#include "fragment_offset.glsl"
+#define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define HALF_ACC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void main() {
+  const uint group = gl_WorkGroupID.z;
+  const uint n = gl_WorkGroupID.x * 16u;
+  const uint64_t packed = pc.packed[group];
+  const uint64_t x = pc.x[group];
+  FRAG_B b;
+  const bool raw = b.length() != 8 || Flags(packed).d[pc.N * 1536u + n / 16u] != 0u;
+  const uint size = OUTPUT_MODE == 3u ? 1024u : 4096u;
+  const uint begin = gl_WorkGroupID.y * size;
+  ACC acc = ACC(0.0);
+  if (raw) {
+    for (uint k = begin; k < begin + size; k += 16u) {
+      FRAG_A a;
+      coopMatLoad(a, Input(x).d, k / 8u, 512u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, Input(pc.weight[group]).d, n * 512u + k / 8u,
+                  512u, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+  } else {
+    for (uint k = begin; k < begin + size; k += 64u) {
+      uvec4 w[4];
+      unpack_group(packed, fragment_offset(n / 16u, k / 64u), w);
+      FRAG_A a[4];
+      [[unroll]] for (uint j = 0; j < 4; ++j)
+        coopMatLoad(a[j], Input(x).d, k / 8u + 2u * j, 512u, gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint j = 0; j < 4; ++j) {
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+          // Restore the FP16 operands before MMA, including for Split-K.
+          const f16vec2 pair = unpackFloat2x16(w[j][i]) * float16_t(0.125);
+          b[2*i] = pair.x;
+          b[2*i+1] = pair.y;
+        }
+        acc = coopMatMulAdd(a[j], b, acc);
+      }
+    }
+  }
+  if (OUTPUT_MODE == 1u) {
+    [[unroll]] for (uint i = 0; i < acc.length(); ++i) {
+      const float v = max(acc[i], 0.0);
+      acc[i] = v * v;
+    }
+  }
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tlC = setTensorLayoutDimensionNV(tlC, ROWS, pc.N);
+  tlC = sliceTensorLayoutNV(tlC, 0, 16, n, 16);
+  if (OUTPUT_MODE >= 2u) {
+    coopMatStoreTensorNV(acc, FloatOut(pc.y[group]).d, gl_WorkGroupID.y * ROWS * pc.N, tlC);
+  } else {
+    const HALF_ACC half_acc = HALF_ACC(acc);
+    coopMatStoreTensorNV(half_acc, HalfOut(pc.y[group]).d, 0, tlC);
+  }
+}

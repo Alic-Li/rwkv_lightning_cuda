@@ -646,13 +646,24 @@ struct VkCtx {
     vkResetCommandPool(device, s->pool[slot], 0);
   }
 
+  // The NVIDIA driver can hit multi-millisecond stalls in hot compute
+  // pipelines after several seconds of replay (Wave 47). This recording
+  // hint also applies to eager dispatch. Fences still serialize reuse of
+  // command buffers, scratch and the graph's updated inputs.
+  VkCommandBufferUsageFlags compute_usage(bool replay) const {
+    if (caps.discrete && caps.vendor_id == 0x10de) {
+      return VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    }
+    return replay ? 0u : VkCommandBufferUsageFlags{VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+  }
+
   void ensure_recording_locked(RwkvVkStream* s) {
     if (s->capturing_graph) return;
     if (s->recording) return;
     const int slot = s->cur;
     wait_slot_locked(s, slot);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bi.flags = compute_usage(/*replay=*/false);
     vkBeginCommandBuffer(s->cmd[slot], &bi);
     if (profile_on && s->qp[slot] != VK_NULL_HANDLE) {
       vkCmdResetQueryPool(s->cmd[slot], s->qp[slot], 0, kProfileMaxQueries);
@@ -1126,6 +1137,8 @@ struct GlobalState {
     }
     vkGetPhysicalDeviceProperties2(ctx->physical, &props2);
     ctx->caps.subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 32;
+    ctx->caps.subgroup_ballot =
+        (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     ctx->caps.subgroup_arithmetic =
         (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
     if (props.apiVersion >= VK_API_VERSION_1_3) {
@@ -1752,7 +1765,7 @@ bool graph_begin_capture(cudaStream_t stream, std::uint64_t* out_graph_id) {
     return false;
   }
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  bi.flags = 0;  // Reusable across replays (guarded by g->fence).
+  bi.flags = ctx->compute_usage(/*replay=*/true);
   if (vkBeginCommandBuffer(g->cmd, &bi) != VK_SUCCESS) {
     ctx->destroy_graph_handles(g.get());
     return false;
