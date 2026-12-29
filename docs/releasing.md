@@ -38,12 +38,13 @@ compile for SM 75, 80, 86, 87, 89, 90, 100 and 120. Toolkit and architecture cha
 should be made together in `.github/workflows/ci.yml` and `tools/ci/build_release.py`.
 HIP/ROCm and ARM builds are not included in this workflow.
 
-## Vulkan x64 inference packages
+## Vulkan inference packages
 
-CI also builds `*-linux-x64-vulkan.tar.gz` on Ubuntu 24.04 and `*-windows-x64-vulkan.zip` on Windows Server 2022 and publishes both with SHA-256 checksums.
-`tools/ci/build_vulkan.py` packages the inference server, vocabulary, runtime libraries, startup script and notices. CI extracts each archive and checks the version and startup script with `--help`. Inference requires a Vulkan graphics driver and a model.
+CI builds `*-linux-x64-vulkan.tar.gz` on Ubuntu 24.04, `*-windows-x64-vulkan.zip` on Windows Server 2022, and `*-macos-arm64-vulkan.tar.gz` on macOS 26 (Apple Silicon) and publishes all three with SHA-256 checksums.
+`tools/ci/build_vulkan.py` packages the inference server, vocabulary, runtime libraries, startup script and notices. On macOS arm64 (macOS 26+), the bundle also includes `libvulkan.1.dylib`, Mesa's `libvulkan_kosmickrisp.dylib` driver and a relative ICD manifest (`share/vulkan/icd.d/libkosmickrisp_icd.json`), with `@loader_path` library paths and ad-hoc code signing (`codesign --force --sign -`). CI extracts each archive and checks the version, runtime files and startup script with `--help`.
 
-Put one `.pth` or `.rwkvq` model in the extracted `bundle/`. Run `./start.sh` on Linux or double-click `start.cmd` on Windows. You can also run `./start.sh /path/to/model.pth --port 8001` or drag a model onto `start.cmd`. Check `http://127.0.0.1:8000/v1/models` with the default settings. No CUDA, Python or Vulkan SDK installation is required.
+Put one `.pth` or `.rwkvq` model in the extracted `bundle/`. Run `./start.sh` on Linux/macOS or double-click `start.cmd` on Windows. You can also run `./start.sh /path/to/model.pth --port 8001` or drag a model onto `start.cmd`. Check `http://127.0.0.1:8000/v1/models` with the default settings. No CUDA, Python or Vulkan SDK installation is required.
+On macOS, releases built without an Apple Developer certificate are ad-hoc signed; if Gatekeeper blocks a browser-downloaded archive after extraction, run `xattr -dr com.apple.quarantine bundle/` once to allow execution.
 See the [Vulkan README](https://github.com/Alic-Li/rwkv_lightning_cuda/blob/main/vulkan/README.md) for local builds.
 
 ## CUDA package contents and use

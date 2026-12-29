@@ -485,8 +485,15 @@ void maybe_upload_gpu_emb_ln0_f16(VulkanWeights& weights) {
   const std::size_t elems = weights.cpu_emb_ln0_f16.size();
   const std::size_t bytes = elems * sizeof(half);
   std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-      free_b <= bytes + (static_cast<std::size_t>(4) << 30)) {
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+  // On discrete GPUs keep the full 4 GiB headroom. On unified-memory / integrated GPUs
+  // (e.g. KosmicKrisp on Apple Silicon reporting a ~4 GiB budget on a 16 GiB Mac), scale
+  // the reserve down so the 256 MiB embedding table can still stay on the GPU.
+  const std::size_t reserve = rwkv::vk::caps().discrete
+                                  ? (static_cast<std::size_t>(4) << 30)
+                                  : std::min<std::size_t>(static_cast<std::size_t>(4) << 30,
+                                                           std::max<std::size_t>(static_cast<std::size_t>(512) << 20, total_b / 16));
+  if (free_b <= bytes + reserve) {
     return;
   }
   weights.gpu_emb_ln0_f16.resize(elems, "alloc gpu emb+ln0 table");

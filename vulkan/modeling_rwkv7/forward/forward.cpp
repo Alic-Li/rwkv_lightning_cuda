@@ -92,8 +92,9 @@ void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const
   const int limit = weights.cmix_sparse_max_rows_by_layer.empty()
       ? kDefaultQuantizedCmixSparseMaxRows : weights.cmix_sparse_max_rows_by_layer[layer];
   const bool decode = tokens_per_row == 1 && !adapter_present;
+  const bool non_coop = !weights.coop_f16 && !rwkv::vk::caps().coop_mat2;
   const auto route = select_ffn_route(sparse_enabled, rows, C, F, *w.ffn_value_w, limit,
-                                      decode, weights.finite_ffn_value);
+                                      decode, weights.finite_ffn_value, non_coop);
   const bool sparse_value = route.sparse_preact;
   const bool fuse_relu = tokens_per_row > 0 && !adapter_present && !sparse_value;
   if (packed) {

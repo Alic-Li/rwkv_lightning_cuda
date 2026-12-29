@@ -36,7 +36,11 @@ function(rwkv_optimize_backend_target target_name)
       $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections -fdata-sections>
       $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffunction-sections,-fdata-sections>
     )
-    target_link_options(${target_name} PRIVATE -Wl,--gc-sections)
+    if(APPLE)
+      target_link_options(${target_name} PRIVATE -Wl,-dead_strip)
+    else()
+      target_link_options(${target_name} PRIVATE -Wl,--gc-sections)
+    endif()
   endif()
 
   target_compile_options(${target_name} PRIVATE
@@ -45,7 +49,7 @@ function(rwkv_optimize_backend_target target_name)
 endfunction()
 
 function(rwkv_strip_release_binary target_name)
-  if(RWKV7_FAST_V4_AUTO_STRIP AND CMAKE_STRIP AND NOT MSVC)
+  if(RWKV7_FAST_V4_AUTO_STRIP AND CMAKE_STRIP AND NOT MSVC AND NOT APPLE)
     add_custom_command(TARGET ${target_name} POST_BUILD
       COMMAND "$<$<CONFIG:Release>:${CMAKE_STRIP}>"
               "$<$<CONFIG:Release>:--strip-unneeded>"

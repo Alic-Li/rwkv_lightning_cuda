@@ -26,6 +26,12 @@ static const std::uint32_t kW8a16GemvFourColsTailSpv[] = {
 static const std::uint32_t kW8a16GemmSpv[] = {
 #include "w8a16_gemm.spv.inc"
 };
+static const std::uint32_t kW8a16Gemm16x64Spv[] = {
+#include "w8a16_gemm_16x64.spv.inc"
+};
+static const std::uint32_t kW8a16Gemm32x64Spv[] = {
+#include "w8a16_gemm_32x64.spv.inc"
+};
 
 static const std::uint32_t kW8a16GemmCoopSpv[] = {
 #include "w8a16_gemm_coop.spv.inc"
@@ -215,7 +221,7 @@ struct QuantPipeCache {
   int device = -1;
   rwkv::vk::PipelineHandle paired[3][2]{};           // [linear, relu_sq, four columns][tail]
   rwkv::vk::PipelineHandle gemv[2][2][2]{};          // [m_rows_1][kn][relu_sq]
-  rwkv::vk::PipelineHandle gemm[2]{};                // [relu_sq] non-coop fallback
+  rwkv::vk::PipelineHandle gemm[3][2]{};             // [0=16x64,1=32x64,2=64x64][relu_sq] non-coop fallback
   rwkv::vk::PipelineHandle gemm_coop[2][2]{};        // [kn][relu_sq] 64x128
   // [16, 32, 48, two 64s, single 64, 96][linear, relu_sq, RKV][tail]
   rwkv::vk::PipelineHandle narrow[6][3][2]{};
@@ -294,17 +300,27 @@ rwkv::vk::PipelineHandle get_gemv_pipe(bool m_rows_1, bool kn, bool relu_sq) {
   return slot;
 }
 
-rwkv::vk::PipelineHandle get_gemm_pipe(bool relu_sq) {
-  auto& slot = pipe_cache().gemm[relu_sq ? 1 : 0];
+rwkv::vk::PipelineHandle get_gemm_pipe(int mode, bool relu_sq) {
+  // mode: 0 = 16x64, 1 = 32x64, 2 = 64x64
+  auto& slot = pipe_cache().gemm[mode][relu_sq ? 1 : 0];
   if (slot.pipeline == VK_NULL_HANDLE) {
     const VkBool32 spec_val = relu_sq ? VK_TRUE : VK_FALSE;
     const VkSpecializationMapEntry entry{0, 0, sizeof(VkBool32)};
     const VkSpecializationInfo spec{1, &entry, sizeof(VkBool32), &spec_val};
+    static const char* kNames[3][2] = {
+        {"w8a16_gemm_16x64", "w8a16_gemm_16x64_relusq"},
+        {"w8a16_gemm_32x64", "w8a16_gemm_32x64_relusq"},
+        {"w8a16_gemm", "w8a16_gemm_relusq"},
+    };
+    const std::uint32_t* spv = (mode == 0) ? kW8a16Gemm16x64Spv
+                               : (mode == 1) ? kW8a16Gemm32x64Spv
+                                             : kW8a16GemmSpv;
+    const std::size_t words = (mode == 0) ? sizeof(kW8a16Gemm16x64Spv) / sizeof(std::uint32_t)
+                              : (mode == 1) ? sizeof(kW8a16Gemm32x64Spv) / sizeof(std::uint32_t)
+                                            : sizeof(kW8a16GemmSpv) / sizeof(std::uint32_t);
     slot = rwkv::vk::get_pipeline(
-        relu_sq ? "w8a16_gemm_relusq" : "w8a16_gemm",
-        kW8a16GemmSpv,
-        sizeof(kW8a16GemmSpv) / sizeof(std::uint32_t),
-        sizeof(W8LinearPC),
+        kNames[mode][relu_sq ? 1 : 0],
+        spv, words, sizeof(W8LinearPC),
         /*require_subgroup_32=*/false,
         &spec);
   }
@@ -664,7 +680,7 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
     return p;
   }
 
-  p.use_gemv = (M <= 12);
+  p.use_gemv = has_coop_f16 ? (M <= 12) : (M <= 8);
   p.use_coop = !p.use_gemv && has_coop_f16;
   const std::size_t blocks_64x128 =
       static_cast<std::size_t>(ceil_div(N, 128)) *
@@ -689,7 +705,18 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
     p.tile_n = 64;
     p.tile_m = 32;
     p.tile_k = 32;
+  } else if (M <= 16) {
+    p.coop_mode = 0;  // 16x64
+    p.tile_n = 64;
+    p.tile_m = 16;
+    p.tile_k = 32;
+  } else if (M <= 32) {
+    p.coop_mode = 1;  // 32x64
+    p.tile_n = 64;
+    p.tile_m = 32;
+    p.tile_k = 32;
   } else {
+    p.coop_mode = 2;  // 64x64
     p.tile_n = 64;
     p.tile_m = 64;
     p.tile_k = 32;
@@ -849,7 +876,7 @@ void rwkv7_w8a16_linear_ex_launch(
   } else if (use_coop) {
     pipe = get_gemm_coop_pipe(coop_mode, kn, mat_relu_sq);
   } else {
-    pipe = get_gemm_pipe(mat_relu_sq);
+    pipe = get_gemm_pipe(coop_mode, mat_relu_sq);
   }
 
   if (!emit_barrier && splits == 1) {
@@ -1001,8 +1028,13 @@ void rwkv7_w8a16_linear_3way_launch(
   // At 8–12 rows, separate GEMVs preserve the original reduction order
   // of each row group. Without Split-K they use disjoint outputs
   // and no scratch, so only the consumer needs a barrier.
-  const bool independent = M >= 8 && M <= 12 &&
-      !gemv_split_candidate(K, rwkv7_w8a16_base_wgs(M, N, W8BLayout::NK));
+  const auto rkv_plan = select_w8_tile(M, N, /*kn=*/false, c.coop_f16, w8_cm2_enabled(c), c.cm2_max_wg_size, K);
+  const std::size_t rkv_blocks =
+      static_cast<std::size_t>(ceil_div(N, rkv_plan.tile_n)) *
+      static_cast<std::size_t>(ceil_div(M, rkv_plan.tile_m));
+  const bool independent = rkv_plan.use_gemv
+      ? (M >= 8 && M <= 12 && !gemv_split_candidate(K, rkv_blocks))
+      : (gemm_splits(M, K, N, ceil_div(K, rkv_plan.tile_k), rkv_blocks, rkv_plan.use_coop) == 1);
   const auto project = [&](const half* x, const std::int8_t* q, const half* scale, half* y, bool last) {
     rwkv7_w8a16_linear_ex_launch(stream, M, K, N, x, q, scale, W8BLayout::NK, y, workspace, workspace_bytes,
                                 /*force_split_k=*/0, /*relu_sq=*/false,

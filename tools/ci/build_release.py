@@ -12,10 +12,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = platform.system() == "Windows"
+MACOS = platform.system() == "Darwin"
 SUFFIX = ".exe" if WINDOWS else ""
 BUILD = ROOT / "build"
 VCPKG = ROOT / "third_party/vcpkg"
-TRIPLET = "x64-windows" if WINDOWS else "x64-linux"
+TRIPLET = "x64-windows" if WINDOWS else ("arm64-osx" if MACOS else "x64-linux")
 ARCHS = os.environ.get("CUDA_ARCHITECTURES", "75;80;86;87;89;90;100;120")
 CPU_TESTS = (
     "tokenizer", "pth_archive", "quantized_archive", "prefill_admission",

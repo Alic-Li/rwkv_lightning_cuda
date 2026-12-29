@@ -228,6 +228,12 @@ static const std::uint32_t kGemvF16Nk3WaySpv[] = {
 static const std::uint32_t kGemmF16TiledSpv[] = {
 #include "gemm_f16_tiled.spv.inc"
 };
+static const std::uint32_t kGemmF16Tiled16x64Spv[] = {
+#include "gemm_f16_tiled_16x64.spv.inc"
+};
+static const std::uint32_t kGemmF16Tiled32x64Spv[] = {
+#include "gemm_f16_tiled_32x64.spv.inc"
+};
 
 static const std::uint32_t kGemvF16NkSpv[] = {
 #include "gemv_f16_nk.spv.inc"
@@ -573,7 +579,7 @@ struct PipelineCache {
   rwkv::vk::PipelineHandle rank_out_cm2[2]{};
   rwkv::vk::PipelineHandle rank_out_small[2]{};
   rwkv::vk::PipelineHandle gemv_nk_3way[2]{};       // [m1]
-  rwkv::vk::PipelineHandle tiled[2][2][2]{};        // [transpose_b][out_f32][relu_sq]
+  rwkv::vk::PipelineHandle tiled[3][2][2][2]{};     // [0=16x64,1=32x64,2=64x64][transpose_b][out_f32][relu_sq]
   rwkv::vk::PipelineHandle gemv[2][2][2][2]{};      // [transpose_b][out_f32][m1][relu_sq]
   rwkv::vk::PipelineHandle reduce[2][2]{};          // [out_f32][relu_sq]
   rwkv::vk::PipelineHandle reduce_3way{};
@@ -844,8 +850,8 @@ inline rwkv::vk::PipelineHandle get_coop_pipe(
   return *slot;
 }
 
-inline rwkv::vk::PipelineHandle get_tiled_pipe(bool transpose_b, bool out_f32, bool relu_sq = false) {
-  auto& slot = pipe_cache().tiled[transpose_b][out_f32][relu_sq];
+inline rwkv::vk::PipelineHandle get_tiled_pipe(int mode, bool transpose_b, bool out_f32, bool relu_sq = false) {
+  auto& slot = pipe_cache().tiled[mode][transpose_b][out_f32][relu_sq];
   if (slot.pipeline != VK_NULL_HANDLE) return slot;
 
   Bool3SpecData data{
@@ -854,13 +860,28 @@ inline rwkv::vk::PipelineHandle get_tiled_pipe(bool transpose_b, bool out_f32, b
       relu_sq ? VK_TRUE : VK_FALSE};
   VkSpecializationMapEntry entries[3]{};
   const VkSpecializationInfo spec = make_bool3_spec(&data, entries);
-  const char* name = transpose_b
-      ? (out_f32 ? "gemm_f16_tiled_nt_f32"
-                 : (relu_sq ? "gemm_f16_tiled_nt_f16_rsq" : "gemm_f16_tiled_nt_f16"))
-      : (out_f32 ? "gemm_f16_tiled_nn_f32"
-                 : (relu_sq ? "gemm_f16_tiled_nn_f16_rsq" : "gemm_f16_tiled_nn_f16"));
+  static const char* kNames[3][2][2][2] = {
+      {{{"gemm_f16_tiled16_nn_f16", "gemm_f16_tiled16_nn_f16_rsq"},
+        {"gemm_f16_tiled16_nn_f32", "gemm_f16_tiled16_nn_f32"}},
+       {{"gemm_f16_tiled16_nt_f16", "gemm_f16_tiled16_nt_f16_rsq"},
+        {"gemm_f16_tiled16_nt_f32", "gemm_f16_tiled16_nt_f32"}}},
+      {{{"gemm_f16_tiled32_nn_f16", "gemm_f16_tiled32_nn_f16_rsq"},
+        {"gemm_f16_tiled32_nn_f32", "gemm_f16_tiled32_nn_f32"}},
+       {{"gemm_f16_tiled32_nt_f16", "gemm_f16_tiled32_nt_f16_rsq"},
+        {"gemm_f16_tiled32_nt_f32", "gemm_f16_tiled32_nt_f32"}}},
+      {{{"gemm_f16_tiled_nn_f16", "gemm_f16_tiled_nn_f16_rsq"},
+        {"gemm_f16_tiled_nn_f32", "gemm_f16_tiled_nn_f32"}},
+       {{"gemm_f16_tiled_nt_f16", "gemm_f16_tiled_nt_f16_rsq"},
+        {"gemm_f16_tiled_nt_f32", "gemm_f16_tiled_nt_f32"}}},
+  };
+  const std::uint32_t* spv = (mode == 0) ? kGemmF16Tiled16x64Spv
+                             : (mode == 1) ? kGemmF16Tiled32x64Spv
+                                           : kGemmF16TiledSpv;
+  const std::size_t words = (mode == 0) ? sizeof(kGemmF16Tiled16x64Spv) / sizeof(std::uint32_t)
+                            : (mode == 1) ? sizeof(kGemmF16Tiled32x64Spv) / sizeof(std::uint32_t)
+                                          : sizeof(kGemmF16TiledSpv) / sizeof(std::uint32_t);
   slot = rwkv::vk::get_pipeline(
-      name, kGemmF16TiledSpv, sizeof(kGemmF16TiledSpv) / sizeof(std::uint32_t),
+      kNames[mode][transpose_b][out_f32][relu_sq], spv, words,
       sizeof(GemmPC), /*require_subgroup_32=*/false, &spec);
   return slot;
 }
@@ -1014,7 +1035,7 @@ struct LinearPlan {
   enum Kind {
     Cm2_128x128_bk32, Cm2_128x128, Cm2_128x64, Cm2_64x128, Cm2_64x64, Cm2_32x128, Cm2_32x64,
     Coop128, Coop64x128, Coop64,
-    Tiled64, Gemv
+    Tiled64, Tiled32, Tiled16, Gemv
   } kind;
   std::uint32_t gx = 1;
   std::uint32_t gy = 1;
@@ -1182,11 +1203,19 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
     return p;
   }
 
-  // Universal Vulkan 1.2 non-coop fallback: keep M < 16 on GEMV (zero M-padding waste).
-  if (M >= 16) {
-    p.kind = LinearPlan::Tiled64;
+  // Universal Vulkan 1.2 non-coop fallback: pick BM matching small/medium M to avoid padding waste.
+  if (M >= 8) {
+    if (M <= 16) {
+      p.kind = LinearPlan::Tiled16;
+      p.gy = ceil_div_u32(uM, 16u);
+    } else if (M <= 32) {
+      p.kind = LinearPlan::Tiled32;
+      p.gy = ceil_div_u32(uM, 32u);
+    } else {
+      p.kind = LinearPlan::Tiled64;
+      p.gy = ceil_div_u32(uM, 64u);
+    }
     p.gx = ceil_div_u32(uN, 64u);
-    p.gy = ceil_div_u32(uM, 64u);
     p.k_step = 32u;
     p.target_wgs = 160u;
     p.min_k_split = 1024u;
@@ -1541,7 +1570,9 @@ void dispatch_gemm_f16_strided(
     case LinearPlan::Coop128:     pipe = get_coop_pipe(CoopTile::T128x128, transpose_b, out_f32, pipe_rsq); break;
     case LinearPlan::Coop64x128:  pipe = get_coop_pipe(CoopTile::T64x128,  transpose_b, out_f32, pipe_rsq); break;
     case LinearPlan::Coop64:      pipe = get_coop_pipe(CoopTile::T64x64,   transpose_b, out_f32, pipe_rsq); break;
-    case LinearPlan::Tiled64:     pipe = get_tiled_pipe(transpose_b, out_f32, pipe_rsq); break;
+    case LinearPlan::Tiled64:     pipe = get_tiled_pipe(2, transpose_b, out_f32, pipe_rsq); break;
+    case LinearPlan::Tiled32:     pipe = get_tiled_pipe(1, transpose_b, out_f32, pipe_rsq); break;
+    case LinearPlan::Tiled16:     pipe = get_tiled_pipe(0, transpose_b, out_f32, pipe_rsq); break;
     case LinearPlan::Gemv: {
       // Keep the original Split-K boundaries and reduction. One subgroup
       // packs one row independently, even in a partially filled batch.

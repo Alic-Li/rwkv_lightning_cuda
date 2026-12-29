@@ -34,13 +34,35 @@ class VulkanSmokeEnvironmentTests(unittest.TestCase):
             self.assertNotIn("VULKAN_SDK", env)
             self.assertEqual(os.environ["PATH"], "sdk")
 
+    @patch.object(build_vulkan, "WINDOWS", False)
+    def test_posix_smoke_environment_strips_macos_loader_and_icd_vars(self):
+        with patch.dict(
+            os.environ,
+            {
+                "PATH": "/opt/homebrew/bin",
+                "DYLD_LIBRARY_PATH": "/usr/local/lib",
+                "DYLD_FALLBACK_LIBRARY_PATH": "/usr/local/lib",
+                "VK_DRIVER_FILES": "/tmp/icd.json",
+                "VK_ICD_FILENAMES": "/tmp/icd.json",
+                "VULKAN_SDK": "/tmp/sdk",
+            },
+            clear=True,
+        ):
+            env = build_vulkan.smoke_environment()
+            self.assertEqual(env["PATH"], "/usr/bin:/bin")
+            for key in (
+                "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+                "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VULKAN_SDK",
+            ):
+                self.assertNotIn(key, env)
+
 
 @unittest.skipUnless(os.name == "posix", "Linux startup script")
 class VulkanStartupTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve()
         self.bundle = self.root / "test bundle"
         self.bundle.mkdir()
         self.start = shutil.copy2(ROOT / "vulkan/package/start.sh", self.bundle)
@@ -72,3 +94,21 @@ class VulkanStartupTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [
             str(self.bundle), "--model-path", str(model),
             "--vocab-path", "rwkv_vocab_v20230424.txt", "--port", "18000"])
+
+    def test_start_sets_bundled_kosmickrisp_icd_when_unset(self):
+        icd = self.bundle / "share/vulkan/icd.d/libkosmickrisp_icd.json"
+        icd.parent.mkdir(parents=True)
+        icd.write_text("{}\n", encoding="utf-8")
+        server = self.bundle / "rwkv_lighting_cuda"
+        server.write_text('#!/bin/sh\nprintf "%s\\n" "${VK_DRIVER_FILES:-}"\n')
+        server.chmod(0o755)
+        model = self.bundle / "m.rwkvq"
+        model.touch()
+        env = {"PATH": "/usr/bin:/bin"}
+        res = subprocess.run([self.start], cwd=self.root, env=env,
+                             text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(res.stdout.strip(), str(icd.resolve()))
+        env["VK_DRIVER_FILES"] = "/custom/icd.json"
+        res2 = subprocess.run([self.start], cwd=self.root, env=env,
+                              text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(res2.stdout.strip(), "/custom/icd.json")

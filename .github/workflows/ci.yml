@@ -259,11 +259,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, windows-2022, macos-26]
     env:
       RWKV_RELEASE_VERSION: ${{ needs.version.outputs.tag }}
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite'
-      SDK_VERSION: '1.4.363.0'
+      SDK_VERSION: '1.4.370.0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -292,7 +292,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build pkg-config zip unzip autoconf automake libtool libvulkan1
           curl -fLsS --retry 3 "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/linux/vulkansdk-linux-x86_64-$SDK_VERSION.tar.xz" -o sdk.tar.xz
-          echo '197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43  sdk.tar.xz' | sha256sum -c -
+          echo 'bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  sdk.tar.xz' | sha256sum -c -
           tar -xf sdk.tar.xz -C "$RUNNER_TEMP" "$SDK_VERSION/x86_64"
           echo "VULKAN_SDK=$RUNNER_TEMP/$SDK_VERSION/x86_64" >> "$GITHUB_ENV"
       - name: Install Windows Vulkan SDK
@@ -302,16 +302,31 @@ jobs:
           $version = $env:SDK_VERSION
           $sdk = "$env:RUNNER_TEMP\VulkanSDK"
           curl.exe -fLsS --retry 3 "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -o sdk.exe
-          if ((Get-FileHash sdk.exe).Hash -ne '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141') { throw 'SDK checksum mismatch' }
+          if ((Get-FileHash sdk.exe).Hash -ne '05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102') { throw 'SDK checksum mismatch' }
           $install = Start-Process .\sdk.exe -Wait -PassThru -ArgumentList "--root $sdk --accept-licenses --default-answer --confirm-command install"
           if ($install.ExitCode -ne 0) { throw 'SDK installation failed' }
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Install macOS build dependencies and Vulkan SDK (KosmicKrisp)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja pkg-config
+          curl -fLsS --retry 3 "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/mac/vulkansdk-macos-$SDK_VERSION.zip" -o sdk.zip
+          echo '9129b49478ec1712354b67b48bc862875cde6616eb8477a994c41b3d8aac8348  sdk.zip' | shasum -a 256 -c -
+          unzip -q sdk.zip -d "$RUNNER_TEMP/sdk-installer"
+          installer=$(find "$RUNNER_TEMP/sdk-installer" -maxdepth 4 -type f -path "*.app/Contents/MacOS/*" | head -n 1)
+          test -x "$installer"
+          sdk="$RUNNER_TEMP/VulkanSDK"
+          "$installer" --root "$sdk" --accept-licenses --default-answer --confirm-command install
+          test -x "$sdk/macOS/bin/glslc"
+          test -f "$sdk/macOS/lib/libvulkan.1.dylib"
+          test -f "$sdk/macOS/lib/libvulkan_kosmickrisp.dylib"
+          echo "VULKAN_SDK=$sdk/macOS" >> "$GITHUB_ENV"
       - name: Build and smoke test extracted Vulkan server
         run: python tools/ci/build_vulkan.py
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.os }}-vulkan
-          path: dist/*-x64-vulkan.*
+          path: dist/*-vulkan.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

@@ -212,6 +212,10 @@ foreach(_s IN ITEMS
     act_f16)
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_tiled.comp"
+                gemm_f16_tiled_16x64 vulkan1.2 -DBM=16)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_tiled.comp"
+                gemm_f16_tiled_32x64 vulkan1.2 -DBM=32)
 
 # State device copy
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/state/shaders/device_copies.comp" device_copies vulkan1.2)
@@ -229,6 +233,8 @@ foreach(_s IN ITEMS
   _rwkv_vk_shader("${_vk_root}/quant/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_four_cols vulkan1.2 -DCOLS=4)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm.comp" w8a16_gemm_16x64 vulkan1.2 -DBM=16)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm.comp" w8a16_gemm_32x64 vulkan1.2 -DBM=32)
 foreach(_s IN ITEMS
     w8a16_gemm_coop
     w8a16_gemm_coop_small

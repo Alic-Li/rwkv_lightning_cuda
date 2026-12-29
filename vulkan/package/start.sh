@@ -25,5 +25,8 @@ if [ ! -f "$model" ]; then
     echo "Place one .pth or .rwkvq here or run ./start.sh MODEL [options]" >&2
     exit 1
 fi
+if [ -z "${VK_DRIVER_FILES:-}" ] && [ -f "$dir/share/vulkan/icd.d/libkosmickrisp_icd.json" ]; then
+    export VK_DRIVER_FILES="$dir/share/vulkan/icd.d/libkosmickrisp_icd.json"
+fi
 cd "$dir"
 exec ./rwkv_lighting_cuda --model-path "$model" --vocab-path rwkv_vocab_v20230424.txt "$@"

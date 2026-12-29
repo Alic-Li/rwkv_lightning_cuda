@@ -1,4 +1,4 @@
-"""Package the inference-only Vulkan server on Linux and Windows x64."""
+"""Package the inference-only Vulkan server on Linux/Windows x64 and macOS arm64."""
 import os
 from pathlib import Path
 import platform
@@ -6,23 +6,43 @@ import shutil
 import subprocess
 import tempfile
 
-from build_release import (ROOT, SUFFIX, TRIPLET, VCPKG, WINDOWS, archive_bundle,
+from build_release import (MACOS, ROOT, SUFFIX, TRIPLET, VCPKG, WINDOWS, archive_bundle,
                            check_version, package_version, run)
 
 
 def smoke_environment():
     env = os.environ.copy()
-    for key in ("LD_LIBRARY_PATH", "LD_PRELOAD", "VULKAN_SDK", "VK_LAYER_PATH"):
+    for key in (
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+        "VULKAN_SDK", "VK_LAYER_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+    ):
         env.pop(key, None)
     # Windows normalizes keys to uppercase. The copy is a case-sensitive dict.
     env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32") if WINDOWS else "/usr/bin:/bin"
     return env
 
 
+def verify_macos_portable_deps(out):
+    targets = [out / "rwkv_lighting_cuda", *sorted((out / "lib").glob("*.dylib"))]
+    result = subprocess.run(["otool", "-L", *map(str, targets)],
+                            capture_output=True, text=True, check=True)
+    bad = [
+        line.strip() for line in result.stdout.splitlines()
+        if any(prefix in line for prefix in ("/opt/homebrew/", "/usr/local/", "/Users/runner/"))
+    ]
+    if bad:
+        raise RuntimeError("Non-portable macOS library references:\n" + "\n".join(bad))
+
+
 def package(build):
     bundle = build / "bundle"
-    system = "windows" if WINDOWS else "linux"
-    name = f"rwkv-lightning-{package_version()}-{system}-x64-vulkan"
+    if WINDOWS:
+        system, arch = "windows", "x64"
+    elif MACOS:
+        system, arch = "macos", "arm64"
+    else:
+        system, arch = "linux", "x64"
+    name = f"rwkv-lightning-{package_version()}-{system}-{arch}-vulkan"
     archive = archive_bundle(bundle, name)
     env = smoke_environment()
     with tempfile.TemporaryDirectory(prefix="Vulkan smoke ") as work:
@@ -32,11 +52,19 @@ def package(build):
             raise RuntimeError("Empty packaged vocabulary")
         if WINDOWS:
             runtimes = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+        elif MACOS:
+            runtimes = (
+                "lib/libvulkan.1.dylib",
+                "lib/libvulkan_kosmickrisp.dylib",
+                "share/vulkan/icd.d/libkosmickrisp_icd.json",
+            )
         else:
             runtimes = ("lib/libvulkan.so.1",)
         for runtime in runtimes:
             if not (out / runtime).is_file():
                 raise RuntimeError(f"Missing runtime library {runtime}")
+        if MACOS:
+            verify_macos_portable_deps(out)
         version = (ROOT / "VERSION").read_text().strip()
         check_version(out / ("rwkv_lighting_cuda" + SUFFIX), "--version",
                       f"rwkv_lighting_cuda {version}", work, env)
@@ -67,9 +95,13 @@ def clean_staging_directory(bundle):
 
 
 def main():
-    if platform.system() not in ("Windows", "Linux") or platform.machine().lower() not in (
-            "x86_64", "amd64"):
-        raise SystemExit("Vulkan releases require Linux or Windows x64")
+    machine = platform.machine().lower()
+    supported = (
+        (platform.system() in ("Windows", "Linux") and machine in ("x86_64", "amd64"))
+        or (MACOS and machine in ("arm64", "aarch64"))
+    )
+    if not supported:
+        raise SystemExit("Vulkan releases require Linux/Windows x64 or macOS arm64")
     build = ROOT / "build-vulkan-release"
     clean_staging_directory(build / "bundle")
     (ROOT / ".vcpkg-cache").mkdir(exist_ok=True)
@@ -84,7 +116,7 @@ def main():
         f"-DCMAKE_TOOLCHAIN_FILE={VCPKG / 'scripts/buildsystems/vcpkg.cmake'}",
         f"-DVCPKG_MANIFEST_DIR={ROOT / 'tools/ci'}", f"-DVCPKG_TARGET_TRIPLET={TRIPLET}",
         *(["-DCMAKE_CXX_FLAGS=/Zc:preprocessor /EHsc /utf-8 /bigobj"] if WINDOWS else []))
-    # Build the GPU regressions on MSVC and Linux even on runners without a device.
+    # Build the GPU regressions on MSVC, Linux and macOS even on runners without a device.
     run("cmake", "--build", build, "--parallel", "2", "--target", "bundle_rwkv_lighting_cuda",
         "rwkv_vulkan_fp16_projection_test", "rwkv_vulkan_cmix_decode_test")
     run(build / ("rwkv_vulkan_cmix_decode_test" + SUFFIX), "--policy-only")

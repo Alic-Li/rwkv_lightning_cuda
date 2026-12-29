@@ -1,8 +1,11 @@
 // Tiled shared-memory W8A16 GEMM (Vulkan 1.2+ non-coop fallback, subgroup-size independent):
 //   Y[M, N] = X[M, K] * (Q * scale)^T  (kn == 0: Q is [N, K])
 //   Y[M, N] = X[M, K] * (Q * scale)    (kn == 1: Q is [K, N])
-// Tile: BM=64, BN=64, BK=32, 256 threads (16x16), each thread computes 4x4 FP32 outputs.
-// Uses vectorized uvec4 (16B) loads + bank-padded shared float16_t tiles (8960 B total).
+// Tile: BM in {16, 32, 64}, BN=64, BK=32.
+//   BM=64: 256 threads (16x16), each computes 4x4 FP32 outputs.
+//   BM=32: 128 threads (8x16),  each computes 4x4 FP32 outputs.
+//   BM=16: 128 threads (8x16),  each computes 2x4 FP32 outputs.
+// Uses vectorized uvec4 (16B) loads + bank-padded shared float16_t tiles.
 // Supports split-K when pc.splits > 1 (writes FP32 partial[split, M, N]).
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -13,7 +16,23 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifndef BM
+#define BM 64
+#endif
+#if BM == 64
+#define WG 256
+#define TM 4
+#elif BM == 32
+#define WG 128
+#define TM 4
+#elif BM == 16
+#define WG 128
+#define TM 2
+#else
+#error "Unsupported BM for w8a16_gemm.comp"
+#endif
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool RELU_SQ = false;
 
@@ -36,19 +55,23 @@ layout(push_constant) uniform PC {
   uint splits;
 } pc;
 
-const uint BM = 64u;
+const uint BM_U = uint(BM);
+const uint WG_U = uint(WG);
+const uint TM_U = uint(TM);
 const uint BN = 64u;
 const uint BK = 32u;
+const uint A_LOADS = (BM_U * BK) / 8u;
+const uint B_SCALAR_ITERS = (BK * BN) / WG_U;
 
-shared float16_t sa[BM][BK + 4u];  // 64 * 36 * 2 = 4608 B
-shared float16_t sb[BK][BN + 4u];  // 32 * 68 * 2 = 4352 B (total 8960 B)
+shared float16_t sa[BM][BK + 4u];
+shared float16_t sb[BK][BN + 4u];
 
 void main() {
   const uint tid = gl_LocalInvocationIndex;
   const uint tx = tid & 15u;
   const uint ty = tid >> 4u;
 
-  const uint m0 = gl_WorkGroupID.y * BM;
+  const uint m0 = gl_WorkGroupID.y * BM_U;
   const uint n0 = gl_WorkGroupID.x * BN;
   const uint split_idx = gl_WorkGroupID.z;
 
@@ -61,9 +84,9 @@ void main() {
                           ? (((pc.N & 15u) == 0u) && ((pc.q & 15ul) == 0ul))
                           : (((pc.K & 15u) == 0u) && ((pc.q & 15ul) == 0ul));
 
-  float acc[4][4];
-  [[unroll]] for (int r = 0; r < 4; ++r) {
-    [[unroll]] for (int c = 0; c < 4; ++c) {
+  float acc[TM][4];
+  [[unroll]] for (uint r = 0u; r < TM_U; ++r) {
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
       acc[r][c] = 0.0;
     }
   }
@@ -71,9 +94,9 @@ void main() {
   for (uint t = t_begin; t < t_end; ++t) {
     const uint k0 = t * BK;
 
-    // Load A [64, 32] halfs = 256 uvec4 loads (1 per thread).
-    {
-      const uint r = tid >> 2u;         // 0..63
+    // Load A [BM, 32] halfs = A_LOADS uvec4 loads (<= 1 per thread).
+    if (tid < A_LOADS) {
+      const uint r = tid >> 2u;
       const uint k_off = (tid & 3u) * 8u;
       const uint gm = m0 + r;
       if (fast_a) {
@@ -143,8 +166,8 @@ void main() {
         }
       }
     } else {
-      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
-        const uint idx = tid + i * 256u;
+      [[unroll]] for (uint i = 0u; i < B_SCALAR_ITERS; ++i) {
+        const uint idx = tid + i * WG_U;
         const uint r = idx >> 6u;   // k offset in 0..31
         const uint c = idx & 63u;   // n offset in 0..63
         const uint gk = k0 + r;
@@ -163,30 +186,17 @@ void main() {
     barrier();
 
     [[unroll]] for (uint kk = 0u; kk < BK; ++kk) {
-      const float a0 = float(sa[ty * 4u + 0u][kk]);
-      const float a1 = float(sa[ty * 4u + 1u][kk]);
-      const float a2 = float(sa[ty * 4u + 2u][kk]);
-      const float a3 = float(sa[ty * 4u + 3u][kk]);
       const float b0 = float(sb[kk][tx + 0u]);
       const float b1 = float(sb[kk][tx + 16u]);
       const float b2 = float(sb[kk][tx + 32u]);
       const float b3 = float(sb[kk][tx + 48u]);
-      acc[0][0] = fma(a0, b0, acc[0][0]);
-      acc[0][1] = fma(a0, b1, acc[0][1]);
-      acc[0][2] = fma(a0, b2, acc[0][2]);
-      acc[0][3] = fma(a0, b3, acc[0][3]);
-      acc[1][0] = fma(a1, b0, acc[1][0]);
-      acc[1][1] = fma(a1, b1, acc[1][1]);
-      acc[1][2] = fma(a1, b2, acc[1][2]);
-      acc[1][3] = fma(a1, b3, acc[1][3]);
-      acc[2][0] = fma(a2, b0, acc[2][0]);
-      acc[2][1] = fma(a2, b1, acc[2][1]);
-      acc[2][2] = fma(a2, b2, acc[2][2]);
-      acc[2][3] = fma(a2, b3, acc[2][3]);
-      acc[3][0] = fma(a3, b0, acc[3][0]);
-      acc[3][1] = fma(a3, b1, acc[3][1]);
-      acc[3][2] = fma(a3, b2, acc[3][2]);
-      acc[3][3] = fma(a3, b3, acc[3][3]);
+      [[unroll]] for (uint r = 0u; r < TM_U; ++r) {
+        const float ar = float(sa[ty * TM_U + r][kk]);
+        acc[r][0] = fma(ar, b0, acc[r][0]);
+        acc[r][1] = fma(ar, b1, acc[r][1]);
+        acc[r][2] = fma(ar, b2, acc[r][2]);
+        acc[r][3] = fma(ar, b3, acc[r][3]);
+      }
     }
 
     barrier();
@@ -201,8 +211,8 @@ void main() {
     s_val[c] = (gn < pc.N) ? float(F16R(pc.scales + uint64_t(gn) * 2ul).d[0]) : 0.0;
   }
 
-  [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-    const uint gm = m0 + ty * 4u + r;
+  [[unroll]] for (uint r = 0u; r < TM_U; ++r) {
+    const uint gm = m0 + ty * TM_U + r;
     if (gm >= pc.M) continue;
     [[unroll]] for (uint c = 0u; c < 4u; ++c) {
       const uint gn = n0 + tx + c * 16u;
