@@ -2040,14 +2040,15 @@ __device__ __forceinline__ void w8a16_mma_8w_bn128_bk64_core(
     half* __restrict__ y,
     float* __restrict__ scratch) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  static_assert(BLOCK_M == 64 || BLOCK_M == 128, "BLOCK_M must be 64 or 128");
+  static_assert(BLOCK_M == 32 || BLOCK_M == 64 || BLOCK_M == 128,
+                "BLOCK_M must be 32, 64, or 128");
   constexpr int THREADS = 256;
   constexpr int BN = 128;
   constexpr int BK = 64;
   constexpr int STAGES = 3;
   constexpr int WARP_M = 2;
   constexpr int WARP_N = 4;
-  constexpr int M_SUBS = BLOCK_M / (WARP_M * 16);  // 2 for BM=64, 4 for BM=128
+  constexpr int M_SUBS = BLOCK_M / (WARP_M * 16);  // 1 for BM=32, 2 for BM=64, 4 for BM=128
   constexpr int N_GROUPS = BN / (WARP_N * 8);      // 4
   constexpr int N_HALF = 2;
   constexpr int K_PARTS = 4;
@@ -2679,11 +2680,29 @@ void launch_mma_8w_bn128_bk64(
   int split_k = 1;
   const bool has_ws =
       workspace != nullptr && workspace_bytes >= static_cast<std::size_t>(M) * N * sizeof(float);
+  const int sm = std::max(1, cached_device_info().sm_count);
+  const int grid_tiles = m_tiles * n_tiles;
   if (force_split_k > 0) {
     split_k = force_split_k;
-  } else if (has_ws && M <= 128) {
+  } else if (!has_ws) {
+    split_k = 1;
+  } else if (M <= 128) {
     const int tuned = lookup_tuned_split(K, N, Packed ? W8BLayout::PackedNK : W8BLayout::KN, M);
-    if (tuned > 0) split_k = tuned;
+    if (tuned > 0) {
+      split_k = tuned;
+    } else {
+      // Untuned fallback: fill >= 2 CTAs/SM (1 full wave of 8-warp blocks) when scratch fits L2.
+      const int target_ctas = sm * 2;
+      while (grid_tiles * split_k < target_ctas && split_k * 2 <= k_tiles_total / 4 &&
+             static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
+        split_k *= 2;
+      }
+    }
+  } else if (!Packed && K >= 8192 && grid_tiles < sm * 4 &&
+             static_cast<std::size_t>(M) * N * sizeof(float) <= (8u << 20)) {
+    // Deep-K Prefill KN (e.g. 2.9B ffn_value M=512, K=10240, N=2560 -> 160 CTAs = 1.74 waves):
+    // split_k=2 halves wave-tail quantization while keeping FP32 scratch L2-resident.
+    split_k = 2;
   }
   if (split_k < 1) split_k = 1;
   if (split_k > k_tiles_total) split_k = k_tiles_total;
@@ -2872,6 +2891,8 @@ bool launch_sm80_w8a16_4w(
     int force_split_k) {
   const bool packed = (layout == W8BLayout::PackedNK);
   const int sm = std::max(1, cached_device_info().sm_count);
+  const bool has_ws =
+      workspace != nullptr && workspace_bytes >= static_cast<std::size_t>(M) * N * sizeof(float);
   if (M <= 16) {
     if (!use_w8a16_decode_4w()) return false;
     if (!packed) {
@@ -2898,9 +2919,20 @@ bool launch_sm80_w8a16_4w(
               M, K, N, x, qweight, scale, y);
       return true;
     }
+    // For KN decode at M=17..32 (e.g. 2.9B ffn_value), 8w_bn128_bk64<32,2> (36 KiB SMEM ->
+    // 2 CTAs/SM = 16 warps/SM) eliminates the 25% LDGSTS shared-wavefront penalty of BN=64 BK=32
+    // when either (N/128) >= sm (fills SMs directly) or (N/64) < sm (4w_bn64 already underfills
+    // SMs and needs split-K anyway). When (N/64) >= sm && (N/128) < sm (e.g. 7.2B N=4096 on 46 SMs),
+    // 4w_bn64 keeps >= 1 CTA/SM without dropping below SM count or adding extra split-K overhead.
+    if (!packed && M > 16 && use_w8a16_prefill_bn128() && (N % 128 == 0) &&
+        K >= 256 && (((N / 128) >= sm) || ((N / 64) < sm && has_ws))) {
+      launch_mma_8w_bn128_bk64<32, 2, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+      return true;
+    }
     // Only route ultra-wide PackedNK (e.g. head N=65536) to 8w_kernel<32,128>;
     // 4w_bn64<32,64> (0-BC BK=64 + staged epilogue) handles FFN key N<=16384 for both fused
-    // and unfused paths, and KN (!packed) stays on 4w_bn64 ldmatrix.x4.trans.
+    // and unfused paths.
     if (!FuseRelu2 && M == 32 && (N % 128 == 0) && packed && N >= 32768 && (N / 128) >= sm * 2) {
       return false;
     }
@@ -2924,6 +2956,14 @@ bool launch_sm80_w8a16_4w(
           stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
       return true;
     }
+    // For KN decode at M=33..64 (e.g. 2.9B/7.2B ffn_value), 8w_bn128_bk64<64,2> eliminates
+    // the 25% LDGSTS wavefront penalty and raises occupancy from ~18% to ~28-33% with split-K.
+    if (!packed && use_w8a16_prefill_bn128() && (N % 128 == 0) &&
+        K >= 256 && (has_ws || (N / 128) >= sm)) {
+      launch_mma_8w_bn128_bk64<64, 2, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+      return true;
+    }
     if (packed) {
       launch_mma_4w_bn64<64, 32, 4, 4, true, FuseRelu2>(
           stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
@@ -2934,6 +2974,15 @@ bool launch_sm80_w8a16_4w(
     return true;
   }
   if (!use_w8a16_prefill_4w()) return false;
+  // For KN at M = 97..128 (e.g. B=128 ffn_value), 8w_bn128_bk64<64,2> eliminates the 25%
+  // LDGSTS wavefront penalty while keeping 16 warps/SM. M = 65..96 stays on 4w_bn64<32,32,4,5>
+  // so 3 M-tiles x (N/64) fill all SMs without relying on M=128's tuned split_k.
+  if (!packed && M > 96 && M <= 128 && use_w8a16_prefill_bn128() && (N % 128 == 0) &&
+      K >= 256 && (has_ws || (N / 128) >= sm)) {
+    launch_mma_8w_bn128_bk64<64, 2, false, FuseRelu2>(
+        stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    return true;
+  }
   // For 64 < M <= 96 (e.g. B=80..96), BM=32 uses 3 M-tiles (<=96 rows) instead of
   // 2 BM=64 tiles (128 rows), cutting wasted M-padding by up to 25% while raising CTA count 1.5x.
   // For 96 < M <= 128 on narrow N where BM=64 underfills SMs (< 2 CTAs/SM), BM=32 doubles
