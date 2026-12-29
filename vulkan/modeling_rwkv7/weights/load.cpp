@@ -600,7 +600,7 @@ static void maybe_cache_projections(VulkanWeights& weights, PackedLayout layout)
 VulkanWeights load_model_weights(
     const ModelDims& dims,
     const llm_infer::PthArchive& archive,
-    const std::unordered_map<std::string, const llm_infer::TensorRecord*>& by_name) {
+    const std::unordered_map<std::string, const llm_infer::TensorRecord*>& by_name, bool sparse) {
   VulkanWeights weights;
   weights.coop_f16 = rwkv::vk::caps().coop_f16;
   weights.dims = dims;
@@ -608,7 +608,10 @@ VulkanWeights load_model_weights(
   auto emb = by_name.find("emb.weight");
   if (emb != by_name.end()) weights.cpu_emb_bytes = numel(emb->second->shape) * 2;
   WeightLoadPipeline pipeline(archive.chunk_load());
-  pipeline.finite_ffn_value = dims.channels == 4096 && dims.ffn == 16384 && rwkv::vk::caps().coop_mat2;
+  const auto& caps = rwkv::vk::caps();
+  pipeline.finite_ffn_value = sparse && dims.channels == 4096 && dims.ffn == 16384 &&
+      caps.coop_mat2 && caps.coop_f16 && caps.subgroup_ballot && caps.subgroup_size_control &&
+      caps.subgroup_size == 32 && caps.shared_memory_bytes >= 16u * 1024u;
   auto load_globals = [&]() {
     const char* globals[] = {"ln_out.weight", "ln_out.bias", "head.weight"};
     for (const char* key : globals) weights.allocate(by_name, key, true);
@@ -720,7 +723,7 @@ ModelDims infer_quantized_model_dims(const llm_infer::QuantizedArchive& archive)
 void load_quantized_tensor(
     const llm_infer::QuantizedArchive& archive,
     const llm_infer::QuantizedTensorRecord& rec,
-    GpuTensor* tensor) {
+    GpuTensor* tensor, bool sparse) {
   std::vector<std::uint8_t> data;
   require_result(archive.read_data(rec, &data).ok_status(), "read quantized tensor " + rec.name);
 
@@ -742,7 +745,25 @@ void load_quantized_tensor(
     tensor->scale.resize(static_cast<std::size_t>(rec.scale_count), "alloc int8 scales");
     std::vector<std::uint16_t> scales;
     require_result(archive.read_scales(rec, &scales).ok_status(), "read quantized scales");
-    copy_guarded(tensor->i8.p, data.data(), data.size(), cudaMemcpyHostToDevice, "copy raw NK int8");
+    // Keep a single copy. Sparse rows read contiguous output channels,
+    // and the dense W8 dispatcher can consume the same KN layout.
+    if (sparse && ends_with(rec.name, ".ffn.value.weight")) {
+      require_result(rec.shape.size() == 2 && rec.shape[0] > 0 && rec.shape[1] > 0,
+                     "invalid W8 FFN value shape");
+      const std::size_t n = rec.shape[0], k = rec.shape[1];
+      require_result(data.size() / n == k && data.size() % n == 0 && scales.size() == n,
+                     "invalid W8 FFN value data or scales");
+      std::vector<std::uint8_t> kn(data.size());
+      for (std::size_t base = 0; base < n; base += 64) {
+        for (std::size_t j = 0; j < k; ++j) {
+          for (std::size_t i = base; i < std::min(base + 64, n); ++i)
+            kn[j * n + i] = data[i * k + j];
+        }
+      }
+      data.swap(kn);
+      tensor->i8_transposed = true;
+    }
+    copy_guarded(tensor->i8.p, data.data(), data.size(), cudaMemcpyHostToDevice, "copy raw int8");
     copy_guarded(tensor->scale.p, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice, "copy int8 scales");
     return;
   }
@@ -768,8 +789,9 @@ void load_quantized_tensor(
 
 VulkanWeights load_quantized_model_weights(
     const ModelDims& dims,
-    const llm_infer::QuantizedArchive& archive) {
+    const llm_infer::QuantizedArchive& archive, bool sparse) {
   VulkanWeights weights;
+  weights.cmix_sparse_max_rows_by_layer = measured_cmix_sparse_rows_by_layer(dims);
   weights.coop_f16 = rwkv::vk::caps().coop_f16;
   weights.dims = dims;
   std::unordered_map<std::string, const llm_infer::QuantizedTensorRecord*> by_name;
@@ -804,7 +826,7 @@ VulkanWeights load_quantized_model_weights(
       std::cerr << "error: quantized model missing tensor during upload: " << key << "\n";
       std::exit(1);
     }
-    load_quantized_tensor(archive, *it->second, weights.require_mutable(key));
+    load_quantized_tensor(archive, *it->second, weights.require_mutable(key), sparse);
   };
   for (const char* key : {"ln_out.weight", "ln_out.bias", "head.weight"}) allocate(key, true);
   for (const char* key : {"ln_out.weight", "ln_out.bias", "head.weight"}) upload(key);
@@ -827,11 +849,12 @@ VulkanWeights load_quantized_model_weights(
 
 }  // namespace
 
-VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_load) {
+VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_load, bool sparse) {
   if (llm_infer::is_quantized_archive(model_path)) {
     auto archive = llm_infer::QuantizedArchive::open(model_path);
     require_result(archive.ok(), archive.status().message());
-    return load_quantized_model_weights(infer_quantized_model_dims(archive.value()), archive.value());
+    return load_quantized_model_weights(infer_quantized_model_dims(archive.value()), archive.value(),
+                                        sparse && rwkv::vk::caps().subgroup_ballot);
   }
   auto archive = llm_infer::PthArchive::open(model_path, chunk_load);
   require_result(archive.ok(), archive.status().message());
@@ -839,7 +862,7 @@ VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_loa
   require_result(records.ok(), records.status().message());
   std::unordered_map<std::string, const llm_infer::TensorRecord*> by_name;
   for (const auto& rec : records.value()) by_name.emplace(rec.name, &rec);
-  return load_model_weights(infer_model_dims(records.value()), archive.value(), by_name);
+  return load_model_weights(infer_model_dims(records.value()), archive.value(), by_name, sparse);
 }
 
 void load_raw_emb_f16_gpu(

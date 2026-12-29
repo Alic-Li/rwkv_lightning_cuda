@@ -73,7 +73,8 @@ shared int s_size;
 shared float s_draw;
 
 shared uint s_counts[16];
-shared float s_weights[16];
+shared vec4 s_bin_mass[kThreads];
+shared vec4 s_weights[4];
 shared uint64_t s_prefix;
 shared uint s_cum_u;
 shared float s_cum_f;
@@ -204,11 +205,13 @@ uint64_t select_key_count(uint64_t values_addr, int vocab, uint target) {
         if (cum + c >= target) break;
         cum += c;
       }
-      s_cum_u = cum;
+      // The caller only tests key >= cutoff. If the bucket ends at K,
+      // its lower bound selects exactly K items, even with tied scores.
+      s_cum_u = cum + s_counts[chosen] == target ? target : cum;
       s_prefix = (prefix << 4) | uint64_t(15u - chosen);
-      if (shift == 0) s_cum_u = cum + s_counts[chosen];
     }
     barrier();
+    if (s_cum_u == target) return s_prefix << shift;
   }
   return s_prefix;
 }
@@ -258,20 +261,18 @@ uint64_t select_key_weighted(uint64_t values_addr, bool use_cache, int size,
       }
     }
 
-    float accs[16];
-    accs[0] = acc0; accs[1] = acc1; accs[2] = acc2; accs[3] = acc3;
-    accs[4] = acc4; accs[5] = acc5; accs[6] = acc6; accs[7] = acc7;
-    accs[8] = acc8; accs[9] = acc9; accs[10] = acc10; accs[11] = acc11;
-    accs[12] = acc12; accs[13] = acc13; accs[14] = acc14; accs[15] = acc15;
-
-    for (int b = 0; b < 16; ++b) {
-      s_mass[t] = accs[b];
+    // Reduce four independent bins per barrier, preserving each bin's
+    // original FP32 addition tree and the serial CDF traversal below.
+    vec4 bins[4] = vec4[4](vec4(acc0, acc1, acc2, acc3), vec4(acc4, acc5, acc6, acc7),
+                           vec4(acc8, acc9, acc10, acc11), vec4(acc12, acc13, acc14, acc15));
+    for (int group = 0; group < 4; ++group) {
+      s_bin_mass[t] = bins[group];
       barrier();
       for (int d = kThreads / 2; d > 0; d >>= 1) {
-        if (t < d) s_mass[t] += s_mass[t + d];
+        if (t < d) s_bin_mass[t] += s_bin_mass[t + d];
         barrier();
       }
-      if (t == 0) s_weights[b] = s_mass[0];
+      if (t == 0) s_weights[group] = s_bin_mass[0];
       barrier();
     }
 
@@ -279,7 +280,7 @@ uint64_t select_key_weighted(uint64_t values_addr, bool use_cache, int size,
       float cum = s_cum_f;
       uint chosen = 15u;
       for (uint b = 0u; b < 16u; ++b) {
-        float w = s_weights[b];
+        float w = s_weights[b / 4u][b % 4u];
         if (w == 0.0) continue;
         chosen = b;
         float end = cum + w;
@@ -288,7 +289,7 @@ uint64_t select_key_weighted(uint64_t values_addr, bool use_cache, int size,
       }
       s_cum_f = cum;
       s_prefix = (prefix << 4) | uint64_t(15u - chosen);
-      if (shift == 0) s_cum_f = cum + s_weights[chosen];
+      if (shift == 0) s_cum_f = cum + s_weights[chosen / 4u][chosen % 4u];
     }
     barrier();
   }

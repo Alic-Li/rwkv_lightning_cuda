@@ -14,7 +14,7 @@ ModelBackend::Impl::Impl(std::string path, bool use_wkv32_, bool chunk_load_,
       model_name(std::filesystem::path(model_path).stem().string()),
       use_wkv32(use_wkv32_), chunk_load(chunk_load_),
       cmix_sparse(std::move(cmix_sparse_)),
-      weights(load_backend_weights(model_path, chunk_load)),
+      weights(load_backend_weights(model_path, chunk_load, cmix_sparse != "off")),
       mtp_max_batch_size(options.max_batch_size),
       mtp_copy_match(options.copy_match) {
   rwkv7_fast_v4::check_cuda(cudaGetDevice(&device), "query backend device");

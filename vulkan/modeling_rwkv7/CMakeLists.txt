@@ -85,12 +85,15 @@ foreach(_s IN ITEMS
     cmix_sparse_down
     cmix_sparse_down_t512
     cmix_sparse_down_partials
+    cmix_sparse_sum_w8
     cmix_sparse_sum_tiles
     cmix_sparse_sum64
     cmix_sparse_adapter)
   _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/mixing/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
 
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/mixing/shaders/cmix_sparse_down_partials.comp"
+                cmix_sparse_down_w8 vulkan1.2 -DW8A16)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemv_f16_kn_compact.comp"
                 cmix_sparse_down_compact vulkan1.2 -DSPARSE_PREACT)
 

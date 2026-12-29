@@ -1,7 +1,7 @@
 #pragma once
 
 #include "packed_projection.vk.hpp"
-#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/cmix_policy.hpp"
 
 namespace rwkv7_server::modeling {
 
@@ -17,6 +17,7 @@ struct VulkanWeights {
   bool finite_ffn_value = false;
   bool coop_f16 = false;
   ModelDims dims;
+  std::vector<int> cmix_sparse_max_rows_by_layer;
   std::unordered_map<std::string, std::unique_ptr<GpuTensor>> tensors;
   std::vector<LayerWeights> layers;
   // Optional NK copies owned by tensors. Keep the original KN layout
@@ -67,7 +68,7 @@ struct VulkanWeights {
   void build_global_view();
 };
 
-VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_load);
+VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_load, bool sparse);
 
 void load_raw_emb_f16_gpu(
     const std::string& model_path,

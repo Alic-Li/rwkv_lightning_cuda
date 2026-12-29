@@ -80,9 +80,8 @@ void linear_weight_launch(
   }
 
   if (w->is_int8()) {
-    constexpr std::size_t kBaseW8WorkspaceBytes = static_cast<std::size_t>(128) << 20;
     const int deq_min_m = w8a16_dequant_override_min_m();
-    if (deq_min_m > 0 && coop_f16 && rwkv::vk::caps().coop_f16 &&
+    if (!w->i8_transposed && deq_min_m > 0 && coop_f16 && rwkv::vk::caps().coop_f16 &&
         M >= deq_min_m && (K & 15) == 0) {
       const std::size_t fp16_bytes = static_cast<std::size_t>(K) * static_cast<std::size_t>(N) * sizeof(half);
       const std::size_t fp16_aligned = (fp16_bytes + 255u) & ~std::size_t(255u);
@@ -91,7 +90,7 @@ void linear_weight_launch(
       constexpr std::size_t kMaxW8DequantWorkspaceBytes = static_cast<std::size_t>(192) << 20;
       const std::size_t deq_total_bytes = fp16_aligned + out_f32_aligned;
       if (deq_total_bytes <= kMaxW8DequantWorkspaceBytes) {
-        workspace.resize(std::max(kBaseW8WorkspaceBytes, deq_total_bytes), "alloc W8 workspace");
+        workspace.resize(std::max(kW8AutoPartialBytes, deq_total_bytes), "alloc W8 workspace");
         auto* deq_w = reinterpret_cast<half*>(workspace.p);
         auto* y_f32 = reinterpret_cast<float*>(workspace.p + fp16_aligned);
         rwkv7_w8a16_unpack_nk_launch(stream, K, N, w->i8.p, deq_w);
@@ -102,12 +101,10 @@ void linear_weight_launch(
         return;
       }
     }
-    if (workspace.n < kBaseW8WorkspaceBytes) {
-      workspace.resize(kBaseW8WorkspaceBytes, "alloc W8 workspace");
-    }
+    workspace.resize(kW8AutoPartialBytes, "alloc W8 workspace");
     rwkv7_w8a16_linear_ex_launch(
         stream, M, K, N, x, w->i8.p,
-        reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK,
+        reinterpret_cast<const half*>(w->scale.p), w->i8_transposed ? W8BLayout::KN : W8BLayout::NK,
         y, workspace.p, workspace.n, 0, false, true,
         deferred && deferred->planes == 4 ? &deferred->address : nullptr);
     return;
@@ -141,20 +138,17 @@ void linear_weight_relu_sq_launch(
   }
 
   if (w->is_int8()) {
-    constexpr std::size_t kBaseW8WorkspaceBytes = static_cast<std::size_t>(128) << 20;
     const int deq_min_m = w8a16_dequant_override_min_m();
-    if (deq_min_m > 0 && coop_f16 && rwkv::vk::caps().coop_f16 &&
+    if (!w->i8_transposed && deq_min_m > 0 && coop_f16 && rwkv::vk::caps().coop_f16 &&
         M >= deq_min_m && (K & 15) == 0) {
       linear_weight_launch(stream, coop_f16, group, M, K, N, x, w, workspace, y, adapter);
       rwkv7_relu_square_launch(stream, y, y, static_cast<long long>(M) * static_cast<long long>(N));
       return;
     }
-    if (workspace.n < kBaseW8WorkspaceBytes) {
-      workspace.resize(kBaseW8WorkspaceBytes, "alloc W8 workspace");
-    }
+    workspace.resize(kW8AutoPartialBytes, "alloc W8 workspace");
     rwkv7_w8a16_linear_ex_launch(
         stream, M, K, N, x, w->i8.p,
-        reinterpret_cast<const half*>(w->scale.p), W8BLayout::NK,
+        reinterpret_cast<const half*>(w->scale.p), w->i8_transposed ? W8BLayout::KN : W8BLayout::NK,
         y, workspace.p, workspace.n, /*force_split_k=*/0,
         /*relu_sq=*/true, /*emit_barrier=*/true);
     return;
@@ -224,10 +218,7 @@ void linear_rkv_weight_launch(
     }
   } else if (wr->is_int8() && wk->is_int8() && wv->is_int8() && !w8a16_dequant_override_min_m()) {
     if (M >= 1 && M <= 256) {
-      constexpr std::size_t kBaseW8WorkspaceBytes = static_cast<std::size_t>(128) << 20;
-      if (workspace.n < kBaseW8WorkspaceBytes) {
-        workspace.resize(kBaseW8WorkspaceBytes, "alloc W8 workspace");
-      }
+      workspace.resize(kW8AutoPartialBytes, "alloc W8 workspace");
       rwkv7_w8a16_linear_3way_launch(
           stream, M, K, N, xr, xk, xv,
           wr->i8.p, wk->i8.p, wv->i8.p,
@@ -239,10 +230,7 @@ void linear_rkv_weight_launch(
     }
     const std::uint32_t base_wgs = rwkv7_w8a16_base_wgs(M, N, W8BLayout::NK);
     if (3u * base_wgs >= 120u) {
-      constexpr std::size_t kBaseW8WorkspaceBytes = static_cast<std::size_t>(128) << 20;
-      if (workspace.n < kBaseW8WorkspaceBytes) {
-        workspace.resize(kBaseW8WorkspaceBytes, "alloc W8 workspace");
-      }
+      workspace.resize(kW8AutoPartialBytes, "alloc W8 workspace");
       rwkv7_w8a16_linear_ex_launch(
           stream, M, K, N, xr, wr->i8.p, reinterpret_cast<const half*>(wr->scale.p),
           W8BLayout::NK, r, workspace.p, workspace.n, /*force_split_k=*/1,
@@ -269,19 +257,19 @@ void linear_ffn_value_dense_launch(
     int M, int K, int N, const half* x,
     const half* weight_kn,
     DeviceBuffer<unsigned char>& workspace,
-    half* y, SplitKResidual* deferred, bool finite_weight, const half* weight_nk) {
+    half* y, SplitKResidual* deferred, FfnDecode ffn, const half* weight_nk) {
   if (deferred) deferred->address = 0;
   // At 33..64 rows the NK grid alone would choose four K partitions.
   // Expose only the workspace for the original KN plan (two partitions),
   // even when another projection has already grown the shared buffer.
   const bool nk = weight_nk && K == 16384 && N == 4096 && M >= 33 && M <= 256;
-  const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false, finite_weight);
+  const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false, ffn);
   if (need > workspace.n) {
     workspace.resize(need, "alloc FP16 KN Split-K workspace");
   }
   rwkv7_vk_linear_f16_ws_launch(
       stream, M, K, N, x, nk ? weight_nk : weight_kn, nk,
-      workspace.p, nk ? need : workspace.n, y, deferred, finite_weight);
+      workspace.p, nk ? need : workspace.n, y, deferred, ffn);
 }
 
 void linear_rank_in_launch(

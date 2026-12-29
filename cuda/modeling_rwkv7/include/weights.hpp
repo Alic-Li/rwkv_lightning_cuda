@@ -1,15 +1,13 @@
 #pragma once
 
 #include <atomic>
-#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/cmix_policy.hpp"
 
 namespace rwkv7_server::modeling {
 
 using namespace rwkv7_fast_v4;
 
 struct WeightLoadPipeline;
-
-constexpr int kDefaultQuantizedCmixSparseMaxRows = 32;
 
 // Device addresses can be recycled after a model is unloaded.
 inline std::atomic<std::uint64_t> next_weight_generation{1};

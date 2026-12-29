@@ -79,12 +79,15 @@ def main():
         run("bash", VCPKG / "bootstrap-vcpkg.sh", "-disableMetrics")
     run("cmake", "-S", ROOT, "-B", build, "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release", "-DRWKV_GPU_BACKEND=VULKAN",
-        "-DRWKV7_STATE_TUNING=OFF", "-DRWKV7_FAST_BUILD_TESTS=OFF",
+        "-DRWKV7_STATE_TUNING=OFF", "-DRWKV7_FAST_BUILD_TESTS=ON",
         "-DRWKV_BUILD_PEFT_MERGE=OFF",
         f"-DCMAKE_TOOLCHAIN_FILE={VCPKG / 'scripts/buildsystems/vcpkg.cmake'}",
         f"-DVCPKG_MANIFEST_DIR={ROOT / 'tools/ci'}", f"-DVCPKG_TARGET_TRIPLET={TRIPLET}",
         *(["-DCMAKE_CXX_FLAGS=/Zc:preprocessor /EHsc /utf-8 /bigobj"] if WINDOWS else []))
-    run("cmake", "--build", build, "--parallel", "2", "--target", "bundle_rwkv_lighting_cuda")
+    # Build the GPU regressions on MSVC and Linux even on runners without a device.
+    run("cmake", "--build", build, "--parallel", "2", "--target", "bundle_rwkv_lighting_cuda",
+        "rwkv_vulkan_fp16_projection_test", "rwkv_vulkan_cmix_decode_test")
+    run(build / ("rwkv_vulkan_cmix_decode_test" + SUFFIX), "--policy-only")
     package(build)
 
 

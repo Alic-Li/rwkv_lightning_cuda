@@ -5,6 +5,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import sys
 import threading
 import time
 
@@ -18,7 +19,7 @@ def prompt(row, length):
             + extra * ((length - 32) // 16) + "\n\nAssistant:")
 
 
-def request(port, body, barrier, streaming, rows, length, tokens):
+def request(port, body, barrier, streaming, rows, length, tokens, preview=False):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
     first = None
     usage = None
@@ -64,6 +65,8 @@ def request(port, body, barrier, streaming, rows, length, tokens):
     if (finished != set(range(rows)) or not usage or usage["prompt_tokens"] != rows * length
             or usage["completion_tokens"] != rows * tokens):
         raise RuntimeError(f"Incomplete response or unexpected token count {finished} {usage}")
+    if preview:
+        print(f"Warmup output: {''.join(texts[0])[:160]!r}", file=sys.stderr, flush=True)
     hashes = [hashlib.sha256("".join(parts).encode()).hexdigest() for parts in texts]
     return start, end, first, hashes
 
@@ -85,8 +88,9 @@ def measure(args, mode, length, count):
     with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
         for run in range(args.repeats + 1):
             barrier = threading.Barrier(clients)
-            jobs = [pool.submit(request, args.port, body, barrier, streaming, rows, length, args.tokens)
-                    for body in bodies]
+            jobs = [pool.submit(request, args.port, body, barrier, streaming, rows, length, args.tokens,
+                                args.preview and run == 0 and i == 0)
+                    for i, body in enumerate(bodies)]
             result = [job.result() for job in jobs]
             if not run:  # Warm the exact shape, including the HTTP path.
                 continue
@@ -104,9 +108,19 @@ def main():
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--preview", action="store_true",
+                        help="Show the first warmup text on stderr for each shape to spot broken output.")
+    parser.add_argument("--batches-only", type=int, nargs="+", metavar="ROWS",
+                        help="Run only greedy single-request batches of the given sizes.")
     args = parser.parse_args()
     if min(args.repeats, args.tokens) <= 0:
         parser.error("repeats and tokens must be positive")
+    if args.batches_only:
+        if min(args.batches_only) <= 0:
+            parser.error("batch sizes must be positive")
+        for rows in args.batches_only:
+            measure(args, "batch", 32, rows)
+        return
     for length in (32, 128, 1024, 4096):
         measure(args, "stream", length, 1)
     for rows in (1, 4, 8, 16, 32, 64, 97, 112, 127, 128):

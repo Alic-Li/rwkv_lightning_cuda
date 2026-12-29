@@ -17,7 +17,8 @@
 - **CUDA Graph** 在当前 CUDA 后端默认对符合条件的单 token CUDA 前向启用。设置 `RWKV_CUDA_GRAPH=0` 可关闭捕获与重放。捕获要求形状及缓冲区可复用，启用 profiler 或执行已挂载的适配器时会跳过。[CUDA 后端](cuda/modeling_rwkv7/forward/forward.cu)
 - **OpenMOSE MTP** 在 CUDA 和 [ROCm/HIP](docs/run.zh-CN.md#mtp-hip) 上支持 G1l、G1m、G1n 7.2B 架构的批量推测解码（1–128 行）。PTH、W4、W6 和 W8 均需搭配对应基模训练的草稿权重。启动传 `--mtp-path` 启用，默认 `--mtp-max-batch-size 32 --mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4`（多并发自动收紧到 `min(k, 3)`），并在 CUDA SM≥80 与 HIP `gfx90a` 上默认启用 W8A16 草稿量化、稀疏 FFN 与变长 CUDA/HIP Graph。[启动与测速](docs/run.zh-CN.md#mtp) · [模型架构与实现](docs/mtp.zh-CN.md)
 - **[CUDA 独立 MTP 续训](src/mtp_train/README.md)** 通过 `--mtp-init` 加载已有草稿权重，冻结主模型。微调可从 `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10` 开始。
-- **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包面向 CUDA。[HIP 构建与验证](hip/doc/README.zh-CN.md)
+- **AMD ROCm/HIP** 通过 `-DRWKV_GPU_BACKEND=HIP` 在构建时选择。仓库提供 MI250（`gfx90a`）推理配置，以及 NoRA、MiSS 和状态微调的 HIP BF16 训练内核。Linux 和 Windows 预编译发布包覆盖 CUDA 和 Vulkan。[HIP 构建与验证](hip/doc/README.zh-CN.md)
+- **Vulkan 推理**通过 `-DRWKV_GPU_BACKEND=VULKAN` 构建，详见[构建和 CMix 设置](vulkan/README.md)。[RTX PRO 6000 上的 CUDA 对照](vulkan/doc/HTTP_7B_pro6000.md)和 [Radeon Pro W7900 上的 HIP 对照](vulkan/doc/HTTP_7B_w7900.md)均分别报告默认稀疏和关闭稀疏的 HTTP 结果。
 
 ## 推理、参数高效微调与在线 RL
 

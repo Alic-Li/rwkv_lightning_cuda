@@ -1,99 +1,205 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 888" width="1000" height="888" role="img" aria-labelledby="title description">
-<title id="title">7.2B 稠密 FFN 的 HTTP 输出吞吐对比</title>
-<desc id="description">19 个场景，每行生成 128 个 token。虚线为 HIP 的 100%，各行右侧列出实测吞吐。</desc>
-<rect width="1000" height="888" fill="#fff"/>
-<g font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-size="16" fill="#18334a">
-<text x="28" y="43" font-size="26" font-weight="700" fill="#18334a" text-anchor="start">RWKV7 g1l 7.2B  ·  HTTP 端到端吞吐</text>
-<text x="28" y="76" font-size="16" font-weight="400" fill="#526b80" text-anchor="start">AMD Radeon Pro W7900   /   稠密 FFN   /   每行生成 128 token   /   3 次计时的中位数</text>
-<rect x="20" y="97" width="960" height="39" fill="#eff4f7"/>
-<text x="32" y="123" font-size="15" font-weight="700" fill="#18334a" text-anchor="start">请求场景</text>
-<text x="220" y="123" font-size="15" font-weight="700" fill="#18334a" text-anchor="start">相对 HIP 吞吐</text>
-<text x="715" y="123" font-size="15" font-weight="700" fill="#18334a" text-anchor="end">V/H</text>
-<text x="841" y="123" font-size="15" font-weight="700" fill="#18334a" text-anchor="end">HIP tok/s</text>
-<text x="963" y="123" font-size="15" font-weight="700" fill="#18334a" text-anchor="end">Vulkan tok/s</text>
-<path d="M220.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="220.0" y="858" text-anchor="middle" fill="#18334a">0%</text>
-<path d="M270.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="270.0" y="858" text-anchor="middle" fill="#18334a">20%</text>
-<path d="M320.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="320.0" y="858" text-anchor="middle" fill="#18334a">40%</text>
-<path d="M370.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="370.0" y="858" text-anchor="middle" fill="#18334a">60%</text>
-<path d="M420.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="420.0" y="858" text-anchor="middle" fill="#18334a">80%</text>
-<path d="M470.0 147 V831" stroke="#415e71" stroke-dasharray="4 4"/><text x="470.0" y="858" text-anchor="middle" fill="#18334a">100%</text>
-<path d="M520.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="520.0" y="858" text-anchor="middle" fill="#18334a">120%</text>
-<path d="M570.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="570.0" y="858" text-anchor="middle" fill="#18334a">140%</text>
-<path d="M620.0 147 V831" stroke="#dbe4ea" stroke-dasharray="4 4"/><text x="620.0" y="858" text-anchor="middle" fill="#18334a">160%</text>
-<rect x="220" y="159" width="288.9343034049719" height="12" rx="3" fill="#087a72"/><text x="32" y="170" text-anchor="start" fill="#18334a">流式 · 32 token 输入</text>
-<text x="715" y="170" text-anchor="end" fill="#087a72">115.6%</text>
-<text x="841" y="170" text-anchor="end" fill="#18334a">42.5</text>
-<text x="963" y="170" text-anchor="end" fill="#18334a">49.2</text>
-<rect x="220" y="195" width="286.41370226254963" height="12" rx="3" fill="#087a72"/><text x="32" y="206" text-anchor="start" fill="#18334a">流式 · 128 token 输入</text>
-<text x="715" y="206" text-anchor="end" fill="#087a72">114.6%</text>
-<text x="841" y="206" text-anchor="end" fill="#18334a">42.3</text>
-<text x="963" y="206" text-anchor="end" fill="#18334a">48.4</text>
-<rect x="220" y="231" width="283.8481851793257" height="12" rx="3" fill="#087a72"/><text x="32" y="242" text-anchor="start" fill="#18334a">流式 · 1024 token 输入</text>
-<text x="715" y="242" text-anchor="end" fill="#087a72">113.5%</text>
-<text x="841" y="242" text-anchor="end" fill="#18334a">37.4</text>
-<text x="963" y="242" text-anchor="end" fill="#18334a">42.5</text>
-<rect x="220" y="267" width="277.0499498523417" height="12" rx="3" fill="#087a72"/><text x="32" y="278" text-anchor="start" fill="#18334a">流式 · 4096 token 输入</text>
-<text x="715" y="278" text-anchor="end" fill="#087a72">110.8%</text>
-<text x="841" y="278" text-anchor="end" fill="#18334a">27.1</text>
-<text x="963" y="278" text-anchor="end" fill="#18334a">30.0</text>
-<path d="M20 291h960" stroke="#ccd9df"/><rect x="220" y="303" width="288.1510938003482" height="12" rx="3" fill="#087a72"/><text x="32" y="314" text-anchor="start" fill="#18334a">批量 · 1 行</text>
-<text x="715" y="314" text-anchor="end" fill="#087a72">115.3%</text>
-<text x="841" y="314" text-anchor="end" fill="#18334a">42.3</text>
-<text x="963" y="314" text-anchor="end" fill="#18334a">48.8</text>
-<rect x="220" y="339" width="375.7347643743817" height="12" rx="3" fill="#087a72"/><text x="32" y="350" text-anchor="start" fill="#18334a">批量 · 4 行</text>
-<text x="715" y="350" text-anchor="end" fill="#087a72">150.3%</text>
-<text x="841" y="350" text-anchor="end" fill="#18334a">123.4</text>
-<text x="963" y="350" text-anchor="end" fill="#18334a">185.5</text>
-<rect x="220" y="375" width="299.4290706179447" height="12" rx="3" fill="#087a72"/><text x="32" y="386" text-anchor="start" fill="#18334a">批量 · 8 行</text>
-<text x="715" y="386" text-anchor="end" fill="#087a72">119.8%</text>
-<text x="841" y="386" text-anchor="end" fill="#18334a">220.3</text>
-<text x="963" y="386" text-anchor="end" fill="#18334a">263.9</text>
-<rect x="220" y="411" width="304.4624343861901" height="12" rx="3" fill="#087a72"/><text x="32" y="422" text-anchor="start" fill="#18334a">批量 · 16 行</text>
-<text x="715" y="422" text-anchor="end" fill="#087a72">121.8%</text>
-<text x="841" y="422" text-anchor="end" fill="#18334a">410.7</text>
-<text x="963" y="422" text-anchor="end" fill="#18334a">500.1</text>
-<rect x="220" y="447" width="303.02427802392026" height="12" rx="3" fill="#087a72"/><text x="32" y="458" text-anchor="start" fill="#18334a">批量 · 32 行</text>
-<text x="715" y="458" text-anchor="end" fill="#087a72">121.2%</text>
-<text x="841" y="458" text-anchor="end" fill="#18334a">739.8</text>
-<text x="963" y="458" text-anchor="end" fill="#18334a">896.7</text>
-<rect x="220" y="483" width="281.43928332203757" height="12" rx="3" fill="#087a72"/><text x="32" y="494" text-anchor="start" fill="#18334a">批量 · 64 行</text>
-<text x="715" y="494" text-anchor="end" fill="#087a72">112.6%</text>
-<text x="841" y="494" text-anchor="end" fill="#18334a">1,292.8</text>
-<text x="963" y="494" text-anchor="end" fill="#18334a">1,455.4</text>
-<rect x="220" y="519" width="264.28609857868213" height="12" rx="3" fill="#087a72"/><text x="32" y="530" text-anchor="start" fill="#18334a">批量 · 97 行</text>
-<text x="715" y="530" text-anchor="end" fill="#087a72">105.7%</text>
-<text x="841" y="530" text-anchor="end" fill="#18334a">1,485.8</text>
-<text x="963" y="530" text-anchor="end" fill="#18334a">1,570.7</text>
-<rect x="220" y="555" width="258.5586501538854" height="12" rx="3" fill="#087a72"/><text x="32" y="566" text-anchor="start" fill="#18334a">批量 · 112 行</text>
-<text x="715" y="566" text-anchor="end" fill="#087a72">103.4%</text>
-<text x="841" y="566" text-anchor="end" fill="#18334a">1,660.4</text>
-<text x="963" y="566" text-anchor="end" fill="#18334a">1,717.3</text>
-<rect x="220" y="591" width="249.91679234600804" height="12" rx="3" fill="#ad501c"/><text x="32" y="602" text-anchor="start" fill="#18334a">批量 · 127 行</text>
-<text x="715" y="602" text-anchor="end" fill="#ad501c">100.0%</text>
-<text x="841" y="602" text-anchor="end" fill="#18334a">1,821.5</text>
-<text x="963" y="602" text-anchor="end" fill="#18334a">1,820.9</text>
-<rect x="220" y="627" width="251.41261997165998" height="12" rx="3" fill="#087a72"/><text x="32" y="638" text-anchor="start" fill="#18334a">批量 · 128 行</text>
-<text x="715" y="638" text-anchor="end" fill="#087a72">100.6%</text>
-<text x="841" y="638" text-anchor="end" fill="#18334a">1,833.4</text>
-<text x="963" y="638" text-anchor="end" fill="#18334a">1,843.8</text>
-<path d="M20 651h960" stroke="#ccd9df"/><rect x="220" y="663" width="303.53794749624444" height="12" rx="3" fill="#087a72"/><text x="32" y="674" text-anchor="start" fill="#18334a">流式并发 · 8 请求</text>
-<text x="715" y="674" text-anchor="end" fill="#087a72">121.4%</text>
-<text x="841" y="674" text-anchor="end" fill="#18334a">215.0</text>
-<text x="963" y="674" text-anchor="end" fill="#18334a">261.1</text>
-<rect x="220" y="699" width="292.03568372442044" height="12" rx="3" fill="#087a72"/><text x="32" y="710" text-anchor="start" fill="#18334a">流式并发 · 32 请求</text>
-<text x="715" y="710" text-anchor="end" fill="#087a72">116.8%</text>
-<text x="841" y="710" text-anchor="end" fill="#18334a">728.7</text>
-<text x="963" y="710" text-anchor="end" fill="#18334a">851.2</text>
-<path d="M20 723h960" stroke="#ccd9df"/><rect x="220" y="735" width="278.30012754211134" height="12" rx="3" fill="#087a72"/><text x="32" y="746" text-anchor="start" fill="#18334a">采样 · 1 行</text>
-<text x="715" y="746" text-anchor="end" fill="#087a72">111.3%</text>
-<text x="841" y="746" text-anchor="end" fill="#18334a">42.0</text>
-<text x="963" y="746" text-anchor="end" fill="#18334a">46.8</text>
-<rect x="220" y="771" width="290.03704475604803" height="12" rx="3" fill="#087a72"/><text x="32" y="782" text-anchor="start" fill="#18334a">采样 · 32 行</text>
-<text x="715" y="782" text-anchor="end" fill="#087a72">116.0%</text>
-<text x="841" y="782" text-anchor="end" fill="#18334a">733.4</text>
-<text x="963" y="782" text-anchor="end" fill="#18334a">850.8</text>
-<rect x="220" y="807" width="247.52207203699732" height="12" rx="3" fill="#ad501c"/><text x="32" y="818" text-anchor="start" fill="#18334a">采样 · 128 行</text>
-<text x="715" y="818" text-anchor="end" fill="#ad501c">99.0%</text>
-<text x="841" y="818" text-anchor="end" fill="#18334a">1,817.4</text>
-<text x="963" y="818" text-anchor="end" fill="#18334a">1,799.3</text>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1170 923" width="1170" height="923" role="img" aria-labelledby="title description">
+<title id="title">W7900 上的 RWKV7 g1l 7.2B HTTP 吞吐</title>
+<desc id="description">左半对照默认 no-fc，右半对照 off。各组使用本组 HIP 的中位吞吐作分母。</desc>
+<rect width="1170" height="923" fill="#fff"/>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" fill="#18334a">
+<text x="24" y="40" font-size="26" text-anchor="start" font-weight="700" fill="#18334a">RWKV7 g1l 7.2B FP16  ·  AMD Radeon Pro W7900</text>
+<text x="24" y="71" font-size="17" text-anchor="start" font-weight="400" fill="#42617b">HTTP 输出 tok/s    /    每行生成 128 token    /    预热 1 次，计时 3 次取中位数    /    未启用额外权重缓存</text>
+<rect x="16" y="91" width="1138" height="77" fill="#eaf1f6"/>
+<text x="30" y="151" font-size="16" text-anchor="start" font-weight="700" fill="#18334a">请求场景</text>
+<text x="30" y="195" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式 · 32 token 输入</text>
+<rect x="16" y="207" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="231" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式 · 128 token 输入</text>
+<text x="30" y="267" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式 · 1024 token 输入</text>
+<rect x="16" y="279" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="303" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式 · 4096 token 输入</text>
+<text x="30" y="339" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 1 行</text>
+<rect x="16" y="351" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="375" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 4 行</text>
+<text x="30" y="411" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 8 行</text>
+<rect x="16" y="423" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="447" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 16 行</text>
+<text x="30" y="483" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 32 行</text>
+<rect x="16" y="495" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="519" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 64 行</text>
+<text x="30" y="555" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 97 行</text>
+<rect x="16" y="567" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="591" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 112 行</text>
+<text x="30" y="627" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 127 行</text>
+<rect x="16" y="639" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="663" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">批量 · 128 行</text>
+<text x="30" y="699" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式并发 · 8 请求</text>
+<rect x="16" y="711" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="735" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">流式并发 · 32 请求</text>
+<text x="30" y="771" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">采样 · 1 行</text>
+<rect x="16" y="783" width="1138" height="36" fill="#f4f7f9"/>
+<text x="30" y="807" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">采样 · 32 行</text>
+<text x="30" y="843" font-size="16" text-anchor="start" font-weight="400" fill="#18334a">采样 · 128 行</text>
+<text x="442" y="120" font-size="19" text-anchor="middle" font-weight="700" fill="#18334a">默认  ·  no-fc</text>
+<text x="305" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">HIP</text>
+<text x="395" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">Vulkan</text>
+<text x="485" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">V/H</text>
+<text x="652" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">相对 HIP</text>
+<text x="305" y="195" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">50.7</text>
+<text x="395" y="195" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">64.7</text>
+<text x="485" y="195" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">127.6%</text>
+<rect x="503" y="183" width="106.3" height="12" fill="#08796e"/>
+<text x="305" y="231" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">52.0</text>
+<text x="395" y="231" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">63.6</text>
+<text x="485" y="231" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">122.5%</text>
+<rect x="503" y="219" width="102.0" height="12" fill="#08796e"/>
+<text x="305" y="267" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">45.1</text>
+<text x="395" y="267" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">53.6</text>
+<text x="485" y="267" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">119.0%</text>
+<rect x="503" y="255" width="99.1" height="12" fill="#08796e"/>
+<text x="305" y="303" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">30.9</text>
+<text x="395" y="303" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">35.2</text>
+<text x="485" y="303" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">114.0%</text>
+<rect x="503" y="291" width="95.0" height="12" fill="#08796e"/>
+<text x="305" y="339" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">52.3</text>
+<text x="395" y="339" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">64.1</text>
+<text x="485" y="339" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">122.4%</text>
+<rect x="503" y="327" width="102.0" height="12" fill="#08796e"/>
+<text x="305" y="375" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">123.2</text>
+<text x="395" y="375" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">229.1</text>
+<text x="485" y="375" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">186.0%</text>
+<rect x="503" y="363" width="155.0" height="12" fill="#08796e"/>
+<text x="305" y="411" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">239.2</text>
+<text x="395" y="411" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">295.1</text>
+<text x="485" y="411" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">123.4%</text>
+<rect x="503" y="399" width="102.8" height="12" fill="#08796e"/>
+<text x="305" y="447" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">411.6</text>
+<text x="395" y="447" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">484.9</text>
+<text x="485" y="447" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">117.8%</text>
+<rect x="503" y="435" width="98.2" height="12" fill="#08796e"/>
+<text x="305" y="483" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">744.0</text>
+<text x="395" y="483" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">880.3</text>
+<text x="485" y="483" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">118.3%</text>
+<rect x="503" y="471" width="98.6" height="12" fill="#08796e"/>
+<text x="305" y="519" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,293.5</text>
+<text x="395" y="519" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,457.1</text>
+<text x="485" y="519" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">112.6%</text>
+<rect x="503" y="507" width="93.9" height="12" fill="#08796e"/>
+<text x="305" y="555" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,494.2</text>
+<text x="395" y="555" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,564.7</text>
+<text x="485" y="555" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">104.7%</text>
+<rect x="503" y="543" width="87.2" height="12" fill="#08796e"/>
+<text x="305" y="591" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,666.4</text>
+<text x="395" y="591" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,712.3</text>
+<text x="485" y="591" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">102.8%</text>
+<rect x="503" y="579" width="85.6" height="12" fill="#08796e"/>
+<text x="305" y="627" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,826.2</text>
+<text x="395" y="627" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,812.5</text>
+<text x="485" y="627" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">99.2%</text>
+<rect x="503" y="615" width="82.7" height="12" fill="#af5529"/>
+<text x="305" y="663" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,836.6</text>
+<text x="395" y="663" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,834.6</text>
+<text x="485" y="663" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">99.9%</text>
+<rect x="503" y="651" width="83.2" height="12" fill="#af5529"/>
+<text x="305" y="699" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">234.9</text>
+<text x="395" y="699" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">290.4</text>
+<text x="485" y="699" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">123.7%</text>
+<rect x="503" y="687" width="103.0" height="12" fill="#08796e"/>
+<text x="305" y="735" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">729.6</text>
+<text x="395" y="735" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">851.2</text>
+<text x="485" y="735" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">116.7%</text>
+<rect x="503" y="723" width="97.2" height="12" fill="#08796e"/>
+<text x="305" y="771" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">51.7</text>
+<text x="395" y="771" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">61.7</text>
+<text x="485" y="771" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">119.3%</text>
+<rect x="503" y="759" width="99.4" height="12" fill="#08796e"/>
+<text x="305" y="807" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">734.2</text>
+<text x="395" y="807" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">853.4</text>
+<text x="485" y="807" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">116.2%</text>
+<rect x="503" y="795" width="96.8" height="12" fill="#08796e"/>
+<text x="305" y="843" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,819.5</text>
+<text x="395" y="843" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,797.5</text>
+<text x="485" y="843" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">98.8%</text>
+<rect x="503" y="831" width="82.3" height="12" fill="#af5529"/>
+<path d="M586.3 170 V854" stroke="#455c70" stroke-width="1.3" stroke-dasharray="4 3"/>
+<text x="907" y="120" font-size="19" text-anchor="middle" font-weight="700" fill="#18334a">关闭稀疏  ·  off</text>
+<text x="770" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">HIP</text>
+<text x="860" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">Vulkan</text>
+<text x="950" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">V/H</text>
+<text x="1117" y="151" font-size="16" text-anchor="end" font-weight="600" fill="#18334a">相对 HIP</text>
+<text x="770" y="195" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">42.5</text>
+<text x="860" y="195" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">49.4</text>
+<text x="950" y="195" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">116.2%</text>
+<rect x="968" y="183" width="96.8" height="12" fill="#08796e"/>
+<text x="770" y="231" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">42.3</text>
+<text x="860" y="231" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">48.7</text>
+<text x="950" y="231" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">115.2%</text>
+<rect x="968" y="219" width="96.0" height="12" fill="#08796e"/>
+<text x="770" y="267" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">37.5</text>
+<text x="860" y="267" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">42.7</text>
+<text x="950" y="267" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">113.7%</text>
+<rect x="968" y="255" width="94.7" height="12" fill="#08796e"/>
+<text x="770" y="303" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">27.1</text>
+<text x="860" y="303" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">30.0</text>
+<text x="950" y="303" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">110.6%</text>
+<rect x="968" y="291" width="92.2" height="12" fill="#08796e"/>
+<text x="770" y="339" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">42.4</text>
+<text x="860" y="339" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">49.1</text>
+<text x="950" y="339" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">115.8%</text>
+<rect x="968" y="327" width="96.5" height="12" fill="#08796e"/>
+<text x="770" y="375" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">123.9</text>
+<text x="860" y="375" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">185.9</text>
+<text x="950" y="375" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">150.0%</text>
+<rect x="968" y="363" width="124.9" height="12" fill="#08796e"/>
+<text x="770" y="411" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">219.6</text>
+<text x="860" y="411" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">264.0</text>
+<text x="950" y="411" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">120.2%</text>
+<rect x="968" y="399" width="100.2" height="12" fill="#08796e"/>
+<text x="770" y="447" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">410.4</text>
+<text x="860" y="447" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">492.0</text>
+<text x="950" y="447" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">119.9%</text>
+<rect x="968" y="435" width="99.9" height="12" fill="#08796e"/>
+<text x="770" y="483" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">741.7</text>
+<text x="860" y="483" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">886.9</text>
+<text x="950" y="483" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">119.6%</text>
+<rect x="968" y="471" width="99.6" height="12" fill="#08796e"/>
+<text x="770" y="519" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,308.2</text>
+<text x="860" y="519" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,456.0</text>
+<text x="950" y="519" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">111.3%</text>
+<rect x="968" y="507" width="92.7" height="12" fill="#08796e"/>
+<text x="770" y="555" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,497.2</text>
+<text x="860" y="555" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,561.5</text>
+<text x="950" y="555" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">104.3%</text>
+<rect x="968" y="543" width="86.9" height="12" fill="#08796e"/>
+<text x="770" y="591" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,674.6</text>
+<text x="860" y="591" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,709.7</text>
+<text x="950" y="591" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">102.1%</text>
+<rect x="968" y="579" width="85.1" height="12" fill="#08796e"/>
+<text x="770" y="627" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,834.7</text>
+<text x="860" y="627" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,811.8</text>
+<text x="950" y="627" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">98.8%</text>
+<rect x="968" y="615" width="82.3" height="12" fill="#af5529"/>
+<text x="770" y="663" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,844.3</text>
+<text x="860" y="663" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,833.8</text>
+<text x="950" y="663" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">99.4%</text>
+<rect x="968" y="651" width="82.8" height="12" fill="#af5529"/>
+<text x="770" y="699" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">214.1</text>
+<text x="860" y="699" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">261.7</text>
+<text x="950" y="699" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">122.3%</text>
+<rect x="968" y="687" width="101.9" height="12" fill="#08796e"/>
+<text x="770" y="735" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">730.9</text>
+<text x="860" y="735" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">846.0</text>
+<text x="950" y="735" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">115.7%</text>
+<rect x="968" y="723" width="96.4" height="12" fill="#08796e"/>
+<text x="770" y="771" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">42.1</text>
+<text x="860" y="771" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">47.7</text>
+<text x="950" y="771" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">113.4%</text>
+<rect x="968" y="759" width="94.4" height="12" fill="#08796e"/>
+<text x="770" y="807" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">736.1</text>
+<text x="860" y="807" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">849.3</text>
+<text x="950" y="807" font-size="16" text-anchor="end" font-weight="600" fill="#08796e">115.4%</text>
+<rect x="968" y="795" width="96.1" height="12" fill="#08796e"/>
+<text x="770" y="843" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,829.3</text>
+<text x="860" y="843" font-size="16" text-anchor="end" font-weight="400" fill="#18334a">1,798.6</text>
+<text x="950" y="843" font-size="16" text-anchor="end" font-weight="600" fill="#af5529">98.3%</text>
+<rect x="968" y="831" width="81.9" height="12" fill="#af5529"/>
+<path d="M1051.3 170 V854" stroke="#455c70" stroke-width="1.3" stroke-dasharray="4 3"/>
+<path d="M676 94 V854" stroke="#cddbe4"/>
+<text x="28" y="886" font-size="16" text-anchor="start" font-weight="400" fill="#42617b">虚线为各模式的 HIP 100%。批量表示单请求多行，流式并发表示独立请求。采样使用 Albatross，其余场景为贪心。</text>
+</g>
+</svg>

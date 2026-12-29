@@ -33,10 +33,14 @@ Optional tests cover FP16 and W8A16 projections, TimeMix, ChannelMix, WKV decode
 
 ```sh
 cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan_w8a16_projection_test rwkv_vulkan_wkv_decode_test rwkv_vulkan_prefill_replay_test rwkv_vulkan_tmix_decode_test rwkv_vulkan_cmix_decode_test
+# Verify low-rank projection coverage on devices with subgroups wider than 32 lanes.
+./build-vulkan/rwkv_vulkan_fp16_projection_test --rank-in-only
 ./build-vulkan/rwkv_vulkan_fp16_projection_test
 ./build-vulkan/rwkv_vulkan_w8a16_projection_test
 ./build-vulkan/rwkv_vulkan_wkv_decode_test
 ./build-vulkan/rwkv_vulkan_tmix_decode_test
+# --policy-only also works on a host without a GPU.
+./build-vulkan/rwkv_vulkan_cmix_decode_test --policy-only
 ./build-vulkan/rwkv_vulkan_cmix_decode_test
 ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth
 ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.rwkvq
@@ -61,9 +65,25 @@ RWKV_VULKAN_GEMV_CACHE=1 RWKV_VULKAN_GEMM_CACHE=1 \
   ./build-vulkan/rwkv_vulkan_prefill_replay_test /path/to/model.pth --decode-soak 1-16 1080 no-fc
 ```
 
+## ChannelMix sparsity
+
+`--cmix-sparse off` disables all main-model FFN zero skipping, including compact GEMV and all-zero column reuse. The three optional weight caches are independent and disabled by default. MTP draft inference has a separate `RWKV_MTP_SPARSE` control. Leave MTP disabled for ordinary decode measurements.
+
+The default `no-fc` (server alias `on`) uses the [same row limits as CUDA](../include/rwkv/runtime/cmix_policy.hpp). The count is the current projection's rows, including padding in a variable-length batch. A request count or the server's slot capacity alone cannot determine the path.
+
+| Value projection | Inclusive row limit |
+| --- | --- |
+| FP16 | 4 for C ≤ 1024, 8 for C = 2048, otherwise 12. Multiples of 2560 with F divisible by 1024 use 32. |
+| W8A16 | Same base 4/8/12. From C = 2560 the measured per-layer limits extend it to 12–64 rows on the two known 32-layer shapes, or 32 on other shapes. `RWKV_CMIX_SPARSE_2560=0` raises the extension threshold to C = 4096. |
+| SB6 W4/W6 | Always dense. |
+
+Vulkan uses the shared W8 tables, without CUDA's device-specific tune cache. Sparse kernels require subgroup ballot, C divisible by 256 and F divisible by 128 (256 for W8). Unsupported shapes stay dense. With sparsity enabled, the W8 value matrix is stored once in KN layout, also used by dense layers above their thresholds. The portable sparse kernels work without NVIDIA CM2. The compact CM2 path additionally requires finite weights. Floating-point reduction order can change generated text.
+
 ## Benchmarks
 
-The [7.2B end-to-end report](doc/HTTP_7B.md) compares the Vulkan and CUDA Release servers with the same model, vocabulary and request limits. It separates streaming latency, independent concurrent requests, batched generation, model prefill and decode. The [2.9B comparison](doc/HTTP_E2E.md) also covers W8A16.
+The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
+
+The [historical 7.2B](doc/HTTP_7B.md) and [2.9B](doc/HTTP_E2E.md) RTX PRO 6000 results predate this change. Older 7.2B Vulkan runs could skip zeros even with `off`. The 2.9B W8 comparison used `off` on both servers. Neither chart estimates current default performance.
 
 <details>
 <summary>Earlier measurements and kernel experiments</summary>
@@ -98,9 +118,9 @@ The [7.2B end-to-end report](doc/HTTP_7B.md) compares the Vulkan and CUDA Releas
 
 [Wave 51](doc/WAVE51.md) covers B1 TimeMix prefetch. [Wave 50](doc/WAVE50.md) covers weight reuse for B8–16 and compares both FFN modes with CUDA on the 7.2B checkpoint.
 
-[Wave 49](doc/WAVE49.md) measures activation compaction, the single-row sparse reduction and low-rank output at small batches. See the separate `off` and `no-fc` comparisons. Both process exact zeros with data-dependent memory traffic.
+[Wave 49](doc/WAVE49.md) measures activation compaction, the single-row sparse reduction and low-rank output at small batches. See the separate `off` and `no-fc` comparisons. At the time both modes processed exact zeros with data-dependent memory traffic.
 
-[Wave 48](doc/WAVE48.md) covers FFN weight reuse for exact zero inputs at B1–7, overlapping projections, indexed decode and CUDA comparisons. The FFN optimization applies to the dense path. Use `--cmix-sparse off` to benchmark it at B1.
+[Wave 48](doc/WAVE48.md) covers FFN weight reuse for exact zero inputs at B1–7, overlapping projections, indexed decode and CUDA comparisons. Current builds require `no-fc` for this optimization.
 
 [Wave 47](doc/WAVE47.md) measures the FFN projection changes and the B256 slowdown beyond 360 steps. [Wave 46](doc/WAVE46.md) covers clamped tensor addressing, wider RKV tiles and sustained decode. [Wave 45](doc/WAVE45.md) covers the low-rank input optimization and full state regression. [Wave 44](doc/WAVE44.md) compares FP16 Vulkan and CUDA on the G1n 7.2B checkpoint.
 
@@ -161,9 +181,10 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_GRAPHS` | `1` | Enable graph replay for decode and eligible 128-token prefill chunks |
 | `RWKV_VULKAN_PROFILE` | `0` | Set `1` for per-pipeline GPU timestamp profiling (`VkQueryPool`, auto-disables graphs, dumps top 30 on exit) |
 | `RWKV_VULKAN_ASYNC_DECODE` | `1` | Enable asynchronous decode submissions |
-| `RWKV_VULKAN_DISABLE_DECODE_POLL` | `0` | Set `1` for blocking waits. On discrete NVIDIA GPUs under Linux, immediate synchronous decode can poll a stable graph's fence for up to 100 µs after sleeping. Explicit async calls keep the ordinary wait. See [measurements](doc/WAVE38.md). |
-| `RWKV_VULKAN_SPARSE_PARTIALS` | auto (`1` for `rows==1`, `0` for `rows>=2`) | Control tile-parallel sparse FFN partials (`0` disables all, `1` enables `rows <= 8`) |
-| `RWKV_VULKAN_SPARSE_MAX_ROWS` | `1` | Maximum batch rows using sparse FFN on Vulkan (clamped to `default_cmix_nofc_max_rows(C)`) |
+| `RWKV_VULKAN_DECODE_POLL` | `0` | Opt into [predictive sleep and up to 100 µs of polling](doc/WAVE38.md) for synchronous decode on Linux with discrete NVIDIA GPUs. `RWKV_VULKAN_DISABLE_DECODE_POLL=1` overrides it. Async serving uses ordinary waits. |
+| `RWKV_VULKAN_SIMULTANEOUS_USE` | `0` | Opt into the [NVIDIA driver workaround](doc/WAVE47.md) for compute command buffers on discrete NVIDIA GPUs. |
+| `RWKV_VULKAN_SPARSE_PARTIALS` | auto | FP16 tile-parallel reduction on supported shapes through B8. Set `0` to use single-pass sparse kernels. |
+| `RWKV_VULKAN_SPARSE_MAX_ROWS` | unset | Optional lower cap on the shared per-layer limits. Zero disables sparse routing. This cannot override `--cmix-sparse off`. |
 | `RWKV_VULKAN_GPU_EMB` | `1` | Keep preprocessed `emb+ln0` FP16 table resident on GPU when VRAM permits |
 | `RWKV_VULKAN_VARLEN` | `1` | Enable packed varlen hybrid prefill+decode forward |
 

@@ -1,6 +1,6 @@
 // Fused multi-group low-rank input projection for WAG (3 groups) or WAGV (4 groups).
 // y_g[m, r] = dot(x_g[m, :], wt_g[r, :])
-// Packs all groups into a flat column grid (ZERO empty WGs) with local_size_x=32 (512 real warps on 2.9B).
+// Pack the groups into a flat column grid. Each subgroup computes a complete dot product.
 // Uses 16B uvec4 loads + 2x-unrolled MLP loop for M_ROWS=1 (spec const 0).
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -11,11 +11,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-
 #ifdef BATCH8
+layout(local_size_x = 32) in;
 const uint M_ROWS = 4u;
 #else
+layout(local_size_x_id = 1) in;
 layout(constant_id = 0) const uint M_ROWS = 4u;  // 1 or 4
 #endif
 

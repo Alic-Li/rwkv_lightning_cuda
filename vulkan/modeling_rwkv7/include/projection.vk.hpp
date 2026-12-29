@@ -9,15 +9,19 @@
 
 #include "rwkv/vulkan/runtime_compat.hpp"
 
+// Dense decode can opt into Split-K independently of zero skipping.
+// SkipZero requires both the per-layer sparse policy and finite weights.
+enum class FfnDecode { None, Dense, SkipZero };
+
 // Match the eligibility flag passed to the workspace-backed launch below.
 std::size_t rwkv7_vk_linear_f16_splitk_bytes(
-    int M, int K, int N, bool transpose_b, bool finite_weight = false);
+    int M, int K, int N, bool transpose_b, FfnDecode ffn = FfnDecode::None);
 
 void rwkv7_vk_linear_f16_ws_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight, bool transpose_b,
     void* workspace, std::size_t workspace_bytes, half* y, SplitKResidual* deferred,
-    bool finite_weight = false);
+    FfnDecode ffn = FfnDecode::None);
 
 // DeferOutput lets an independent rank-in supply the final barrier.
 // DeferReduction keeps the multiply barrier even for direct stores, since

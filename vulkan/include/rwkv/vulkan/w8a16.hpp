@@ -5,6 +5,10 @@
 
 #include "rwkv/vulkan/runtime_compat.hpp"
 
+// Automatic Split-K plans and the shared forward workspace use the
+// same cap. Larger sparse partials or explicit dequantization grow it on demand.
+inline constexpr std::size_t kW8AutoPartialBytes = std::size_t(32) << 20;
+
 enum class W8BLayout {
   NK,
   KN,

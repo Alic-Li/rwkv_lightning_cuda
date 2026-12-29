@@ -56,12 +56,12 @@ static void check_packed_projection(rwkv7_server::modeling::PackedLayout layout)
   }
   for (int g = 0; g < 3; ++g) {
     auto* row = w.v.data() + g * n * k;
-    row[0] = half(0x1p-24f);
+    row[0] = half(1.f / 16777216);
     row[1] = half(-0.f);
-    row[2] = half(-0x1.fep-3f);
+    row[2] = half(-255.f / 1024);
     row[group * k] = half(0.25f);
     row[2 * group * k + 256] = half(-0.5f);
-    row[3 * group * k + 512] = half(0.125f + 0x1p-13f);
+    row[3 * group * k + 512] = half(0.125f + 1.f / 8192);
     row[n * k - 1] = half(1.f);
   }
   w.send();
@@ -144,7 +144,7 @@ static void check_ffn_compaction(Buffer<half>& matrix) {
       x.v[r * k + j] = half(active ? value : (j & 1 ? -0.f : 0.f));
     }
     // The smallest nonzero half must still read the original weight row.
-    x.v[r * k + k - 1 - r] = half(0x1p-24f);
+    x.v[r * k + k - 1 - r] = half(1.f / 16777216);
   }
   x.send();
   for (int m : {1, 4, 2, 3, 7, 5, 6, 8, 16, 17, 9, 32, 15, 10, 14, 11, 13, 12,
@@ -156,7 +156,8 @@ static void check_ffn_compaction(Buffer<half>& matrix) {
       std::fill(ws.v.begin(), ws.v.end(), -321.f);
       y.send();
       ws.send();
-      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, y.p, parts, finite);
+      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, y.p, parts,
+                                   finite ? FfnDecode::SkipZero : FfnDecode::Dense);
       y.receive();
       ws.receive();
       if (float(y.v[m * n]) != -123.f || ws.v[splits * m * n] != -321.f)
@@ -178,7 +179,7 @@ static void check_ffn_compaction(Buffer<half>& matrix) {
     if (m == 8) {
       // The final output can overlap the activation when the reduction
       // is separate. Staging offsets there would overwrite unread data.
-      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, x.p, nullptr, true);
+      rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, weight, false, ws.p, bytes, x.p, nullptr, FfnDecode::SkipZero);
       ok(cudaMemcpy(y.v.data(), x.p, m * n * sizeof(half), cudaMemcpyDeviceToHost));
       if (std::memcmp(direct.data(), y.v.data(), m * n * sizeof(half)))
         throw std::runtime_error("in-place FFN value fallback mismatch");
@@ -257,7 +258,7 @@ static void check_ffn_transpose(const Buffer<half>& kn) {
                                        transpose, nullptr, 0, y.p, nullptr);
         } else {
           rwkv7_server::modeling::linear_ffn_value_dense_launch(
-              nullptr, true, m, k, n, x.p, kn.p, ws, y.p, nullptr, true, transpose ? cached : nullptr);
+              nullptr, true, m, k, n, x.p, kn.p, ws, y.p, nullptr, FfnDecode::Dense, transpose ? cached : nullptr);
         }
         y.receive();
         ok(cudaMemcpy(partials.data(), ws.p, bytes, cudaMemcpyDeviceToHost));
@@ -273,7 +274,7 @@ static void check_ffn_transpose(const Buffer<half>& kn) {
         const bool split = default_split || opt_in;
         const std::size_t plane = m * n * sizeof(float);
         const std::size_t two_planes = 2 * plane + 256;
-        const auto need = rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false, true);
+        const auto need = rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false, FfnDecode::Dense);
         if (need != (split ? two_planes : 0) ||
             rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false) != (default_split ? two_planes : 0))
           throw std::runtime_error("FFN decode workspace size mismatch");
@@ -296,7 +297,7 @@ static void check_ffn_transpose(const Buffer<half>& kn) {
           std::fill(y.v.begin(), y.v.end(), half(-123));
           y.send();
           rwkv7_vk_linear_f16_ws_launch(nullptr, m, k, n, x.p, kn.p, false, ws.p, limit, y.p,
-                                       nullptr, finite_decode);
+                                       nullptr, finite_decode ? FfnDecode::Dense : FfnDecode::None);
           y.receive();
           ok(cudaMemcpy(partials.data(), ws.p, bytes, cudaMemcpyDeviceToHost));
           if (std::memcmp(y.v.data(), ref.data(), ref.size() * sizeof(half)) || partials != ref_partials)
@@ -719,7 +720,14 @@ static void check_rank_out_residual(std::mt19937& rng, int m, int n, int k = 96,
   }
 }
 
-int main() {
+int main(int argc, char** argv) {
+  // Wave64 must cover every stripe, including the second 32 lanes.
+  // Use a separate seed to preserve the existing projection cases.
+  std::mt19937 rank_rng(978);
+  for (int m : {1, 3, 4, 8, 13, 32})
+    for (int k : {2560, 4096}) check_rank_in(rank_rng, m, k, {32, 36, 96, 64});
+  std::cout << "12 exact low-rank input shapes including output guards\n";
+  if (argc == 2 && std::strcmp(argv[1], "--rank-in-only") == 0) return 0;
   check_finite_weights();
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Row);
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Fragment);
@@ -764,6 +772,7 @@ int main() {
       for (int c = 0; c < n; ++c) {
         if (float(y.v[r * n + c]) != float(half(ref[c]))) {
           std::cerr << "KN mismatch for M=" << m << " K=" << k << " N=" << n
+                    << " splits=" << splits << " ref=" << ref[c] << " actual=" << float(y.v[r * n + c])
                     << " at row " << r << ", column " << c << '\n';
           return 1;
         }

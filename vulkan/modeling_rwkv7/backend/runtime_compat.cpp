@@ -397,6 +397,7 @@ struct VkCtx {
   // Profiling state (only populated when RWKV_VULKAN_PROFILE=1).
   bool profile_on = false;
   bool decode_poll = false;
+  bool simultaneous_use = false;
   float timestamp_period_ns = 1.0f;
   std::mutex profile_mutex;
   std::unordered_map<VkPipeline, std::string> pipeline_names;
@@ -676,7 +677,7 @@ struct VkCtx {
   // hint also applies to eager dispatch. Fences still serialize reuse of
   // command buffers, scratch and the graph's updated inputs.
   VkCommandBufferUsageFlags compute_usage(bool replay) const {
-    if (caps.discrete && caps.vendor_id == 0x10de) {
+    if (simultaneous_use) {
       return VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     }
     return replay ? 0u : VkCommandBufferUsageFlags{VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -1146,8 +1147,10 @@ struct GlobalState {
     for (int i = 0; i < 3; ++i) ctx->caps.max_wg_count[i] = props.limits.maxComputeWorkGroupCount[i];
     ctx->timestamp_period_ns = props.limits.timestampPeriod > 0.0f ? props.limits.timestampPeriod : 1.0f;
     ctx->profile_on = env_true("RWKV_VULKAN_PROFILE");
+    const bool nvidia_discrete = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de;
+    ctx->simultaneous_use = nvidia_discrete && env_true("RWKV_VULKAN_SIMULTANEOUS_USE");
 #if defined(__linux__)
-    ctx->decode_poll = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de &&
+    ctx->decode_poll = nvidia_discrete && env_true("RWKV_VULKAN_DECODE_POLL") &&
                        !env_true("RWKV_VULKAN_DISABLE_DECODE_POLL");
 #endif
 

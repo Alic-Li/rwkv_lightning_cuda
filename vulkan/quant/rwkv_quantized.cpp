@@ -697,13 +697,12 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
   return p;
 }
 
-constexpr std::size_t kMaxAutoPartialBytes = std::size_t(32) << 20;
 
 int gemm_splits(int M, int K, int N, int tiles, std::size_t blocks, bool use_coop) {
   if (blocks >= 120) return 1;
   int splits = 1;
   const int max_splits = use_coop ? ((K >= 8192) ? 6 : 4) : 4;
-  const std::size_t partial_cap = use_coop ? kMaxAutoPartialBytes : (std::size_t(16) << 20);
+  const std::size_t partial_cap = use_coop ? kW8AutoPartialBytes : (std::size_t(16) << 20);
   constexpr std::size_t kTargetWgs = 280;
   for (int cand : {2, 3, 4, 6}) {
     if (cand > max_splits) break;
@@ -773,7 +772,7 @@ void rwkv7_w8a16_linear_ex_launch(
         while (splits < 32 &&
                blocks * static_cast<std::size_t>(splits) < kGemvTargetWgs &&
                auto_tiles / (splits * 2) >= 2 &&
-               rwkv7_quantized_workspace_bytes(M, N, splits * 2) <= kMaxAutoPartialBytes) {
+               rwkv7_quantized_workspace_bytes(M, N, splits * 2) <= kW8AutoPartialBytes) {
           splits *= 2;
         }
       }

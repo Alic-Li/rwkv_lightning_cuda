@@ -178,14 +178,6 @@ bool allow_wkv_fused_seq() {
   return enabled;
 }
 
-bool allow_sparse_2560() {
-  static const bool enabled = []() {
-    const char* env = std::getenv("RWKV_CMIX_SPARSE_2560");
-    return !(env && env[0] == '0' && env[1] == '\0');
-  }();
-  return enabled;
-}
-
 bool allow_fuse_relu2() {
   static const bool enabled = []() {
     const char* env = std::getenv("RWKV_W8A16_FUSE_RELU2");
@@ -560,7 +552,6 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
   const bool use_wkv_fused_one = allow_wkv_fused_one() &&
       (dense || std::getenv("RWKV_WKV_FUSED_ONE") != nullptr);
   const bool use_wkv_fused_seq = allow_wkv_fused_seq();
-  const int sparse_min_c = allow_sparse_2560() ? 2560 : 4096;
   const bool use_fuse_relu2 = dense && allow_fuse_relu2();
   const int lr_limit = lowrank_rows_limit(C);
 
@@ -913,15 +904,8 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
         layer < static_cast<int>(weights.cmix_sparse_max_rows_by_layer.size())
             ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
             : weights.cmix_sparse_max_rows;
-    CmixMode cmix_mode = w.ffn_value_w->is_asym() ? CmixMode::Dense : path.cmix;
-    if (*ctx.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-        w.ffn_value_w->is_int8() && C >= sparse_min_c && rows <= layer_sparse_max_rows) {
-      cmix_mode = CmixMode::NoFcRows2;
-    } else if (*ctx.cmix_sparse != "off" && cmix_mode == CmixMode::Dense &&
-               !w.ffn_value_w->is_quantized() && (C % 2560) == 0 && (F % 1024) == 0 &&
-               rows <= 32) {
-      cmix_mode = CmixMode::NoFcRows2;
-    }
+    const CmixMode cmix_mode = select_layer_cmix(
+        *ctx.cmix_sparse != "off", rows, C, F, w.ffn_value_w->dtype, layer_sparse_max_rows);
 
     const bool fuse_ffn_key_relu2 =
         use_fuse_relu2 && cmix_mode == CmixMode::Dense &&

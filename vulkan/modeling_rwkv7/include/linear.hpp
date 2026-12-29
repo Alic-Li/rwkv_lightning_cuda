@@ -1,7 +1,7 @@
 #pragma once
 
 #include "projection.vk.hpp"
-#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
+#include "rwkv/runtime/cmix_policy.hpp"
 
 namespace rwkv7_server::modeling {
 
@@ -12,6 +12,24 @@ enum class LinearGroup {
   FfnKey,
   Head,
 };
+
+struct FfnRoute {
+  // The standalone sparse kernels take pre-activations. The compact
+  // projection consumes already squared activations like the dense GEMM.
+  bool sparse_preact;
+  FfnDecode projection;
+};
+
+inline FfnRoute select_ffn_route(bool enabled, int rows, int channels, int ffn,
+                                 const GpuTensor& value, int w8_limit,
+                                 bool decode, bool finite_ffn_value) {
+  const bool supported = !value.is_quantized() ||
+      (value.is_int8() && value.i8_transposed && ffn % 256 == 0);
+  const auto mode = select_layer_cmix(enabled && supported, rows, channels, ffn, value.dtype, w8_limit);
+  if (mode == CmixMode::Dense) return {false, decode ? FfnDecode::Dense : FfnDecode::None};
+  if (decode && finite_ffn_value && !value.is_quantized()) return {false, FfnDecode::SkipZero};
+  return {true, FfnDecode::None};
+}
 
 // Consume any deferred residual before reusing workspace.
 void linear_weight_launch(
@@ -39,7 +57,7 @@ void linear_ffn_value_dense_launch(
     int M, int K, int N, const half* x,
     const half* weight_kn,
     DeviceBuffer<unsigned char>& workspace,
-    half* y, SplitKResidual* deferred = nullptr, bool finite_weight = false,
+    half* y, SplitKResidual* deferred = nullptr, FfnDecode ffn = FfnDecode::None,
     const half* weight_nk = nullptr);
 
 void linear_rank_in_launch(

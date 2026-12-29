@@ -36,26 +36,6 @@ struct W8A16TuneCacheData {
   std::vector<W8A16TuneRecord> records;
 };
 
-std::vector<int> measured_cmix_sparse_rows_by_layer(const ModelDims& dims) {
-  std::vector<int> rows(static_cast<std::size_t>(dims.layers), kDefaultQuantizedCmixSparseMaxRows);
-  if (dims.layers == 32 && dims.channels == 4096 && dims.ffn == 16384) {
-    static constexpr int measured[] = {
-        64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 32, 16,
-        16, 16, 16, 16, 16, 16, 16, 32, 16, 64, 64, 64, 64, 32, 32, 16};
-    rows.assign(std::begin(measured), std::end(measured));
-  } else if (dims.layers == 32 && dims.channels == 2560 && dims.ffn == 10240) {
-    // Measured per-layer ReLU^2 nonzero ratios on 2.9B:
-    // L0-5 (1.5-3.7%): <=64; L6-10 & L23-25 (4.3-10.5%): <=32;
-    // L14-19 (22.7-28.3%): <=12; remaining middle/late layers (11-19%): <=16.
-    static constexpr int measured[] = {
-        64, 64, 64, 64, 64, 64, 32, 32, 32, 32, 32, 16,
-        16, 16, 12, 12, 12, 12, 12, 12, 16, 16, 16, 32,
-        32, 32, 16, 16, 16, 16, 16, 16};
-    rows.assign(std::begin(measured), std::end(measured));
-  }
-  return rows;
-}
-
 W8BLayout w8a16_layout(const GpuTensor* tensor) {
   return tensor->i8_packed ? W8BLayout::PackedNK
                            : (tensor->i8_transposed ? W8BLayout::KN : W8BLayout::NK);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adapter_projection.hpp"
+#include "rwkv/runtime/rwkv7_fast_v4_common.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,3 +37,8 @@ void rwkv7_cmix_sparse_down_relu_rows_launch(
 void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
     cudaStream_t stream, int B, int T, int C, int F,
     const half* preact, const half* value_fc, half* out);
+
+void rwkv7_cmix_sparse_w8_launch(
+    cudaStream_t stream, int rows, int C, int F, const half* preact,
+    const std::int8_t* weight_kn, const half* scales, half* out,
+    rwkv7_fast_v4::DeviceBuffer<unsigned char>& workspace);

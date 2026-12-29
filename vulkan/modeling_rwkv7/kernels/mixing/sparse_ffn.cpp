@@ -30,6 +30,14 @@ static const std::uint32_t kCmixSparseDownPartialsSpv[] = {
 #include "cmix_sparse_down_partials.spv.inc"
 };
 
+static const std::uint32_t kCmixSparseDownW8Spv[] = {
+#include "cmix_sparse_down_w8.spv.inc"
+};
+
+static const std::uint32_t kCmixSparseSumW8Spv[] = {
+#include "cmix_sparse_sum_w8.spv.inc"
+};
+
 static const std::uint32_t kCmixSparseDownCompactSpv[] = {
 #include "cmix_sparse_down_compact.spv.inc"
 };
@@ -446,4 +454,27 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
   rwkv::vk::dispatch(
       stream, dpipe, &dpc, sizeof(dpc),
       static_cast<std::uint32_t>(C / 512), static_cast<std::uint32_t>(rows), 1);
+}
+
+void rwkv7_cmix_sparse_w8_launch(
+    cudaStream_t stream, int rows, int C, int F, const half* preact,
+    const std::int8_t* weight_kn, const half* scales, half* out,
+    rwkv7_fast_v4::DeviceBuffer<unsigned char>& workspace) {
+  if (rows <= 0 || rows > 65535 || C <= 0 || C % 256 || F <= 0 || F % 256)
+    throw std::invalid_argument("invalid sparse W8 FFN shape");
+  const int tiles = F / 256;
+  workspace.resize(static_cast<std::size_t>(rows) * tiles * C * sizeof(float), "W8 sparse partials");
+  const SparseDownPartialsPC down{
+      rwkv::vk::bda(preact), rwkv::vk::bda(weight_kn), rwkv::vk::bda(workspace.p), C, F};
+  struct SumPC {
+    std::uint64_t partials, scales, out;
+    std::int32_t channels, tiles;
+  };
+  const SumPC sum{down.partials, rwkv::vk::bda(scales), rwkv::vk::bda(out), C, tiles};
+  static const auto down_pipe = rwkv::vk::get_pipeline(
+      "cmix_sparse_down_w8", kCmixSparseDownW8Spv, sizeof(kCmixSparseDownW8Spv) / sizeof(std::uint32_t), sizeof(down));
+  static const auto sum_pipe = rwkv::vk::get_pipeline(
+      "cmix_sparse_sum_w8", kCmixSparseSumW8Spv, sizeof(kCmixSparseSumW8Spv) / sizeof(std::uint32_t), sizeof(sum));
+  rwkv::vk::dispatch(stream, down_pipe, &down, sizeof(down), rows, C / 256, tiles);
+  rwkv::vk::dispatch(stream, sum_pipe, &sum, sizeof(sum), C / 256, rows, 1);
 }

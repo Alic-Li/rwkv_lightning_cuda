@@ -925,12 +925,19 @@ inline rwkv::vk::PipelineHandle get_reduce_3way_pipe() {
   return slot;
 }
 
+// K advances by gl_SubgroupSize. A 32-thread workgroup on wave64
+// would never visit the second half of each stripe.
+inline std::uint32_t rank_in_workgroup_size() {
+  return std::max(32u, rwkv::vk::caps().subgroup_size);
+}
+
 inline rwkv::vk::PipelineHandle get_rank_in_pipe(bool m1) {
   auto& slot = pipe_cache().rank_in[m1];
   if (slot.pipeline != VK_NULL_HANDLE) return slot;
-  std::uint32_t m_rows = m1 ? 1u : 4u;
-  VkSpecializationMapEntry entry{};
-  const VkSpecializationInfo spec = make_uint_spec(&m_rows, &entry);
+  const std::uint32_t data[] = {m1 ? 1u : 4u, rank_in_workgroup_size()};
+  const VkSpecializationMapEntry entries[] = {
+      {0, 0, sizeof(data[0])}, {1, sizeof(data[0]), sizeof(data[1])}};
+  const VkSpecializationInfo spec{2, entries, sizeof(data), data};
   slot = rwkv::vk::get_pipeline(
       m1 ? "linear_wagv_rank_in_f16_m1" : "linear_wagv_rank_in_f16_m4",
       kLinearWagvRankInF16Spv, sizeof(kLinearWagvRankInF16Spv) / sizeof(std::uint32_t),
@@ -1209,11 +1216,11 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
 
 std::uint32_t compute_splits(
     const LinearPlan& plan, int batches, int M, int K, int N,
-    std::size_t avail_bytes, bool finite_ffn_decode = false) {
+    std::size_t avail_bytes, bool ffn_decode = false) {
   if (batches != 1 || M <= 0 || K <= 0 || N <= 0) return 1u;
   if (static_cast<std::uint32_t>(K) < plan.min_k_split) return 1u;
   std::uint32_t base_wgs = plan.gx * plan.gy;
-  if (finite_ffn_decode && plan.kind == LinearPlan::Cm2_128x64 &&
+  if (ffn_decode && plan.kind == LinearPlan::Cm2_128x64 &&
       M > 128 && M < 256 && K == 16384 && N == 4096) {
     // Opt in because reducing two FP32 partials changes rounding. Both
     // physical tiles use two row groups and 43 column groups per split.
@@ -1279,7 +1286,7 @@ void dispatch_gemm_f16_strided(
     void* y, bool out_f32,
     void* workspace = nullptr, std::size_t workspace_bytes = 0,
     bool emit_barrier = true, bool relu_sq = false, bool force_no_split = false,
-    SplitKResidual* deferred = nullptr, bool finite_weight = false) {
+    SplitKResidual* deferred = nullptr, FfnDecode ffn = FfnDecode::None) {
   if (batches <= 0 || M <= 0 || K <= 0 || N <= 0) return;
 
   const bool contiguous = (lda == K) && (ldb == (transpose_b ? K : N)) && (ldc == N);
@@ -1292,7 +1299,7 @@ void dispatch_gemm_f16_strided(
     const std::size_t pad = static_cast<std::size_t>(aligned - raw);
     if (workspace_bytes > pad) {
       splits = compute_splits(plan, batches, M, K, N, workspace_bytes - pad,
-                              finite_weight && !out_f32 && !relu_sq);
+                              ffn != FfnDecode::None && !out_f32 && !relu_sq);
       if (splits > 1u) partial_addr = aligned;
     }
   }
@@ -1494,7 +1501,7 @@ void dispatch_gemm_f16_strided(
       // The final output holds K uint offsets until the FP32 partials
       // have consumed them. It has exactly 64 KiB at M=8. Check that
       // those bytes are disjoint from the input, including in-place calls.
-      if (finite_weight && !transpose_b && !out_f32 && !relu_sq && contiguous &&
+      if (ffn == FfnDecode::SkipZero && !transpose_b && !out_f32 && !relu_sq && contiguous &&
           K == 16384 && N == 4096 && M >= 8 && M <= 32 && splits == 5u &&
           caps.coop_mat2 && caps.coop_f16 && caps.subgroup_size_control &&
           caps.shared_memory_bytes >= 16u * 1024u && ((pc.a | pc.b | pc.c) & 15ull) == 0 &&
@@ -1539,7 +1546,7 @@ void dispatch_gemm_f16_strided(
       // Keep the original Split-K boundaries and reduction. One subgroup
       // packs one row independently, even in a partially filled batch.
       const auto& caps = rwkv::vk::caps();
-      if (finite_weight && !transpose_b && !out_f32 && !relu_sq && contiguous &&
+      if (ffn == FfnDecode::SkipZero && !transpose_b && !out_f32 && !relu_sq && contiguous &&
           K == 16384 && N == 4096 && M <= 7 && (splits == 32u || splits == 8u) &&
           (pc.b & 7ull) == 0 && caps.coop_mat2 && caps.subgroup_ballot &&
           caps.subgroup_size_control && caps.subgroup_size == 32u) {
@@ -1625,10 +1632,10 @@ void dispatch_act_f16(cudaStream_t stream, const half* x, half* y, std::uint64_t
 
 // Internal helpers used by linear/dispatch.cpp and forward/forward.cpp for Split-K FP16 linear projections.
 std::size_t rwkv7_vk_linear_f16_splitk_bytes(
-    int M, int K, int N, bool transpose_b, bool finite_weight) {
+    int M, int K, int N, bool transpose_b, FfnDecode ffn) {
   if (M <= 0 || K <= 0 || N <= 0) return 0u;
   const LinearPlan plan = make_linear_plan(M, K, N, transpose_b);
-  const std::uint32_t splits = compute_splits(plan, 1, M, K, N, plan.max_partial_bytes, finite_weight);
+  const std::uint32_t splits = compute_splits(plan, 1, M, K, N, plan.max_partial_bytes, ffn != FfnDecode::None);
   if (splits <= 1u) return 0u;
   return static_cast<std::size_t>(splits) * static_cast<std::size_t>(M) *
          static_cast<std::size_t>(N) * sizeof(float) + 256u;
@@ -1650,12 +1657,12 @@ std::uint32_t rwkv7_vk_linear_f16_plan_splits(
 void rwkv7_vk_linear_f16_ws_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight, bool transpose_b,
-    void* workspace, std::size_t workspace_bytes, half* y, SplitKResidual* deferred, bool finite_weight) {
+    void* workspace, std::size_t workspace_bytes, half* y, SplitKResidual* deferred, FfnDecode ffn) {
   if (deferred) deferred->address = 0;
   dispatch_gemm_f16_strided(
       stream, 1, M, K, N, x, weight, transpose_b,
       0, 0, 0, K, transpose_b ? K : N, N, y, /*out_f32=*/false,
-      workspace, workspace_bytes, /*emit_barrier=*/true, /*relu_sq=*/false, /*force_no_split=*/false, deferred, finite_weight);
+      workspace, workspace_bytes, /*emit_barrier=*/true, /*relu_sq=*/false, /*force_no_split=*/false, deferred, ffn);
 }
 
 void rwkv7_vk_linear_f16_ws_relu_sq_launch(
@@ -2027,7 +2034,7 @@ static void dispatch_rank_in_gemv(cudaStream_t stream, const RankInParams& param
   const bool m1 = params.M == 1;
   const auto pipe = get_rank_in_pipe(m1);
   const auto sg = rwkv::vk::caps().subgroup_size;
-  const auto num_sg = std::max(1u, 32u / (sg ? sg : 32u));
+  const auto num_sg = rank_in_workgroup_size() / (sg ? sg : 32u);
   const auto gx = ceil_div_u32(static_cast<std::uint32_t>(total_R), num_sg);
   const auto gy = ceil_div_u32(params.M, m1 ? 1u : 4u);
   rwkv::vk::dispatch(stream, pipe, &params, kRankInGemvBytes, gx, gy, 1u);

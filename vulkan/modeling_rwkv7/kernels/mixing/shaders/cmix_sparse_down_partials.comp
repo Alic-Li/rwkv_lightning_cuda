@@ -25,6 +25,13 @@ layout(push_constant) uniform PC {
   int F;
 } pc;
 
+#ifdef W8A16
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Float4Buf { vec4 d[]; };
+vec4 unpack_i8x4(uint word) {
+  return vec4(ivec4(uvec4(word) << uvec4(24, 16, 8, 0)) >> 24);
+}
+#endif
+
 shared float s_act[256];
 shared uint s_nnz_ids[256];
 shared uint s_sg_cnt[64];
@@ -109,6 +116,18 @@ void main() {
   }
   barrier();
 
+#ifdef W8A16
+  // KN layout. Skip the whole group of four signed weights for a zero
+  // activation. Apply the per-channel scale once after FP32 reduction.
+  const uint stride = uint(pc.C) / 4u;
+  const uint col = c_block * 64u + tid;
+  vec4 sum = vec4(0.0);
+  for (uint i = 0; i < nnz; ++i) {
+    const uint index = (start_f + s_nnz_ids[i]) * stride + col;
+    sum = fma(vec4(s_act[i]), unpack_i8x4(UintBuf(pc.value_fc).d[index]), sum);
+  }
+  Float4Buf(pc.partials).d[(row * num_tiles + f_block) * stride + col] = sum;
+#else
   const uint64_t c_bytes = (uint64_t(c_block) * 256ul + uint64_t(tid) * 4ul) * 2ul;
   const uint64_t w_stride = uint64_t(pc.C) * 2ul;
   const bool aligned8 = ((pc.value_fc | pc.partials) & 7ul) == 0ul;
@@ -153,4 +172,5 @@ void main() {
     UintBuf(pc.partials + out_off).d[0] = packHalf2x16(acc.xy);
     UintBuf(pc.partials + out_off + 4ul).d[0] = packHalf2x16(acc.zw);
   }
+#endif
 }
