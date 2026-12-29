@@ -253,14 +253,17 @@ double tune_linear_once(
     void* workspace,
     std::size_t workspace_bytes,
     int split_k) {
+  constexpr int kBatch = 8;
   cudaEvent_t start = nullptr;
   cudaEvent_t stop = nullptr;
   check_cuda(cudaEventCreate(&start), "create W8A16 tuning start event");
   check_cuda(cudaEventCreate(&stop), "create W8A16 tuning stop event");
   check_cuda(cudaEventRecord(start, stream), "record W8A16 tuning start");
-  rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
-                            reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
-                            y, workspace, workspace_bytes, split_k);
+  for (int rep = 0; rep < kBatch; ++rep) {
+    rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
+                              reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
+                              y, workspace, workspace_bytes, split_k);
+  }
   check_cuda(cudaGetLastError(), "launch W8A16 tuning timed linear");
   check_cuda(cudaEventRecord(stop, stream), "record W8A16 tuning stop");
   check_cuda(cudaEventSynchronize(stop), "sync W8A16 tuning stop");
@@ -268,30 +271,7 @@ double tune_linear_once(
   check_cuda(cudaEventElapsedTime(&elapsed, start, stop), "elapsed W8A16 tuning linear");
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
-  return elapsed;
-}
-
-double tune_linear_median(
-    cudaStream_t stream,
-    int M,
-    const W8A16TuneShape& shape,
-    const half* x,
-    half* y,
-    void* workspace,
-    std::size_t workspace_bytes,
-    int split_k) {
-  for (int warmup = 0; warmup < 3; ++warmup) {
-    rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
-                              reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
-                              y, workspace, workspace_bytes, split_k);
-  }
-  check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning warmup");
-  std::array<double, 5> samples{};
-  for (double& sample : samples) {
-    sample = tune_linear_once(stream, M, shape, x, y, workspace, workspace_bytes, split_k);
-  }
-  std::sort(samples.begin(), samples.end());
-  return samples[samples.size() / 2];
+  return static_cast<double>(elapsed) / kBatch;
 }
 
 W8A16TuneCacheData tune_w8a16_model(
@@ -322,11 +302,31 @@ W8A16TuneCacheData tune_w8a16_model(
       check_cuda(cudaMemcpyAsync(x.p, host_x.data(), host_x.size() * sizeof(half),
                                  cudaMemcpyHostToDevice, stream), "copy W8A16 tuning x");
       check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning x");
+      // Interleave samples across split_k = {1, 2, 4} so GPU boost-clock transitions
+      // affect all candidates equally instead of biasing earlier/later split_k values.
+      constexpr std::array<int, 3> kSplits{1, 2, 4};
+      for (int split_k : kSplits) {
+        for (int warmup = 0; warmup < 4; ++warmup) {
+          rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x.p, shape.tensor->i8.p,
+                                    reinterpret_cast<const half*>(shape.tensor->scale.p),
+                                    shape.layout, y.p, workspace.p, workspace.n, split_k);
+        }
+      }
+      check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning warmup");
+      std::array<std::array<double, 5>, 3> split_samples{};
+      for (int rep = 0; rep < 5; ++rep) {
+        for (std::size_t si = 0; si < kSplits.size(); ++si) {
+          split_samples[si][rep] = tune_linear_once(
+              stream, M, shape, x.p, y.p, workspace.p, workspace.n, kSplits[si]);
+        }
+      }
       double best_ms = std::numeric_limits<double>::infinity();
       int best_split = 1;
-      for (int split_k : {1, 2, 4}) {
-        const double elapsed = tune_linear_median(stream, M, shape, x.p, y.p,
-                                                  workspace.p, workspace.n, split_k);
+      for (std::size_t si = 0; si < kSplits.size(); ++si) {
+        const int split_k = kSplits[si];
+        auto& samples = split_samples[si];
+        std::sort(samples.begin(), samples.end());
+        const double elapsed = samples[samples.size() / 2];
         std::cout << "w8a16_tune linear=" << shape.name << " K=" << shape.K
                   << " N=" << shape.N << " layout=" << w8a16_layout_name(shape.layout)
                   << " M=" << M << " split_k=" << split_k << " ms=" << elapsed << "\n";

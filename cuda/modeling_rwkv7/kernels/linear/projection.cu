@@ -1172,20 +1172,23 @@ void linear_wagv_rank_out_mma_kernel(
     }
   }
 
-  const int k_tiles = K / BK;
+  const int k_tiles = (K + BK - 1) / BK;
   auto fetch_stage = [&](int stage, int tile, bool pred) {
     if (pred) {
       const int k_base = tile * BK;
-      // Load W_t[block_n..block_n+BN-1, k_base..k_base+BK-1] via cp.async.16
+      // Load W_t[block_n..block_n+BN-1, k_base..k_base+BK-1] via cp.async.16 (zero-pad K tail)
       constexpr int w_segs = BN * CHUNKS;
 #pragma unroll
       for (int idx = tid; idx < w_segs; idx += THREADS) {
         const int row = idx / CHUNKS;
         const int ch = idx & (CHUNKS - 1);
+        const int gk = k_base + ch * 8;
+        const bool vk = gk < K;
+        const int safe_k = vk ? gk : 0;
         lr_cp_async_16_z(
             lr_smem_addr<BK>(w_shared[stage], row, ch),
-            wt_ptr + static_cast<int64_t>(block_n + row) * K + k_base + ch * 8,
-            16);
+            wt_ptr + static_cast<int64_t>(block_n + row) * K + safe_k,
+            vk ? 16 : 0);
       }
       // Load X[block_m..block_m+BM-1, k_base..k_base+BK-1]
       constexpr int x_segs = BM * CHUNKS;
@@ -1195,10 +1198,11 @@ void linear_wagv_rank_out_mma_kernel(
           const int row = idx / CHUNKS;
           const int ch = idx & (CHUNKS - 1);
           const int gr = block_m + row;
+          const int gk = k_base + ch * 8;
           uint4 out_v = make_uint4(0, 0, 0, 0);
-          if (gr < M) {
+          if (gr < M && gk < K) {
             const uint4 raw = *reinterpret_cast<const uint4*>(
-                x_ptr + static_cast<int64_t>(gr) * K + k_base + ch * 8);
+                x_ptr + static_cast<int64_t>(gr) * K + gk);
             const __half2* in_h2 = reinterpret_cast<const __half2*>(&raw);
             __half2* dst_h2 = reinterpret_cast<__half2*>(&out_v);
 #pragma unroll
@@ -1220,11 +1224,14 @@ void linear_wagv_rank_out_mma_kernel(
           const int row = idx / CHUNKS;
           const int ch = idx & (CHUNKS - 1);
           const int gr = block_m + row;
+          const int gk = k_base + ch * 8;
+          const bool vk = gk < K;
           const int safe_r = (gr < M) ? gr : (M - 1);
+          const int safe_k = vk ? gk : 0;
           lr_cp_async_16_z(
               lr_smem_addr<BK>(x_shared[stage], row, ch),
-              x_ptr + static_cast<int64_t>(safe_r) * K + k_base + ch * 8,
-              (gr < M) ? 16 : 0);
+              x_ptr + static_cast<int64_t>(safe_r) * K + safe_k,
+              (gr < M && vk) ? 16 : 0);
         }
       }
     }
@@ -1795,13 +1802,13 @@ __global__ __launch_bounds__(128, 6) void linear_wagv_rank_out_vec_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 constexpr int kWarpU4MinBlocks = 4;
 #else
-constexpr int kWarpU4MinBlocks = 6;
+constexpr int kWarpU4MinBlocks = 8;
 #endif
 
-// Warp-per-output-row 16B vectorized GEMV for 1-way (att_output) and 3-way fused
-// (att_receptance/key/value) projections at M = 1..4, staging the 4 warp outputs
-// through 32B SMEM for coalesced 8B (uint2) stores instead of 4 scalar half stores.
-template <int Groups, int RowTile>
+// Warp-per-output-row 16B vectorized GEMV for 1-way (att_output / ffn_key / head) and
+// 3-way fused (att_receptance/key/value) projections at M = 1..4, with 2x K-unrolling
+// for RowTile=1, optional fused ReLU^2, and 32B SMEM staging for coalesced uint2 stores.
+template <int Groups, int RowTile, bool FuseRelu2 = false>
 __global__ __launch_bounds__(128, kWarpU4MinBlocks) void linear_orig_warp_u4_nway_kernel(
     int M, int K, int N,
     const dtype* __restrict__ x0, const dtype* __restrict__ x1, const dtype* __restrict__ x2,
@@ -1814,7 +1821,6 @@ __global__ __launch_bounds__(128, kWarpU4MinBlocks) void linear_orig_warp_u4_nwa
   const int g = (Groups == 1) ? 0 : static_cast<int>(blockIdx.y);
   const dtype* x_ptr = (g == 0) ? x0 : ((g == 1) ? x1 : x2);
   const dtype* w_ptr = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
-  dtype* y_ptr = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
 
   float acc[RowTile];
 #pragma unroll
@@ -1823,13 +1829,29 @@ __global__ __launch_bounds__(128, kWarpU4MinBlocks) void linear_orig_warp_u4_nwa
   if (n < N) {
     const uint4* w_u4 = reinterpret_cast<const uint4*>(w_ptr + static_cast<int64_t>(n) * K);
     const int K8 = K >> 3;
-    for (int k8 = lane; k8 < K8; k8 += 32) {
-      const uint4 wv = __ldcs(w_u4 + k8);
+    if constexpr (RowTile == 1) {
+      const uint4* x_u4 = reinterpret_cast<const uint4*>(x_ptr);
+      int k8 = lane;
+      for (; k8 + 32 < K8; k8 += 64) {
+        const uint4 wv0 = __ldcs(w_u4 + k8);
+        const uint4 wv1 = __ldcs(w_u4 + k8 + 32);
+        const uint4 xv0 = __ldg(x_u4 + k8);
+        const uint4 xv1 = __ldg(x_u4 + k8 + 32);
+        acc[0] = fma_u4_h2(xv0, wv0, acc[0]);
+        acc[0] = fma_u4_h2(xv1, wv1, acc[0]);
+      }
+      if (k8 < K8) {
+        acc[0] = fma_u4_h2(__ldg(x_u4 + k8), __ldcs(w_u4 + k8), acc[0]);
+      }
+    } else {
+      for (int k8 = lane; k8 < K8; k8 += 32) {
+        const uint4 wv = __ldcs(w_u4 + k8);
 #pragma unroll
-      for (int r = 0; r < RowTile; ++r) {
-        if (RowTile == 1 || r < M) {
-          const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_ptr + static_cast<int64_t>(r) * K) + k8);
-          acc[r] = fma_u4_h2(xv, wv, acc[r]);
+        for (int r = 0; r < RowTile; ++r) {
+          if (r < M) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_ptr + static_cast<int64_t>(r) * K) + k8);
+            acc[r] = fma_u4_h2(xv, wv, acc[r]);
+          }
         }
       }
     }
@@ -1838,12 +1860,19 @@ __global__ __launch_bounds__(128, kWarpU4MinBlocks) void linear_orig_warp_u4_nwa
 #pragma unroll
   for (int r = 0; r < RowTile; ++r) {
     if (RowTile == 1 || r < M) {
-      const float s = warp_sum(acc[r]);
-      if (lane == 0) out_s[r][warp] = __float2half_rn(s);
+      float s = warp_sum(acc[r]);
+      if (lane == 0) {
+        if constexpr (FuseRelu2) {
+          s = fmaxf(s, 0.0f);
+          s = s * s;
+        }
+        out_s[r][warp] = __float2half_rn(s);
+      }
     }
   }
   __syncthreads();
   if (threadIdx.x == 0) {
+    dtype* y_ptr = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
     const bool full4 = (n0 + 4 <= N);
     const bool aligned8 =
         full4 && (((reinterpret_cast<std::uintptr_t>(y_ptr) |
@@ -3008,7 +3037,14 @@ void rwkv7_v3a_linear_f16_orig_relu2_launch(
   const std::uintptr_t align_mask =
       reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(weight_orig);
   const std::uintptr_t out_align_mask = reinterpret_cast<std::uintptr_t>(y);
-  // M=1,2: fused ReLU^2 directly inside exact GEMV (eliminates 32 relu_square launches).
+  // M=1: warp-per-row 16B vectorized GEMV + fused ReLU^2 eliminates the 2.5-iter K-tail
+  // barrier stall of exact_f16<128,1,2> on K=2560; M=2 keeps exact_f16 fused GEMV.
+  if (M == 1 && (K % 8 == 0) && (align_mask & 15u) == 0 && K >= 1024) {
+    const int blocks = static_cast<int>(ceil_div(N, 4));
+    linear_orig_warp_u4_nway_kernel<1, 1, true><<<dim3(blocks, 1, 1), 128, 0, stream>>>(
+        M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
+    return;
+  }
   if ((M == 1 || M == 2) && (N % 2 == 0) && (K % 4 == 0) && (out_align_mask & 3u) == 0) {
     if (M == 1) {
       linear_orig_exact_f16_kernel<128, 1, 2, true, true><<<N / 2, 128, 0, stream>>>(
@@ -3244,6 +3280,16 @@ void rwkv7_v3a_linear_orig_1way_mma_f16_launch(
     if (M <= 16) {
       linear_orig_1way_wk_mma_kernel<16, 16, 64, 1, 1, 4, 2, 3>
           <<<dim3(N / 16, 1, 1), 128, 0, stream>>>(M, K, N, x, weight_orig, y);
+    } else if (M <= 32 && (N % 32 == 0)) {
+      // Single-way BN=32 BK=64 MMA uses half the SMEM (24.6 KiB vs 50.2 KiB) and 2x the
+      // occupancy (33% vs 15.5%) of 1way_wk<32,16>, raising DRAM throughput from 58% to 73%+.
+      linear_orig_3way_mma_kernel<32, 32, 64, 2, 2, 3, 3, false, true>
+          <<<dim3(N / 32, 1, 1), 128, 0, stream>>>(
+              M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
+    } else if (N % 32 == 0) {
+      linear_orig_3way_mma_kernel<64, 32, 64, 2, 2, 3, 2, false, true>
+          <<<dim3(N / 32, ceil_div(M, 64), 1), 128, 0, stream>>>(
+              M, K, N, x, x, x, weight_orig, weight_orig, weight_orig, y, y, y);
     } else {
       linear_orig_1way_wk_mma_kernel<32, 16, 64, 1, 1, 4, 2, 2>
           <<<dim3(N / 16, ceil_div(M, 32), 1), 128, 0, stream>>>(M, K, N, x, weight_orig, y);
@@ -3492,8 +3538,11 @@ void linear_wagv_rank_out_launch_impl(
                           (Groups < 4 || (Kv % 64 == 0));
   if (M >= 3 && rwkv7_v3a_lowrank_mma_supported() && (C % 64 == 0) && k_mma_ok &&
       (align_mask & 15u) == 0 && (out_align_mask & 3u) == 0) {
+    // Use BK=64 (128B/row, 0 excessive LDGSTS wavefronts) when all ranks are multiples of 64,
+    // or for Decode (M <= 64) where zero-padded K-tail beats BK=32; for Prefill (M > 64) with
+    // non-64 ranks (e.g. Kw=96), BK=32 avoids 33% K-tail padding waste and preserves 5 CTAs/SM.
     const bool use_bn32 = PreAct && (C / 32 <= current_device_sm_count());
-    if (k_mma64_ok) {
+    if (k_mma64_ok || M <= 64) {
       if (use_bn32 && M <= 16) {
         linear_wagv_rank_out_mma_kernel<Groups, 16, 32, 64, 1, 2, 2, 4, PreAct>
             <<<dim3(C / 32, 1, Groups), 64, 0, stream>>>(
