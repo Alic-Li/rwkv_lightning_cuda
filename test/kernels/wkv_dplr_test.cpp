@@ -178,6 +178,83 @@ void run_parity_case(
   TEST_CHECK(es.rel_l2 < 5e-3);
 }
 
+void run_fused_dplr_parity_case(const std::string& name, int B, int T, int H, unsigned seed) {
+  const int C = H * N;
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+  std::uniform_real_distribution<float> dist_w(-2.0f, 2.0f);
+  const size_t total = static_cast<size_t>(B) * T * C;
+  const size_t state_n = static_cast<size_t>(B) * C * N;
+  auto gen = [&](size_t n, std::uniform_real_distribution<float>& d) {
+    std::vector<half> out(n);
+    for (auto& v : out) v = __float2half(d(rng));
+    return out;
+  };
+  auto r = gen(total, dist), w12 = gen(total, dist_w), k = gen(total, dist),
+       a12 = gen(total, dist), v = gen(total, dist), g = gen(total, dist);
+  auto w0 = gen(C, dist), k_k = gen(C, dist), a0 = gen(C, dist), k_a = gen(C, dist),
+       r_k = gen(C, dist), lnw = gen(C, dist), lnb = gen(C, dist);
+  auto init_s = gen(state_n, dist);
+
+  DeviceBuffer<half> d_r, d_w12, d_w0, d_k, d_kk, d_a0, d_a12, d_ka, d_v, d_rk, d_lnw, d_lnb, d_g;
+  DeviceBuffer<half> d_s_ref, d_s_fus, d_k2, d_neg_kk, d_kka, d_y_ref, d_y2_ref, d_y2_fus;
+  DeviceBuffer<int> d_elapsed;
+  copy_host_to_device(r, d_r, "r", "r");
+  copy_host_to_device(w12, d_w12, "w12", "w12");
+  copy_host_to_device(w0, d_w0, "w0", "w0");
+  copy_host_to_device(k, d_k, "k", "k");
+  copy_host_to_device(k_k, d_kk, "kk", "kk");
+  copy_host_to_device(a0, d_a0, "a0", "a0");
+  copy_host_to_device(a12, d_a12, "a12", "a12");
+  copy_host_to_device(k_a, d_ka, "ka", "ka");
+  copy_host_to_device(v, d_v, "v", "v");
+  copy_host_to_device(r_k, d_rk, "rk", "rk");
+  copy_host_to_device(lnw, d_lnw, "lnw", "lnw");
+  copy_host_to_device(lnb, d_lnb, "lnb", "lnb");
+  copy_host_to_device(g, d_g, "g", "g");
+  copy_host_to_device(init_s, d_s_ref, "s_ref", "s_ref");
+  copy_host_to_device(init_s, d_s_fus, "s_fus", "s_fus");
+  copy_host_to_device(std::vector<int>(B, 0), d_elapsed, "e", "e");
+  d_k2.resize(total, "k2");
+  d_neg_kk.resize(total, "neg_kk");
+  d_kka.resize(total, "kka");
+  d_y_ref.resize(total, "y_ref");
+  d_y2_ref.resize(total, "y2_ref");
+  d_y2_fus.resize(total, "y2_fus");
+
+  // Unfused reference (kk_a_gate + chunk_dplr + lnx_rkvres_xg)
+  rwkv7_tmix_kk_a_gate_launch(nullptr, B, T, C, H, d_k.p, d_kk.p, d_a0.p, d_a12.p, d_ka.p, d_k2.p, d_neg_kk.p, d_kka.p);
+  rwkv7_wkv_fp16_seq_w0_launch(nullptr, B, T, C, H, d_s_ref.p, d_r.p, d_w12.p, d_w0.p, d_k2.p, d_v.p, d_neg_kk.p, d_kka.p, d_y_ref.p, d_elapsed.p);
+  rwkv7_tmix_lnx_rkvres_xg_launch(nullptr, B, T, C, H, d_y_ref.p, d_r.p, d_k2.p, d_v.p, d_rk.p, d_lnw.p, d_lnb.p, d_g.p, d_y2_ref.p);
+
+  // 4-in-1 fused Chunk DPLR kernel
+  rwkv7_wkv_fp16_seq_fused_launch(
+      nullptr, B, T, C, H, d_s_fus.p,
+      d_r.p, d_w12.p, d_w0.p, d_k.p, d_kk.p, d_a0.p, d_a12.p, d_ka.p,
+      d_v.p, d_rk.p, d_lnw.p, d_lnb.p, d_g.p, d_y2_fus.p, d_elapsed.p);
+  require_cuda(cudaDeviceSynchronize(), "sync fused dplr");
+
+  auto y_ref_h = copy_device_buffer(d_y2_ref, "y2_ref");
+  auto y_fus_h = copy_device_buffer(d_y2_fus, "y2_fus");
+  auto s_ref_h = copy_device_buffer(d_s_ref, "s_ref");
+  auto s_fus_h = copy_device_buffer(d_s_fus, "s_fus");
+  std::vector<double> y_ref_d(total), s_ref_d(state_n);
+  for (size_t i = 0; i < total; ++i) y_ref_d[i] = __half2float(y_ref_h[i]);
+  for (size_t i = 0; i < state_n; ++i) s_ref_d[i] = __half2float(s_ref_h[i]);
+  auto ey = compare_h_vs_d(y_fus_h, y_ref_d);
+  auto es = compare_h_vs_d(s_fus_h, s_ref_d);
+  std::cout << std::left << std::setw(26) << name
+            << " | Y2: rel_l2=" << std::scientific << std::setprecision(3) << ey.rel_l2
+            << " cos=" << std::fixed << std::setprecision(6) << ey.cos_sim
+            << " max=" << std::scientific << std::setprecision(2) << ey.max_abs
+            << " | S: rel_l2=" << std::scientific << std::setprecision(3) << es.rel_l2
+            << " cos=" << std::fixed << std::setprecision(6) << es.cos_sim << "\n";
+  TEST_CHECK(ey.cos_sim > 0.99999);
+  TEST_CHECK(es.cos_sim > 0.99999);
+  TEST_CHECK(ey.rel_l2 < 1e-3);
+  TEST_CHECK(es.rel_l2 < 1e-3);
+}
+
 void bench_shape(int B, int T, int H) {
   int dev = 0, sm_count = 0;
   require_cuda(cudaGetDevice(&dev), "get dev");
@@ -263,6 +340,10 @@ int main(int argc, char** argv) {
     run_parity_case("long_T512_B1_H4",        1, 512,  4, false, true,  false, 106);
     run_parity_case("extreme_decay_T32",      1,  32,  4, true,  true,  true,  107);
     run_parity_case("non4096_H40_T64",        1,  64, 40, true,  true,  false, 108);
+
+    run_fused_dplr_parity_case("fused_T16_B1_H4",    1,  16,  4, 201);
+    run_fused_dplr_parity_case("fused_T50_B2_H8",    2,  50,  8, 202);
+    run_fused_dplr_parity_case("fused_T128_B1_H40",  1, 128, 40, 203);
 
     if (const char* b = std::getenv("RWKV_WKV_DPLR_BENCH"); b && b[0] == '1') {
       std::cout << "--- Raw WKV Kernel Microbenchmark ---\n";

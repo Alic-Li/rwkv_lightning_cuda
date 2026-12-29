@@ -662,6 +662,20 @@ __device__ __forceinline__ float wkv_warp_sum(float v) {
 // Overlaps kk_a_gate and rkv dot-product with the 8 KiB state cp.async DMA,
 // eliminates 4 global [B, C] intermediate buffers (k2, neg_kk, kka, y) and
 // 64 kernel launches per decode step while keeping exact FP16 intermediate rounding.
+__device__ __forceinline__ void store_u4_global(uint4* dst, uint4 val, bool stream_store) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if (stream_store) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
+    return;
+  }
+#else
+  (void)stream_store;
+#endif
+  *dst = val;
+}
+
+template <bool StreamStore>
 __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
     int C,
     int H,
@@ -698,7 +712,11 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   RWKV_ASYNC_PIPE_INIT
   half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
 
-  __shared__ __align__(128) half s_smem[N][N + 8];
+  // Exact 8 KiB swizzled state staging (odd rows flip 64B halves: col ^ 32):
+  // - 16B-aligned for cp.async.cg and coalesced uint4 writeback
+  // - 0-bank-conflict 32-bit half2 LDS/STS paired via 1-op lane^1 warp shuffle
+  // - Saves 1 KiB SMEM/block vs [64][72] padding to raise resident blocks/SM.
+  __shared__ __align__(128) half s_smem[N][N];
   __shared__ __align__(128) half r_s[N], w_s[N], k_s[N], a_s[N], b_s[N];
   __shared__ float red0[2];
   __shared__ float red1[2];
@@ -709,7 +727,7 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
 #pragma unroll
   for (int chunk = 0; chunk < 8; ++chunk) {
     const int row = chunk * 8 + s_row_off;
-    cp_async<16>(&s_smem[row][s_col], state_base + row * N + s_col, true RWKV_ASYNC_PIPE_TAIL_PASS);
+    cp_async<16>(&s_smem[row][s_col ^ ((row & 1) << 5)], state_base + row * N + s_col, true RWKV_ASYNC_PIPE_TAIL_PASS);
   }
   cp_commit(RWKV_ASYNC_PIPE_PASS);
 
@@ -737,11 +755,18 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   const half w_h = w_delta(__ldg(w12_ptr + token + i), w0_ptr, c_off, elapsed_t[slot] + c_off);
   const half v_h = __ldg(v_ptr + token + i);
 
-  r_s[i] = r_h;
-  w_s[i] = w_h;
-  k_s[i] = k2_h;
-  a_s[i] = neg_kk_h;
-  b_s[i] = kka_h;
+  auto store_pair_smem = [&](half* dst, half val) {
+    const unsigned short u = __half_as_ushort(val);
+    const unsigned short p = __shfl_xor_sync(0xffffffffu, u, 1);
+    if ((i & 1) == 0) {
+      *reinterpret_cast<half2*>(dst + i) = __halves2half2(val, __ushort_as_half(p));
+    }
+  };
+  store_pair_smem(r_s, r_h);
+  store_pair_smem(w_s, w_h);
+  store_pair_smem(k_s, k2_h);
+  store_pair_smem(a_s, neg_kk_h);
+  store_pair_smem(b_s, kka_h);
 
   // Precompute rkv dot-product while still overlapped with state DMA.
   const float rkv_w = wkv_warp_sum(
@@ -759,11 +784,20 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   const half2* a2 = reinterpret_cast<const half2*>(a_s);
   const half2* b2 = reinterpret_cast<const half2*>(b_s);
 
-  // Stage 2: WKV-7 state update (exact wkv_fp16_one_cp_kernel math)
+  // Stage 2: Load state once into registers via 0-BC 32-bit half2 LDS + lane^1 shuffle,
+  // compute sa + update + y purely in registers, then write back via 0-BC 32-bit half2 STS.
+  // Full #pragma unroll keeps s_reg[32] strictly in registers (zero local memory spill).
+  const int odd = i & 1;
+  const int smem_col_pair = (i & ~1) ^ (odd << 5);
+  half2 s_reg[HALF2_N];
   half2 sa2 = {0.0f, 0.0f};
-#pragma unroll 4
+#pragma unroll
   for (int j = 0; j < HALF2_N; ++j) {
-    const half2 sj = __halves2half2(s_smem[2 * j][i], s_smem[2 * j + 1][i]);
+    const half2 raw = *reinterpret_cast<const half2*>(&s_smem[2 * j + odd][smem_col_pair]);
+    const uint32_t partner_u32 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<const uint32_t*>(&raw), 1);
+    const half2 partner = *reinterpret_cast<const half2*>(&partner_u32);
+    const half2 sj = odd ? __halves2half2(partner.y, raw.y) : __halves2half2(raw.x, partner.x);
+    s_reg[j] = sj;
     sa2 = __hfma2(a2[j], sj, sa2);
   }
   const half sa = sa2.x + sa2.y;
@@ -771,13 +805,15 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
 
   const half2 vv2 = {v_h, v_h};
   half2 y2_acc = {0.0f, 0.0f};
-#pragma unroll 4
+#pragma unroll
   for (int j = 0; j < HALF2_N; ++j) {
-    half2 s = __halves2half2(s_smem[2 * j][i], s_smem[2 * j + 1][i]);
+    half2 s = s_reg[j];
     s = __hfma2(s, w2[j], __hfma2(k2[j], vv2, __hfma2(sa2, b2[j], s)));
-    s_smem[2 * j][i] = s.x;
-    s_smem[2 * j + 1][i] = s.y;
     y2_acc = __hfma2(s, r2[j], y2_acc);
+    const uint32_t partner_u32 = __shfl_xor_sync(0xffffffffu, *reinterpret_cast<const uint32_t*>(&s), 1);
+    const half2 partner = *reinterpret_cast<const half2*>(&partner_u32);
+    const half2 out_pair = odd ? __halves2half2(partner.y, s.y) : __halves2half2(s.x, partner.x);
+    *reinterpret_cast<half2*>(&s_smem[2 * j + odd][smem_col_pair]) = out_pair;
   }
   const half y_h = y2_acc.x + y2_acc.y;
 
@@ -799,12 +835,12 @@ __global__ __launch_bounds__(N, 10) void wkv_fp16_one_fused_kernel(
   const float gv = __half2float(__ldg(g_ptr + token + i));
   y2_ptr[token + i] = __float2half_rn((d * rstd * ln_w + ln_b + rkv * __half2float(v_h)) * gv);
 
-  // Coalesced 16B state writeback.
+  // Coalesced 16B state writeback (streaming store when multi-layer state exceeds L2).
 #pragma unroll
   for (int chunk = 0; chunk < 8; ++chunk) {
     const int row = chunk * 8 + s_row_off;
-    *reinterpret_cast<uint4*>(state_base + row * N + s_col) =
-        *reinterpret_cast<const uint4*>(&s_smem[row][s_col]);
+    const uint4 val = *reinterpret_cast<const uint4*>(&s_smem[row][s_col ^ ((row & 1) << 5)]);
+    store_u4_global(reinterpret_cast<uint4*>(state_base + row * N + s_col), val, StreamStore);
   }
 }
 
@@ -1107,7 +1143,596 @@ __device__ __forceinline__ void prefetch_chunk16_swz(
   cp_async<16>(raw_base + 5 * 1024 + dst, w_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
   cp_commit(RWKV_ASYNC_PIPE_PASS);
 }
+__device__ __forceinline__ void prefetch_chunk16_fused_swz(
+    int tid,
+    int64_t base_bh,
+    int c_start,
+    int T,
+    int C,
+    half* raw_base,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w12_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ a12_ptr,
+    const half* __restrict__ v_ptr
+    RWKV_ASYNC_PIPE_TAIL_DECL) {
+  const int row_t = tid >> 3;        // 0..15
+  const int c4 = tid & 7;            // 0..7 (16B chunk index)
+  const int col_src = c4 * 8;
+  const int col_dst = (c4 ^ (row_t & 7)) * 8;
+  const int tt = c_start + row_t;
+  const bool valid = (tt < T);
+  const int safe_tt = valid ? tt : (T - 1);
+  const int64_t off = base_bh + static_cast<int64_t>(safe_tt) * C + col_src;
+  const int dst = row_t * 64 + col_dst;
+  // Slots: 0=v, 1=r, 2=k (raw -> k2 -> K~), 3=a12 (raw -> -kk -> A~), 4=B (computed -> B~), 5=w12
+  cp_async<16>(raw_base + 0 * 1024 + dst, v_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
+  cp_async<16>(raw_base + 1 * 1024 + dst, r_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
+  cp_async<16>(raw_base + 2 * 1024 + dst, k_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
+  cp_async<16>(raw_base + 3 * 1024 + dst, a12_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
+  cp_async<16>(raw_base + 5 * 1024 + dst, w12_ptr + off, valid RWKV_ASYNC_PIPE_TAIL_PASS);
+  cp_commit(RWKV_ASYNC_PIPE_PASS);
+}
 #endif
+
+// 4-in-1 fused Chunkwise DPLR Tensor Core WKV-7 kernel:
+//   tmix_kk_a_gate + w0_add + wkv_fp16_chunk_dplr + tmix_lnx_rkvres_xg
+// Eliminates 3 kernel launches and 5 x [B,T,C] global memory round-trips per layer
+// while keeping the exact 45.0 KiB double-buffered SMEM footprint (2 CTAs/SM).
+__global__ __launch_bounds__(128, 2) void wkv_fp16_chunk_dplr_fused_kernel(
+    int T_in,
+    int C,
+    int H,
+    half* __restrict__ state_ptr,
+    const half* __restrict__ r_ptr,
+    const half* __restrict__ w12_ptr,
+    const half* __restrict__ w0_ptr,
+    const half* __restrict__ k_ptr,
+    const half* __restrict__ k_k_ptr,
+    const half* __restrict__ a0_ptr,
+    const half* __restrict__ a12_ptr,
+    const half* __restrict__ k_a_ptr,
+    const half* __restrict__ v_ptr,
+    const half* __restrict__ r_k_ptr,
+    const half* __restrict__ ln_x_w_ptr,
+    const half* __restrict__ ln_x_b_ptr,
+    const half* __restrict__ g_ptr,
+    half* __restrict__ y2_ptr,
+    const int32_t* __restrict__ cu_seqlens = nullptr,
+    const int32_t* __restrict__ slot_indices = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int C_CHUNK = 16;
+  constexpr int kMatElems = 16 * kMatStride;
+  const int bh = blockIdx.x;
+  const int b_id = bh / H;
+  const int h = bh - b_id * H;
+  const int start = cu_seqlens ? cu_seqlens[b_id] : (b_id * T_in);
+  const int T = cu_seqlens ? (cu_seqlens[b_id + 1] - start) : T_in;
+  const int slot = slot_indices ? slot_indices[b_id] : b_id;
+  if (T <= 0 || slot < 0) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int tl = lane & 3;
+  const int v_base = warp_id * 16;
+  const int j_tid = tid & 63;
+
+  RWKV_ASYNC_PIPE_INIT
+  half* state_base = state_ptr + static_cast<int64_t>(slot) * C * N + h * N * N;
+  const int64_t base_bh = static_cast<int64_t>(start) * C + h * N;
+
+  __shared__ ChunkDplrSmem smem;
+
+  // Cache per-head constant vectors once before the chunk loop.
+  const int c_off2 = h * N + lane * 2;
+  const float2 kk_s2 = __half22float2(__ldg(reinterpret_cast<const half2*>(k_k_ptr + c_off2)));
+  const float2 a0_2  = __half22float2(__ldg(reinterpret_cast<const half2*>(a0_ptr + c_off2)));
+  const float2 ka_2  = __half22float2(__ldg(reinterpret_cast<const half2*>(k_a_ptr + c_off2)));
+  const float2 rk_2  = __half22float2(__ldg(reinterpret_cast<const half2*>(r_k_ptr + c_off2)));
+  const float2 lnw_2 = __half22float2(__ldg(reinterpret_cast<const half2*>(ln_x_w_ptr + c_off2)));
+  const float2 lnb_2 = __half22float2(__ldg(reinterpret_cast<const half2*>(ln_x_b_ptr + c_off2)));
+  const float w0_reg = w0_ptr ? __half2float(__ldg(w0_ptr + h * N + j_tid)) : 0.0f;
+
+  // Load initial [K=64, V=64] state into per-warp [K=64, V=16] FP32 MMA accumulators.
+  float S_reg[4][2][4];
+#pragma unroll
+  for (int kb = 0; kb < 4; ++kb) {
+    const int k0 = kb * 16 + g;
+    const int k1 = k0 + 8;
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int v0 = v_base + nb * 8 + 2 * tl;
+      const half2 h01 = *reinterpret_cast<const half2*>(state_base + k0 * N + v0);
+      const half2 h23 = *reinterpret_cast<const half2*>(state_base + k1 * N + v0);
+      S_reg[kb][nb][0] = __low2float(h01);
+      S_reg[kb][nb][1] = __high2float(h01);
+      S_reg[kb][nb][2] = __low2float(h23);
+      S_reg[kb][nb][3] = __high2float(h23);
+    }
+  }
+
+  float* const sc_buf   = reinterpret_cast<float*>(smem.buf + 24576);
+  half*  const S_f16    = reinterpret_cast<half*>(smem.buf + 24576);
+  half*  const W_f16    = reinterpret_cast<half*>(smem.buf + 32768);
+  half*  const U_f16    = reinterpret_cast<half*>(smem.buf + 34816);
+  float* const inv_tmp  = reinterpret_cast<float*>(smem.buf + 36864);
+  float* const D_C      = reinterpret_cast<float*>(smem.buf + 40704);
+  float* const mat_f32  = reinterpret_cast<float*>(smem.buf + 40960);
+
+  const int num_chunks = (T + C_CHUNK - 1) / C_CHUNK;
+  prefetch_chunk16_fused_swz(
+      tid, base_bh, 0, T, C, reinterpret_cast<half*>(smem.buf + 0),
+      r_ptr, w12_ptr, k_ptr, a12_ptr, v_ptr RWKV_ASYNC_PIPE_TAIL_PASS);
+
+  for (int c = 0; c < num_chunks; ++c) {
+    const int cur = c & 1;
+    const int c_start = c * C_CHUNK;
+
+    cp_wait<0>(RWKV_ASYNC_PIPE_PASS);
+    __syncthreads();
+
+    if (c + 1 < num_chunks) {
+      prefetch_chunk16_fused_swz(
+          tid, base_bh, c_start + C_CHUNK, T, C,
+          reinterpret_cast<half*>(smem.buf + (cur ^ 1) * 12288),
+          r_ptr, w12_ptr, k_ptr, a12_ptr, v_ptr RWKV_ASYNC_PIPE_TAIL_PASS);
+    }
+
+    half* const raw_cur = reinterpret_cast<half*>(smem.buf + cur * 12288);
+    half* const V_f16   = raw_cur + 0 * 1024;
+    half* const R_f16   = raw_cur + 1 * 1024;
+    half* const K_f16   = raw_cur + 2 * 1024;
+    half* const A_f16   = raw_cur + 3 * 1024;
+    half* const B_f16   = raw_cur + 4 * 1024;
+    half* const W_raw   = raw_cur + 5 * 1024;
+
+    half* const Inv_f16 = W_raw + 0 * 256;
+    half* const Q_f16   = W_raw + 1 * 256;
+    half* const Pb_f16  = W_raw + 2 * 256;
+    half* const Pk_f16  = W_raw + 3 * 256;
+
+    // Phase A0: Fused tmix_kk_a_gate + rkv dot-product (1 warp per timestep, 0 global traffic).
+    float rkv_loc[4];
+    {
+      half2* const R_h2 = reinterpret_cast<half2*>(R_f16);
+      half2* const K_h2 = reinterpret_cast<half2*>(K_f16);
+      half2* const A_h2 = reinterpret_cast<half2*>(A_f16);
+      half2* const B_h2 = reinterpret_cast<half2*>(B_f16);
+      const half2 zero2 = __floats2half2_rn(0.0f, 0.0f);
+#pragma unroll
+      for (int dt = 0; dt < 4; ++dt) {
+        const int t = warp_id * 4 + dt;
+        const int h2_idx = swz_h2_rx32(t, lane);
+        if (c_start + t < T) {
+          const float2 kv = __half22float2(K_h2[h2_idx]);
+          const float2 a12v = __half22float2(A_h2[h2_idx]);
+          const float2 rv = __half22float2(R_h2[h2_idx]);
+          const float u0 = kv.x * kk_s2.x;
+          const float u1 = kv.y * kk_s2.y;
+          const float sum_sq = __shfl_sync(0xffffffffu, wkv_warp_sum(u0 * u0 + u1 * u1), 0);
+          const float inv_d = 1.0f / fmaxf(sqrtf(sum_sq), 1.0e-12f);
+          const float kk0 = u0 * inv_d;
+          const float kk1 = u1 * inv_d;
+          const float av0 = 1.0f / (1.0f + expf(-(a0_2.x + a12v.x)));
+          const float av1 = 1.0f / (1.0f + expf(-(a0_2.y + a12v.y)));
+          const half2 k2_h2 = __floats2half2_rn(
+              kv.x * fmaf(av0, ka_2.x, 1.0f - ka_2.x),
+              kv.y * fmaf(av1, ka_2.y, 1.0f - ka_2.y));
+          K_h2[h2_idx] = k2_h2;
+          A_h2[h2_idx] = __floats2half2_rn(-kk0, -kk1);
+          B_h2[h2_idx] = __floats2half2_rn(kk0 * av0, kk1 * av1);
+          const float2 k2f = __half22float2(k2_h2);
+          rkv_loc[dt] = __shfl_sync(
+              0xffffffffu,
+              wkv_warp_sum(rv.x * k2f.x * rk_2.x + rv.y * k2f.y * rk_2.y), 0);
+        } else {
+          K_h2[h2_idx] = zero2;
+          A_h2[h2_idx] = zero2;
+          B_h2[h2_idx] = zero2;
+          rkv_loc[dt] = 0.0f;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Phase A1: 128-thread parallel split-half decay prefix sum & rescaling.
+    float d_c_reg = 0.0f;
+    {
+      const int half_id = tid >> 6;
+      const int t_base = half_id * 8;
+      float g_loc[8];
+      float acc = 0.0f;
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        const int t = t_base + dt;
+        const float w_val = __half2float(W_raw[swz_f16_rx64(t, j_tid)]) + w0_reg;
+        const float ld = (c_start + t < T)
+                             ? (NEXP_HALF_LOG2_E / (1.0f + exp2f(NLOG2_E * w_val)))
+                             : 0.0f;
+        acc += ld;
+        g_loc[dt] = acc;
+      }
+      float* const e_gm_s    = mat_f32 + 0;
+      float* const e_end_m_s = mat_f32 + 64;
+      if (half_id == 0) {
+        e_gm_s[j_tid] = exp2f(g_loc[7]);
+      } else {
+        e_end_m_s[j_tid] = exp2f(g_loc[7]);
+      }
+      __syncthreads();
+
+      const float e_gm = e_gm_s[j_tid];
+      const float e_end_m = e_end_m_s[j_tid];
+      if (half_id == 0) {
+        d_c_reg = e_gm * e_end_m;
+      }
+
+      float* const a_sc = sc_buf + 0 * 1024;
+      float* const r_sc = sc_buf + 1 * 1024;
+      float* const b_sc = sc_buf + 2 * 1024;
+      float* const k_sc = sc_buf + 3 * 1024;
+
+      const float gm_offset = (half_id == 0) ? g_loc[7] : 0.0f;
+      float e_prev = (half_id == 0) ? __frcp_rn(e_gm) : 1.0f;
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        const int t = t_base + dt;
+        const float e_cur = exp2f(g_loc[dt] - gm_offset);
+        const float e_inv = __frcp_rn(e_cur);
+
+        const int s_idx = swz_f16_rx64(t, j_tid);
+        const float rv = __half2float(R_f16[s_idx]);
+        const float kv = __half2float(K_f16[s_idx]);
+        const float av = __half2float(A_f16[s_idx]);
+        const float bv = __half2float(B_f16[s_idx]);
+
+        const int sc_idx = swz_f32_16x64(t, j_tid);
+        a_sc[sc_idx] = av * e_prev;
+        r_sc[sc_idx] = rv * e_cur;
+        b_sc[sc_idx] = bv * e_inv;
+        k_sc[sc_idx] = kv * e_inv;
+
+        A_f16[s_idx] = __float2half(av * (e_prev * e_gm));
+        R_f16[s_idx] = __float2half(rv * (e_cur * e_gm));
+        B_f16[s_idx] = __float2half(bv * (e_end_m * e_inv));
+        K_f16[s_idx] = __float2half(kv * (e_end_m * e_inv));
+
+        e_prev = e_cur;
+      }
+    }
+    __syncthreads();
+
+    // Phase A2: M, L, Pb, Pk via TF32 mma.m16n8k8.
+    {
+      const float* const lhs = sc_buf + ((warp_id >> 1) * 1024);
+      const float* const rhs = sc_buf + ((2 + (warp_id & 1)) * 1024);
+      const bool inclusive = (warp_id >= 2);
+      float* const out_m = mat_f32 + warp_id * kMatElems;
+
+      float c_tile[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+      for (int kb = 0; kb < 8; ++kb) {
+        const int k_off = kb * 8;
+        const uint32_t a0 = dplr_f32_to_tf32(lhs[swz_f32_16x64(g,     k_off + tl)]);
+        const uint32_t a1 = dplr_f32_to_tf32(lhs[swz_f32_16x64(g + 8, k_off + tl)]);
+        const uint32_t a2 = dplr_f32_to_tf32(lhs[swz_f32_16x64(g,     k_off + tl + 4)]);
+        const uint32_t a3 = dplr_f32_to_tf32(lhs[swz_f32_16x64(g + 8, k_off + tl + 4)]);
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          const int n_row = nb * 8 + g;
+          const uint32_t b0 = dplr_f32_to_tf32(rhs[swz_f32_16x64(n_row, k_off + tl)]);
+          const uint32_t b1 = dplr_f32_to_tf32(rhs[swz_f32_16x64(n_row, k_off + tl + 4)]);
+          dplr_mma_m16n8k8_tf32(
+              c_tile[nb][0], c_tile[nb][1], c_tile[nb][2], c_tile[nb][3],
+              a0, a1, a2, a3, b0, b1);
+        }
+      }
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int r0 = g;
+        const int r1 = g + 8;
+        const int s0 = nb * 8 + 2 * tl;
+        const int s1 = s0 + 1;
+        out_m[r0 * kMatStride + s0] = (inclusive ? (r0 >= s0) : (r0 > s0)) ? c_tile[nb][0] : 0.0f;
+        out_m[r0 * kMatStride + s1] = (inclusive ? (r0 >= s1) : (r0 > s1)) ? c_tile[nb][1] : 0.0f;
+        out_m[r1 * kMatStride + s0] = (inclusive ? (r1 >= s0) : (r1 > s0)) ? c_tile[nb][2] : 0.0f;
+        out_m[r1 * kMatStride + s1] = (inclusive ? (r1 >= s1) : (r1 > s1)) ? c_tile[nb][3] : 0.0f;
+      }
+    }
+    __syncthreads();
+    if (tid < 64) {
+      D_C[tid] = d_c_reg;
+    }
+
+    // Phase A3: Stage S_f16 + parallel doubling Inv/Q/Pb/Pk.
+    {
+      half2* const S_h2 = reinterpret_cast<half2*>(S_f16);
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) {
+        const int k0 = kb * 16 + g;
+        const int k1 = k0 + 8;
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          const int v2 = (v_base >> 1) + nb * 4 + tl;
+          S_h2[swz_h2_rx32(k0, v2)] = __floats2half2_rn(S_reg[kb][nb][0], S_reg[kb][nb][1]);
+          S_h2[swz_h2_rx32(k1, v2)] = __floats2half2_rn(S_reg[kb][nb][2], S_reg[kb][nb][3]);
+        }
+      }
+    }
+
+    if (warp_id < 2) {
+      float* const M_f32 = mat_f32 + 0 * kMatElems;
+      float* const L_f32 = mat_f32 + 1 * kMatElems;
+      float* const t0    = inv_tmp + 0 * kMatElems;
+      float* const t1    = inv_tmp + 1 * kMatElems;
+      float* const t2    = inv_tmp + 2 * kMatElems;
+
+      if (warp_id == 0) {
+        dplr_tf32_mm16x16(M_f32, false, M_f32, false, t0, g, tl);
+      }
+      asm volatile("bar.sync 1, 64;" ::: "memory");
+
+      if (warp_id == 0) {
+        dplr_tf32_mm16x16(M_f32, true, t0, true, t1, g, tl);
+      } else {
+        dplr_tf32_mm16x16(t0, false, t0, false, t2, g, tl);
+      }
+      asm volatile("bar.sync 1, 64;" ::: "memory");
+
+      if (warp_id == 0) {
+        dplr_tf32_mm16x16(t1, false, t2, true, t0, g, tl);
+      } else {
+        dplr_tf32_mm16x16(t2, false, t2, false, M_f32, g, tl);
+      }
+      asm volatile("bar.sync 1, 64;" ::: "memory");
+
+      if (warp_id == 0) {
+        dplr_tf32_mm16x16(t0, false, M_f32, true, t1, g, tl);
+      }
+      asm volatile("bar.sync 1, 64;" ::: "memory");
+
+      if (warp_id == 0) {
+        half2* const Inv_h2 = reinterpret_cast<half2*>(Inv_f16);
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          const int s2 = nb * 4 + tl;
+          const int s0 = s2 * 2;
+          const float v00 = (g     >= s0)     ? t1[g * kMatStride + s0]           : 0.0f;
+          const float v01 = (g     >= s0 + 1) ? t1[g * kMatStride + s0 + 1]       : 0.0f;
+          const float v10 = (g + 8 >= s0)     ? t1[(g + 8) * kMatStride + s0]     : 0.0f;
+          const float v11 = (g + 8 >= s0 + 1) ? t1[(g + 8) * kMatStride + s0 + 1] : 0.0f;
+          Inv_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(v00, v01);
+          Inv_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(v10, v11);
+        }
+      } else {
+        dplr_tf32_mm16x16(t1, false, L_f32, false, t2, g, tl);
+        __syncwarp();
+        half2* const Q_h2 = reinterpret_cast<half2*>(Q_f16);
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          const int s2 = nb * 4 + tl;
+          const int s0 = s2 * 2;
+          const float q00 = (g     > s0)     ? t2[g * kMatStride + s0]           : 0.0f;
+          const float q01 = (g     > s0 + 1) ? t2[g * kMatStride + s0 + 1]       : 0.0f;
+          const float q10 = (g + 8 > s0)     ? t2[(g + 8) * kMatStride + s0]     : 0.0f;
+          const float q11 = (g + 8 > s0 + 1) ? t2[(g + 8) * kMatStride + s0 + 1] : 0.0f;
+          Q_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(q00, q01);
+          Q_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(q10, q11);
+        }
+      }
+    } else if (warp_id == 2) {
+      const float* const Pb_f32 = mat_f32 + 2 * kMatElems;
+      half2* const Pb_h2 = reinterpret_cast<half2*>(Pb_f16);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int s2 = nb * 4 + tl;
+        const int s0 = s2 * 2;
+        Pb_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(Pb_f32[g * kMatStride + s0],       Pb_f32[g * kMatStride + s0 + 1]);
+        Pb_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(Pb_f32[(g + 8) * kMatStride + s0], Pb_f32[(g + 8) * kMatStride + s0 + 1]);
+      }
+    } else {
+      const float* const Pk_f32 = mat_f32 + 3 * kMatElems;
+      half2* const Pk_h2 = reinterpret_cast<half2*>(Pk_f16);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int s2 = nb * 4 + tl;
+        const int s0 = s2 * 2;
+        Pk_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(Pk_f32[g * kMatStride + s0],       Pk_f32[g * kMatStride + s0 + 1]);
+        Pk_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(Pk_f32[(g + 8) * kMatStride + s0], Pk_f32[(g + 8) * kMatStride + s0 + 1]);
+      }
+    }
+    __syncthreads();
+
+    // Phase A4: W_f16 = Inv_f16 * A_f16.
+    const int lm_r16 = lane & 15;
+    const int lm_c4_off = lane >> 4;
+    const int lm_tr_row = ((lane >> 4) * 8) + (lane & 7);
+    const int lm_tr_c4  = (lane >> 3) & 1;
+
+    {
+      uint32_t ia0, ia1, ia2, ia3;
+      dplr_ldmatrix_x4(ia0, ia1, ia2, ia3, Inv_f16 + swz_f16_16x16(lm_r16, lm_c4_off * 8));
+      float w_tile[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        uint32_t ab0, ab1;
+        const int c4 = warp_id * 2 + nb;
+        dplr_ldmatrix_x2_trans(ab0, ab1, A_f16 + swz_f16_rx64(lm_r16, c4 * 8));
+        dplr_mma_m16n8k16_f16(
+            w_tile[nb][0], w_tile[nb][1], w_tile[nb][2], w_tile[nb][3],
+            ia0, ia1, ia2, ia3, ab0, ab1);
+      }
+      half2* const W_h2 = reinterpret_cast<half2*>(W_f16);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int c2 = (v_base >> 1) + nb * 4 + tl;
+        W_h2[swz_h2_rx32(g,     c2)] = __floats2half2_rn(w_tile[nb][0], w_tile[nb][1]);
+        W_h2[swz_h2_rx32(g + 8, c2)] = __floats2half2_rn(w_tile[nb][2], w_tile[nb][3]);
+      }
+    }
+    __syncthreads();
+
+    // Phase B: Column-partitioned Tensor Core MMAs.
+    uint32_t vb0[2], vb1[2];
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int c4 = warp_id * 2 + nb;
+      dplr_ldmatrix_x2_trans(vb0[nb], vb1[nb], V_f16 + swz_f16_rx64(lm_r16, c4 * 8));
+    }
+
+    // Step B1: U = Q * V + W * S_in
+    uint32_t ub0[2], ub1[2];
+    {
+      float U_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+      uint32_t qa0, qa1, qa2, qa3;
+      dplr_ldmatrix_x4(qa0, qa1, qa2, qa3, Q_f16 + swz_f16_16x16(lm_r16, lm_c4_off * 8));
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        dplr_mma_m16n8k16_f16(
+            U_acc[nb][0], U_acc[nb][1], U_acc[nb][2], U_acc[nb][3],
+            qa0, qa1, qa2, qa3, vb0[nb], vb1[nb]);
+      }
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) {
+        uint32_t wa0, wa1, wa2, wa3;
+        dplr_ldmatrix_x4(wa0, wa1, wa2, wa3, W_f16 + swz_f16_rx64(lm_r16, (kb * 2 + lm_c4_off) * 8));
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          uint32_t sb0, sb1;
+          const int c4 = warp_id * 2 + nb;
+          dplr_ldmatrix_x2_trans(sb0, sb1, S_f16 + swz_f16_rx64(kb * 16 + lm_r16, c4 * 8));
+          dplr_mma_m16n8k16_f16(
+              U_acc[nb][0], U_acc[nb][1], U_acc[nb][2], U_acc[nb][3],
+              wa0, wa1, wa2, wa3, sb0, sb1);
+        }
+      }
+      half2* const U_h2 = reinterpret_cast<half2*>(U_f16);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int v2 = (v_base >> 1) + nb * 4 + tl;
+        U_h2[swz_h2_rx32(g,     v2)] = __floats2half2_rn(U_acc[nb][0], U_acc[nb][1]);
+        U_h2[swz_h2_rx32(g + 8, v2)] = __floats2half2_rn(U_acc[nb][2], U_acc[nb][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int c4 = warp_id * 2 + nb;
+        dplr_ldmatrix_x2_trans(ub0[nb], ub1[nb], U_f16 + swz_f16_rx64(lm_r16, c4 * 8));
+      }
+    }
+
+    // Step B2: Y = R_tilde * S_in + Pb * U + Pk * V -> stage into dead W_f16,
+    // then run fused GroupNorm + rkv*v + *g directly to y2_ptr!
+    {
+      float Y_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) {
+        uint32_t ra0, ra1, ra2, ra3;
+        dplr_ldmatrix_x4(ra0, ra1, ra2, ra3, R_f16 + swz_f16_rx64(lm_r16, (kb * 2 + lm_c4_off) * 8));
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          uint32_t sb0, sb1;
+          const int c4 = warp_id * 2 + nb;
+          dplr_ldmatrix_x2_trans(sb0, sb1, S_f16 + swz_f16_rx64(kb * 16 + lm_r16, c4 * 8));
+          dplr_mma_m16n8k16_f16(
+              Y_acc[nb][0], Y_acc[nb][1], Y_acc[nb][2], Y_acc[nb][3],
+              ra0, ra1, ra2, ra3, sb0, sb1);
+        }
+      }
+      uint32_t pba0, pba1, pba2, pba3, pka0, pka1, pka2, pka3;
+      dplr_ldmatrix_x4(pba0, pba1, pba2, pba3, Pb_f16 + swz_f16_16x16(lm_r16, lm_c4_off * 8));
+      dplr_ldmatrix_x4(pka0, pka1, pka2, pka3, Pk_f16 + swz_f16_16x16(lm_r16, lm_c4_off * 8));
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        dplr_mma_m16n8k16_f16(
+            Y_acc[nb][0], Y_acc[nb][1], Y_acc[nb][2], Y_acc[nb][3],
+            pba0, pba1, pba2, pba3, ub0[nb], ub1[nb]);
+        dplr_mma_m16n8k16_f16(
+            Y_acc[nb][0], Y_acc[nb][1], Y_acc[nb][2], Y_acc[nb][3],
+            pka0, pka1, pka2, pka3, vb0[nb], vb1[nb]);
+      }
+
+      // Ensure all warps have finished reading W_f16 in Step B1 before reusing it for Y_f16.
+      __syncthreads();
+      half2* const Y_h2 = reinterpret_cast<half2*>(W_f16);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int v2 = (v_base >> 1) + nb * 4 + tl;
+        Y_h2[swz_h2_rx32(g,     v2)] = __floats2half2_rn(Y_acc[nb][0], Y_acc[nb][1]);
+        Y_h2[swz_h2_rx32(g + 8, v2)] = __floats2half2_rn(Y_acc[nb][2], Y_acc[nb][3]);
+      }
+      __syncthreads();
+
+      const half2* const V_h2_r = reinterpret_cast<const half2*>(V_f16);
+#pragma unroll
+      for (int dt = 0; dt < 4; ++dt) {
+        const int t = warp_id * 4 + dt;
+        const int tt = c_start + t;
+        if (tt < T) {
+          const int h2_idx = swz_h2_rx32(t, lane);
+          const float2 yv = __half22float2(Y_h2[h2_idx]);
+          const float mean = __shfl_sync(0xffffffffu, wkv_warp_sum(yv.x + yv.y), 0) * (1.0f / 64.0f);
+          const float d0 = yv.x - mean;
+          const float d1 = yv.y - mean;
+          const float var = __shfl_sync(0xffffffffu, wkv_warp_sum(d0 * d0 + d1 * d1), 0) * (1.0f / 64.0f);
+          const float rstd = rsqrtf(var + 64.0e-5f);
+          const float2 vv = __half22float2(V_h2_r[h2_idx]);
+          const int64_t out_off = base_bh + static_cast<int64_t>(tt) * C + lane * 2;
+          const float2 gv = __half22float2(__ldg(reinterpret_cast<const half2*>(g_ptr + out_off)));
+          const float rkv = rkv_loc[dt];
+          *reinterpret_cast<half2*>(y2_ptr + out_off) = __floats2half2_rn(
+              (d0 * rstd * lnw_2.x + lnb_2.x + rkv * vv.x) * gv.x,
+              (d1 * rstd * lnw_2.y + lnb_2.y + rkv * vv.y) * gv.y);
+        }
+      }
+    }
+
+    // Step B3: S_reg = diag(D_C) * S_reg + B_tilde^T * U + K_tilde^T * V.
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+      const float d0 = D_C[kb * 16 + g];
+      const float d1 = D_C[kb * 16 + g + 8];
+      uint32_t ba0, ba1, ba2, ba3, ka0, ka1, ka2, ka3;
+      const int c4_tr = kb * 2 + lm_tr_c4;
+      dplr_ldmatrix_x4_trans(ba0, ba1, ba2, ba3, B_f16 + swz_f16_rx64(lm_tr_row, c4_tr * 8));
+      dplr_ldmatrix_x4_trans(ka0, ka1, ka2, ka3, K_f16 + swz_f16_rx64(lm_tr_row, c4_tr * 8));
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        S_reg[kb][nb][0] *= d0;
+        S_reg[kb][nb][1] *= d0;
+        S_reg[kb][nb][2] *= d1;
+        S_reg[kb][nb][3] *= d1;
+        dplr_mma_m16n8k16_f16(
+            S_reg[kb][nb][0], S_reg[kb][nb][1], S_reg[kb][nb][2], S_reg[kb][nb][3],
+            ba0, ba1, ba2, ba3, ub0[nb], ub1[nb]);
+        dplr_mma_m16n8k16_f16(
+            S_reg[kb][nb][0], S_reg[kb][nb][1], S_reg[kb][nb][2], S_reg[kb][nb][3],
+            ka0, ka1, ka2, ka3, vb0[nb], vb1[nb]);
+      }
+    }
+
+    if (c + 1 < num_chunks) {
+      __syncthreads();
+    }
+  }
+
+  // Write final [K=64, V=64] state back via coalesced half2 stores.
+#pragma unroll
+  for (int kb = 0; kb < 4; ++kb) {
+    const int k0 = kb * 16 + g;
+    const int k1 = k0 + 8;
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int v0 = v_base + nb * 8 + 2 * tl;
+      *reinterpret_cast<half2*>(state_base + k0 * N + v0) =
+          __floats2half2_rn(S_reg[kb][nb][0], S_reg[kb][nb][1]);
+      *reinterpret_cast<half2*>(state_base + k1 * N + v0) =
+          __floats2half2_rn(S_reg[kb][nb][2], S_reg[kb][nb][3]);
+    }
+  }
+#endif
+}
 
 // Single-kernel persistent-state Chunkwise DPLR Tensor Core WKV-7 kernel (v3):
 // - Double-buffered 12 KiB cp.async input pipeline (45.0 KiB static SMEM, 2 CTAs/SM)
@@ -1653,14 +2278,14 @@ const ChunkDplrDevice& get_chunk_dplr_device() {
 
 bool use_chunk_dplr(int B, int T, int H) {
   if (T < 16) return false;
-  // Default off so FP16 WKV preserves Albatross rotator1 dithering and exact FP16 recurrence.
-  // Opt in with RWKV_WKV_DPLR=1 (always) or RWKV_WKV_DPLR=auto (SM-normalized heuristic).
+  // Default to SM-normalized "auto" on SM80+ for T >= 32 (fused Tensor Core DPLR).
+  // Override with RWKV_WKV_DPLR=0 (serial FP16 rotator1 recurrence) or RWKV_WKV_DPLR=1 (always).
   const char* env = std::getenv("RWKV_WKV_DPLR");
-  if (!env || std::strcmp(env, "0") == 0) return false;
+  if (env && std::strcmp(env, "0") == 0) return false;
   const auto& dev = get_chunk_dplr_device();
   if (!dev.supported) return false;
-  if (std::strcmp(env, "1") == 0) return true;
-  if (std::strcmp(env, "auto") != 0) return false;
+  if (env && std::strcmp(env, "1") == 0) return true;
+  if (env && std::strcmp(env, "auto") != 0) return false;
 
   if (T < 32) return false;
   const int padded_T = ((T + 15) / 16) * 16;
@@ -1859,8 +2484,25 @@ void rwkv7_wkv_fp16_one_fused_launch(
     const int32_t* slot_indices) {
   if (B <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N || static_cast<int64_t>(B) * H > 2147483647)
     throw std::invalid_argument("invalid WKV dimensions or grid size");
-  wkv_fp16_one_fused_kernel<<<dim3(B * H), dim3(N), 0, stream>>>(
-      C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, slot_indices);
+  // Query L2 cache size once per device; stream-store state when 4 layers of state
+  // already exceed L2 capacity so large-batch state writes do not evict cached weights.
+  static const int64_t l2_bytes = []() -> int64_t {
+    int dev = 0;
+    int l2 = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0) {
+      return static_cast<int64_t>(l2);
+    }
+    return 32ll << 20;
+  }();
+  const int64_t layer_state_bytes = static_cast<int64_t>(B) * C * N * static_cast<int64_t>(sizeof(half));
+  if (layer_state_bytes * 2 > l2_bytes) {
+    wkv_fp16_one_fused_kernel<true><<<dim3(B * H), dim3(N), 0, stream>>>(
+        C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, slot_indices);
+  } else {
+    wkv_fp16_one_fused_kernel<false><<<dim3(B * H), dim3(N), 0, stream>>>(
+        C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, slot_indices);
+  }
 }
 
 void rwkv7_wkv_fp16_seq_fused_launch(
@@ -1897,6 +2539,54 @@ void rwkv7_wkv_fp16_seq_fused_launch(
         T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, deltas);
     return;
   }
+  if (use_chunk_dplr(B, T, H)) {
+    wkv_fp16_chunk_dplr_fused_kernel<<<dim3(B * H), dim3(128), 0, stream>>>(
+        T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2);
+    return;
+  }
   wkv_fp16_seq_v2_fused_kernel<false><<<dim3(B * H), dim3(N), 0, stream>>>(
       T, C, H, state, r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, nullptr);
+}
+
+void rwkv7_wkv_fp16_varlen_fused_launch(
+    cudaStream_t stream,
+    int num_seqs,
+    int num_decode_seqs,
+    int max_prefill_len,
+    int C,
+    int H,
+    half* state,
+    const int32_t* cu_seqlens,
+    const int32_t* slot_indices,
+    const half* r,
+    const half* w12,
+    const half* w0,
+    const half* k,
+    const half* k_k,
+    const half* a0,
+    const half* a12,
+    const half* k_a,
+    const half* v,
+    const half* r_k,
+    const half* ln_x_w,
+    const half* ln_x_b,
+    const half* g,
+    half* y2,
+    const int* elapsed_t) {
+  if (num_seqs <= 0 || H <= 0 || C != static_cast<int64_t>(H) * N ||
+      num_decode_seqs < 0 || num_decode_seqs > num_seqs)
+    throw std::invalid_argument("invalid varlen fused WKV dimensions");
+  if (num_decode_seqs > 0) {
+    rwkv7_wkv_fp16_one_fused_launch(
+        stream, num_decode_seqs, C, H, state,
+        r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2, elapsed_t, slot_indices);
+  }
+  const int num_prefill = num_seqs - num_decode_seqs;
+  if (num_prefill <= 0) return;
+  const int32_t* prefill_cu = cu_seqlens + num_decode_seqs;
+  const int32_t* prefill_slots = slot_indices + num_decode_seqs;
+  wkv_fp16_chunk_dplr_fused_kernel<<<dim3(num_prefill * H), dim3(128), 0, stream>>>(
+      max_prefill_len, C, H, state,
+      r, w12, w0, k, k_k, a0, a12, k_a, v, r_k, ln_x_w, ln_x_b, g, y2,
+      prefill_cu, prefill_slots);
 }
