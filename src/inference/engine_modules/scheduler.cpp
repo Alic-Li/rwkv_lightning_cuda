@@ -109,6 +109,9 @@ void InferenceEngine::Scheduler::fail(Group& group, std::exception_ptr error) {
 void InferenceEngine::Scheduler::loop() {
   // Device selection is thread-local on CUDA and HIP.
   const auto device_error = cudaSetDevice(device);
+  using Clock = std::chrono::steady_clock;
+  const auto never = Clock::time_point::max();
+  auto decode_deadline = never;
   for (;;) {
     std::deque<std::shared_ptr<Request>> arrivals;
     std::vector<std::shared_ptr<PrefillJob>> queued;
@@ -144,33 +147,32 @@ void InferenceEngine::Scheduler::loop() {
         } else {
           const std::size_t resident_total = resident_prefill_arena_bytes.load(std::memory_order_acquire) +
                                              resident_prefill_lt_bytes.load(std::memory_order_acquire);
+          // Hybrid prefill uses the decode workspace, even when there is no
+          // separate prefill arena. Keep it warm only across short idle gaps.
+          if (decode_workspace && decode_deadline == never) {
+            decode_deadline = Clock::now() + prefill_workspace_idle_timeout;
+          }
+          auto deadline = decode_deadline;
           if (prefill_workspace && resident_total >= prefill_workspace_reclaim_threshold_bytes) {
-            const auto now = std::chrono::steady_clock::now();
-            auto deadline = now + prefill_workspace_idle_timeout;
-            bool has_deadline = false;
-            if (last_prefill_time != std::chrono::steady_clock::time_point{}) {
-              deadline = last_prefill_time + prefill_workspace_idle_timeout;
-              has_deadline = true;
+            if (last_prefill_time != Clock::time_point{}) {
+              deadline = std::min(deadline, last_prefill_time + prefill_workspace_idle_timeout);
             }
-            if (last_large_prefill_time != std::chrono::steady_clock::time_point{}) {
-              const auto peak_deadline = last_large_prefill_time + prefill_workspace_idle_timeout * 2;
-              deadline = has_deadline ? std::min(deadline, peak_deadline) : peak_deadline;
-              has_deadline = true;
+            if (last_large_prefill_time != Clock::time_point{}) {
+              deadline = std::min(deadline, last_large_prefill_time + prefill_workspace_idle_timeout * 2);
             }
-            if (has_deadline && deadline > now) {
-              changed.wait_until(lock, deadline, [&] {
-                return stopping || !incoming.empty() || !prefill.empty() ||
-                       reclaim_requested.load(std::memory_order_acquire);
-              });
-            }
+          }
+          auto wake = [&] {
+            return stopping || !incoming.empty() || !prefill.empty() ||
+                   reclaim_requested.load(std::memory_order_acquire);
+          };
+          if (deadline == never) {
+            changed.wait(lock, wake);
           } else {
-            changed.wait(lock, [&] {
-              return stopping || !incoming.empty() || !prefill.empty() ||
-                     reclaim_requested.load(std::memory_order_acquire);
-            });
+            changed.wait_until(lock, deadline, wake);
           }
         }
       }
+      if (!incoming.empty() || !prefill.empty()) decode_deadline = never;
       arrivals.swap(incoming);
       queued.assign(prefill.begin(), prefill.end());
       shutdown = stopping;
@@ -333,7 +335,8 @@ void InferenceEngine::Scheduler::loop() {
           prefill_logits = {};
         }
         const bool pressure = reclaim_requested.exchange(false, std::memory_order_acq_rel);
-        if (pressure && groups.empty() && decode_workspace) {
+        if (groups.empty() && decode_workspace && (pressure || Clock::now() >= decode_deadline)) {
+          decode_deadline = never;
           release_decode_ws = true;
         }
         if (prefill_workspace) {
@@ -360,7 +363,7 @@ void InferenceEngine::Scheduler::loop() {
     }
     if (reclaim_reason != nullptr) {
       reclaim_prefill_workspace(reclaim_reason);
-    } else if (released_idle_varlen && reclaim_now) {
+    } else if (released_idle_varlen && (reclaim_now || release_decode_ws)) {
       std::function<void()> cb;
       {
         std::lock_guard<std::mutex> lock(workspace_cb_mutex);

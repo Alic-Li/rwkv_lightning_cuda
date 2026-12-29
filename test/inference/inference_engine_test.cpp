@@ -407,6 +407,12 @@ int main() {
           const std::vector<int64_t>& token_batch,
           rwkv7_server::GenerationState& state,
           rwkv7_server::DeviceLogits& logits) const override {
+        if (!logits.backend_workspace) {
+          ++decode_allocations;
+          ++active_decode;
+          auto ws = std::make_shared<rwkv7_server::WorkspaceFootprint>();
+          logits.backend_workspace = std::shared_ptr<void>(ws.get(), [this, ws](void*) { --active_decode; });
+        }
         inner_.forward_decode(token_batch, state, logits);
       }
       void copy_state_slice(
@@ -438,23 +444,27 @@ int main() {
       const std::string& model_name() const override { return inner_.model_name(); }
 
       mutable std::atomic<int> active_workspaces{0};
+      mutable std::atomic<int> decode_allocations{0}, active_decode{0};
 
      private:
       rwkv_test::FakeModelBackend inner_;
       int max_decode_cap_ = 37;
     };
 
-#ifndef _WIN32
+#ifdef _WIN32
+    _putenv_s("RWKV_PREFILL_WORKSPACE_IDLE_MS", "100");
+    _putenv_s("RWKV_PREFILL_WORKSPACE_RECLAIM_MB", "1");
+#else
     setenv("RWKV_PREFILL_WORKSPACE_IDLE_MS", "100", 1);
     setenv("RWKV_PREFILL_WORKSPACE_RECLAIM_MB", "1", 1);
 #endif
     auto ws_backend = std::make_shared<WorkspaceTrackingBackend>(
         build_logits_steps(answer_ids, vocab_size), 37);
+    std::atomic<int> released_cb_count{0};
     rwkv7_server::InferenceEngine clamped_engine(
         ws_backend, tokenizer, "ws-track", 128, {0, 0}, 512);
     TEST_EQ(clamped_engine.max_decode_batch_size(), 37);
 
-    std::atomic<int> released_cb_count{0};
     clamped_engine.set_prefill_workspace_released_callback([&]() {
       ++released_cb_count;
     });
@@ -465,13 +475,17 @@ int main() {
     TEST_EQ(clamped_engine.resident_prefill_workspace().lt_workspace_bytes, 128ULL << 20);
 
     const auto reclaim_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (clamped_engine.resident_prefill_workspace().total_bytes() != 0 &&
+    while ((clamped_engine.resident_prefill_workspace().total_bytes() != 0 ||
+            ws_backend->active_decode.load() != 0 || ws_backend->active_workspaces.load() != 0 ||
+            released_cb_count.load() == 0) &&
            std::chrono::steady_clock::now() < reclaim_deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     TEST_EQ(clamped_engine.resident_prefill_workspace().total_bytes(), static_cast<std::size_t>(0));
     TEST_EQ(ws_backend->active_workspaces.load(), 0);
     TEST_CHECK(released_cb_count.load() >= 1);
+    TEST_CHECK(ws_backend->decode_allocations.load() > 0);
+    TEST_EQ(ws_backend->active_decode.load(), 0);
 
     std::cout << "rwkv_inference_engine_test passed\n";
     return 0;

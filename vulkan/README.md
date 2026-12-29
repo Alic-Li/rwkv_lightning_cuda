@@ -29,9 +29,15 @@ RWKV_VULKAN_DISABLE_COOP=1 ctest --test-dir build-vulkan --output-on-failure
 - Loads `libvulkan.so.1` dynamically at runtime via `dlopen` (no hard link dependency on Vulkan loader).
 - Automatically prefers discrete GPUs and excludes integrated GPUs when a discrete GPU is present.
 
+The allocator returns a shared slab to Vulkan when its last allocation is freed.
+The allocator test checks that live neighbors survive partial frees and that
+repeated bursts return backing memory to baseline while reusing slab slots.
+
 Optional tests cover FP16 and W8A16 projections, TimeMix, ChannelMix, WKV decode and repeated prefill. The projection checks exercise shape and Split-K changes, three workspace sizes, aligned and offset outputs, partial tiles, empty rank groups and the value residual. The decode test compares state and outputs across batch sizes, including indexed and unaligned state. The prefill test compares logits, shift, WKV state and elapsed counters after each chunk against fresh workspaces. Pass a real model to it.
 
 ```sh
+cmake --build build-vulkan --target rwkv_vulkan_allocator_test
+./build-vulkan/rwkv_vulkan_allocator_test
 cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan_w8a16_projection_test rwkv_vulkan_wkv_decode_test rwkv_vulkan_prefill_replay_test rwkv_vulkan_tmix_decode_test rwkv_vulkan_cmix_decode_test
 # Verify low-rank projection coverage on devices with subgroups wider than 32 lanes.
 ./build-vulkan/rwkv_vulkan_fp16_projection_test --rank-in-only

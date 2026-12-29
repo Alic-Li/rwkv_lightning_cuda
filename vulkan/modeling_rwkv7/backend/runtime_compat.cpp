@@ -888,13 +888,19 @@ struct VkCtx {
         backing_size, 0,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
         slab->buffer, slab->memory, slab->base_bda);
-    const std::size_t si = slabs.size();
+    // Keep live slab indices stable without growing the table on every burst.
+    const auto hole = std::find(slabs.begin(), slabs.end(), nullptr);
+    const std::size_t si = static_cast<std::size_t>(hole - slabs.begin());
     const std::uint64_t bda = slab->base_bda;
     if (slab_size > size) {
       slab->free_list.push_back({size, slab_size - size});
     }
     slabs_by_bda[bda] = si;
-    slabs.push_back(std::move(slab));
+    if (hole == slabs.end()) {
+      slabs.push_back(std::move(slab));
+    } else {
+      *hole = std::move(slab);
+    }
     allocs[bda] = {si, 0, size};
     total_allocated_bytes += size;
     total_slab_bytes += backing_size;
@@ -915,16 +921,19 @@ struct VkCtx {
     total_allocated_bytes -= rec.size;
     auto& slab = slabs[rec.slab_index];
     if (!slab) return;
-    if (slab->dedicated) {
-      slabs_by_bda.erase(slab->base_bda);
-      total_slab_bytes -= slab->backing_size;
-      vkDestroyBuffer(device, slab->buffer, nullptr);
-      vkFreeMemory(device, slab->memory, nullptr);
-      slab.reset();
-      return;
-    }
+    if (!slab->dedicated && !return_range(*slab, rec)) return;
+    slabs_by_bda.erase(slab->base_bda);
+    total_slab_bytes -= slab->backing_size;
+    vkDestroyBuffer(device, slab->buffer, nullptr);
+    vkFreeMemory(device, slab->memory, nullptr);
+    slab.reset();
+  }
+
+  // The guard is not allocatable. A single free range spanning the logical
+  // slab means the last suballocation is gone and we can return it to Vulkan.
+  static bool return_range(Slab& slab, const AllocRecord& rec) {
     // Insert into sorted free-list and coalesce neighbors.
-    auto& fl = slab->free_list;
+    auto& fl = slab.free_list;
     FreeRange nr{rec.offset, rec.size};
     auto pos = std::lower_bound(fl.begin(), fl.end(), nr.offset,
                                 [](const FreeRange& r, std::uint64_t off) { return r.offset < off; });
@@ -937,6 +946,7 @@ struct VkCtx {
       (pos - 1)->size += pos->size;
       fl.erase(pos);
     }
+    return fl.size() == 1 && fl.front().offset == 0 && fl.front().size == slab.size;
   }
 
   void destroy_all() {
@@ -1442,6 +1452,12 @@ std::uint64_t alloc_staging_locked(VkCtx* ctx, std::uint64_t chunk) {
 }  // namespace
 
 namespace rwkv::vk {
+
+AllocatorStats allocator_stats() {
+  VkCtx* ctx = g_state().get_ctx();
+  std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
+  return {ctx->total_allocated_bytes, ctx->total_slab_bytes, ctx->slabs.size()};
+}
 
 bool coop_disabled_by_env() {
   return env_true("RWKV_VULKAN_DISABLE_COOP");

@@ -34,6 +34,14 @@ available prefill batch-size limit from free VRAM and admits requests when capac
 available. `/v1/server/status` reports `prefill_queue` and all `active_requests` while
 retaining `active_request` for compatibility.
 
+CUDA, HIP and Vulkan share the same workspace policy. Once the scheduler clears
+the decode slots, 15 seconds of inactivity releases the decode workspace,
+including scratch buffers used by hybrid prefill. Set `RWKV_PREFILL_WORKSPACE_IDLE_MS`
+to a positive number of milliseconds to adjust the idle timeout for both workspaces.
+The size threshold `RWKV_PREFILL_WORKSPACE_RECLAIM_MB` (default 256 MiB) applies
+only to the separate prefill workspace. Model weights stay resident. The first
+request after reclamation allocates the workspace again.
+
 The server binds to `127.0.0.1` by default. Use `--host 0.0.0.0` only when
 you intentionally want to listen on all IPv4 interfaces.
 

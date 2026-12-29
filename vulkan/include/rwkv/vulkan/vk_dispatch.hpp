@@ -9,6 +9,15 @@
 
 namespace rwkv::vk {
 
+// Device allocator only, excluding driver, staging and graph allocations.
+struct AllocatorStats {
+  std::uint64_t allocated_bytes;
+  std::uint64_t backing_bytes;
+  std::size_t slab_slots;
+};
+
+AllocatorStats allocator_stats();
+
 struct DeviceCaps {
   bool coop_f16 = false;       // 16x16x16 f16 x f16 -> f32 coop matrix, subgroup 32
   bool coop_int8 = false;      // 16x16x{32,16} s8 x s8 -> s32 coop matrix, subgroup 32

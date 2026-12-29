@@ -31,6 +31,13 @@ state 数据库存放在同一目录（同样是当前工作目录）。部署�
 并在有容量时放行请求。`/v1/server/status` 会报告 `prefill_queue` 和所有
 `active_requests`，同时保留 `active_request` 字段以兼容旧客户端。
 
+CUDA、HIP 和 Vulkan 共用工作区回收策略。调度器清空解码槽位后，连续空闲
+15 秒会释放解码工作区，包括混合 prefill 使用的临时缓冲区。设置
+`RWKV_PREFILL_WORKSPACE_IDLE_MS`（正整数，单位为毫秒）可同时调整解码和
+prefill 工作区的空闲超时。独立 prefill 工作区的回收大小阈值
+`RWKV_PREFILL_WORKSPACE_RECLAIM_MB`（默认 256 MiB）仅适用于 prefill。
+模型权重保持常驻。空闲回收后的首个请求需要重新分配工作区。
+
 服务端默认绑定 `127.0.0.1`。仅在你明确希望监听所有 IPv4 接口时才使用
 `--host 0.0.0.0`。
 

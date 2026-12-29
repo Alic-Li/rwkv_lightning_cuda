@@ -342,7 +342,7 @@ target_include_directories(rwkv7_fast_backend_core PRIVATE
 )
 
 if(RWKV7_FAST_BUILD_TESTS)
-  foreach(_test IN ITEMS fp16_projection w8a16_projection wkv_decode prefill_replay tmix_decode cmix_decode)
+  foreach(_test IN ITEMS allocator fp16_projection w8a16_projection wkv_decode prefill_replay tmix_decode cmix_decode)
     add_executable(rwkv_vulkan_${_test}_test EXCLUDE_FROM_ALL "${_vk_root}/test/${_test}_test.cpp")
     target_link_libraries(rwkv_vulkan_${_test}_test PRIVATE rwkv7_fast_backend_core)
     target_include_directories(rwkv_vulkan_${_test}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
