@@ -285,7 +285,7 @@ struct VkGraph {
   VkCommandPool prep_pool = VK_NULL_HANDLE;
   VkCommandBuffer prep_cmd = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
-  bool submitted = false;
+  std::atomic<bool> submitted{false};
   bool valid = false;
   bool capture_failed = false;
   std::mutex wait_mutex;
@@ -663,8 +663,8 @@ struct VkCtx {
   void wait_slot_locked(RwkvVkStream* s, int slot) {
     if (!s->submitted[slot]) return;
     const VkResult wr = vkWaitForFences(device, 1, &s->fence[slot], VK_TRUE, UINT64_MAX);
-    s->submitted[slot] = false;
     check_vk(wr, "vkWaitForFences");
+    s->submitted[slot] = false;
     vkResetFences(device, 1, &s->fence[slot]);
     if (s->slot_seq[slot] > s->completed_seq) s->completed_seq = s->slot_seq[slot];
     harvest_queries_locked(s, slot);
@@ -765,30 +765,27 @@ struct VkCtx {
       wait_slot_locked(s, older);
       wait_slot_locked(s, newer);
       std::vector<VkFence> pending_fences;
-      VkGraph* decode = nullptr;
-      std::unique_lock<std::mutex> wait_lock;
+      std::vector<VkGraph*> pending;
+      std::vector<std::unique_lock<std::mutex>> locks;
       {
         std::lock_guard<std::mutex> glk(graphs_mutex);
         for (auto& [id, g] : graphs) {
           if (g && g->owner_stream == s && g->submitted && g->fence != VK_NULL_HANDLE) {
+            // Pin each graph against cache eviction until its wait succeeds or unwinds.
+            locks.emplace_back(g->wait_mutex);
+            pending.push_back(g.get());
             pending_fences.push_back(g->fence);
-            decode = g.get();
-            g->submitted = false;
           }
         }
-        // Cache eviction can destroy a graph on a different stream. Pin its
-        // fence across the wait without holding the registry or queue mutex.
-        if (predict && pending_fences.size() == 1) {
-          wait_lock = std::unique_lock<std::mutex>(decode->wait_mutex);
-        }
       }
-      if (wait_lock.owns_lock()) {
-        check_vk(decode->decode_wait.wait(device, pending_fences.front()), "decode fence wait");
+      if (predict && pending.size() == 1) {
+        check_vk(pending.front()->decode_wait.wait(device, pending_fences.front()), "decode fence wait");
       } else if (!pending_fences.empty()) {
         check_vk(vkWaitForFences(device, static_cast<std::uint32_t>(pending_fences.size()),
                                  pending_fences.data(), VK_TRUE, UINT64_MAX),
                  "vkWaitForFences");
       }
+      for (auto* g : pending) g->submitted = false;
     }
   }
 
@@ -813,8 +810,8 @@ struct VkCtx {
     std::lock_guard<std::mutex> glk(graphs_mutex);
     for (auto& [id, g] : graphs) {
       if (g && g->submitted) {
-        g->submitted = false;
         check_vk(vkWaitForFences(device, 1, &g->fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        g->submitted = false;
       }
     }
   }
@@ -853,6 +850,7 @@ struct VkCtx {
   void* alloc_device(std::size_t raw_bytes) {
     if (raw_bytes == 0) raw_bytes = kAllocAlign;
     const std::uint64_t size = align_up(static_cast<std::uint64_t>(raw_bytes), kAllocAlign);
+    if (size < raw_bytes) throw std::bad_alloc();
     std::lock_guard<std::mutex> lk(alloc_mutex);
     // Try existing non-dedicated slabs first.
     if (size <= kDefaultSlabSize / 2) {
@@ -879,6 +877,7 @@ struct VkCtx {
     // Allocate a new slab.
     const bool dedicated = size > kDefaultSlabSize / 2;
     const std::uint64_t slab_size = dedicated ? size : kDefaultSlabSize;
+    if (slab_size > UINT64_MAX - kSlabGuardBytes) throw std::bad_alloc();
     const std::uint64_t backing_size = slab_size + kSlabGuardBytes;
     auto slab = std::make_unique<Slab>();
     slab->size = slab_size;
@@ -947,10 +946,17 @@ struct VkCtx {
       } catch (...) {
       }
       if (!device_lost.load(std::memory_order_acquire)) {
-        if (auto pfn_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
-                vkGetDeviceProcAddr(device, "vkDeviceWaitIdle"))) {
-          std::lock_guard<std::mutex> qlk(queue_mutex);
-          pfn_wait_idle(device);
+        auto wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
+            vkGetDeviceProcAddr(device, "vkDeviceWaitIdle"));
+        if (!wait_idle) return;
+        std::lock_guard<std::mutex> qlk(queue_mutex);
+        const VkResult result = wait_idle(device);
+        if (result == VK_ERROR_DEVICE_LOST) {
+          device_lost.store(true, std::memory_order_release);
+        } else if (result != VK_SUCCESS) {
+          std::fprintf(stderr, "vkDeviceWaitIdle failed (%d), retaining Vulkan resources\n",
+                       static_cast<int>(result));
+          return;
         }
       }
     }
@@ -1046,6 +1052,15 @@ struct GlobalState {
   void shutdown() {
     std::lock_guard<std::mutex> lk(mutex);
     g_state_alive.store(false, std::memory_order_release);
+    // Keep the parent instance alive too if a device could still be busy at exit.
+    for (auto& ctx : contexts) {
+      if (!ctx) continue;
+      ctx->destroy_all();
+      if (ctx->device != VK_NULL_HANDLE) {
+        ctx.release();
+        enum_instance = VK_NULL_HANDLE;
+      }
+    }
     contexts.clear();
     if (enum_instance != VK_NULL_HANDLE) {
       vkDestroyInstance(enum_instance, nullptr);
@@ -1880,9 +1895,9 @@ bool graph_replay(cudaStream_t stream, std::uint64_t graph_id) {
   ctx->submit_locked(s, false);
 
   if (g->submitted) {
-    g->submitted = false;
     ctx->check_vk(vkWaitForFences(ctx->device, 1, &g->fence, VK_TRUE, UINT64_MAX),
                   "graph vkWaitForFences");
+    g->submitted = false;
   }
 
   VkCommandBuffer cmds[2];
@@ -2296,6 +2311,9 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
         try {
           ctx->sync_stream(stream);
         } catch (...) {
+          if (!ctx->device_lost.load(std::memory_order_acquire)) {
+            return set_err(cudaErrorUnknown);
+          }
         }
       }
       std::vector<std::unique_ptr<VkGraph>> dead_graphs;
