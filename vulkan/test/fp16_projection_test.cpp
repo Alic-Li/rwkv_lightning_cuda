@@ -437,7 +437,7 @@ static void check_vocabulary_head() {
   Buffer<half> x(rows * k);
   Buffer<float> y((rows + 1) * n);
   std::vector<half> block(chunk * k, half(0));
-  auto leading = [](int r, int j) { return 1 + (73 * j + 17 * r) % chunk; };
+  auto leading = [=](int r, int j) { return 1 + (73 * j + 17 * r) % chunk; };
   for (int j = 0; j < chunk; ++j)
     for (int r = 0; r < rows; ++r) block[j * k + r] = half(leading(r, j));
   for (int col = 0; col < n; col += chunk) {
