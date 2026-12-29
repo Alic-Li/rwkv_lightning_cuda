@@ -20,7 +20,7 @@ RWKV-7 serving and parameter-efficient training with native C++17 GPU backends. 
 - **OpenMOSE MTP** supports batched decode (1–128 active rows) on CUDA and [ROCm/HIP](docs/run.md#mtp-hip) for the shared G1l, G1m and G1n 7.2B architecture. Pair PTH, W4, W6 or W8 with draft weights trained on the matching base checkpoint. Enable with `--mtp-path`. Defaults are `--mtp-max-batch-size 32 --mtp-k 6 --mtp-min-confidence 0.4 --mtp-copy-match 4` (packed multi-batch clamps to `min(k, 3)`), with W8A16 drafter quantization, sparse FFN and variable-width CUDA/HIP Graphs enabled by default on CUDA SM≥80 and HIP `gfx90a`. [Run and benchmark](docs/run.md#mtp) · [Architecture and implementation](docs/mtp.md)
 - **[MTP fine-tuning on CUDA](src/mtp_train/README.md)** loads existing draft weights with `--mtp-init` and freezes the main model. A starting point for fine-tuning is `--lr 2e-5 --lr-final 2e-6 --warmup-steps 10`.
 - **AMD ROCm/HIP** — select the backend at build time with `-DRWKV_GPU_BACKEND=HIP`. The repository documents MI250 (`gfx90a`) inference and includes HIP BF16 training kernels for NoRA, MiSS, and State Tuning. Linux/Windows release bundles cover CUDA and Vulkan. [HIP build and validation](hip/doc/README.md)
-- **Vulkan inference** builds with `-DRWKV_GPU_BACKEND=VULKAN`. See [build and CMix settings](vulkan/README.md). HTTP comparisons with [CUDA on RTX PRO 6000](vulkan/doc/HTTP_7B_pro6000.md) and [HIP on Radeon Pro W7900](vulkan/doc/HTTP_7B_w7900.md) report default and dense runs separately.
+- **Vulkan inference** builds with `-DRWKV_GPU_BACKEND=VULKAN`. See [build and CMix settings](https://github.com/Alic-Li/rwkv_lightning_cuda/blob/main/vulkan/README.md).
 
 ## Inference, PEFT, and online RL
 

@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: Test release recovery and online RL client
         run: |
-          python3 -m unittest discover -s tools/ci -p 'test_*.py'
+          python3 -m unittest discover -b -s tools/ci -p 'test_*.py'
           python3 -m unittest discover -s test/training -p 'online_rl_client_test.py'
       - name: Read and validate VERSION
         id: version

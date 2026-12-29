@@ -38,10 +38,14 @@ class ReleaseResourceTests(unittest.TestCase):
                     for doc in (ROOT / "docs").rglob("*"):
                         if doc.is_file() and doc.name != excluded:
                             self.assertEqual((out / doc.relative_to(ROOT)).read_bytes(), doc.read_bytes())
-                    for page in [out / "README.md", out / "README_zh.md", *(out / skill).rglob("*.md")]:
+                    self.assertFalse((out / "vulkan/doc").exists())
+                    pages = [out / "README.md", out / "README_zh.md",
+                             out / "docs/releasing.md", out / "docs/releasing.zh-CN.md",
+                             *(out / skill).rglob("*.md")]
+                    for page in pages:
                         for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", page.read_text(encoding="utf-8")):
                             if "://" not in link:
-                                self.assertTrue((page.parent / link).is_file(), f"{page.name}: {link}")
+                                self.assertTrue((page.parent / link).is_file(), f"{page.relative_to(out)}: {link}")
                     for pattern in ("assets/*.png", "assets/*.svg"):
                         for image in ROOT.glob(pattern):
                             packaged = out / image.relative_to(ROOT)

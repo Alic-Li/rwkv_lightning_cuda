@@ -38,7 +38,7 @@ CI 还在 Ubuntu 24.04 和 Windows Server 2022 上分别构建 `*-linux-x64-vulk
 `tools/ci/build_vulkan.py` 只打包推理服务、词表、运行库、启动脚本和许可说明。CI 解压后检查版本和启动脚本的 `--help`，实际推理需要支持 Vulkan 的驱动和模型。
 
 将一个 `.pth` 或 `.rwkvq` 模型放进解压后的 `bundle/`，Linux 运行 `./start.sh`，Windows 双击 `start.cmd`。也可以执行 `./start.sh /path/to/model.pth --port 8001` 或将模型拖到 `start.cmd` 上。默认地址为 `http://127.0.0.1:8000/v1/models`。无需安装 CUDA、Python 或 Vulkan SDK。
-本地构建见 [Vulkan README](../vulkan/README.md)。
+本地构建见 [Vulkan README](https://github.com/Alic-Li/rwkv_lightning_cuda/blob/main/vulkan/README.md)。
 
 ## CUDA 安装包内容与使用
 

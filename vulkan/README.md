@@ -83,7 +83,7 @@ Vulkan uses the shared W8 tables, without CUDA's device-specific tune cache. Spa
 
 The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
 
-The [historical 7.2B](doc/HTTP_7B.md) and [2.9B](doc/HTTP_E2E.md) RTX PRO 6000 results predate this change. Older 7.2B Vulkan runs could skip zeros even with `off`. The 2.9B W8 comparison used `off` on both servers. Neither chart estimates current default performance.
+Older 7.2B Vulkan runs could skip zeros even with `off`. The 2.9B W8 comparison used `off` on both servers. These older results do not reflect current default performance.
 
 <details>
 <summary>Earlier measurements and kernel experiments</summary>
@@ -124,7 +124,7 @@ The [historical 7.2B](doc/HTTP_7B.md) and [2.9B](doc/HTTP_E2E.md) RTX PRO 6000 r
 
 [Wave 47](doc/WAVE47.md) measures the FFN projection changes and the B256 slowdown beyond 360 steps. [Wave 46](doc/WAVE46.md) covers clamped tensor addressing, wider RKV tiles and sustained decode. [Wave 45](doc/WAVE45.md) covers the low-rank input optimization and full state regression. [Wave 44](doc/WAVE44.md) compares FP16 Vulkan and CUDA on the G1n 7.2B checkpoint.
 
-See the [2.9B Vulkan and CUDA HTTP comparison](doc/HTTP_E2E.md) for first text latency, end-to-end throughput, concurrent requests and sampling results. The [HTTP client](test/bench_http.py) checks token counts and completion reasons. [Wave 43](doc/WAVE43.md) covers model-only decode and numerical validation.
+The [HTTP client](test/bench_http.py) checks token counts and completion reasons. [Wave 43](doc/WAVE43.md) covers model-only decode and numerical validation.
 
 See [Wave 28 decode measurements](doc/WAVE28.md), [Wave 27 decode measurements](doc/WAVE27.md), [Wave 26 decode measurements](doc/WAVE26.md), [Wave 25 decode measurements](doc/WAVE25.md), [Wave 24 decode measurements](doc/WAVE24.md), [Wave 23 small-batch decode](doc/WAVE23.md), [Wave 22 decode measurements](doc/WAVE22.md), [Wave 21 decode measurements](doc/WAVE21.md) and [Wave 20 prefill and numerical checks](doc/WAVE20.md).
 

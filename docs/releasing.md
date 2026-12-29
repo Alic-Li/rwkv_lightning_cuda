@@ -44,7 +44,7 @@ CI also builds `*-linux-x64-vulkan.tar.gz` on Ubuntu 24.04 and `*-windows-x64-vu
 `tools/ci/build_vulkan.py` packages the inference server, vocabulary, runtime libraries, startup script and notices. CI extracts each archive and checks the version and startup script with `--help`. Inference requires a Vulkan graphics driver and a model.
 
 Put one `.pth` or `.rwkvq` model in the extracted `bundle/`. Run `./start.sh` on Linux or double-click `start.cmd` on Windows. You can also run `./start.sh /path/to/model.pth --port 8001` or drag a model onto `start.cmd`. Check `http://127.0.0.1:8000/v1/models` with the default settings. No CUDA, Python or Vulkan SDK installation is required.
-See the [Vulkan README](../vulkan/README.md) for local builds.
+See the [Vulkan README](https://github.com/Alic-Li/rwkv_lightning_cuda/blob/main/vulkan/README.md) for local builds.
 
 ## CUDA package contents and use
 
