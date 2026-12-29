@@ -2545,10 +2545,10 @@ void linear_orig_8w_bn128_bk64_kernel(
 }
 
 // 4-warp FP16 NN Split-K Tensor Core MMA (Y[M, N] = X[M, K] @ W[K, N]) for tall-K skinny-N
-// decode projections (e.g. ffn_value at M=16..128 where cuBLASLt underfills SMs at 8.3% occ):
+// decode projections (e.g. ffn_value at M=16..128 where cuBLASLt underfills SMs at 8.4% occ):
 // - Both X[BM,64] and W[64,64] are 128B/row XOR-swizzled -> 0% LDGSTS excess, 0% ldmatrix.trans BC.
-// - 24 KiB (BM=32 -> 4 CTAs/SM = 33.3% occ) / 32 KiB (BM=64 -> 3 CTAs/SM = 25% occ).
-// - Non-atomic FP32 split-K partials avoid memset and atomic contention.
+// - Dynamic SMEM enables 3-stage true async overlap (36 KiB BM=32 / 48 KiB BM=64 -> 2 CTAs/SM).
+// - Zero-BC out_f32 stride (BN+4) + non-atomic FP32 split-K partials avoid memset and atomics.
 template <int BM, int STAGES, int MIN_BLOCKS>
 __global__ __launch_bounds__(128, MIN_BLOCKS)
 void linear_nn_f16_mma_kernel(
@@ -2587,18 +2587,13 @@ void linear_nn_f16_mma_kernel(
   const int warp_m = warp >> 1;
   const int warp_n = warp & 1;
 
-  constexpr int kOutStride = BN + 8;
-  union Smem {
-    struct {
-      __align__(128) __half x[STAGES][BM * BK];
-      __align__(128) __half w[STAGES][BK * BN];
-    } pipes;
-    __align__(128) float out_f32[BM][kOutStride];
-    __align__(128) __half out_h16[BM][kOutStride];
-  };
-  __shared__ Smem smem;
-  auto& x_shared = smem.pipes.x;
-  auto& w_shared = smem.pipes.w;
+  constexpr int kOutF32Stride = BN + 4;  // (64+4)%32==4 -> 0% BC on float2 stores
+  constexpr int kOutH16Stride = BN + 8;
+  extern __shared__ unsigned char dyn_smem[];
+  __half* x_shared = reinterpret_cast<__half*>(dyn_smem);
+  __half* w_shared = x_shared + STAGES * BM * BK;
+  float* out_f32 = reinterpret_cast<float*>(dyn_smem);
+  __half* out_h16 = reinterpret_cast<__half*>(dyn_smem);
 
   float acc[M_SUBS][N_SUBS][4];
 #pragma unroll
@@ -2613,6 +2608,8 @@ void linear_nn_f16_mma_kernel(
   auto fetch_stage = [&](int stage, int tile, bool pred) {
     if (pred) {
       const int k_base = (local_k_begin + tile) * BK;
+      __half* x_stage = x_shared + stage * (BM * BK);
+      __half* w_stage = w_shared + stage * (BK * BN);
       constexpr int x_segs = BM * CHUNKS;
 #pragma unroll
       for (int idx = tid; idx < x_segs; idx += THREADS) {
@@ -2621,7 +2618,7 @@ void linear_nn_f16_mma_kernel(
         const int gr = block_m + row;
         const int safe_r = (gr < M) ? gr : (M - 1);
         lr_cp_async_16_z(
-            lr_smem_addr<BK>(x_shared[stage], row, ch),
+            lr_smem_addr<BK>(x_stage, row, ch),
             xp + static_cast<int64_t>(safe_r) * K + k_base + ch * 8,
             (gr < M) ? 16 : 0);
       }
@@ -2633,7 +2630,7 @@ void linear_nn_f16_mma_kernel(
         const int gk = k_base + row;
         const int gn = block_n + ch * 8;
         lr_cp_async_16_z(
-            lr_smem_addr<BN>(w_shared[stage], row, ch),
+            lr_smem_addr<BN>(w_stage, row, ch),
             wp + static_cast<int64_t>(gk) * N + gn,
             16);
       }
@@ -2642,19 +2639,21 @@ void linear_nn_f16_mma_kernel(
   };
 
   auto load_ab = [&](int stage, int kp, uint32_t (&a)[M_SUBS][4], uint32_t (&b)[8]) {
+    __half* x_stage = x_shared + stage * (BM * BK);
+    __half* w_stage = w_shared + stage * (BK * BN);
 #pragma unroll
     for (int m = 0; m < M_SUBS; ++m) {
       const int row = (warp_m * M_SUBS + m) * 16 + (lane & 15);
       const int ch = kp * 2 + (lane >> 4);
       lr_ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
-                     lr_smem_addr<BK>(x_shared[stage], row, ch));
+                     lr_smem_addr<BK>(x_stage, row, ch));
     }
     const int k_row = kp * 16 + (lane & 15);
 #pragma unroll
     for (int ns = 0; ns < 2; ++ns) {
       const int n_ch = warp_n * 4 + ns * 2 + (lane >> 4);
       lr_ldmatrix_x4_trans(b[ns * 4 + 0], b[ns * 4 + 1], b[ns * 4 + 2], b[ns * 4 + 3],
-                           lr_smem_addr<BN>(w_shared[stage], k_row, n_ch));
+                           lr_smem_addr<BN>(w_stage, k_row, n_ch));
     }
   };
 
@@ -2721,8 +2720,8 @@ void linear_nn_f16_mma_kernel(
 #pragma unroll
       for (int ns = 0; ns < N_SUBS; ++ns) {
         const int lc = (warp_n * N_SUBS + ns) * 8 + 2 * rl;
-        *reinterpret_cast<float2*>(&smem.out_f32[lr0][lc]) = make_float2(acc[m][ns][0], acc[m][ns][1]);
-        *reinterpret_cast<float2*>(&smem.out_f32[lr1][lc]) = make_float2(acc[m][ns][2], acc[m][ns][3]);
+        *reinterpret_cast<float2*>(out_f32 + lr0 * kOutF32Stride + lc) = make_float2(acc[m][ns][0], acc[m][ns][1]);
+        *reinterpret_cast<float2*>(out_f32 + lr1 * kOutF32Stride + lc) = make_float2(acc[m][ns][2], acc[m][ns][3]);
       }
     }
     __syncthreads();
@@ -2735,7 +2734,7 @@ void linear_nn_f16_mma_kernel(
       const int gr = block_m + lr;
       if (gr < M) {
         *reinterpret_cast<float4*>(dst_sk + static_cast<int64_t>(gr) * N + block_n + lc) =
-            *reinterpret_cast<const float4*>(&smem.out_f32[lr][lc]);
+            *reinterpret_cast<const float4*>(out_f32 + lr * kOutF32Stride + lc);
       }
     }
   } else {
@@ -2746,9 +2745,9 @@ void linear_nn_f16_mma_kernel(
 #pragma unroll
       for (int ns = 0; ns < N_SUBS; ++ns) {
         const int lc = (warp_n * N_SUBS + ns) * 8 + 2 * rl;
-        *reinterpret_cast<__half2*>(&smem.out_h16[lr0][lc]) =
+        *reinterpret_cast<__half2*>(out_h16 + lr0 * kOutH16Stride + lc) =
             __floats2half2_rn(acc[m][ns][0], acc[m][ns][1]);
-        *reinterpret_cast<__half2*>(&smem.out_h16[lr1][lc]) =
+        *reinterpret_cast<__half2*>(out_h16 + lr1 * kOutH16Stride + lc) =
             __floats2half2_rn(acc[m][ns][2], acc[m][ns][3]);
       }
     }
@@ -2761,7 +2760,7 @@ void linear_nn_f16_mma_kernel(
       const int gr = block_m + lr;
       if (gr < M) {
         *reinterpret_cast<uint4*>(yp + static_cast<int64_t>(gr) * N + block_n + lc) =
-            *reinterpret_cast<const uint4*>(&smem.out_h16[lr][lc]);
+            *reinterpret_cast<const uint4*>(out_h16 + lr * kOutH16Stride + lc);
       }
     }
   }
@@ -3292,11 +3291,21 @@ inline void launch_f16_nn_mma(
   float* partial = (sk > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
   (void)workspace_bytes;
   if (M <= 32) {
-    linear_nn_f16_mma_kernel<32, 2, 4>
-        <<<dim3(N / 64, ceil_div(M, 32), sk), 128, 0, stream>>>(M, K, N, x, weight, y, partial);
+    constexpr std::size_t smem32 = 3u * (32u * 64u + 64u * 64u) * sizeof(half);  // 36 KiB
+    linear_nn_f16_mma_kernel<32, 3, 2>
+        <<<dim3(N / 64, ceil_div(M, 32), sk), 128, smem32, stream>>>(M, K, N, x, weight, y, partial);
   } else {
-    linear_nn_f16_mma_kernel<64, 2, 3>
-        <<<dim3(N / 64, ceil_div(M, 64), sk), 128, 0, stream>>>(M, K, N, x, weight, y, partial);
+    constexpr std::size_t smem64 = 3u * (64u * 64u + 64u * 64u) * sizeof(half);  // 48 KiB
+    static bool attr_set = false;
+    if (!attr_set) {
+      (void)cudaFuncSetAttribute(
+          linear_nn_f16_mma_kernel<64, 3, 2>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(smem64));
+      attr_set = true;
+    }
+    linear_nn_f16_mma_kernel<64, 3, 2>
+        <<<dim3(N / 64, ceil_div(M, 64), sk), 128, smem64, stream>>>(M, K, N, x, weight, y, partial);
   }
   if (sk > 1) {
     const std::size_t vec4_count = (static_cast<std::size_t>(M) * N) >> 2;
@@ -3496,9 +3505,9 @@ void linear_f16_lt_best_impl(
              reinterpret_cast<std::uintptr_t>(y)) & 15u) == 0);
       if (custom_nn_ok) {
         const int max_sk = std::min(4, std::max(1, (K / 64) / 4));
-        int cand_sk[3];
+        int cand_sk[4];
         int num_cands = 0;
-        for (int sk : {1, 2, 4}) {
+        for (int sk : {1, 2, 3, 4}) {
           if (sk > max_sk) continue;
           const std::size_t need = (sk > 1) ? (static_cast<std::size_t>(sk) * M * N * sizeof(float)) : 0;
           if (need <= cap_ws && (sk == 1 || workspace != nullptr)) {
@@ -3535,7 +3544,7 @@ void linear_f16_lt_best_impl(
             return ms;
           };
           float blas_samples[5];
-          float mma_samples[3][5];
+          float mma_samples[4][5];
           for (int rep = 0; rep < 5; ++rep) {
             blas_samples[rep] = burst_ms(run_blas_winner);
             for (int ci = 0; ci < num_cands; ++ci) {

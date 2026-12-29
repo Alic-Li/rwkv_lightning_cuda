@@ -302,8 +302,22 @@ W8A16TuneCacheData tune_w8a16_model(
       check_cuda(cudaMemcpyAsync(x.p, host_x.data(), host_x.size() * sizeof(half),
                                  cudaMemcpyHostToDevice, stream), "copy W8A16 tuning x");
       check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning x");
-      // Interleave samples across split_k = {1, 2, 4} so GPU boost-clock transitions
-      // affect all candidates equally instead of biasing earlier/later split_k values.
+      const int sm_count = std::max(1, rwkv7_w8a16_device_info().sm_count);
+      const int m64 = (M + 63) / 64;
+      const int n128 = shape.N / 128;
+      // Wide PackedNK shapes that already saturate SMs (head N/128 >= 4*SM, or M>=64 with
+      // m64*n128 >= 2*SM such as 7.2B ffn_key) never benefit from split-K's multi-MB FP32
+      // scratch + atomicAdd + epilogue overhead; pin split_k=1 so clock jitter cannot poison cache.
+      if (shape.layout == W8BLayout::PackedNK &&
+          (n128 >= sm_count * 4 || (M >= 64 && m64 * n128 >= sm_count * 2))) {
+        rwkv7_w8a16_tuning_set(shape.K, shape.N, shape.layout, M, 1);
+        cache.records.push_back({shape.K, shape.N, shape.layout, M, 1});
+        std::cout << "w8a16_tune_selected linear=" << shape.name << " M=" << M
+                  << " split_k=1 ms=0 (saturated)\n";
+        continue;
+      }
+      // Interleave samples in palindromic order (1,2,4 then 4,2,1) across 6 reps so
+      // monotonic GPU thermal/boost-clock ramps affect all split_k candidates symmetrically.
       constexpr std::array<int, 3> kSplits{1, 2, 4};
       for (int split_k : kSplits) {
         for (int warmup = 0; warmup < 4; ++warmup) {
@@ -313,26 +327,28 @@ W8A16TuneCacheData tune_w8a16_model(
         }
       }
       check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning warmup");
-      std::array<std::array<double, 5>, 3> split_samples{};
-      for (int rep = 0; rep < 5; ++rep) {
-        for (std::size_t si = 0; si < kSplits.size(); ++si) {
+      std::array<std::array<double, 6>, 3> split_samples{};
+      for (int rep = 0; rep < 6; ++rep) {
+        for (std::size_t step = 0; step < kSplits.size(); ++step) {
+          const std::size_t si = (rep & 1) ? (kSplits.size() - 1 - step) : step;
           split_samples[si][rep] = tune_linear_once(
               stream, M, shape, x.p, y.p, workspace.p, workspace.n, kSplits[si]);
         }
       }
+      // Narrow-N shapes (N/128 < SM, e.g. ffn_value) underfill SMs without split-K and benefit
+      // from a tighter (>=2%) step-up margin; wider shapes keep >=5% hysteresis.
+      const double step_margin = (n128 < sm_count) ? 0.98 : 0.95;
       double best_ms = std::numeric_limits<double>::infinity();
       int best_split = 1;
       for (std::size_t si = 0; si < kSplits.size(); ++si) {
         const int split_k = kSplits[si];
         auto& samples = split_samples[si];
         std::sort(samples.begin(), samples.end());
-        const double elapsed = samples[samples.size() / 2];
+        const double elapsed = 0.5 * (samples[2] + samples[3]);
         std::cout << "w8a16_tune linear=" << shape.name << " K=" << shape.K
                   << " N=" << shape.N << " layout=" << w8a16_layout_name(shape.layout)
                   << " M=" << M << " split_k=" << split_k << " ms=" << elapsed << "\n";
-        // Higher split_k adds memset + reduction launches and extra workspace traffic,
-        // so require a clear (>=5%) win before stepping up from a smaller split_k.
-        const double threshold_ms = (split_k > best_split) ? best_ms * 0.95 : best_ms;
+        const double threshold_ms = (split_k > best_split) ? best_ms * step_margin : best_ms;
         if (elapsed < threshold_ms) {
           best_ms = elapsed;
           best_split = split_k;

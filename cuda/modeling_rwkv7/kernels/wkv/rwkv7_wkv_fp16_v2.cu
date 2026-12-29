@@ -1123,6 +1123,42 @@ __device__ __forceinline__ void dplr_ldmatrix_x2_trans(
 
 constexpr int kMatStride = 20;  // 20 floats/row -> 0% BC on A loads in m16n8k8 TF32
 
+// Compute one 16x8 column half (nb in {0,1}) of D = (A + add_id_a*I) * (B + add_id_b*I)
+// using 1 warp (2 TF32 MMAs, half the latency & half the accumulator registers of mm16x16).
+__device__ __forceinline__ void dplr_tf32_mm16x8(
+    const float* A, bool add_id_a,
+    const float* B, bool add_id_b,
+    float (&c)[4],
+    int nb, int g, int tl) {
+  c[0] = 0.0f; c[1] = 0.0f; c[2] = 0.0f; c[3] = 0.0f;
+  const int n = nb * 8 + g;
+#pragma unroll
+  for (int kb = 0; kb < 2; ++kb) {
+    const int k0 = kb * 8 + tl;
+    const int k1 = k0 + 4;
+    const float fa0 = A[g * kMatStride + k0]       + (add_id_a && (g == k0)     ? 1.0f : 0.0f);
+    const float fa1 = A[(g + 8) * kMatStride + k0] + (add_id_a && (g + 8 == k0) ? 1.0f : 0.0f);
+    const float fa2 = A[g * kMatStride + k1]       + (add_id_a && (g == k1)     ? 1.0f : 0.0f);
+    const float fa3 = A[(g + 8) * kMatStride + k1] + (add_id_a && (g + 8 == k1) ? 1.0f : 0.0f);
+    const float fb0 = B[k0 * kMatStride + n]       + (add_id_b && (k0 == n)     ? 1.0f : 0.0f);
+    const float fb1 = B[k1 * kMatStride + n]       + (add_id_b && (k1 == n)     ? 1.0f : 0.0f);
+    dplr_mma_m16n8k8_tf32(
+        c[0], c[1], c[2], c[3],
+        dplr_f32_to_tf32(fa0), dplr_f32_to_tf32(fa1),
+        dplr_f32_to_tf32(fa2), dplr_f32_to_tf32(fa3),
+        dplr_f32_to_tf32(fb0), dplr_f32_to_tf32(fb1));
+  }
+}
+
+__device__ __forceinline__ void dplr_tf32_mm16x8_store(
+    const float (&c)[4], float* D, int nb, int g, int tl) {
+  const int n0 = nb * 8 + 2 * tl;
+  D[g * kMatStride + n0]           = c[0];
+  D[g * kMatStride + n0 + 1]       = c[1];
+  D[(g + 8) * kMatStride + n0]     = c[2];
+  D[(g + 8) * kMatStride + n0 + 1] = c[3];
+}
+
 // Compute D[16][20] = (A + add_id_a*I) * (B + add_id_b*I) using 1 warp (4 TF32 MMAs).
 // A, B, D use row stride kMatStride = 20 floats; D must not alias A or B.
 __device__ __forceinline__ void dplr_tf32_mm16x16(
@@ -1558,67 +1594,68 @@ __global__ __launch_bounds__(256, 2) void wkv_fp16_chunk_dplr_fused_kernel(
       }
     }
 
-    if (warp_id < 2) {
+    // 4-warp column-split Neumann doubling (warps 0-1 = nb 0/1 of mat A, warps 2-3 = nb 0/1 of mat B):
+    // halves serial latency of all 5 16x16 TF32 matmuls, writes Inv_f16 & Q_f16 directly from
+    // registers (eliminating SMEM write+read round-trips), while warps 4-5 convert Pb_f16 & Pk_f16.
+    if (warp_id < 4) {
       float* const M_f32 = mat_f32 + 0 * kMatElems;
       float* const L_f32 = mat_f32 + 1 * kMatElems;
       float* const t0    = inv_tmp + 0 * kMatElems;
       float* const t1    = inv_tmp + 1 * kMatElems;
       float* const t2    = inv_tmp + 2 * kMatElems;
+      const int nb = warp_id & 1;
+      const int s2 = nb * 4 + tl;
+      const int s0 = s2 * 2;
+      float c[4];
 
-      if (warp_id == 0) {
-        dplr_tf32_mm16x16(M_f32, false, M_f32, false, t0, g, tl);
+      if (warp_id < 2) {
+        dplr_tf32_mm16x8(M_f32, false, M_f32, false, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, t0, nb, g, tl);
       }
-      asm volatile("bar.sync 1, 64;" ::: "memory");
+      asm volatile("bar.sync 1, 128;" ::: "memory");
 
-      if (warp_id == 0) {
-        dplr_tf32_mm16x16(M_f32, true, t0, true, t1, g, tl);
+      if (warp_id < 2) {
+        dplr_tf32_mm16x8(M_f32, true, t0, true, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, t1, nb, g, tl);
       } else {
-        dplr_tf32_mm16x16(t0, false, t0, false, t2, g, tl);
+        dplr_tf32_mm16x8(t0, false, t0, false, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, t2, nb, g, tl);
       }
-      asm volatile("bar.sync 1, 64;" ::: "memory");
+      asm volatile("bar.sync 1, 128;" ::: "memory");
 
-      if (warp_id == 0) {
-        dplr_tf32_mm16x16(t1, false, t2, true, t0, g, tl);
+      if (warp_id < 2) {
+        dplr_tf32_mm16x8(t1, false, t2, true, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, t0, nb, g, tl);
       } else {
-        dplr_tf32_mm16x16(t2, false, t2, false, M_f32, g, tl);
+        dplr_tf32_mm16x8(t2, false, t2, false, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, M_f32, nb, g, tl);
       }
-      asm volatile("bar.sync 1, 64;" ::: "memory");
+      asm volatile("bar.sync 1, 128;" ::: "memory");
 
-      if (warp_id == 0) {
-        dplr_tf32_mm16x16(t0, false, M_f32, true, t1, g, tl);
-      }
-      asm volatile("bar.sync 1, 64;" ::: "memory");
-
-      if (warp_id == 0) {
+      if (warp_id < 2) {
+        dplr_tf32_mm16x8(t0, false, M_f32, true, c, nb, g, tl);
+        dplr_tf32_mm16x8_store(c, t1, nb, g, tl);
         half2* const Inv_h2 = reinterpret_cast<half2*>(Inv_f16);
-#pragma unroll
-        for (int nb = 0; nb < 2; ++nb) {
-          const int s2 = nb * 4 + tl;
-          const int s0 = s2 * 2;
-          const float v00 = (g     >= s0)     ? t1[g * kMatStride + s0]           : 0.0f;
-          const float v01 = (g     >= s0 + 1) ? t1[g * kMatStride + s0 + 1]       : 0.0f;
-          const float v10 = (g + 8 >= s0)     ? t1[(g + 8) * kMatStride + s0]     : 0.0f;
-          const float v11 = (g + 8 >= s0 + 1) ? t1[(g + 8) * kMatStride + s0 + 1] : 0.0f;
-          Inv_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(v00, v01);
-          Inv_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(v10, v11);
-        }
-      } else {
-        dplr_tf32_mm16x16(t1, false, L_f32, false, t2, g, tl);
-        __syncwarp();
-        half2* const Q_h2 = reinterpret_cast<half2*>(Q_f16);
-#pragma unroll
-        for (int nb = 0; nb < 2; ++nb) {
-          const int s2 = nb * 4 + tl;
-          const int s0 = s2 * 2;
-          const float q00 = (g     > s0)     ? t2[g * kMatStride + s0]           : 0.0f;
-          const float q01 = (g     > s0 + 1) ? t2[g * kMatStride + s0 + 1]       : 0.0f;
-          const float q10 = (g + 8 > s0)     ? t2[(g + 8) * kMatStride + s0]     : 0.0f;
-          const float q11 = (g + 8 > s0 + 1) ? t2[(g + 8) * kMatStride + s0 + 1] : 0.0f;
-          Q_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(q00, q01);
-          Q_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(q10, q11);
-        }
+        const float v00 = (g     >= s0)     ? c[0] : 0.0f;
+        const float v01 = (g     >= s0 + 1) ? c[1] : 0.0f;
+        const float v10 = (g + 8 >= s0)     ? c[2] : 0.0f;
+        const float v11 = (g + 8 >= s0 + 1) ? c[3] : 0.0f;
+        Inv_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(v00, v01);
+        Inv_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(v10, v11);
       }
-    } else if (warp_id == 2) {
+      asm volatile("bar.sync 1, 128;" ::: "memory");
+
+      if (warp_id >= 2) {
+        dplr_tf32_mm16x8(t1, false, L_f32, false, c, nb, g, tl);
+        half2* const Q_h2 = reinterpret_cast<half2*>(Q_f16);
+        const float q00 = (g     > s0)     ? c[0] : 0.0f;
+        const float q01 = (g     > s0 + 1) ? c[1] : 0.0f;
+        const float q10 = (g + 8 > s0)     ? c[2] : 0.0f;
+        const float q11 = (g + 8 > s0 + 1) ? c[3] : 0.0f;
+        Q_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(q00, q01);
+        Q_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(q10, q11);
+      }
+    } else if (warp_id == 4) {
       const float* const Pb_f32 = mat_f32 + 2 * kMatElems;
       half2* const Pb_h2 = reinterpret_cast<half2*>(Pb_f16);
 #pragma unroll
@@ -1628,7 +1665,7 @@ __global__ __launch_bounds__(256, 2) void wkv_fp16_chunk_dplr_fused_kernel(
         Pb_h2[swz_h2_16x8(g,     s2)] = __floats2half2_rn(Pb_f32[g * kMatStride + s0],       Pb_f32[g * kMatStride + s0 + 1]);
         Pb_h2[swz_h2_16x8(g + 8, s2)] = __floats2half2_rn(Pb_f32[(g + 8) * kMatStride + s0], Pb_f32[(g + 8) * kMatStride + s0 + 1]);
       }
-    } else if (warp_id == 3) {
+    } else if (warp_id == 5) {
       const float* const Pk_f32 = mat_f32 + 3 * kMatElems;
       half2* const Pk_h2 = reinterpret_cast<half2*>(Pk_f16);
 #pragma unroll

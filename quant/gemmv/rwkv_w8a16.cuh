@@ -16,7 +16,7 @@ enum class W8BLayout {
   PackedNK,
 };
 
-inline constexpr int kTuneVersion = 7;
+inline constexpr int kTuneVersion = 8;
 
 struct W8A16DeviceInfo {
   int sm_count = 1;
@@ -47,6 +47,16 @@ void rwkv7_w8a16_linear_relu2_launch(
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0);
+
+// Direct FP32-output PackedNK linear (e.g. vocab head logits -> out.values.p),
+// rounding through FP16 for bit-exact parity while eliminating the intermediate
+// FP16 logits write/read round-trip and f16_to_f32_kernel launch. Returns false
+// when unsupported so callers can fall back to FP16 + f16_to_f32.
+bool rwkv7_w8a16_linear_f32_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const std::int8_t* qweight, const half* scale,
+    W8BLayout layout, float* y_f32, void* workspace = nullptr,
+    std::size_t workspace_bytes = 0);
 
 // Fused 3-way PackedNK M==1 GEMV (e.g., att_receptance + att_key + att_value).
 void rwkv7_w8a16_linear_3way_m1_launch(

@@ -1098,28 +1098,41 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
 
   const int head_rows = (ctx.mode == ForwardMode::Varlen) ? ctx.num_outputs : output_rows;
   if (head_rows > 0) {
-    PathConfig head_path;
-    head_path.rows = head_rows;
-    head_path.use_batched_rkv = false;
-    head_path.cmix = CmixMode::Dense;
-    const int profile_head = profiler.begin(stream, "head");
-    linear_orig_layout_launch(
-        stream, head_path, LinearGroup::Head, head_rows, C, V, buf.final_x,
-        weights.head_w, lt_workspace.p, lt_workspace.n, buf.logits_f16);
-    profiler.end(stream, profile_head);
-    check_launch("launch backend head");
-
-    const int profile_logits = profiler.begin(stream, "f16_to_f32_logits");
-    if (ctx.mode == ForwardMode::Dense) {
-      rwkv7_v4_f16_to_f32_launch(
-          stream, buf.logits_f16, out.values.p, static_cast<std::size_t>(head_rows) * V);
-    } else {
-      const int32_t* out_slots =
-          (ctx.mode == ForwardMode::IndexedDecode) ? ctx.d_slots : ctx.d_output_slots;
-      rwkv7_v4_f16_to_f32_indexed_launch(stream, head_rows, V, buf.logits_f16, out.values.p, out_slots);
+    bool direct_w8_f32_head = false;
+    if (ctx.mode == ForwardMode::Dense && weights.head_w->is_int8() && weights.head_w->i8_packed) {
+      const int profile_head = profiler.begin(stream, "head");
+      direct_w8_f32_head = rwkv7_w8a16_linear_f32_launch(
+          stream, head_rows, C, V, buf.final_x, weights.head_w->i8.p,
+          reinterpret_cast<const half*>(weights.head_w->scale.p),
+          W8BLayout::PackedNK, out.values.p, lt_workspace.p, lt_workspace.n);
+      profiler.end(stream, profile_head);
     }
-    profiler.end(stream, profile_logits);
-    check_launch("launch backend logits f16->f32");
+    if (direct_w8_f32_head) {
+      check_launch("launch backend direct f32 head");
+    } else {
+      PathConfig head_path;
+      head_path.rows = head_rows;
+      head_path.use_batched_rkv = false;
+      head_path.cmix = CmixMode::Dense;
+      const int profile_head = profiler.begin(stream, "head");
+      linear_orig_layout_launch(
+          stream, head_path, LinearGroup::Head, head_rows, C, V, buf.final_x,
+          weights.head_w, lt_workspace.p, lt_workspace.n, buf.logits_f16);
+      profiler.end(stream, profile_head);
+      check_launch("launch backend head");
+
+      const int profile_logits = profiler.begin(stream, "f16_to_f32_logits");
+      if (ctx.mode == ForwardMode::Dense) {
+        rwkv7_v4_f16_to_f32_launch(
+            stream, buf.logits_f16, out.values.p, static_cast<std::size_t>(head_rows) * V);
+      } else {
+        const int32_t* out_slots =
+            (ctx.mode == ForwardMode::IndexedDecode) ? ctx.d_slots : ctx.d_output_slots;
+        rwkv7_v4_f16_to_f32_indexed_launch(stream, head_rows, V, buf.logits_f16, out.values.p, out_slots);
+      }
+      profiler.end(stream, profile_logits);
+      check_launch("launch backend logits f16->f32");
+    }
   }
 }
 
