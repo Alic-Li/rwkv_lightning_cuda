@@ -273,6 +273,20 @@ __global__ __launch_bounds__(FFN_SPMV_THREADS, 4) void cmix_sparse_spmv_relu_row
             __floats2half2_rn(acc.x * s2.x, acc.y * s2.y));
 }
 
+// 0-extra-byte bank-conflict-free SMEM staging swizzles for ELEMS_PER_THREAD = 16, 8, 4:
+// XOR bijections on [0, 1024) / [0, 512) that eliminate both write-stride and coalesced pair-read conflicts.
+__device__ __forceinline__ int sparse_swz_f16(int row, int col) {
+  return (row << 4) | (col ^ ((row >> 1) & 15));
+}
+
+__device__ __forceinline__ int sparse_swz_f8(int row, int col) {
+  return (row << 3) | (col ^ ((row >> 2) & 7));
+}
+
+__device__ __forceinline__ int sparse_swz_f4(int row, int col) {
+  return (row << 2) | (col ^ ((row >> 3) & 3));
+}
+
 // SM75 supports at most four resident blocks of 256 threads per SM.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 constexpr int kT1024MinBlocksPerSm = 4;
@@ -385,7 +399,7 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
       accumulate_i8_word_fma(q.w, vec, acc[12], acc[13], acc[14], acc[15]);
     }
     // Stage FP32 outputs through dead nnz_ids SMEM (4096B = 1024 floats) in 4 passes
-    // so scale reads and __half2 global atomicAdds are 100% warp-coalesced (8x fewer atomics).
+    // using conflict-free swizzle so scale reads and __half2 global atomicAdds are 100% warp-coalesced.
     float* smem_f = reinterpret_cast<float*>(nnz_ids);
     dtype* row_out = out + static_cast<std::int64_t>(row) * C;
 #pragma unroll
@@ -395,7 +409,7 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
         const int local_t = tid - q * 64;
 #pragma unroll
         for (int p = 0; p < 16; ++p) {
-          smem_f[local_t * 16 + p] = acc[p];
+          smem_f[sparse_swz_f16(local_t, p)] = acc[p];
         }
       }
       __syncthreads();
@@ -403,8 +417,10 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
         const int c_off = u * 512 + tid * 2;
-        const float v0 = smem_f[c_off];
-        const float v1 = smem_f[c_off + 1];
+        const int s_row = c_off >> 4;
+        const int s_col = c_off & 15;
+        const float v0 = smem_f[sparse_swz_f16(s_row, s_col)];
+        const float v1 = smem_f[sparse_swz_f16(s_row, s_col + 1)];
         const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
         atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
                   __floats2half2_rn(v0 * s2.x, v1 * s2.y));
@@ -448,7 +464,7 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
         const int local_t = tid - q * 128;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-          smem_f[local_t * 8 + p] = acc[p];
+          smem_f[sparse_swz_f8(local_t, p)] = acc[p];
         }
       }
       __syncthreads();
@@ -456,8 +472,10 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
         const int c_off = u * 512 + tid * 2;
-        const float v0 = smem_f[c_off];
-        const float v1 = smem_f[c_off + 1];
+        const int s_row = c_off >> 3;
+        const int s_col = c_off & 7;
+        const float v0 = smem_f[sparse_swz_f8(s_row, s_col)];
+        const float v1 = smem_f[sparse_swz_f8(s_row, s_col + 1)];
         const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
         atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
                   __floats2half2_rn(v0 * s2.x, v1 * s2.y));
@@ -495,17 +513,20 @@ __global__ __launch_bounds__(256, kT1024MinBlocksPerSm) void cmix_sparse_spmv_re
       __syncthreads();
       if (tid >= q * 128 && tid < (q + 1) * 128) {
         const int local_t = tid - q * 128;
-        smem_f[local_t * 4 + 0] = acc0;
-        smem_f[local_t * 4 + 1] = acc1;
-        smem_f[local_t * 4 + 2] = acc2;
-        smem_f[local_t * 4 + 3] = acc3;
+        smem_f[sparse_swz_f4(local_t, 0)] = acc0;
+        smem_f[sparse_swz_f4(local_t, 1)] = acc1;
+        smem_f[sparse_swz_f4(local_t, 2)] = acc2;
+        smem_f[sparse_swz_f4(local_t, 3)] = acc3;
       }
       __syncthreads();
       const int q_base = c_base + q * 512;
       const int c_off = tid * 2;
+      const int s_row = c_off >> 2;
+      const int s_col = c_off & 3;
       const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
       atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
-                __floats2half2_rn(smem_f[c_off] * s2.x, smem_f[c_off + 1] * s2.y));
+                __floats2half2_rn(smem_f[sparse_swz_f4(s_row, s_col)] * s2.x,
+                                  smem_f[sparse_swz_f4(s_row, s_col + 1)] * s2.y));
     }
   } else {
     const int c_offset = c_base + tid * 2;
@@ -634,30 +655,36 @@ __global__ __launch_bounds__(320, kT1024C2560MinBlocksPerSm) void cmix_sparse_sp
     if (tid >= q * 128 && tid < (q + 1) * 128) {
       const int local_t = tid - q * 128;
 #pragma unroll
-      for (int p = 0; p < 8; ++p) smem_f[local_t * 8 + p] = acc[p];
+      for (int p = 0; p < 8; ++p) smem_f[sparse_swz_f8(local_t, p)] = acc[p];
     }
     __syncthreads();
     const int q_base = c_base + q * 1024;
     for (int pair = tid; pair < 512; pair += THREADS) {
       const int c_off = pair * 2;
+      const int s_row = c_off >> 3;
+      const int s_col = c_off & 7;
       const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
       atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
-                __floats2half2_rn(smem_f[c_off] * s2.x, smem_f[c_off + 1] * s2.y));
+                __floats2half2_rn(smem_f[sparse_swz_f8(s_row, s_col)] * s2.x,
+                                  smem_f[sparse_swz_f8(s_row, s_col + 1)] * s2.y));
     }
   }
   __syncthreads();
   if (tid >= 256) {
     const int local_t = tid - 256;
 #pragma unroll
-    for (int p = 0; p < 8; ++p) smem_f[local_t * 8 + p] = acc[p];
+    for (int p = 0; p < 8; ++p) smem_f[sparse_swz_f8(local_t, p)] = acc[p];
   }
   __syncthreads();
   if (tid < 256) {
     const int q_base = c_base + 2048;
     const int c_off = tid * 2;
+    const int s_row = c_off >> 3;
+    const int s_col = c_off & 7;
     const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(scale + q_base + c_off));
     atomicAdd(reinterpret_cast<__half2*>(row_out + q_base + c_off),
-              __floats2half2_rn(smem_f[c_off] * s2.x, smem_f[c_off + 1] * s2.y));
+              __floats2half2_rn(smem_f[sparse_swz_f8(s_row, s_col)] * s2.x,
+                                smem_f[sparse_swz_f8(s_row, s_col + 1)] * s2.y));
   }
 }
 

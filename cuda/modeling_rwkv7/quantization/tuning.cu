@@ -1,5 +1,6 @@
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include "tuning.hpp"
 #include "rwkv7_fast_v4_kernels.cuh"
 #include <filesystem>
@@ -36,6 +37,28 @@ struct W8A16TuneCacheData {
   std::vector<W8A16TuneRecord> records;
 };
 
+std::vector<int> cuda_measured_cmix_sparse_rows_by_layer(const ModelDims& dims) {
+  std::vector<int> rows(static_cast<std::size_t>(dims.layers), kDefaultQuantizedCmixSparseMaxRows);
+  if (dims.layers == 32 && dims.channels == 4096 && dims.ffn == 16384) {
+    // Measured per-layer ReLU^2 nonzero ratios on 7.2B:
+    // L0-8 (1.6-3.8%): <=64; L9-13 & L24-28 (5.2-8.7%): <=32;
+    // L14-23 & L29-30 (10.6-15.0%): <=16; L31 (23.2%): <=12.
+    static constexpr int measured[] = {
+        64, 64, 64, 64, 64, 64, 64, 64, 64, 32, 32, 32, 32, 32, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 32, 32, 32, 32, 32, 16, 16, 12};
+    rows.assign(std::begin(measured), std::end(measured));
+  } else if (dims.layers == 32 && dims.channels == 2560 && dims.ffn == 10240) {
+    // Measured per-layer ReLU^2 nonzero ratios on 2.9B:
+    // L0-5 (1.5-3.7%): <=64; L6-10 & L23-25 (4.3-10.5%): <=32;
+    // L14-19 (22.7-28.3%): <=12; remaining middle/late layers (11-19%): <=16.
+    static constexpr int measured[] = {
+        64, 64, 64, 64, 64, 64, 32, 32, 32, 32, 32, 16,
+        16, 16, 12, 12, 12, 12, 12, 12, 16, 16, 16, 32,
+        32, 32, 16, 16, 16, 16, 16, 16};
+    rows.assign(std::begin(measured), std::end(measured));
+  }
+  return rows;
+}
 W8BLayout w8a16_layout(const GpuTensor* tensor) {
   return tensor->i8_packed ? W8BLayout::PackedNK
                            : (tensor->i8_transposed ? W8BLayout::KN : W8BLayout::NK);
@@ -230,14 +253,17 @@ double tune_linear_once(
     void* workspace,
     std::size_t workspace_bytes,
     int split_k) {
+  constexpr int kBatch = 8;
   cudaEvent_t start = nullptr;
   cudaEvent_t stop = nullptr;
   check_cuda(cudaEventCreate(&start), "create W8A16 tuning start event");
   check_cuda(cudaEventCreate(&stop), "create W8A16 tuning stop event");
   check_cuda(cudaEventRecord(start, stream), "record W8A16 tuning start");
-  rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
-                            reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
-                            y, workspace, workspace_bytes, split_k);
+  for (int rep = 0; rep < kBatch; ++rep) {
+    rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
+                              reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
+                              y, workspace, workspace_bytes, split_k);
+  }
   check_cuda(cudaGetLastError(), "launch W8A16 tuning timed linear");
   check_cuda(cudaEventRecord(stop, stream), "record W8A16 tuning stop");
   check_cuda(cudaEventSynchronize(stop), "sync W8A16 tuning stop");
@@ -245,30 +271,7 @@ double tune_linear_once(
   check_cuda(cudaEventElapsedTime(&elapsed, start, stop), "elapsed W8A16 tuning linear");
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
-  return elapsed;
-}
-
-double tune_linear_median(
-    cudaStream_t stream,
-    int M,
-    const W8A16TuneShape& shape,
-    const half* x,
-    half* y,
-    void* workspace,
-    std::size_t workspace_bytes,
-    int split_k) {
-  for (int warmup = 0; warmup < 1; ++warmup) {
-    rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x, shape.tensor->i8.p,
-                              reinterpret_cast<const half*>(shape.tensor->scale.p), shape.layout,
-                              y, workspace, workspace_bytes, split_k);
-  }
-  check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning warmup");
-  std::array<double, 5> samples{};
-  for (double& sample : samples) {
-    sample = tune_linear_once(stream, M, shape, x, y, workspace, workspace_bytes, split_k);
-  }
-  std::sort(samples.begin(), samples.end());
-  return samples[samples.size() / 2];
+  return static_cast<double>(elapsed) / kBatch;
 }
 
 W8A16TuneCacheData tune_w8a16_model(
@@ -299,15 +302,38 @@ W8A16TuneCacheData tune_w8a16_model(
       check_cuda(cudaMemcpyAsync(x.p, host_x.data(), host_x.size() * sizeof(half),
                                  cudaMemcpyHostToDevice, stream), "copy W8A16 tuning x");
       check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning x");
+      // Interleave samples across split_k = {1, 2, 4} so GPU boost-clock transitions
+      // affect all candidates equally instead of biasing earlier/later split_k values.
+      constexpr std::array<int, 3> kSplits{1, 2, 4};
+      for (int split_k : kSplits) {
+        for (int warmup = 0; warmup < 4; ++warmup) {
+          rwkv7_w8a16_linear_launch(stream, M, shape.K, shape.N, x.p, shape.tensor->i8.p,
+                                    reinterpret_cast<const half*>(shape.tensor->scale.p),
+                                    shape.layout, y.p, workspace.p, workspace.n, split_k);
+        }
+      }
+      check_cuda(cudaStreamSynchronize(stream), "sync W8A16 tuning warmup");
+      std::array<std::array<double, 5>, 3> split_samples{};
+      for (int rep = 0; rep < 5; ++rep) {
+        for (std::size_t si = 0; si < kSplits.size(); ++si) {
+          split_samples[si][rep] = tune_linear_once(
+              stream, M, shape, x.p, y.p, workspace.p, workspace.n, kSplits[si]);
+        }
+      }
       double best_ms = std::numeric_limits<double>::infinity();
       int best_split = 1;
-      for (int split_k : {1, 2, 4}) {
-        const double elapsed = tune_linear_median(stream, M, shape, x.p, y.p,
-                                                  workspace.p, workspace.n, split_k);
+      for (std::size_t si = 0; si < kSplits.size(); ++si) {
+        const int split_k = kSplits[si];
+        auto& samples = split_samples[si];
+        std::sort(samples.begin(), samples.end());
+        const double elapsed = samples[samples.size() / 2];
         std::cout << "w8a16_tune linear=" << shape.name << " K=" << shape.K
                   << " N=" << shape.N << " layout=" << w8a16_layout_name(shape.layout)
                   << " M=" << M << " split_k=" << split_k << " ms=" << elapsed << "\n";
-        if (elapsed < best_ms) {
+        // Higher split_k adds memset + reduction launches and extra workspace traffic,
+        // so require a clear (>=5%) win before stepping up from a smaller split_k.
+        const double threshold_ms = (split_k > best_split) ? best_ms * 0.95 : best_ms;
+        if (elapsed < threshold_ms) {
           best_ms = elapsed;
           best_split = split_k;
         }
@@ -323,35 +349,69 @@ W8A16TuneCacheData tune_w8a16_model(
   return cache;
 }
 
+std::uint32_t mix_u32(std::uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+// Generate alias-free, channel-skewed synthetic ReLU^2 pre-activations with exact
+// expected density `target_density` (for target_density <= 0.30). Per-channel power-law
+// probability prob(f) = 3 * p * u_f^2 avoids periodic gcd(F, den) L2 cache aliasing while
+// matching the heavy-hitter channel reuse observed in real RWKV7 FFN layers, and coupled
+// per-(row, f) hashes guarantee sample-wise monotonicity across density tiers.
+void fill_synthetic_cmix_preact(
+    std::vector<half>& host, int rows, int F, float target_density) {
+  host.resize(static_cast<std::size_t>(rows) * F);
+  std::vector<std::uint32_t> chan_thresh(static_cast<std::size_t>(F));
+  for (int f = 0; f < F; ++f) {
+    const float u = static_cast<float>(mix_u32(static_cast<std::uint32_t>(f) + 1u) & 0xFFFFu) /
+                    65536.0f;
+    const float prob = std::min(0.95f, 3.0f * target_density * u * u);
+    chan_thresh[static_cast<std::size_t>(f)] = static_cast<std::uint32_t>(prob * 65536.0f);
+  }
+  const half pos = __float2half(0.25f);
+  const half neg = __float2half(-0.25f);
+  for (int r = 0; r < rows; ++r) {
+    const std::uint32_t row_seed = mix_u32(static_cast<std::uint32_t>(r) * 0x9e3779b9u + 17u);
+    half* row_ptr = host.data() + static_cast<std::size_t>(r) * F;
+    for (int f = 0; f < F; ++f) {
+      const std::uint32_t draw = mix_u32(row_seed ^ static_cast<std::uint32_t>(f)) & 0xFFFFu;
+      row_ptr[f] = draw < chan_thresh[static_cast<std::size_t>(f)] ? pos : neg;
+    }
+  }
+}
+
 double tune_sparse_median(
     cudaStream_t stream,
     int rows,
     int C,
     int F,
     const half* preact,
-    half* dense_input,
+    const half* dense_input,
     half* out,
     const GpuTensor* value,
     void* workspace,
     std::size_t workspace_bytes,
     bool sparse) {
-  for (int warmup = 0; warmup < 1; ++warmup) {
+  // Real W8A16 dense forward fuses ReLU^2 into ffn_key (zero extra memcpy or relu2 kernel),
+  // so dense_input is pre-activated once before timing for an apples-to-apples comparison.
+  auto run_once = [&]() {
     if (sparse) {
       rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
           stream, rows, 1, C, F, preact, value->i8.p,
           reinterpret_cast<const half*>(value->scale.p), out);
     } else {
-      check_cuda(cudaMemcpyAsync(dense_input, preact,
-                                 static_cast<std::size_t>(rows) * F * sizeof(half),
-                                 cudaMemcpyDeviceToDevice, stream), "copy W8A16 dense tuning input");
-      rwkv7_relu_square_launch(stream, dense_input, dense_input,
-                               static_cast<long long>(rows) * F);
       rwkv7_w8a16_linear_launch(
           stream, rows, F, C, dense_input, value->i8.p,
           reinterpret_cast<const half*>(value->scale.p), w8a16_layout(value), out,
           workspace, workspace_bytes);
     }
-  }
+  };
+  for (int warmup = 0; warmup < 3; ++warmup) run_once();
   check_cuda(cudaStreamSynchronize(stream), "sync cmix tuning warmup");
   std::array<double, 5> samples{};
   for (double& sample : samples) {
@@ -360,21 +420,7 @@ double tune_sparse_median(
     check_cuda(cudaEventCreate(&start), "create cmix tuning start event");
     check_cuda(cudaEventCreate(&stop), "create cmix tuning stop event");
     check_cuda(cudaEventRecord(start, stream), "record cmix tuning start");
-    if (sparse) {
-      rwkv7_cmix_sparse_down_relu_rows_t512_i8_launch(
-          stream, rows, 1, C, F, preact, value->i8.p,
-          reinterpret_cast<const half*>(value->scale.p), out);
-    } else {
-      check_cuda(cudaMemcpyAsync(dense_input, preact,
-                                 static_cast<std::size_t>(rows) * F * sizeof(half),
-                                 cudaMemcpyDeviceToDevice, stream), "copy W8A16 dense tuning input");
-      rwkv7_relu_square_launch(stream, dense_input, dense_input,
-                               static_cast<long long>(rows) * F);
-      rwkv7_w8a16_linear_launch(
-          stream, rows, F, C, dense_input, value->i8.p,
-          reinterpret_cast<const half*>(value->scale.p), w8a16_layout(value), out,
-          workspace, workspace_bytes);
-    }
+    run_once();
     check_cuda(cudaGetLastError(), "launch cmix tuning path");
     check_cuda(cudaEventRecord(stop, stream), "record cmix tuning stop");
     check_cuda(cudaEventSynchronize(stop), "sync cmix tuning stop");
@@ -388,12 +434,18 @@ double tune_sparse_median(
   return samples[samples.size() / 2];
 }
 
-int tune_cmix_sparse_threshold(
-    const W8A16TuneShape& value_shape) {
+struct CmixSparseTiers {
+  int low_max_rows = 12;   // ~2.5% nonzero (ultra-sparse early layers)
+  int mid_max_rows = 12;   // ~7.5% nonzero (medium-sparse layers)
+  int high_max_rows = 12;  // ~13% nonzero (standard layers)
+};
+
+CmixSparseTiers tune_cmix_sparse_tiers(const W8A16TuneShape& value_shape) {
   const int C = value_shape.N;
   const int F = value_shape.K;
-  if (C % 256 || F % 128)
-    return 0; // sparse tuner has stricter shape requirements
+  const int fallback = default_cmix_nofc_max_rows(C);
+  CmixSparseTiers result{fallback, fallback, fallback};
+  if (C % 256 || F % 128) return result;
   cudaStream_t stream = nullptr;
   check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create cmix tuning stream");
   DeviceBuffer<half> preact;
@@ -401,32 +453,145 @@ int tune_cmix_sparse_threshold(
   DeviceBuffer<half> out;
   DeviceBuffer<unsigned char> workspace;
   workspace.resize(static_cast<std::size_t>(128) << 20, "alloc cmix tuning workspace");
-  int threshold = 0;
-  bool sparse_wins_for_all_smaller_rows = true;
-  for (int rows : {16, 32, 64}) {
-    preact.resize(static_cast<std::size_t>(rows) * F, "alloc cmix tuning preact");
-    dense_input.resize(static_cast<std::size_t>(rows) * F, "alloc cmix tuning dense input");
-    out.resize(static_cast<std::size_t>(rows) * C, "alloc cmix tuning output");
-    std::vector<half> host(static_cast<std::size_t>(rows) * F);
-    for (std::size_t index = 0; index < host.size(); ++index) {
-      const bool nonzero = (index % 20) < 3;
-      host[index] = __float2half(nonzero ? 0.25f : -0.25f);
+
+  auto tune_density = [&](const char* label, float density) -> int {
+    int threshold = fallback;
+    bool sparse_wins_for_all_smaller_rows = true;
+    std::vector<half> host;
+    for (int rows : {16, 32, 64}) {
+      preact.resize(static_cast<std::size_t>(rows) * F, "alloc cmix tuning preact");
+      dense_input.resize(static_cast<std::size_t>(rows) * F, "alloc cmix tuning dense input");
+      out.resize(static_cast<std::size_t>(rows) * C, "alloc cmix tuning output");
+      fill_synthetic_cmix_preact(host, rows, F, density);
+      check_cuda(cudaMemcpy(preact.p, host.data(), host.size() * sizeof(half), cudaMemcpyHostToDevice),
+                 "copy cmix tuning preact");
+      rwkv7_relu_square_launch(stream, preact.p, dense_input.p,
+                               static_cast<long long>(rows) * F);
+      check_cuda(cudaStreamSynchronize(stream), "sync cmix tuning preact");
+      const double sparse_ms = tune_sparse_median(
+          stream, rows, C, F, preact.p, dense_input.p, out.p, value_shape.tensor,
+          workspace.p, workspace.n, true);
+      const double dense_ms = tune_sparse_median(
+          stream, rows, C, F, preact.p, dense_input.p, out.p, value_shape.tensor,
+          workspace.p, workspace.n, false);
+      std::cout << "w8a16_tune cmix tier=" << label << " rows=" << rows
+                << " sparse_ms=" << sparse_ms << " dense_ms=" << dense_ms << "\n";
+      if (sparse_wins_for_all_smaller_rows && sparse_ms < dense_ms) threshold = rows;
+      else sparse_wins_for_all_smaller_rows = false;
     }
+    return threshold;
+  };
+
+  result.high_max_rows = tune_density("high13", 0.13f);
+  result.mid_max_rows = tune_density("mid7.5", 0.075f);
+  result.low_max_rows = tune_density("low2.5", 0.025f);
+  // Enforce physical monotonicity: sparser tiers must never have a lower row threshold.
+  result.mid_max_rows = std::max(result.mid_max_rows, result.high_max_rows);
+  result.low_max_rows = std::max(result.low_max_rows, result.mid_max_rows);
+  cudaStreamDestroy(stream);
+  return result;
+}
+
+std::vector<int> build_tuned_sparse_rows_by_layer(
+    const ModelDims& dims, const CmixSparseTiers& tiers) {
+  std::vector<int> rows = cuda_measured_cmix_sparse_rows_by_layer(dims);
+  const bool has_profile =
+      (dims.layers == 32 && dims.channels == 4096 && dims.ffn == 16384) ||
+      (dims.layers == 32 && dims.channels == 2560 && dims.ffn == 10240);
+  if (!has_profile) {
+    rows.assign(static_cast<std::size_t>(dims.layers), tiers.high_max_rows);
+    return rows;
+  }
+  for (int& limit : rows) {
+    if (limit >= 64) {
+      limit = std::min(64, tiers.low_max_rows);
+    } else if (limit >= 32) {
+      limit = std::min(32, tiers.mid_max_rows);
+    } else if (limit >= 16) {
+      limit = std::min(16, tiers.high_max_rows);
+    } else {
+      limit = std::min(limit, tiers.high_max_rows);
+    }
+  }
+  return rows;
+}
+
+int tune_fp16_cmix_sparse_threshold(const CudaWeights& weights) {
+  if (weights.layers.empty() || !weights.layers[0].ffn_value_w ||
+      weights.layers[0].ffn_value_w->is_quantized()) {
+    return default_cmix_nofc_max_rows(weights.dims.channels);
+  }
+  const int C = weights.dims.channels;
+  const int F = weights.dims.ffn;
+  if ((C % 2560) != 0 || (F % 1024) != 0) {
+    return default_cmix_nofc_max_rows(C);
+  }
+  const half* value_w = hp(weights.layers[0].ffn_value_w);
+  cudaStream_t stream = nullptr;
+  check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create fp16 cmix tuning stream");
+  DeviceBuffer<half> preact;
+  DeviceBuffer<half> dense_input;
+  DeviceBuffer<half> out;
+  DeviceBuffer<unsigned char> workspace;
+  workspace.resize(static_cast<std::size_t>(32) << 20, "alloc fp16 cmix tuning workspace");
+
+  auto bench = [&](int rows, bool sparse) -> double {
+    auto run_once = [&]() {
+      if (sparse) {
+        rwkv7_cmix_sparse_down_relu_rows_fp32ws_launch(
+            stream, rows, 1, C, F, preact.p, value_w, workspace.p, workspace.n, out.p);
+      } else {
+        rwkv7_relu_square_launch(stream, preact.p, dense_input.p,
+                                 static_cast<long long>(rows) * F);
+        if (rwkv7_v3a_lt_autotune_enabled()) {
+          rwkv7_v3a_linear_f16_lt_best_launch(
+              stream, rows, F, C, dense_input.p, value_w, workspace.p, workspace.n, out.p);
+        } else {
+          rwkv7_v3a_linear_f16_launch(stream, rows, F, C, dense_input.p, value_w, out.p);
+        }
+      }
+    };
+    for (int warmup = 0; warmup < 3; ++warmup) run_once();
+    check_cuda(cudaStreamSynchronize(stream), "sync fp16 cmix tuning warmup");
+    std::array<double, 5> samples{};
+    for (double& sample : samples) {
+      cudaEvent_t start = nullptr;
+      cudaEvent_t stop = nullptr;
+      check_cuda(cudaEventCreate(&start), "create fp16 cmix tuning start event");
+      check_cuda(cudaEventCreate(&stop), "create fp16 cmix tuning stop event");
+      check_cuda(cudaEventRecord(start, stream), "record fp16 cmix tuning start");
+      run_once();
+      check_cuda(cudaGetLastError(), "launch fp16 cmix tuning path");
+      check_cuda(cudaEventRecord(stop, stream), "record fp16 cmix tuning stop");
+      check_cuda(cudaEventSynchronize(stop), "sync fp16 cmix tuning stop");
+      float elapsed = 0.0f;
+      check_cuda(cudaEventElapsedTime(&elapsed, start, stop), "elapsed fp16 cmix tuning path");
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+      sample = elapsed;
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+  };
+
+  int threshold = default_cmix_nofc_max_rows(C);
+  bool sparse_wins_for_all_smaller_rows = true;
+  std::vector<half> host;
+  for (int rows : {16, 24, 32}) {
+    preact.resize(static_cast<std::size_t>(rows) * F, "alloc fp16 cmix tuning preact");
+    dense_input.resize(static_cast<std::size_t>(rows) * F, "alloc fp16 cmix tuning dense input");
+    out.resize(static_cast<std::size_t>(rows) * C, "alloc fp16 cmix tuning output");
+    // 20% nonzero matches empirical mid-network ReLU^2 density across layers.
+    fill_synthetic_cmix_preact(host, rows, F, 0.20f);
     check_cuda(cudaMemcpy(preact.p, host.data(), host.size() * sizeof(half), cudaMemcpyHostToDevice),
-               "copy cmix tuning preact");
-    const double sparse_ms = tune_sparse_median(
-        stream, rows, C, F, preact.p, dense_input.p, out.p, value_shape.tensor,
-        workspace.p, workspace.n, true);
-    const double dense_ms = tune_sparse_median(
-        stream, rows, C, F, preact.p, dense_input.p, out.p, value_shape.tensor,
-        workspace.p, workspace.n, false);
-    std::cout << "w8a16_tune cmix rows=" << rows << " sparse_ms=" << sparse_ms
-              << " dense_ms=" << dense_ms << "\n";
+               "copy fp16 cmix tuning preact");
+    const double sparse_ms = bench(rows, true);
+    const double dense_ms = bench(rows, false);
     if (sparse_wins_for_all_smaller_rows && sparse_ms < dense_ms) threshold = rows;
     else sparse_wins_for_all_smaller_rows = false;
   }
   cudaStreamDestroy(stream);
-  return threshold == 0 ? kDefaultQuantizedCmixSparseMaxRows : threshold;
+  return threshold;
 }
 
 }  // namespace
@@ -438,7 +603,10 @@ void configure_w8a16_tuning(
     const std::string& default_cache_directory,
     bool retune) {
   const std::vector<W8A16TuneShape> shapes = collect_w8a16_tune_shapes(weights);
-  if (shapes.empty()) return;
+  if (shapes.empty()) {
+    weights.cmix_sparse_max_rows = tune_fp16_cmix_sparse_threshold(weights);
+    return;
+  }
   const W8A16DeviceInfo device = rwkv7_w8a16_device_info();
   const std::string gpu_name(device.name);
   const std::filesystem::path cache_path = requested_cache.empty()
@@ -452,14 +620,9 @@ void configure_w8a16_tuning(
       rwkv7_w8a16_tuning_set(record.K, record.N, record.layout, record.m_bucket, record.split_k);
     }
     weights.cmix_sparse_max_rows = cache.sparse_max_rows;
-    const bool uniform_default_sparse =
-        !cache.sparse_max_rows_by_layer.empty() &&
-        std::all_of(cache.sparse_max_rows_by_layer.begin(), cache.sparse_max_rows_by_layer.end(),
-                    [](int v) { return v == kDefaultQuantizedCmixSparseMaxRows; });
-    weights.cmix_sparse_max_rows_by_layer =
-        (cache.sparse_max_rows_by_layer.empty() || uniform_default_sparse)
-            ? measured_cmix_sparse_rows_by_layer(weights.dims)
-            : cache.sparse_max_rows_by_layer;
+    weights.cmix_sparse_max_rows_by_layer = cache.sparse_max_rows_by_layer.empty()
+        ? cuda_measured_cmix_sparse_rows_by_layer(weights.dims)
+        : cache.sparse_max_rows_by_layer;
     std::cout << "w8a16_tune_cache hit path=" << cache_path
               << " gpu=\"" << gpu_name << "\" sparse_max_rows="
               << weights.cmix_sparse_max_rows << "\n";
@@ -470,10 +633,14 @@ void configure_w8a16_tuning(
   const auto value_it = std::find_if(shapes.begin(), shapes.end(), [](const W8A16TuneShape& shape) {
     return shape.name == "ffn_value_rawkn";
   });
-  cache.sparse_max_rows = value_it == shapes.end()
-      ? kDefaultQuantizedCmixSparseMaxRows
-      : tune_cmix_sparse_threshold(*value_it);
-  cache.sparse_max_rows_by_layer = measured_cmix_sparse_rows_by_layer(weights.dims);
+  if (value_it == shapes.end()) {
+    cache.sparse_max_rows = default_cmix_nofc_max_rows(weights.dims.channels);
+    cache.sparse_max_rows_by_layer = cuda_measured_cmix_sparse_rows_by_layer(weights.dims);
+  } else {
+    const CmixSparseTiers tiers = tune_cmix_sparse_tiers(*value_it);
+    cache.sparse_max_rows = tiers.high_max_rows;
+    cache.sparse_max_rows_by_layer = build_tuned_sparse_rows_by_layer(weights.dims, tiers);
+  }
   weights.cmix_sparse_max_rows = cache.sparse_max_rows;
   weights.cmix_sparse_max_rows_by_layer = cache.sparse_max_rows_by_layer;
   save_w8a16_tune_cache(cache_path, cache);

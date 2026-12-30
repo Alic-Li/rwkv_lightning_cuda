@@ -16,7 +16,7 @@ enum class W8BLayout {
   PackedNK,
 };
 
-inline constexpr int kTuneVersion = 4;
+inline constexpr int kTuneVersion = 6;
 
 struct W8A16DeviceInfo {
   int sm_count = 1;
