@@ -212,9 +212,9 @@ On Windows 10 / 11 systems without an NVIDIA GPU (for example laptops with AMD R
    - Because integrated GPUs are bound by unified LPDDR5x/DDR5 bandwidth, quantized **W8A16 (`.rwkvq`)** or **SB6 W4/W6 (`.rwkvq`)** checkpoints with default `--cmix-sparse no-fc` are strongly recommended over unquantized FP16. On hybrid laptops that also have a discrete GPU, set `$env:RWKV_VULKAN_ALLOW_INTEGRATED = "1"` and pick the device ordinal via `$env:RWKV_VULKAN_DEVICE`.
 
 2. **Run the prebuilt Vulkan package**:
-   - Extract `rwkv-lightning-*-windows-x64-vulkan.zip`, place a `.rwkvq` or `.pth` checkpoint in the bundle folder, and run `start.cmd` (serves on `http://127.0.0.1:8000` by default) or launch `rwkv_lighting_cuda.exe --model-path ...` directly.
+   - Extract `rwkv-lightning-*-windows-x64-vulkan.zip`, place a `.rwkvq` or `.pth` checkpoint in the bundle folder, and run `start.cmd` (serves on `http://127.0.0.1:8000` by default) or launch `rwkv_lighting_cuda.exe --model-path ... --vocab-path .\rwkv_vocab_v20230424.txt` directly (prepending `.\lib` to `PATH` as shown above).
 
-3. **Build the Windows Vulkan bundle from source** (requires the [LunarG Vulkan SDK](https://vulkan.lunarg.com/) for `glslc.exe`, run inside an `x64 Native Tools Command Prompt for VS 2022`):
+3. **Build the Windows Vulkan bundle from source** (requires the [LunarG Vulkan SDK](https://vulkan.lunarg.com/) for `glslc.exe`; open an `x64 Native Tools Command Prompt for VS 2022` and run `powershell` inside it so the MSVC environment and PowerShell line continuations below are both active):
 
 ```powershell
 cmake -S . -B .\build-vulkan `

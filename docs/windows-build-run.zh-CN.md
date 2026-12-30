@@ -215,9 +215,9 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/v1/models
    - 受统一内存带宽限制，核显强烈优先推荐使用 **W8A16（`.rwkvq`）** 或 **SB6 W4/W6（`.rwkvq`）** 量化权重，并保持默认的 `--cmix-sparse no-fc`。若机器同时装有独显但希望强制使用核显，可在启动前设置 `$env:RWKV_VULKAN_ALLOW_INTEGRATED = "1"` 并通过 `$env:RWKV_VULKAN_DEVICE` 选择设备序号。
 
 2. **直接使用预编译包**：
-   - 解压 `rwkv-lightning-*-windows-x64-vulkan.zip`，将单个 `.rwkvq` 或 `.pth` 模型放入解压目录，双击或执行 `start.cmd`（默认监听 `http://127.0.0.1:8000`）；也可按上文方式直接调用 `rwkv_lighting_cuda.exe --model-path ...`。
+   - 解压 `rwkv-lightning-*-windows-x64-vulkan.zip`，将单个 `.rwkvq` 或 `.pth` 模型放入解压目录，双击或执行 `start.cmd`（默认监听 `http://127.0.0.1:8000`）；也可按上文方式将 `.\lib` 加入 `PATH` 后直接调用 `rwkv_lighting_cuda.exe --model-path ... --vocab-path .\rwkv_vocab_v20230424.txt`。
 
-3. **本地从源码构建 Windows Vulkan 包**（需额外安装 [LunarG Vulkan SDK](https://vulkan.lunarg.com/) 以提供 `glslc.exe`，并在 VS 2022 的 `x64 Native Tools Command Prompt` 下运行）：
+3. **本地从源码构建 Windows Vulkan 包**（需额外安装 [LunarG Vulkan SDK](https://vulkan.lunarg.com/) 以提供 `glslc.exe`；先打开 VS 2022 的 `x64 Native Tools Command Prompt`，在其中执行 `powershell` 进入带 MSVC 环境变量的 PowerShell 后运行）：
 
 ```powershell
 cmake -S . -B .\build-vulkan `

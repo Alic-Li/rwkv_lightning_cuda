@@ -34,6 +34,14 @@ inline bool resolve_allow_shared_mem(bool discrete, const char* env_value) noexc
   return !discrete;
 }
 
+// Resolves whether .pth checkpoints stream in 32 MiB chunks instead of buffering
+// the entire archive in host RAM. Explicit CLI --chunk-load always enables streaming;
+// otherwise RWKV_PTH_CHUNK_LOAD={0,1,off,on,false,true,auto} overrides the !discrete default.
+inline bool resolve_pth_chunk_load(bool cli_chunk_load, bool discrete, const char* env_value) noexcept {
+  if (cli_chunk_load) return true;
+  return resolve_allow_shared_mem(discrete, env_value);
+}
+
 // Ranks candidate Vulkan memory type indices for an allocation:
 // 1. Types satisfying (required | preferred) when preferred != 0, ordered by
 //    largest backing heap first.
@@ -50,8 +58,15 @@ inline std::vector<std::uint32_t> rank_memory_types(
     VkMemoryPropertyFlags required,
     VkMemoryPropertyFlags preferred = 0,
     bool allow_shared_fallback = false) {
+  // Exclude protected, lazily-allocated, and unrequested VK_AMD_device_coherent_memory
+  // types (allocating DEVICE_COHERENT_BIT_AMD without enabling deviceCoherentMemory
+  // violates VUID-VkMemoryAllocateInfo-memoryTypeIndex-01872, and DEVICE_UNCACHED_BIT_AMD
+  // bypasses the GPU L2 cache).
   constexpr VkMemoryPropertyFlags kExcludedFlags =
-      VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+      VK_MEMORY_PROPERTY_PROTECTED_BIT |
+      VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
+      VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+      VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
 
   const std::uint32_t type_count =
       std::min<std::uint32_t>(mem_props.memoryTypeCount, VK_MAX_MEMORY_TYPES);
@@ -118,8 +133,15 @@ inline void compute_device_memory_info(
     bool allow_shared_mem,
     std::size_t* out_free_bytes,
     std::size_t* out_total_bytes) noexcept {
+  // Exclude protected, lazily-allocated, and unrequested VK_AMD_device_coherent_memory
+  // types (allocating DEVICE_COHERENT_BIT_AMD without enabling deviceCoherentMemory
+  // violates VUID-VkMemoryAllocateInfo-memoryTypeIndex-01872, and DEVICE_UNCACHED_BIT_AMD
+  // bypasses the GPU L2 cache).
   constexpr VkMemoryPropertyFlags kExcludedFlags =
-      VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+      VK_MEMORY_PROPERTY_PROTECTED_BIT |
+      VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
+      VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+      VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
 
   const std::uint32_t type_count =
       std::min<std::uint32_t>(mem_props.memoryTypeCount, VK_MAX_MEMORY_TYPES);

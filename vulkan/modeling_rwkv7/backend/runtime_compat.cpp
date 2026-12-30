@@ -52,8 +52,15 @@ inline std::uint64_t align_up(std::uint64_t v, std::uint64_t a) {
   return (v + a - 1ull) & ~(a - 1ull);
 }
 
+int default_device_from_env() {
+  if (const char* env_dev = std::getenv("RWKV_VULKAN_DEVICE"); env_dev && env_dev[0]) {
+    return std::atoi(env_dev);
+  }
+  return 0;
+}
+
 thread_local cudaError_t g_last_error = cudaSuccess;
-thread_local int g_current_device = 0;
+thread_local int g_current_device = default_device_from_env();
 
 cudaError_t set_err(cudaError_t err) {
   g_last_error = err;
@@ -1220,10 +1227,7 @@ struct GlobalState {
     if (exposed_devices.empty()) {
       throw std::runtime_error("rwkv-vulkan: no usable Vulkan device with BDA + int64");
     }
-    int idx = device_idx >= 0 ? device_idx : g_current_device;
-    if (const char* env_dev = std::getenv("RWKV_VULKAN_DEVICE"); device_idx < 0 && env_dev && env_dev[0]) {
-      idx = std::atoi(env_dev);
-    }
+    const int idx = device_idx >= 0 ? device_idx : g_current_device;
     if (idx < 0 || static_cast<std::size_t>(idx) >= exposed_devices.size()) {
       throw std::runtime_error("rwkv-vulkan: invalid device index " + std::to_string(idx));
     }

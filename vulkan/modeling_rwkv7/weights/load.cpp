@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "rwkv7_fast_v4_kernels.vk.hpp"
+#include "rwkv/vulkan/memory_policy.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
 #include "rwkv_quantized.hpp"
 #include "rwkv/io/pth_archive.hpp"
@@ -866,7 +867,8 @@ VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_loa
   // Integrated/UMA GPUs share physical RAM between host and device allocations;
   // streaming .pth tensors in 32 MiB chunks avoids holding a duplicate multi-GiB
   // archive buffer in host RAM while allocating unified GPU buffers.
-  const bool stream_pth = chunk_load || !rwkv::vk::caps().discrete;
+  const bool stream_pth = rwkv::vk::resolve_pth_chunk_load(
+      chunk_load, rwkv::vk::caps().discrete, std::getenv("RWKV_PTH_CHUNK_LOAD"));
   auto archive = llm_infer::PthArchive::open(model_path, stream_pth);
   require_result(archive.ok(), archive.status().message());
   auto records = llm_infer::parse_pth_tensor_records(archive.value());
