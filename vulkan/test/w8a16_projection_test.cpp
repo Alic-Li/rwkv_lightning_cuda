@@ -9,8 +9,79 @@
 #include "layer_norm.vk.hpp"
 #include "projection_buffer.hpp"
 #include "rwkv/vulkan/w8a16.hpp"
+#ifdef __APPLE__
+#include "rwkv/vulkan/metal_matmul.hpp"
+#include "rwkv/vulkan/vk_dispatch.hpp"
+#endif
 
 namespace {
+#ifdef __APPLE__
+// A successful Vulkan fallback could otherwise conceal a failed slab import.
+// Exercise odd strides in both layouts and reuse the same output for replays.
+void check_metal() {
+  using namespace rwkv::vk;
+  if (!caps().metal_min_rows) return;
+  constexpr int m = 129, k = 37, n = 73;
+  Buffer<half> x(m * k), scale(n), y(m * n + 1);
+  Buffer<std::int8_t> w(k * n);
+  for (int i = 0; i < m * k; ++i) x.v[i] = half(float(i % 15 - 7) / 8);
+  for (int i = 0; i < k * n; ++i) w.v[i] = std::int8_t(i % 251 - 125);
+  for (int i = 0; i < n; ++i) scale.v[i] = half(float(i % 7 + 1) / 512);
+  x.send();
+  w.send();
+  scale.send();
+  y.v.back() = half(-1024.f);
+  y.send();
+  for (bool kn : {false, true}) {
+    for (bool relu : {false, true}) {
+      MetalProjection job{m, k, n, x.p, w.p, scale.p, y.p, kn, relu};
+      if (!metal_matmul(nullptr, &job, 1)) throw std::runtime_error("Metal slab lookup failed");
+      y.receive();
+      if (float(y.v.back()) != -1024.f) throw std::runtime_error("Metal output overrun");
+      for (int i = 0; i < m * n; ++i) {
+        float sum = 0;
+        for (int j = 0; j < k; ++j)
+          sum += float(x.v[i / n * k + j]) * w.v[kn ? j * n + i % n : (i % n) * k + j];
+        float v = sum * float(scale.v[i % n]);
+        if (relu) v = v > 0 ? v * v : 0;
+        if (float(y.v[i]) != float(half(v))) throw std::runtime_error("Metal edge mismatch");
+      }
+    }
+  }
+  if (caps().metal_rank_in) {
+    Buffer<half> wt(k * n);
+    for (int i = 0; i < k * n; ++i) wt.v[i] = half(float(w.v[i]) / 256);
+    wt.send();
+    MetalProjection job{m, k, n, x.p, wt.p, nullptr, y.p};
+    if (!metal_matmul(nullptr, &job, 1)) throw std::runtime_error("Metal rank-in skipped");
+    y.receive();
+    for (int i = 0; i < m * n; ++i) {
+      float sum = 0;
+      for (int j = 0; j < k; ++j)
+        sum += float(x.v[i / n * k + j]) * float(wt.v[(i % n) * k + j]);
+      if (float(y.v[i]) != float(half(sum))) throw std::runtime_error("Metal FP16 rank-in mismatch");
+    }
+  }
+  if (!graphs_enabled()) return;
+  std::uint64_t id = 0;
+  if (!graph_begin_capture(nullptr, &id)) throw std::runtime_error("capture failed");
+  rwkv7_w8a16_linear_launch(nullptr, m, k, n, x.p, w.p, scale.p, W8BLayout::NK, y.p);
+  if (!graph_end_capture(nullptr, id)) throw std::runtime_error("capture invalidated");
+  for (float value : {0.f, 1.f}) {
+    std::fill(x.v.begin(), x.v.end(), half(value));
+    x.send();
+    if (!graph_replay(nullptr, id)) throw std::runtime_error("replay failed");
+    y.receive();
+    float expected = 0;
+    for (int j = 0; j < k; ++j) expected += value * w.v[j];
+    if (float(y.v[0]) != float(half(expected * float(scale.v[0]))))
+      throw std::runtime_error("captured W8 projection skipped");
+  }
+  graph_destroy(id);
+  std::cout << "Metal NK/KN edges and Vulkan capture passed\n";
+}
+#endif
+
 // Use random half inputs to expose changes in the reduction tree.
 // Compare the rounded residual as well as the normalized output.
 void compare_split4(std::mt19937& rng, int m) {
@@ -76,6 +147,9 @@ void compare_paired(std::mt19937& rng, int m, int k, int n) {
 }  // namespace
 
 int main() {
+#ifdef __APPLE__
+  check_metal();
+#endif
   // Small dyadic inputs keep every integer dot product exactly representable
   // in FP32, including after scaling. Check the final FP16 rounding as well.
 

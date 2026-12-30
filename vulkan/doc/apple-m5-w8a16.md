@@ -2,6 +2,242 @@
 
 Model `rwkv7-g1n-1.5b-translator.w8a16.rwkvq` (SHA-256 `ed20aba9116420ed8ce4bc8b085e0a759aaa4527a9bfd5e0094f2269291d659e`).
 
+## Zero-copy Metal projections on KosmicKrisp
+
+Release build based on `8d439d3`, Apple M5 (8 GPU cores), macOS 27.2.1,
+SDK 27.2 and KosmicKrisp Vulkan 1.4.370. The device log showed `vk14=1`,
+`sync2=1`, `fma16=1` and `hints=1`. Timings include the Vulkan fence waits,
+Metal encoding and completion waits, and the remaining Vulkan layers.
+
+On the standard pass, auto prefill was **2.30–3.27×** faster for single
+calls and **1.94–2.08×** faster for the eight-chunk prompt. Auto improved
+B64 decode by 52% dense and 29% with `no-fc`. The first pass also showed
+lower throughput at several smaller batch sizes. The alternating-order
+repeat below shows much smaller differences there. Auto matched 2,017 of
+2,020 greedy choices. All three mismatches occurred in B64 decode.
+
+### What runs on the GPU
+
+The driver returned zero external memory feature bits for `MTLBUFFER` with
+storage, transfer and device-address usage. The direct export probe got a
+heap object and the direct import property query returned
+`VK_ERROR_INVALID_EXTERNAL_HANDLE`. The supported `MTLHEAP` query returned
+both importable and exportable bits. Importing a shared placement heap gave
+the Vulkan buffer and its Metal view identical GPU addresses. Writes through
+either mapping were visible through the other. After Vulkan teardown and
+release of the view, the probe saw only its own heap reference.
+
+Slabs keep one retained Metal view. The allocator accounts for the Vulkan
+memory requirement once, including guard space. Operand lookup checks the
+BDA interval and byte range. A batch resolves all operands before touching
+the stream. A failed lookup leaves the operation on Vulkan. The two APIs
+use synchronous handoffs on coherent memory. This costs enough to keep
+small decode batches on the existing graph path.
+
+The MPP W8 kernel uses a 32×128 output tile, four SIMD groups, dynamic K,
+FP32 accumulation and `relaxed_precision=false`. The cooperative tensor
+epilogue applies per-column scale and optional ReLU² before the half store.
+A separate relaxed-precision build passed the dyadic tests, but the
+benchmarks and default pipeline use strict accumulation. The simdgroup
+kernel uses 32×64 tiles, stages signed bytes as half in shared memory and
+accumulates in FP32. Neither allocates a global FP32 result.
+At 128 or more rows the MPP path can batch the FP16 rank-in products with
+W8 R/K/V. It rounds the rank-in sums to half before tanh and sigmoid.
+Rank-out and the recurrent kernels remain on Vulkan.
+
+In short tuning runs (one warmup and four samples), moving from 64×64 to
+32×128 reduced dense 8×256 latency from 802.5 to 730.6 ms. With the latter
+tile, adding FP16 rank-in measured 720.9 and 739.5 ms around a W8-only
+control of 778.6 ms. The dense FFN key and value share one command buffer.
+With `no-fc` the sparse pre-activation route retains its Vulkan value kernel
+through 64 rows. Larger prompts use the dense Metal pair with KN value weights.
+
+### How to read the results
+
+All throughput numbers are **total tokens per second**. The standard model
+benchmark uses a 32-token prompt, three warmups and the median of ten
+iterations. Prompt rows are single calls except the explicit 8×128 row,
+which uses the prefill benchmark's one warmup and median of three.
+The main sweep ran pure Vulkan before auto for each sparsity setting.
+The separate single-call 1×1024 run reversed that order. GPU clocks
+and thermals were uncontrolled. Both forced modes used separate
+runs on the same build with an eight-row threshold.
+The auto and forced MPP routes are identical for prefill.
+
+Auto selected MPP on this M5. It retains Vulkan decode graphs through B40
+and executes eligible projections eagerly from 48 rows. The smaller decode
+rows can still use Metal during prompt processing. Forcing a pipeline lowers
+the minimum to eight rows. B1 and B4 decode stay on Vulkan in every column.
+In the initial tuning sweep, dense B32 measured 552 versus 570 tok/s
+on Vulkan. B40 improved to 694 versus 610 tok/s, but sparse B40 was tied
+at 626 tok/s. B48 was the first clear gain for both, so auto uses a
+common conservative cutoff. The forced columns below are later runs. Forced simdgroup
+did not show a reliable win here. The older Apple GPU fallback has not
+been benchmarked on M1–M4.
+
+### Throughput with `off`
+
+| Batch or shape | Vulkan | Auto | Auto speedup | Forced MPP | Forced simdgroup |
+|---|---:|---:|---:|---:|---:|
+| 1 | 79.4 | 75.4 | 0.95× | 75.8 | 72.1 |
+| 4 | 250.0 | 237.5 | 0.95× | 230.9 | 242.3 |
+| 8 | 408.6 | 388.1 | 0.95× | 163.5 | 96.4 |
+| 12 | 421.0 | 393.5 | 0.93× | 242.1 | 141.1 |
+| 16 | 502.7 | 446.3 | 0.89× | 294.2 | 185.4 |
+| 24 | 526.4 | 465.5 | 0.88× | 439.2 | 266.6 |
+| 32 | 549.7 | 484.1 | 0.88× | 528.9 | 341.5 |
+| 40 | 588.9 | 529.4 | 0.90× | 683.8 | 296.1 |
+| 48 | 611.0 | 818.9 | 1.34× | 816.3 | 352.2 |
+| 64 | 660.9 | 1006.3 | 1.52× | 1029.6 | 450.8 |
+| 1×256 | 770.3 | 1933.5 | 2.51× | — | 642.2 |
+| 4×256 | 802.0 | 2503.7 | 3.12× | — | 705.3 |
+| 8×256 | 792.8 | 2569.8 | 3.24× | — | 696.8 |
+| 1×1024 | 682.4 | 2233.4 | 3.27× | — | 638.5 |
+| 1×1024 (8×128) | 755.4 | 1568.1 | 2.08× | — | 556.6 |
+
+### Throughput with `no-fc`
+
+| Batch or shape | Vulkan | Auto | Auto speedup | Forced MPP | Forced simdgroup |
+|---|---:|---:|---:|---:|---:|
+| 1 | 94.8 | 92.7 | 0.98× | 95.8 | 71.3 |
+| 4 | 255.1 | 231.9 | 0.91× | 270.2 | 240.5 |
+| 8 | 428.7 | 373.5 | 0.87× | 176.7 | 107.6 |
+| 12 | 439.4 | 393.7 | 0.90× | 250.4 | 149.2 |
+| 16 | 463.3 | 430.3 | 0.93× | 307.4 | 200.4 |
+| 24 | 518.6 | 490.5 | 0.95× | 405.0 | 287.5 |
+| 32 | 522.6 | 508.6 | 0.97× | 500.8 | 345.6 |
+| 40 | 574.0 | 488.9 | 0.85× | 612.3 | 319.7 |
+| 48 | 604.8 | 629.6 | 1.04× | 692.6 | 387.4 |
+| 64 | 617.6 | 793.8 | 1.29× | 846.2 | 468.9 |
+| 1×256 | 805.2 | 1850.2 | 2.30× | — | 650.0 |
+| 4×256 | 800.8 | 2342.6 | 2.93× | — | 701.0 |
+| 8×256 | 819.2 | 2373.1 | 2.90× | — | 720.4 |
+| 1×1024 | 815.2 | 2349.2 | 2.88× | — | 647.6 |
+| 1×1024 (8×128) | 782.4 | 1516.3 | 1.94× | — | 594.9 |
+
+### Numerical comparison
+
+Each cell reports **matching greedy choices / total, maximum absolute logit
+difference, relative L2**. Relative L2 is the norm of the difference divided
+by the reference norm over the entire shape. Inputs use MT19937 seed
+1380668983. Each decode batch starts from a fresh 32-token prompt and runs
+four fixed-input steps. The four prefill shapes use fresh states and one
+call per shape. The test compares all 65,536 logits of each active row and
+rejects nonfinite values. Even a small decode batch can have a different
+starting state because its prompt has 32 times as many projection rows.
+
+#### `off`
+
+| Batch or shape | Auto | Forced simdgroup |
+|---|---:|---:|
+| 1 | 4/4, 0, 0 | 4/4, 0.046875, 0.0052064 |
+| 4 | 16/16, 0.039062, 0.0031743 | 16/16, 0.035156, 0.0023682 |
+| 8 | 32/32, 0.046875, 0.0038372 | 32/32, 0.046875, 0.0031082 |
+| 12 | 48/48, 0.0625, 0.0020932 | 48/48, 0.0625, 0.0022081 |
+| 16 | 64/64, 0.0625, 0.00247 | 64/64, 0.0625, 0.0022983 |
+| 24 | 96/96, 0.0625, 0.0029207 | 96/96, 0.0625, 0.0024676 |
+| 32 | 128/128, 0.046875, 0.0027055 | 127/128, 0.0625, 0.0025958 |
+| 40 | 160/160, 0.0625, 0.0032448 | 160/160, 0.0625, 0.0028023 |
+| 48 | 192/192, 0.046875, 0.0032067 | 192/192, 0.0625, 0.002958 |
+| 64 | 254/256, 0.078125, 0.0031004 | 255/256, 0.056641, 0.0026265 |
+| 1×256 | 1/1, 0.023438, 0.0023179 | 1/1, 0, 0 |
+| 4×256 | 4/4, 0.03125, 0.0032456 | 4/4, 0, 0 |
+| 8×256 | 8/8, 0.03125, 0.0029262 | 8/8, 0, 0 |
+| 1×1024 | 1/1, 0.030518, 0.004747 | 1/1, 0, 0 |
+
+Auto matched 1008/1010 (99.80%).
+Forced simdgroup matched 1008/1010 (99.80%).
+
+#### `no-fc`
+
+| Batch or shape | Auto | Forced simdgroup |
+|---|---:|---:|
+| 1 | 4/4, 0, 0 | 4/4, 0.03125, 0.0031225 |
+| 4 | 16/16, 0.046875, 0.0023964 | 16/16, 0.09375, 0.0031289 |
+| 8 | 32/32, 0.0625, 0.0037095 | 32/32, 0, 0 |
+| 12 | 48/48, 0.046875, 0.0026211 | 48/48, 0.0625, 0.0024005 |
+| 16 | 64/64, 0.0625, 0.0023671 | 63/64, 0.0625, 0.0028415 |
+| 24 | 96/96, 0.0625, 0.0028278 | 95/96, 0.0625, 0.0027342 |
+| 32 | 128/128, 0.068359, 0.0030979 | 128/128, 0.0625, 0.0027555 |
+| 40 | 160/160, 0.0625, 0.0034322 | 160/160, 0.0625, 0.0027556 |
+| 48 | 192/192, 0.0625, 0.0034837 | 192/192, 0.054688, 0.0032647 |
+| 64 | 255/256, 0.085938, 0.0036152 | 254/256, 0.09375, 0.0033006 |
+| 1×256 | 1/1, 0.023438, 0.0023179 | 1/1, 0, 0 |
+| 4×256 | 4/4, 0.03125, 0.0032456 | 4/4, 0, 0 |
+| 8×256 | 8/8, 0.03125, 0.0029262 | 8/8, 0, 0 |
+| 1×1024 | 1/1, 0.030518, 0.004747 | 1/1, 0, 0 |
+
+Auto matched 1009/1010 (99.90%).
+Forced simdgroup matched 1006/1010 (99.60%).
+
+### Decode repeat with reversed order
+
+A separate repeat ran auto, disabled, disabled, auto for each sparsity
+mode. Each entry is the mean of two run medians in milliseconds per
+decode step. Compare the two timing passes for variability, especially
+below B48 where both use Vulkan for the timed step.
+
+| Batch | off Vulkan | off auto | no-fc Vulkan | no-fc auto |
+|---|---:|---:|---:|---:|
+| 1 | 14.57 | 14.39 | 10.67 | 9.88 |
+| 4 | 19.69 | 19.78 | 16.65 | 15.86 |
+| 8 | 23.44 | 23.14 | 20.12 | 19.18 |
+| 12 | 34.34 | 33.90 | 28.91 | 30.30 |
+| 16 | 39.81 | 38.59 | 35.78 | 34.50 |
+| 24 | 57.55 | 54.28 | 49.94 | 48.17 |
+| 32 | 68.38 | 68.43 | 63.15 | 62.99 |
+| 40 | 78.84 | 78.33 | 73.53 | 70.35 |
+| 48 | 89.94 | 61.32 | 81.43 | 71.77 |
+| 64 | 110.52 | 64.08 | 102.11 | 76.39 |
+
+### Regression coverage
+
+The allocator, memory policy, CMix, FP16 projection, W8A16 projection, WKV,
+TimeMix and real-model replay tests passed in auto, forced simdgroup and disabled
+modes. The W8 test keeps the original 4,008 exact projections, 108 paired
+GEMV comparisons and 17 residual checks. Explicit splits continue to test
+Vulkan. An extra direct Metal test requires shared-slab resolution and
+checks odd 129×37×73 products in NK and KN with both epilogues, the FP16
+rank-in product when available, and capture followed by two changed-input
+replays. A separate allocator probe saw all 24 Metal views release, at
+most two heaps still live after each burst, and zero live after teardown.
+
+The replay test checked 21 bitwise output and state comparisons, then 36
+immediate versus deferred decode outputs and three final states per mode.
+The additional runs used `--indexed-sweep`, `--decode-soak 8 24 off` and
+`--decode-soak 64 24 no-fc`. The indexed and soak tests read back active
+logits and state for hashing. Their hashes can differ across kernels.
+With Metal disabled the full reference files matched the pre-change
+build byte for byte in both sparsity modes. The W8 projection test also
+passed with Metal disabled and the Vulkan API capped at 1.2.
+
+### Reproduction
+
+Build the targets in the [Vulkan README](../README.md). Set `MODEL` to
+the checkpoint above. Run each selection in a fresh process with the same
+inputs. The reference file contains raw FP32 values and takes about
+253 MiB per sparsity mode. Use a new path for each reference.
+
+```sh
+cd build-vulkan
+unset RWKV_VULKAN_DISABLE_METAL_MATMUL RWKV_VULKAN_METAL_MATMUL_MODE
+for sparse in off no-fc; do
+  for mode in off auto mpp simdgroup; do
+    export RWKV_VULKAN_METAL_MATMUL_MODE="$mode"
+    ./rwkv_model_bench "$MODEL" --cmix-sparse "$sparse" --batches 1,4,8,12,16,24,32,40,48,64
+    ./rwkv_model_bench "$MODEL" --cmix-sparse "$sparse" --batches 1,4,8 --prefill-tokens 256
+    ./rwkv_model_bench "$MODEL" --cmix-sparse "$sparse" --batches 1 --prefill-tokens 1024
+    ./rwkv_prefill_bench "$MODEL" --cmix-sparse "$sparse"
+  done
+  unset RWKV_VULKAN_METAL_MATMUL_MODE
+  ref=$(mktemp)
+  RWKV_VULKAN_DISABLE_METAL_MATMUL=1 ./rwkv_vulkan_prefill_replay_test "$MODEL" --save-logits "$ref" "$sparse"
+  ./rwkv_vulkan_prefill_replay_test "$MODEL" --compare-logits "$ref" "$sparse"
+  RWKV_VULKAN_METAL_MATMUL_MODE=simdgroup ./rwkv_vulkan_prefill_replay_test "$MODEL" --compare-logits "$ref" "$sparse"
+  rm "$ref"
+done
+```
+
 ## Wave 2 on KosmicKrisp
 
 This pass measures the same model on the 8-core M5. The driver reports Vulkan

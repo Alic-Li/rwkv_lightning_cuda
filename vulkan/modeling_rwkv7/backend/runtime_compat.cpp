@@ -1,3 +1,4 @@
+#include "rwkv/vulkan/metal_matmul.hpp"
 #include "rwkv/vulkan/memory_policy.hpp"
 #include "rwkv/vulkan/runtime_compat.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
@@ -89,6 +90,10 @@ struct FreeRange {
 };
 
 struct Slab {
+#ifdef __APPLE__
+  void* mtl_buffer = nullptr;
+  ~Slab() { rwkv::vk::metal_release(mtl_buffer); }
+#endif
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   void* mapped_ptr = nullptr;
@@ -361,6 +366,11 @@ struct VkCtx {
   std::uint32_t queue_family = 0;
   VkPhysicalDeviceMemoryProperties mem_props{};
   rwkv::vk::DeviceCaps caps;
+#ifdef __APPLE__
+  std::unique_ptr<rwkv::vk::MetalContext, decltype(&rwkv::vk::metal_destroy)> metal{
+      nullptr, rwkv::vk::metal_destroy};
+  PFN_vkGetMemoryMetalHandlePropertiesEXT metal_properties = nullptr;
+#endif
   bool has_memory_budget = false;
   bool has_pci_bus_info = false;
   bool allow_shared_mem = false;
@@ -426,6 +436,69 @@ struct VkCtx {
   std::mutex graphs_mutex;
   std::uint64_t next_graph_id = 1;
   std::unordered_map<std::uint64_t, std::unique_ptr<VkGraph>> graphs;
+
+#ifdef __APPLE__
+  // KosmicKrisp exposes heap import, but no external buffer handle support.
+  // Both APIs place their view at byte zero of the same shared heap.
+  bool import_slab(Slab& slab, VkMemoryPropertyFlags& props) {
+    if (!metal) return false;
+    constexpr auto type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes = type;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+    bi.size = slab.backing_size;
+    bi.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer;
+    if (vkCreateBuffer(device, &bi, nullptr, &buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    VkImportMemoryMetalHandleInfoEXT handle{VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT};
+    handle.handleType = type;
+    void* view = rwkv::vk::metal_new_buffer(metal.get(), req.size, &handle.handle);
+    VkMemoryMetalHandlePropertiesEXT info{VK_STRUCTURE_TYPE_MEMORY_METAL_HANDLE_PROPERTIES_EXT};
+    if (view && metal_properties(device, type, handle.handle, &info) == VK_SUCCESS) {
+      constexpr auto shared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      const auto types = rwkv::vk::rank_memory_types(mem_props, req.memoryTypeBits & info.memoryTypeBits,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, shared, allow_shared_mem);
+      VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &handle};
+      flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+      for (auto index : types) {
+        const auto& mt = mem_props.memoryTypes[index];
+        if ((mt.propertyFlags & shared) != shared) continue;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, req.size, index};
+        VkDeviceMemory memory;
+        if (vkAllocateMemory(device, &ai, nullptr, &memory) != VK_SUCCESS) continue;
+        if (vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS) {
+          VkBufferDeviceAddressInfo addr{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+          slab.base_bda = vkGetBufferDeviceAddress(device, &addr);
+          slab.buffer = buffer;
+          slab.memory = memory;
+          slab.mtl_buffer = view;
+          slab.backing_size = req.size;
+          slab.heap_index = mt.heapIndex;
+          props = mt.propertyFlags;
+          return true;
+        }
+        vkFreeMemory(device, memory, nullptr);
+      }
+    }
+    vkDestroyBuffer(device, buffer, nullptr);
+    rwkv::vk::metal_release(view);
+    return false;
+  }
+
+  bool resolve_metal_buffer(const void* ptr, std::size_t bytes, rwkv::vk::MetalBuffer& out) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    auto it = slabs_by_bda.upper_bound(addr);
+    if (it == slabs_by_bda.begin()) return false;
+    const auto& slab = *slabs[(--it)->second];
+    const auto offset = addr - slab.base_bda;
+    if (!slab.mtl_buffer || offset >= slab.size || bytes > slab.size - offset) return false;
+    out = {slab.mtl_buffer, offset};
+    return true;
+  }
+#endif
 
   void create_buffer_bda(std::uint64_t size, VkBufferUsageFlags usage,
                          VkMemoryPropertyFlags mem_flags, VkMemoryPropertyFlags mem_prefer,
@@ -971,11 +1044,16 @@ struct VkCtx {
     slab->backing_size = backing_size;
     slab->dedicated = dedicated;
     VkMemoryPropertyFlags chosen_mem_props = 0;
-    create_buffer_bda(
-        backing_size, 0,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-        slab->buffer, slab->memory, slab->base_bda,
-        allow_shared_mem, &slab->heap_index, &chosen_mem_props);
+#ifdef __APPLE__
+    if (!import_slab(*slab, chosen_mem_props))
+#endif
+    {
+      create_buffer_bda(
+          backing_size, 0,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+          slab->buffer, slab->memory, slab->base_bda,
+          allow_shared_mem, &slab->heap_index, &chosen_mem_props);
+    }
     constexpr VkMemoryPropertyFlags kHostCoherentVis =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!caps.discrete && sizeof(void*) >= 8 &&
@@ -989,6 +1067,7 @@ struct VkCtx {
     const std::size_t si = static_cast<std::size_t>(hole - slabs.begin());
     const std::uint64_t bda = slab->base_bda;
     const std::uint32_t heap_idx = slab->heap_index;
+    const auto allocated_size = slab->backing_size;
     if (slab_size > size) {
       slab->free_list.push_back({size, slab_size - size});
     }
@@ -1000,9 +1079,9 @@ struct VkCtx {
     }
     allocs[bda] = {si, 0, size};
     total_allocated_bytes += size;
-    total_slab_bytes += backing_size;
+    total_slab_bytes += allocated_size;
     if (heap_idx < VK_MAX_MEMORY_HEAPS) {
-      heap_slab_bytes[heap_idx] += backing_size;
+      heap_slab_bytes[heap_idx] += allocated_size;
     }
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(bda));
   }
@@ -1523,6 +1602,26 @@ struct GlobalState {
     if (ctx->has_memory_budget) exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (ctx->has_pci_bus_info) exts.push_back(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
 
+    const char* metal_log = "0";
+#ifdef __APPLE__
+    const char* mode = std::getenv("RWKV_VULKAN_METAL_MATMUL_MODE");
+    bool enable_metal = false;
+    if (!env_true("RWKV_VULKAN_DISABLE_METAL_MATMUL") && (!mode || std::strcmp(mode, "off")) &&
+        ctx->caps.apple_tier3() && has_ext(ctx->physical, VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME)) {
+      auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+          vkGetInstanceProcAddr(ctx->instance, "vkGetPhysicalDeviceExternalBufferProperties"));
+      VkPhysicalDeviceExternalBufferInfo bi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+      bi.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      bi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+      VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+      if (query) query(ctx->physical, &bi, &ep);
+      const auto features = ep.externalMemoryProperties.externalMemoryFeatures;
+      enable_metal = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
+                     !(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+      if (enable_metal) exts.push_back(VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME);
+    }
+#endif
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = ctx->queue_family;
@@ -1535,9 +1634,29 @@ struct GlobalState {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(exts.size());
     dci.ppEnabledExtensionNames = exts.data();
-    if (vkCreateDevice(ctx->physical, &dci, nullptr, &ctx->device) != VK_SUCCESS) {
+    auto result = vkCreateDevice(ctx->physical, &dci, nullptr, &ctx->device);
+#ifdef __APPLE__
+    if (result != VK_SUCCESS && enable_metal) {
+      // The optional Metal extension was appended last.
+      enable_metal = false;
+      --dci.enabledExtensionCount;
+      result = vkCreateDevice(ctx->physical, &dci, nullptr, &ctx->device);
+    }
+#endif
+    if (result != VK_SUCCESS) {
       throw std::runtime_error("rwkv-vulkan: vkCreateDevice failed on " + ctx->caps.device_name);
     }
+#ifdef __APPLE__
+    if (enable_metal) {
+      ctx->metal_properties = reinterpret_cast<PFN_vkGetMemoryMetalHandlePropertiesEXT>(
+          vkGetDeviceProcAddr(ctx->device, "vkGetMemoryMetalHandlePropertiesEXT"));
+      if (ctx->metal_properties && vkGetDeviceProcAddr(ctx->device, "vkGetMemoryMetalHandleEXT"))
+        ctx->metal.reset(rwkv::vk::metal_create(props.deviceName, mode));
+      metal_log = rwkv::vk::metal_status(ctx->metal.get());
+      ctx->caps.metal_rank_in = rwkv::vk::metal_has_rank_in(ctx->metal.get());
+      ctx->caps.metal_min_rows = rwkv::vk::metal_min_rows(ctx->metal.get(), mode);
+    }
+#endif
     if (e_v13.synchronization2)
       ctx->barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
           vkGetDeviceProcAddr(ctx->device, "vkCmdPipelineBarrier2"));
@@ -1555,7 +1674,7 @@ struct GlobalState {
 
     if (ctx->caps.coop_mat2) {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
                    ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
@@ -1565,10 +1684,10 @@ struct GlobalState {
                    ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
                    VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                    VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
-                   ctx->caps.fma16, ctx->caps.expect_assume);
+                   ctx->caps.fma16, ctx->caps.expect_assume, metal_log);
     } else {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
                    ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
@@ -1577,7 +1696,7 @@ struct GlobalState {
                    ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
                    VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                    VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
-                   ctx->caps.fma16, ctx->caps.expect_assume);
+                   ctx->caps.fma16, ctx->caps.expect_assume, metal_log);
     }
 
     contexts[idx] = std::move(ctx);
@@ -1645,6 +1764,35 @@ std::uint64_t alloc_staging_locked(VkCtx* ctx, std::uint64_t chunk) {
 }  // namespace
 
 namespace rwkv::vk {
+
+#ifdef __APPLE__
+bool metal_matmul(cudaStream_t stream, const MetalProjection* jobs, int count) {
+  VkCtx* ctx = stream ? stream->ctx : g_state().get_ctx();
+  if (!ctx->metal || count < 1 || count > 7) return false;
+  auto* s = resolve_stream(ctx, stream);
+  std::lock_guard<std::mutex> lock(s->mutex);
+  if (s->capturing_graph) return false;
+  MetalBuffer buffers[28];
+  {
+    std::lock_guard<std::mutex> alloc(ctx->alloc_mutex);
+    for (int i = 0; i < count; ++i) {
+      const auto& j = jobs[i];
+      auto* b = buffers + i * 4;
+      if (j.m <= 0 || j.k <= 0 || j.n <= 0) return false;
+      const std::size_t m = j.m, k = j.k, n = j.n;
+      if (m * k > UINT32_MAX || k * n > UINT32_MAX || m * n > UINT32_MAX ||
+          !ctx->resolve_metal_buffer(j.x, 2 * m * k, b[0]) ||
+          !ctx->resolve_metal_buffer(j.weight, (j.scale ? 1 : 2) * k * n, b[1]) ||
+          (j.scale ? !ctx->resolve_metal_buffer(j.scale, 2 * n, b[2]) : !ctx->caps.metal_rank_in) ||
+          !ctx->resolve_metal_buffer(j.y, 2 * m * n, b[3])) return false;
+    }
+  }
+  // Fence all slots and graph submissions. Keep stream ordering through the
+  // Metal completion wait, including when another host thread shares it.
+  ctx->submit_locked(s, true);
+  return metal_submit(ctx->metal.get(), jobs, buffers, count);
+}
+#endif
 
 AllocatorStats allocator_stats() {
   VkCtx* ctx = g_state().get_ctx();

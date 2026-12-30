@@ -9,6 +9,7 @@
 #include <numeric>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -68,6 +69,64 @@ std::vector<std::int64_t> random_tokens(std::mt19937& rng, int vocab_size, int c
   std::vector<std::int64_t> ids(count);
   for (auto& id : ids) id = rng() % vocab_size;
   return ids;
+}
+
+// Cross-process comparison keeps device initialization and any cached graphs
+// independent. The reference contains exactly the active rows, in sweep order.
+void compare_logits(rwkv7_server::ModelBackend& model, const char* path, bool save) {
+  std::fstream file(path, std::ios::binary | (save ? std::ios::out : std::ios::in));
+  if (!file) throw std::runtime_error("cannot open logit reference");
+  file.exceptions(std::ios::failbit | std::ios::badbit);
+  std::mt19937 rng(1380668983u);
+  const int vocab = model.vocab_size();
+  auto run = [&](int batch, int length, int decode_steps) {
+    auto state = model.create_state(batch);
+    rwkv7_server::DeviceLogits logits;
+    std::vector<std::vector<std::int64_t>> prompt(batch);
+    for (auto& row : prompt) row = random_tokens(rng, vocab, length);
+    model.forward_prefill(prompt, state, logits);
+    double max_abs = 0, diff2 = 0, ref2 = 0;
+    int matches = 0;
+    const int steps = std::max(1, decode_steps);
+    std::vector<float> values(std::size_t(batch) * vocab), reference(values.size());
+    for (int i = 0; i < steps; ++i) {
+      if (decode_steps) model.forward_decode(random_tokens(rng, vocab, batch), state, logits);
+      const auto bytes = values.size() * sizeof(float);
+      if (logits.rows != batch || logits.vocab_size != vocab ||
+          cudaMemcpy(values.data(), logits.values.p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error("logit read failed");
+      for (float value : values)
+        if (!std::isfinite(value)) throw std::runtime_error("nonfinite logit");
+      if (save) {
+        file.write(reinterpret_cast<const char*>(values.data()), bytes);
+        continue;
+      }
+      file.read(reinterpret_cast<char*>(reference.data()), bytes);
+      for (int row = 0; row < batch; ++row) {
+        auto a = values.data() + row * vocab;
+        auto b = reference.data() + row * vocab;
+        matches += std::max_element(a, a + vocab) - a == std::max_element(b, b + vocab) - b;
+      }
+      for (std::size_t j = 0; j < values.size(); ++j) {
+        const double ref = reference[j];
+        if (!std::isfinite(ref)) throw std::runtime_error("nonfinite reference");
+        const double diff = values[j] - ref;
+        max_abs = std::max(max_abs, std::abs(diff));
+        diff2 += diff * diff;
+        ref2 += ref * ref;
+      }
+    }
+    if (!save) {
+      if (ref2 == 0) throw std::runtime_error("zero logit reference");
+      std::cout << batch << "x" << (decode_steps ? 1 : length) << " greedy=" << matches << "/"
+                << steps * batch << " max_abs=" << max_abs << " relative_l2=" << std::sqrt(diff2 / ref2) << "\n";
+    }
+  };
+  for (int batch : {1, 4, 8, 12, 16, 24, 32, 40, 48, 64}) run(batch, 32, 4);
+  for (int batch : {1, 4, 8}) run(batch, 256, 0);
+  run(1, 1024, 0);
+  if (!save && file.peek() != EOF) throw std::runtime_error("unexpected trailing logits");
+  file.close();
 }
 
 // Use one state throughout. Generate the next tokens before timing and read
@@ -234,6 +293,13 @@ int main(int argc, char** argv) {
   int first_batch = 0, last_batch = 0;
   int steps = 360;
   std::string mode = "off";
+  const bool save = argc == 5 && std::string(argv[2]) == "--save-logits";
+  const bool compare_file = argc == 5 && std::string(argv[2]) == "--compare-logits";
+  if ((save || compare_file) && (std::string(argv[4]) == "off" || std::string(argv[4]) == "no-fc")) {
+    rwkv7_server::ModelBackend model(argv[1], false, true, argv[4]);
+    compare_logits(model, argv[3], save);
+    return 0;
+  }
   if (argc >= 4 && argc <= 6 && std::string(argv[2]) == "--decode-soak") {
     const auto positive = [](const std::string& arg) {
       int value = 0;
@@ -252,6 +318,7 @@ int main(int argc, char** argv) {
   }
   if (argc != 2 && !sweep && !wide && !mid && !ffn && !indexed && !first_batch) {
     std::cerr << "usage: rwkv_vulkan_prefill_replay_test MODEL [--state-sweep | --wide-sweep | --mid-sweep | --ffn-sweep | --indexed-sweep | "
+                 "--save-logits FILE off|no-fc | --compare-logits FILE off|no-fc | "
                  "--decode-soak FIRST[-LAST] [STEPS [off|no-fc]]] (1 <= FIRST <= LAST <= 256)\n";
     return 2;
   }

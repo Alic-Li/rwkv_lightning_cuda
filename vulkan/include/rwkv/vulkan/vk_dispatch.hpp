@@ -45,6 +45,11 @@ struct DeviceCaps {
   std::uint32_t device_id = 0;
   bool discrete = false;
 
+#ifdef __APPLE__
+  bool metal_rank_in = false;
+  int metal_min_rows = 0;
+  bool use_metal(int rows) const { return metal_min_rows && rows >= metal_min_rows; }
+#endif
   bool vk14 = false;
   bool sync2 = false;
   bool fma16 = false;

@@ -9,6 +9,37 @@
 #endif
 #include <vulkan/vulkan.h>
 
+#if defined(__APPLE__) && !defined(VK_EXT_external_memory_metal)
+#define VK_EXT_external_memory_metal 1
+#define VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME "VK_EXT_external_memory_metal"
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT ((VkStructureType)1000602000)
+#define VK_STRUCTURE_TYPE_MEMORY_METAL_HANDLE_PROPERTIES_EXT ((VkStructureType)1000602001)
+#define VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT ((VkStructureType)1000602002)
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT ((VkExternalMemoryHandleTypeFlagBits)0x10000)
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT ((VkExternalMemoryHandleTypeFlagBits)0x40000)
+struct VkImportMemoryMetalHandleInfoEXT {
+  VkStructureType sType;
+  const void* pNext;
+  VkExternalMemoryHandleTypeFlagBits handleType;
+  void* handle;
+};
+struct VkMemoryMetalHandlePropertiesEXT {
+  VkStructureType sType;
+  void* pNext;
+  uint32_t memoryTypeBits;
+};
+struct VkMemoryGetMetalHandleInfoEXT {
+  VkStructureType sType;
+  const void* pNext;
+  VkDeviceMemory memory;
+  VkExternalMemoryHandleTypeFlagBits handleType;
+};
+using PFN_vkGetMemoryMetalHandleEXT = VkResult (VKAPI_PTR *)(
+    VkDevice, const VkMemoryGetMetalHandleInfoEXT*, void**);
+using PFN_vkGetMemoryMetalHandlePropertiesEXT = VkResult (VKAPI_PTR *)(
+    VkDevice, VkExternalMemoryHandleTypeFlagBits, const void*, VkMemoryMetalHandlePropertiesEXT*);
+#endif
+
 // The bundled headers cover core 1.3. Query individual promoted features
 // instead of depending on the layout of VkPhysicalDeviceVulkan14Features.
 #ifndef VK_API_VERSION_1_4

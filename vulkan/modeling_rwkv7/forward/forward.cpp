@@ -1,3 +1,4 @@
+#include "rwkv/vulkan/metal_matmul.hpp"
 #include "adapter_merge.hpp"
 #include "adapter_table.hpp"
 #include "forward.hpp"
@@ -22,6 +23,19 @@ namespace {
 
 constexpr int kVkLowrankInRowsMax = 32;
 constexpr int kVkLowrankOutRowsMax = 32;
+
+#ifdef __APPLE__
+// Metal executes eagerly. A caller already capturing must record every
+// projection as Vulkan, even for shapes normally routed to Metal.
+bool metal_forward(const VulkanWeights& weights, int rows) {
+  if (!rwkv::vk::caps().use_metal(rows)) return false;
+  if (weights.head_w->is_int8()) return true;
+  return std::any_of(weights.layers.begin(), weights.layers.end(), [](const LayerWeights& w) {
+    return w.att_receptance_w->is_int8() || w.att_key_w->is_int8() || w.att_value_w->is_int8() ||
+           w.att_output_w->is_int8() || w.ffn_key_w->is_int8() || w.ffn_value_w->is_int8();
+  });
+}
+#endif
 
 bool tiled_lowrank(int rows, int channels, int rw, int ra, int rg, int rv) {
   const auto& caps = rwkv::vk::caps();
@@ -105,6 +119,23 @@ void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const
                                       decode, weights.finite_ffn_value, non_coop);
   const bool sparse_value = route.sparse_preact;
   const bool fuse_relu = tokens_per_row > 0 && !adapter_present && !sparse_value;
+#ifdef __APPLE__
+  if (!packed && fuse_relu && w.ffn_key_w->is_int8() && w.ffn_value_w->is_int8() &&
+      rwkv::vk::caps().use_metal(rows) && !rwkv::vk::graph_is_capturing(stream)) {
+    const auto& key = *w.ffn_key_w;
+    const auto& value = *w.ffn_value_w;
+    if (key.shape.size() != 2 || key.shape[0] != F || key.shape[1] != C ||
+        value.shape.size() != 2 || value.shape[0] != C || value.shape[1] != F)
+      throw std::runtime_error("quantized FFN shape mismatch");
+    const rwkv::vk::MetalProjection jobs[] = {
+        {rows, C, F, mixed, key.i8.p, key.scale.p, hid, key.i8_transposed, true},
+        {rows, F, C, hid, value.i8.p, value.scale.p, cmix_out, value.i8_transposed}};
+    if (rwkv::vk::metal_matmul(stream, jobs, 2)) {
+      if (deferred) deferred->address = 0;
+      return;
+    }
+  }
+#endif
   if (packed) {
     packed_projection_launch(stream, rows, mixed, packed->key, hid,
                              fuse_relu ? PackedOutput::ReluSquare : PackedOutput::Half);
@@ -521,6 +552,9 @@ void run_backend_forward(
   const bool prefill_chunk = B == 1 && T == 128 && sync_stream;
   PrefillGraph* chunk = nullptr;
   const bool graph_eligible =
+#ifdef __APPLE__
+      !metal_forward(weights, rows) && !rwkv::vk::graph_is_capturing(stream) &&
+#endif
       (T == 1 || prefill_chunk) && use_gpu_emb && !adapter_present && !verify && (embed_in == nullptr) &&
       rwkv::vk::graphs_enabled() && !rwkv::vk::profile_enabled();
   if (!prefill_chunk || !graph_eligible) workspace->prefill_graph.reset();
@@ -700,8 +734,30 @@ void run_backend_forward(
                                w.att_receptance_w, w.att_key_w, w.att_value_w,
                                lt_workspace, r, k, v_base, barrier);
     };
+    bool rank_in_ready = false;
+#ifdef __APPLE__
+    // Rank-in uses the same inputs as RKV, so all seven independent
+    // projections can share one Vulkan fence and one Metal command buffer.
+    if (!adapter_present && !packed && caps.metal_rank_in && caps.use_metal(rows) &&
+        rows >= 128 && rkv_w8 && tiled_lowrank(rows, C, Rw, Ra, Rg, Rv) &&
+        !rwkv::vk::graph_is_capturing(stream)) {
+      using rwkv::vk::RankActivation;
+      const auto& wr = *w.att_receptance_w;
+      const auto& wk = *w.att_key_w;
+      const auto& wv = *w.att_value_w;
+      const rwkv::vk::MetalProjection jobs[] = {
+          {rows, C, C, xr, wr.i8.p, wr.scale.p, r},
+          {rows, C, C, xk, wk.i8.p, wk.scale.p, k},
+          {rows, C, C, xv, wv.i8.p, wv.scale.p, v_base},
+          {rows, C, Rw, xw, hp(w.att_w1_t), nullptr, w1, false, false, RankActivation::Tanh},
+          {rows, C, Ra, xa, hp(w.att_a1_t), nullptr, a1},
+          {rows, C, Rg, xg, hp(w.att_g1_t), nullptr, g1, false, false, RankActivation::Sigmoid},
+          {rows, C, Rv, xv, layer ? hp(w.att_v1_t) : nullptr, nullptr, v1}};
+      rank_in_ready = rwkv::vk::metal_matmul(stream, jobs, layer ? 7 : 6);
+    }
+#endif
     if (!adapter_present) {
-      if (!group_splits) launch_rkv(overlap_rkv ? RkvBarrier::DeferOutput : RkvBarrier::Full);
+      if (!rank_in_ready && !group_splits) launch_rkv(overlap_rkv ? RkvBarrier::DeferOutput : RkvBarrier::Full);
     } else {
       linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, C, C, xr, w.att_receptance_w, lt_workspace, r);
       miss_add(0, xr, r);
@@ -733,7 +789,9 @@ void run_backend_forward(
     }
     void* rank_scratch = overlap_rkv ? static_cast<void*>(hid) : static_cast<void*>(lt_workspace.p);
     const std::size_t rank_bytes = overlap_rkv ? hid_bytes : lt_workspace.n;
-    if (lowrank_in_fused && layer != 0) {
+    if (rank_in_ready) {
+      v1_ready = layer != 0;
+    } else if (lowrank_in_fused && layer != 0) {
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
@@ -1087,6 +1145,9 @@ void run_backend_forward_indexed_decode(
 
   const bool use_gpu_emb = (weights.gpu_emb_ln0_f16.p != nullptr);
   const bool graph_eligible =
+#ifdef __APPLE__
+      !metal_forward(weights, rows) && !rwkv::vk::graph_is_capturing(stream) &&
+#endif
       use_gpu_emb && !packed_adapters && !uniform_adapter &&
       rwkv::vk::graphs_enabled() && !rwkv::vk::profile_enabled();
   std::uint64_t capturing_gid = 0;

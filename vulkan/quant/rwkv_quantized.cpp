@@ -1,3 +1,4 @@
+#include "rwkv/vulkan/metal_matmul.hpp"
 #include "rwkv/runtime/quantized_workspace.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
 #include "rwkv/vulkan/w8a16.hpp"
@@ -910,6 +911,12 @@ void rwkv7_w8a16_linear_ex_launch(
 
   const auto& c = rwkv::vk::caps();
   const bool kn = (layout == W8BLayout::KN);
+#ifdef __APPLE__
+  if (c.use_metal(M) && !force_split_k && !rwkv::vk::graph_is_capturing(stream)) {
+    const rwkv::vk::MetalProjection job{M, K, N, x, qweight, scale, y, kn, relu_sq};
+    if (rwkv::vk::metal_matmul(stream, &job, 1)) return;
+  }
+#endif
   const auto plan = select_w8_tile(M, N, kn, c.coop_f16, w8_cm2_enabled(c), c.cm2_max_wg_size, K);
   const bool use_gemv = plan.use_gemv;
   const bool use_coop = plan.use_coop;
@@ -1064,6 +1071,13 @@ void rwkv7_w8a16_linear_3way_launch(
     throw std::invalid_argument("invalid 3-way quantized linear arguments");
   }
   const auto& c = rwkv::vk::caps();
+#ifdef __APPLE__
+  if (c.use_metal(M) && !rwkv::vk::graph_is_capturing(stream)) {
+    const rwkv::vk::MetalProjection jobs[] = {
+        {M, K, N, xr, qr, sr, r}, {M, K, N, xk, qk, sk, k}, {M, K, N, xv, qv, sv, v}};
+    if (rwkv::vk::metal_matmul(stream, jobs, 3)) return;
+  }
+#endif
   const auto submit = defer_rkv_barrier ? rwkv::vk::dispatch_no_barrier : rwkv::vk::dispatch;
   auto fill_rkv_pc = [&]() {
     W8Rkv3WayPC pc{};

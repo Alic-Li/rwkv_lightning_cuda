@@ -20,6 +20,44 @@ For local builds the backend looks for `libkosmickrisp_icd.json` under
 `driver=KosmicKrisp` in the startup log. See the [M5 W8A16 measurements](doc/apple-m5-w8a16.md)
 for the workload, accuracy checks and timings.
 
+## Apple Silicon W8A16 projections
+
+The native Vulkan backend can share device slabs with Metal. Check the
+startup line for `metal_matmul=1(mpp)`, `metal_matmul=1(simdgroup)` or
+`metal_matmul=0`. This reports the available pipeline. Individual projections
+can still run on Vulkan. macOS builds use Objective-C++ and the Metal and
+Foundation frameworks. Shaders compile at runtime, so the standalone Metal
+compiler is unnecessary.
+
+* `auto` selects Metal 4 MPP on Apple GPU family 10 with a compatible SDK,
+  runtime and shared heap import. The M5 policy uses it from 48 projection
+  rows (batch × tokens). Smaller decode batches keep Vulkan graph replay.
+  The simdgroup fallback starts at 128 rows in auto mode. This fallback
+  threshold is provisional on older Apple GPUs.
+* `RWKV_VULKAN_METAL_MATMUL_MODE=mpp` or `simdgroup` selects a specific
+  pipeline from eight rows for crossover tests. If the requested pipeline
+  is unavailable, the backend uses Vulkan.
+* `RWKV_VULKAN_DISABLE_METAL_MATMUL=1` takes precedence. It and
+  `RWKV_VULKAN_METAL_MATMUL_MODE=off` skip extension enablement, shared
+  heaps and Metal compilation. Combine with `RWKV_VULKAN_DISABLE_VK14=1`
+  to test the pure Vulkan 1.2 path on a Mac.
+
+KosmicKrisp 1.4.370 advertises import of `MTLHeap` for device-address buffers.
+The allocator places a shared `MTLBuffer` at offset zero and imports its heap
+through `VK_EXT_external_memory_metal`. Vulkan and Metal use the same bytes.
+An unsupported import or an operand outside a shared slab selects the
+existing Vulkan kernels. Explicit Split-K requests also stay on Vulkan.
+
+For eligible W8 forwards the backend runs eagerly. It waits for the stream's
+Vulkan work before each Metal batch and waits for Metal completion before
+resuming Vulkan. Any projection encountered inside an existing Vulkan capture
+records Vulkan commands. R/K/V share one Metal submission. Contiguous W8
+forwards from 128 rows can include FP16 rank-in in that submission. Dense
+FFN key and value share a second submission with a buffer barrier. Sparse
+pre-activation FFN still uses the Vulkan value kernel. See the
+[measurements and numerical comparison](doc/apple-m5-w8a16.md) before
+selecting an override.
+
 ## Vulkan API selection
 
 The backend checks the loader and each physical device at startup. When both
@@ -43,8 +81,8 @@ To select Tier 3 independently of the API version, set
 `RWKV_VULKAN_DISABLE_COOP=1`.
 
 ```sh
-./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
-RWKV_VULKAN_DISABLE_VK14=1 ./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
+RWKV_VULKAN_DISABLE_METAL_MATMUL=1 ./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
+RWKV_VULKAN_DISABLE_METAL_MATMUL=1 RWKV_VULKAN_DISABLE_VK14=1 ./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
 ```
 
 ## Build & Test
@@ -224,6 +262,8 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_ALLOW_INTEGRATED` | `0` | Set `1` to allow integrated GPUs even when discrete GPUs exist |
 | `RWKV_VULKAN_SHARED_MEM` | `auto` (`1` on integrated/UMA, `0` on discrete) | Allow BDA slabs and `cudaMemGetInfo` budget queries to spill past small BIOS UMA carveouts into shared GPU system memory (`0`/`1`/`auto`) |
 | `RWKV_PTH_CHUNK_LOAD` | `auto` (`1` on integrated/UMA, `0` on discrete) | Stream `.pth` tensors in 32 MiB chunks during weight load instead of reading the entire archive into host RAM at once (`--chunk-load` CLI flag always enables streaming) |
+| `RWKV_VULKAN_METAL_MATMUL_MODE` | `auto` | Apple only. Select `auto`, `mpp`, `simdgroup` or `off` as described above. |
+| `RWKV_VULKAN_DISABLE_METAL_MATMUL` | `0` | Set `1` for pure Vulkan on Apple Silicon. |
 | `RWKV_VULKAN_DISABLE_VK14` | `0` | Set `1` to cap the runtime at Vulkan 1.2 and disable synchronization2 and 1.4 shaders |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 without capping the API version |
