@@ -77,6 +77,10 @@ vec4 staged(uint base, uint row, uint col4) {
   return uintBitsToFloat(smem[base + row * E_ROW + col4]);
 }
 
+uint perm4(uint r) {
+  return (r & ~5u) | ((r & 1u) << 2u) | ((r & 4u) >> 2u);
+}
+
 void main() {
   const uint num_m = (pc.M + BM - 1u) / BM;
   const uint num_n = (pc.N + BN - 1u) / BN;
@@ -98,7 +102,7 @@ void main() {
 
   const uint tid = gl_LocalInvocationIndex;
   const uint k_chunk = tid & 3u;
-  const uint ra_base = tid >> 2u;
+  const uint ra_base = perm4(tid >> 2u);
   const uint n_chunk = tid & 7u;
   const uint kb_base = tid >> 3u;
   const uint sg = gl_SubgroupID;

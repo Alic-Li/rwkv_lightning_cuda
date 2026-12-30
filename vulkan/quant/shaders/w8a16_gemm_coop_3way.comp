@@ -58,6 +58,14 @@ void sync_subgroup() {
   subgroupBarrier();
 }
 
+uint perm4(uint r) {
+  return (r & ~5u) | ((r & 1u) << 2u) | ((r & 4u) >> 2u);
+}
+
+uint perm2(uint r) {
+  return (r & ~6u) | ((r & 2u) << 1u) | ((r & 4u) >> 1u);
+}
+
 // Exact IEEE binary16 conversion for 2 signed int8 bytes (already XORed with 0x80).
 uint i8x2_to_h2(uint pair_u8) {
   const uint p = (pair_u8 & 0x00FFu) | ((pair_u8 & 0xFF00u) << 8u) | 0x64006400u;
@@ -86,7 +94,7 @@ uvec4 load_a_scalar(uint64_t x_ptr, uint gm, uint gk) {
 }
 
 void load_b_scalar(uint64_t q_ptr, uint stage_off, uint n_base, uint k0, uint tid) {
-  const uint row = tid >> 1u;
+  const uint row = perm2(tid >> 1u);
   const uint chunk = tid & 1u;
   const uint gn = n_base + row;
   const uint gk = k0 + chunk * 16u;
@@ -109,7 +117,7 @@ void load_b_scalar(uint64_t q_ptr, uint stage_off, uint n_base, uint k0, uint ti
 void load_stage_fallback(uint64_t x_ptr, uint64_t q_ptr, uint stage_off,
                          uint m_base, uint n_base, uint k0, uint tid,
                          bool fast_a, bool fast_b) {
-  const uint a_row_base = tid >> 2u;
+  const uint a_row_base = perm4(tid >> 2u);
   const uint a_chunk = tid & 3u;
   const uint gk_a = k0 + (a_chunk << 3u);
   [[unroll]] for (uint h = 0u; h < 2u; ++h) {
@@ -124,7 +132,7 @@ void load_stage_fallback(uint64_t x_ptr, uint64_t q_ptr, uint stage_off,
     smem[stage_off + a_row * A_ROW + a_chunk] = av;
   }
   if (fast_b) {
-    const uint b_row = tid >> 1u;
+    const uint b_row = perm2(tid >> 1u);
     const uint b_chunk = tid & 1u;
     const uint gn = n_base + b_row;
     const uint gk = k0 + (b_chunk << 4u);
@@ -177,7 +185,7 @@ void main() {
 
   if (total_tiles > 0u) {
     if (fast_k32) {
-      const uint a_row_base = tid >> 2u;
+      const uint a_row_base = perm4(tid >> 2u);
       const uint a_chunk = tid & 3u;
       const uint a_dst0 = a_row_base * A_ROW + a_chunk;
       const uint a_dst1 = (a_row_base + 32u) * A_ROW + a_chunk;
@@ -189,7 +197,7 @@ void main() {
       uint64_t pa0 = x_ptr + (uint64_t(gm_a0) * uint64_t(pc.K) + ka_off) * 2ul;
       uint64_t pa1 = x_ptr + (uint64_t(gm_a1) * uint64_t(pc.K) + ka_off) * 2ul;
 
-      const uint b_row = tid >> 1u;
+      const uint b_row = perm2(tid >> 1u);
       const uint b_chunk = tid & 1u;
       const uint gn_b = n_base + b_row;
       const bool b_valid = (gn_b < pc.N);

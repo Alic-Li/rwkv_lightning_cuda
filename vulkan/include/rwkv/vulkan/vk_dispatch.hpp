@@ -42,6 +42,7 @@ struct DeviceCaps {
   std::string device_name;
   std::uint32_t vendor_id = 0;
   std::uint32_t device_id = 0;
+  std::uint32_t sm_count = 0;  // 0 when unknown (e.g. non-NV/AMD without shader core query)
   bool discrete = false;
 };
 

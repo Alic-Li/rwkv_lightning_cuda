@@ -394,11 +394,18 @@ struct VkCtx {
   std::unique_ptr<RwkvVkStream> default_stream;
   rwkv::vk::PipelineHandle byte_fill_pipe;
 
-  // Profiling state (only populated when RWKV_VULKAN_PROFILE=1).
+  // Profiling & diagnostics state (zero overhead when env vars are unset).
   bool profile_on = false;
+  bool pipeline_stats_on = false;
+  bool labels_on = false;
   bool decode_poll = false;
   bool simultaneous_use = false;
   float timestamp_period_ns = 1.0f;
+  PFN_vkCmdBeginDebugUtilsLabelEXT fn_begin_label = nullptr;
+  PFN_vkCmdEndDebugUtilsLabelEXT fn_end_label = nullptr;
+  PFN_vkGetPipelineExecutablePropertiesKHR fn_exec_props = nullptr;
+  PFN_vkGetPipelineExecutableStatisticsKHR fn_exec_stats = nullptr;
+  std::atomic<std::uint64_t> submit_counter{0};
   std::mutex profile_mutex;
   std::unordered_map<VkPipeline, std::string> pipeline_names;
   std::unordered_map<std::string, ProfileStat> profile_stats;
@@ -754,6 +761,8 @@ struct VkCtx {
       {
         std::lock_guard<std::mutex> qlk(queue_mutex);
         vkResetFences(device, 1, &s->fence[slot]);
+        const std::uint64_t sid = submit_counter.fetch_add(1, std::memory_order_relaxed);
+        if (labels_on) std::fprintf(stderr, "[vk-submit #%llu] eager\n", static_cast<unsigned long long>(sid));
         check_vk(vkQueueSubmit(queue, 1, &si, s->fence[slot]), "vkQueueSubmit");
       }
       s->submitted[slot] = true;
@@ -1091,8 +1100,27 @@ struct GlobalState {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rwkv_lightning_vulkan";
     app.apiVersion = VK_API_VERSION_1_3;
+    std::vector<const char*> inst_exts;
+    if (env_true("RWKV_VULKAN_LABELS")) {
+      auto enum_inst_ext = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+          vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+      std::uint32_t ie_count = 0;
+      if (enum_inst_ext &&
+          enum_inst_ext(nullptr, &ie_count, nullptr) == VK_SUCCESS && ie_count > 0) {
+        std::vector<VkExtensionProperties> ie(ie_count);
+        enum_inst_ext(nullptr, &ie_count, ie.data());
+        for (const auto& e : ie) {
+          if (std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
+            inst_exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            break;
+          }
+        }
+      }
+    }
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &app;
+    ci.enabledExtensionCount = static_cast<std::uint32_t>(inst_exts.size());
+    ci.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
     if (vkCreateInstance(&ci, nullptr, &enum_instance) != VK_SUCCESS) {
       throw std::runtime_error("rwkv-vulkan: vkCreateInstance failed");
     }
@@ -1157,6 +1185,8 @@ struct GlobalState {
     for (int i = 0; i < 3; ++i) ctx->caps.max_wg_count[i] = props.limits.maxComputeWorkGroupCount[i];
     ctx->timestamp_period_ns = props.limits.timestampPeriod > 0.0f ? props.limits.timestampPeriod : 1.0f;
     ctx->profile_on = env_true("RWKV_VULKAN_PROFILE");
+    ctx->pipeline_stats_on = env_true("RWKV_VULKAN_PIPELINE_STATS");
+    ctx->labels_on = env_true("RWKV_VULKAN_LABELS");
     const bool nvidia_discrete = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de;
     ctx->simultaneous_use = nvidia_discrete && env_true("RWKV_VULKAN_SIMULTANEOUS_USE");
 #if defined(__linux__)
@@ -1211,6 +1241,22 @@ struct GlobalState {
       std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x",
                     pci_props.pciDomain, pci_props.pciBus, pci_props.pciDevice, pci_props.pciFunction);
       ctx->pci_bus_id = buf;
+    }
+
+    // Query SM / CU count when vendor shader-core property extension is exposed.
+    if (has_ext(ctx->physical, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
+      VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm_props{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+      VkPhysicalDeviceProperties2 sm_p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm_props};
+      vkGetPhysicalDeviceProperties2(ctx->physical, &sm_p2);
+      ctx->caps.sm_count = sm_props.shaderSMCount;
+    } else if (has_ext(ctx->physical, VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME)) {
+      VkPhysicalDeviceShaderCorePropertiesAMD amd_props{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD};
+      VkPhysicalDeviceProperties2 amd_p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &amd_props};
+      vkGetPhysicalDeviceProperties2(ctx->physical, &amd_p2);
+      ctx->caps.sm_count = amd_props.shaderEngineCount * amd_props.shaderArraysPerEngineCount *
+                           amd_props.computeUnitsPerShaderArray;
     }
 
     const bool has_coop_ext = has_ext(ctx->physical, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -1332,15 +1378,28 @@ struct GlobalState {
     VkPhysicalDeviceVulkan11Features e_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e_v12};
     e_v11.storageBuffer16BitAccess = ctx->caps.storage_16bit ? VK_TRUE : VK_FALSE;
 
+    const bool enable_pipe_stats =
+        ctx->pipeline_stats_on &&
+        has_ext(ctx->physical, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR e_pipe_stats{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    e_pipe_stats.pipelineExecutableInfo = VK_TRUE;
+
     VkPhysicalDeviceFeatures2 e_f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e_v11};
     e_f2.features.shaderInt64 = VK_TRUE;
     e_f2.features.shaderInt16 = q_f2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
+    if (enable_pipe_stats) {
+      // Append at head of pNext chain.
+      e_pipe_stats.pNext = e_f2.pNext;
+      e_f2.pNext = &e_pipe_stats;
+    }
 
     std::vector<const char*> exts;
     if (enable_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (enable_cm2) exts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
     if (ctx->has_memory_budget) exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (ctx->has_pci_bus_info) exts.push_back(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+    if (enable_pipe_stats) exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1358,6 +1417,20 @@ struct GlobalState {
       throw std::runtime_error("rwkv-vulkan: vkCreateDevice failed on " + ctx->caps.device_name);
     }
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
+    if (ctx->labels_on) {
+      ctx->fn_begin_label = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+          vkGetInstanceProcAddr(ctx->instance, "vkCmdBeginDebugUtilsLabelEXT"));
+      ctx->fn_end_label = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
+          vkGetInstanceProcAddr(ctx->instance, "vkCmdEndDebugUtilsLabelEXT"));
+    }
+    if (enable_pipe_stats) {
+      ctx->fn_exec_props = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+          vkGetDeviceProcAddr(ctx->device, "vkGetPipelineExecutablePropertiesKHR"));
+      ctx->fn_exec_stats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+          vkGetDeviceProcAddr(ctx->device, "vkGetPipelineExecutableStatisticsKHR"));
+    } else {
+      ctx->pipeline_stats_on = false;
+    }
 
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     if (vkCreatePipelineCache(ctx->device, &pcci, nullptr, &ctx->pipeline_cache) != VK_SUCCESS) {
@@ -1370,8 +1443,8 @@ struct GlobalState {
 
     if (ctx->caps.coop_mat2) {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
-                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, sm=%u, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0, ctx->caps.sm_count,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
@@ -1379,8 +1452,8 @@ struct GlobalState {
                    ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str());
     } else {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
-                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, sm=%u, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0, ctx->caps.sm_count,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
                    ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
@@ -1547,6 +1620,9 @@ PipelineHandle get_pipeline(
     pci.stage.pNext = &sg_info;
   }
   pci.layout = layout;
+  if (ctx->pipeline_stats_on) {
+    pci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+  }
 
   VkPipeline pipeline = VK_NULL_HANDLE;
   const VkResult res = vkCreateComputePipelines(
@@ -1556,6 +1632,41 @@ PipelineHandle get_pipeline(
     vkDestroyPipelineLayout(ctx->device, layout, nullptr);
     throw std::runtime_error(std::string("rwkv-vulkan: vkCreateComputePipelines failed for ") +
                              name + " (VkResult=" + std::to_string(res) + ")");
+  }
+  if (ctx->pipeline_stats_on && ctx->fn_exec_props && ctx->fn_exec_stats) {
+    VkPipelineInfoKHR pinfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    pinfo.pipeline = pipeline;
+    std::uint32_t ecount = 0;
+    if (ctx->fn_exec_props(ctx->device, &pinfo, &ecount, nullptr) == VK_SUCCESS && ecount > 0) {
+      std::vector<VkPipelineExecutablePropertiesKHR> eprops(
+          ecount, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+      ctx->fn_exec_props(ctx->device, &pinfo, &ecount, eprops.data());
+      for (std::uint32_t ei = 0; ei < ecount; ++ei) {
+        VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        einfo.pipeline = pipeline;
+        einfo.executableIndex = ei;
+        std::uint32_t scount = 0;
+        if (ctx->fn_exec_stats(ctx->device, &einfo, &scount, nullptr) == VK_SUCCESS && scount > 0) {
+          std::vector<VkPipelineExecutableStatisticKHR> estats(
+              scount, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+          ctx->fn_exec_stats(ctx->device, &einfo, &scount, estats.data());
+          std::fprintf(stderr, "[vk-pipe-stats] %s (spv=%zuB, sg=%u):",
+                       name ? name : "unnamed", spv_word_count * 4, eprops[ei].subgroupSize);
+          for (const auto& st : estats) {
+            if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
+              std::fprintf(stderr, " %s=%llu", st.name, static_cast<unsigned long long>(st.value.u64));
+            } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) {
+              std::fprintf(stderr, " %s=%lld", st.name, static_cast<long long>(st.value.i64));
+            } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR) {
+              std::fprintf(stderr, " %s=%.2f", st.name, st.value.f64);
+            } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR) {
+              std::fprintf(stderr, " %s=%u", st.name, st.value.b32);
+            }
+          }
+          std::fprintf(stderr, "\n");
+        }
+      }
+    }
   }
   static std::once_flag reg_atexit;
   std::call_once(reg_atexit, []() { std::atexit(&atexit_shutdown_vulkan); });
@@ -1581,7 +1692,7 @@ PipelineHandle get_pipeline(
       return it->second;
     }
   }
-  if (ctx->profile_on) {
+  if (ctx->profile_on || ctx->labels_on) {
     std::lock_guard<std::mutex> plk(ctx->profile_mutex);
     ctx->pipeline_names[pipeline] = name ? name : "unnamed";
   }
@@ -1639,7 +1750,22 @@ static void dispatch_impl(
     auto it = ctx->pipeline_names.find(pipe.pipeline);
     s->qp_names[s->cur].push_back(it != ctx->pipeline_names.end() ? it->second : "unknown");
   } else {
+    const bool emit_label = ctx->labels_on && ctx->fn_begin_label && ctx->fn_end_label;
+    if (emit_label) {
+      std::string label_name;
+      {
+        std::lock_guard<std::mutex> plk(ctx->profile_mutex);
+        auto it = ctx->pipeline_names.find(pipe.pipeline);
+        label_name = (it != ctx->pipeline_names.end()) ? it->second : "unknown";
+      }
+      VkDebugUtilsLabelEXT lbl{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+      lbl.pLabelName = label_name.c_str();
+      ctx->fn_begin_label(cmd, &lbl);
+    }
     vkCmdDispatch(cmd, gx, gy, gz);
+    if (emit_label) {
+      ctx->fn_end_label(cmd);
+    }
     if (emit_barrier) {
       ctx->emit_compute_barrier_locked(s);
     }
@@ -1943,6 +2069,8 @@ bool graph_replay(cudaStream_t stream, std::uint64_t graph_id) {
   {
     std::lock_guard<std::mutex> qlk(ctx->queue_mutex);
     vkResetFences(ctx->device, 1, &g->fence);
+    const std::uint64_t sid = ctx->submit_counter.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->labels_on) std::fprintf(stderr, "[vk-submit #%llu] graph\n", static_cast<unsigned long long>(sid));
     ctx->check_vk(vkQueueSubmit(ctx->queue, 1, &si, g->fence), "graph vkQueueSubmit");
   }
   g->submitted = true;

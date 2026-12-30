@@ -1,0 +1,718 @@
+// Portable Vulkan 1.3 Fused Chunkwise Tensor Core DPLR WKV-7 Prefill Kernel (N = 64, C_CHUNK = 16):
+//   Fuses: tmix_kk_a_gate + Chunkwise DPLR WKV-7 (GL_KHR_cooperative_matrix 16x16x16 FP16->FP32)
+//        + tmix_lnx_rkvres_xg
+// Works identically on Tier 1 (NVIDIA) and Tier 2 (portable Vulkan 1.3 CoopMat1: AMD/Intel/etc.).
+// Requires: GL_KHR_cooperative_matrix (16x16x16 F16->F32), subgroup_size == 32 (4 subgroups = 128 threads).
+//
+// Mathematical equivalence to sequential RWKV-7 (fp32 accumulator, midpoint-scaled 16-token chunks):
+//   g[t]   = sum_{s=0..t} log2(d[s]), gm = g[7] (midpoint -> exp2(g - gm) in [2^-7, 2^+7], exact FP16 range)
+//   M      = strict_lower(A_sc * B_sc^T),  L  = strict_lower(A_sc * K_sc^T)
+//   Pb     = incl_lower(R_sc * B_sc^T),    Pk = incl_lower(R_sc * K_sc^T)
+//   Inv    = (I - M)^{-1}  (fully-unrolled 0-BC subgroupShuffle FP32 triangular solve on Warp 0)
+//   Q      = (I - M)^{-1} L (fully-unrolled 0-BC subgroupShuffle FP32 triangular solve on Warp 1)
+//   W      = Inv * A_tilde
+//   U      = Q * V + W * S_in
+//   Y      = R_tilde * S_in + Pb * U + Pk * V
+//   S_out  = diag(D_C) * S_in + B_tilde^T * U + K_tilde^T * V
+//   y2     = (GroupNorm(Y, eps=64e-5) * ln_x_w + ln_x_b + rkv * v) * g
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4Buf { uvec4 d[]; };
+
+#ifdef DIRECT_PARAMS
+layout(push_constant, std430) uniform WkvChunkFusedParams {
+#else
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer WkvChunkFusedParams {
+#endif
+  uint64_t state;
+  uint64_t r;
+  uint64_t w12;
+  uint64_t w0;
+  uint64_t k;
+  uint64_t k_k;
+  uint64_t a0;
+  uint64_t a12;
+  uint64_t k_a;
+  uint64_t v;
+  uint64_t r_k;
+  uint64_t ln_x_w;
+  uint64_t ln_x_b;
+  uint64_t g;
+  uint64_t y2;
+  int T;
+  int C;
+  int H;
+  int round_w_sum;
+#ifdef DIRECT_PARAMS
+} p;
+#else
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t params;
+} pc;
+#endif
+
+const uint N = 64u;
+const uint C_CHUNK = 16u;
+const float NEXP_HALF_LOG2_E = -0.8750387749145276;
+const float NLOG2_E = -1.4426950408889634;
+
+// Shared memory layout in 32-bit uint words (all offsets & strides are multiples of 4 uints = 16 B
+// for coopMatLoad/coopMatStore alignment, while allowing 100%-active 32-lane 0-BC uint accesses):
+//   ROW64   = 36 uints (64 halfs + 8 half pad = 144 B/row; 16 rows = 576 uints = 2,304 B)
+//   ROW16_H = 12 uints (16 halfs + 8 half pad =  48 B/row; 16 rows = 192 uints =   768 B)
+//   ROW16_F = 20 uints (16 floats + 4 float pad = 80 B/row; 16 rows = 320 uints = 1,280 B)
+const uint ROW64 = 36u;
+const uint TILE64 = 16u * ROW64;       // 576 uints
+const uint ROW16_H = 12u;
+const uint TILE16_H = 16u * ROW16_H;   // 192 uints
+const uint ROW16_F = 20u;
+const uint TILE16_F = 16u * ROW16_F;   // 320 uints
+
+// Persistent chunk tiles [0..2879]:
+const uint OFF_V       = 0u * TILE64;  //    0..575
+const uint OFF_R_TILDE = 1u * TILE64;  //  576..1151 (loaded as R, overwritten in-place by R_tilde)
+const uint OFF_K_TILDE = 2u * TILE64;  // 1152..1727 (loaded as K2, overwritten in-place by K_tilde)
+const uint OFF_A_TILDE = 3u * TILE64;  // 1728..2303 (loaded as A, overwritten in-place by A_tilde)
+const uint OFF_B_TILDE = 4u * TILE64;  // 2304..2879 (loaded as B, overwritten in-place by B_tilde)
+
+// Overlay Zone 1 [2880..7039] (4,160 uints = 16,640 B):
+//   Step 0:    LD_f32[16, 64] (stride 68 uints -> 16 * 68 = 1,088 uints <= 4,160)
+//   Step 1..2: A_sc, R_sc, B_sc, K_sc in full IEEE-754 FP32 (stride 65 uints -> 0-BC column loads;
+//              4 * 16 * 65 = 4,160 uints; eliminates FP16 exponent overflow/underflow on e_cur/e_inv!)
+//   Phase B:   S_f16[64, 64] (2,304) + W_f16 (576) + U_f16 (576) = 3,456 uints <= 4,160
+const uint LD_ROW    = 68u;
+const uint SC_ROW    = 65u;
+const uint SC_TILE   = 16u * SC_ROW;   // 1,040 uints
+const uint OFF_LD    = 2880u;
+const uint OFF_A_SC  = 2880u + 0u * SC_TILE;
+const uint OFF_R_SC  = 2880u + 1u * SC_TILE;
+const uint OFF_B_SC  = 2880u + 2u * SC_TILE;
+const uint OFF_K_SC  = 2880u + 3u * SC_TILE;
+const uint OFF_S_F16 = 2880u;
+const uint OFF_W_F16 = 5184u;
+const uint OFF_U_F16 = 5760u;
+
+// Overlay Zone 2 MAT_F32 / S_TMP / Y_F32 [7040..8319] (1,280 uints = 5,120 B):
+//   Step 2..3: M_f32 (warp 0), L_f32 (warp 1); Pb/Pk pack directly to FP16 in Step 2!
+//   Init/Phase B/Epilogue: per-warp 16x16 FP32 staging (4 * 320 = 1,280 uints)
+const uint OFF_MAT_F32 = 7040u;
+const uint OFF_M_F32   = OFF_MAT_F32 + 0u * TILE16_F;
+const uint OFF_L_F32   = OFF_MAT_F32 + 1u * TILE16_F;
+const uint OFF_S_TMP   = 7040u;
+
+// Small FP16 16x16 matrices [8320..9087] (4 * 192 = 768 uints = 3,072 B):
+const uint OFF_INV_F16 = 8320u + 0u * TILE16_H;
+const uint OFF_Q_F16   = 8320u + 1u * TILE16_H;
+const uint OFF_PB_F16  = 8320u + 2u * TILE16_H;
+const uint OFF_PK_F16  = 8320u + 3u * TILE16_H;
+
+shared uint smem[9088];  // 36,352 B
+
+shared vec2 s_qsum[4][32];  // 1,024 B (4-quarter log-decay sums for 32 channel pairs)
+shared float s_dc[64];
+shared float s_rkv[16];
+shared float s_w0[64];
+shared float s_kk[64];
+shared float s_a0[64];
+shared float s_ka[64];
+shared float s_rk[64];
+shared float s_lnw[64];
+shared float s_lnb[64];
+
+#define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void sync_sg() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void sync_wg() {
+  memoryBarrierShared();
+  barrier();
+}
+
+uint load_f16x2_raw(uint64_t ptr, uint64_t elem_off, bool aligned4) {
+  if (aligned4) {
+    return U32Buf(ptr + elem_off * 2ul).d[0];
+  }
+  return packHalf2x16(vec2(float(F16Buf(ptr + elem_off * 2ul).d[0]),
+                           float(F16Buf(ptr + (elem_off + 1ul) * 2ul).d[0])));
+}
+
+void store_f16x2_global(uint64_t ptr, uint64_t elem_off, vec2 v, bool aligned4) {
+  if (aligned4) {
+    U32Buf(ptr + elem_off * 2ul).d[0] = packHalf2x16(v);
+  } else {
+    F16Buf(ptr + elem_off * 2ul).d[0] = float16_t(v.x);
+    F16Buf(ptr + (elem_off + 1ul) * 2ul).d[0] = float16_t(v.y);
+  }
+}
+
+// Convert 16x16 FP32 tile in sg_tmp (stride ROW16_F=20) to 16x16 FP16 in dst_base (stride dst_stride).
+// Uses 32-lane 0-BC (r, r+4) pairing: 4 * 20 = 80 = 16 mod 32 -> lanes 0..15 & 16..31 hit disjoint halves!
+void pack_f32_tile_to_f16(uint src_base, uint dst_base, uint dst_stride, uint lane) {
+  const uint c = lane & 15u;
+  const uint r_hi = (lane >> 4u) * 4u;
+  [[unroll]] for (uint half_blk = 0u; half_blk < 2u; ++half_blk) {
+    [[unroll]] for (uint br = 0u; br < 4u; ++br) {
+      const uint r = half_blk * 8u + br + r_hi;
+      const float f = uintBitsToFloat(smem[src_base + r * ROW16_F + c]);
+      const float f_odd = subgroupShuffleXor(f, 1u);
+      if ((c & 1u) == 0u) {
+        smem[dst_base + r * dst_stride + (c >> 1u)] = packHalf2x16(vec2(f, f_odd));
+      }
+    }
+  }
+}
+
+void main() {
+#ifndef DIRECT_PARAMS
+  WkvChunkFusedParams p = WkvChunkFusedParams(pc.params);
+#endif
+  const uint T = uint(p.T);
+  if (T == 0u) return;
+
+  const uint bh = gl_WorkGroupID.x;
+  const uint H = uint(p.H);
+  const uint C = uint(p.C);
+  const uint b_id = bh / H;
+  const uint h = bh - b_id * H;
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint sg = gl_SubgroupID;             // 0..3
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+  const uint v_base = sg * 16u;              // 0, 16, 32, 48
+  const uint sg_tmp = OFF_S_TMP + sg * TILE16_F;
+
+  const uint64_t h_off = uint64_t(h * N);
+  const uint64_t base_bh = uint64_t(b_id) * uint64_t(T) * uint64_t(C) + h_off;
+  const uint64_t state_base = p.state + (uint64_t(b_id) * uint64_t(C) * uint64_t(N) + uint64_t(h) * uint64_t(N * N)) * 2ul;
+
+  const bool state_vec8 = ((state_base & 15ul) == 0ul);
+  const bool tok_vec2 = ((C & 1u) == 0u) &&
+      (((p.r | p.w12 | p.k | p.a12 | p.v | p.g | p.y2) & 3ul) == 0ul);
+
+  // Cache per-head constants once (64 channels, loaded by threads 0..63).
+  if (tid < 64u) {
+    const uint64_t c_bytes = (h_off + uint64_t(tid)) * 2ul;
+    s_w0[tid]  = (p.w0 != 0ul) ? float(F16Buf(p.w0 + c_bytes).d[0]) : 0.0;
+    s_kk[tid]  = float(F16Buf(p.k_k + c_bytes).d[0]);
+    s_a0[tid]  = float(F16Buf(p.a0 + c_bytes).d[0]);
+    s_ka[tid]  = float(F16Buf(p.k_a + c_bytes).d[0]);
+    s_rk[tid]  = float(F16Buf(p.r_k + c_bytes).d[0]);
+    s_lnw[tid] = float(F16Buf(p.ln_x_w + c_bytes).d[0]);
+    s_lnb[tid] = float(F16Buf(p.ln_x_b + c_bytes).d[0]);
+  }
+
+  // Load initial state[b_id, h, 0..63, 0..63] into S_f16[64, 64] (coalesced 16B loads).
+  {
+    const uint r_off = tid >> 3u;     // 0..15
+    const uint c4 = (tid & 7u) * 4u;  // 0, 4, ..., 28 uints (8 halfs each)
+    if (state_vec8) {
+      [[unroll]] for (uint rb = 0u; rb < 64u; rb += 16u) {
+        const uint r = rb + r_off;
+        const uvec4 v4 = U4Buf(state_base + uint64_t(r * N + c4 * 2u) * 2ul).d[0];
+        const uint dst = OFF_S_F16 + r * ROW64 + c4;
+        smem[dst + 0u] = v4.x;
+        smem[dst + 1u] = v4.y;
+        smem[dst + 2u] = v4.z;
+        smem[dst + 3u] = v4.w;
+      }
+    } else {
+      [[unroll]] for (uint rb = 0u; rb < 64u; rb += 16u) {
+        const uint r = rb + r_off;
+        const uint64_t row_ptr = state_base + uint64_t(r * N + c4 * 2u) * 2ul;
+        const uint dst = OFF_S_F16 + r * ROW64 + c4;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          const float f0 = float(F16Buf(row_ptr + uint64_t(2u * j) * 2ul).d[0]);
+          const float f1 = float(F16Buf(row_ptr + uint64_t(2u * j + 1u) * 2ul).d[0]);
+          smem[dst + j] = packHalf2x16(vec2(f0, f1));
+        }
+      }
+    }
+  }
+  sync_wg();
+
+  // Unpack initial S_f16 into per-warp FP32 coopmat accumulators S_acc[4] ([K=64, V=16]).
+  const uint l_c = lane & 15u;
+  const uint l_rhi = (lane >> 4u) * 4u;
+  ACC S_acc[4];
+  [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+    [[unroll]] for (uint half_blk = 0u; half_blk < 2u; ++half_blk) {
+      [[unroll]] for (uint br = 0u; br < 4u; ++br) {
+        const uint r = half_blk * 8u + br + l_rhi;
+        const uint u = smem[OFF_S_F16 + (kb * 16u + r) * ROW64 + sg * 8u + (l_c >> 1u)];
+        const vec2 h2 = unpackHalf2x16(u);
+        smem[sg_tmp + r * ROW16_F + l_c] = floatBitsToUint(((l_c & 1u) == 0u) ? h2.x : h2.y);
+      }
+    }
+    sync_sg();
+    coopMatLoad(S_acc[kb], smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+    sync_sg();
+  }
+
+  // Per-lane cached constants (32 lanes x 2 channels = 64 channels).
+  const uint ch0 = lane * 2u;
+  const uint ch1 = ch0 + 1u;
+  const vec2 c_w0  = vec2(s_w0[ch0],  s_w0[ch1]);
+  const vec2 c_kk  = vec2(s_kk[ch0],  s_kk[ch1]);
+  const vec2 c_a0  = vec2(s_a0[ch0],  s_a0[ch1]);
+  const vec2 c_ka  = vec2(s_ka[ch0],  s_ka[ch1]);
+  const vec2 c_rk  = vec2(s_rk[ch0],  s_rk[ch1]);
+  const vec2 c_lnw = vec2(s_lnw[ch0], s_lnw[ch1]);
+  const vec2 c_lnb = vec2(s_lnb[ch0], s_lnb[ch1]);
+
+  sync_wg();
+
+  const uint num_chunks = (T + C_CHUNK - 1u) / C_CHUNK;
+  for (uint c = 0u; c < num_chunks; ++c) {
+    const uint c_start = c * C_CHUNK;
+
+    // =========================================================================
+    // Step 0: Fused tmix_kk_a_gate + rkv residual + log2 decay (4 warps x 4 tokens)
+    //   Software-pipelined global loads (1 token lookahead) + 100%-active 0-BC uint stores!
+    // =========================================================================
+    {
+      uint p_r = 0u, p_k = 0u, p_a12 = 0u, p_w12 = 0u, p_v = 0u;
+      if (c_start + sg < T) {
+        const uint64_t tok0 = base_bh + uint64_t(c_start + sg) * uint64_t(C) + uint64_t(ch0);
+        p_r   = load_f16x2_raw(p.r,   tok0, tok_vec2);
+        p_k   = load_f16x2_raw(p.k,   tok0, tok_vec2);
+        p_a12 = load_f16x2_raw(p.a12, tok0, tok_vec2);
+        p_w12 = load_f16x2_raw(p.w12, tok0, tok_vec2);
+        p_v   = load_f16x2_raw(p.v,   tok0, tok_vec2);
+      }
+
+      [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        const uint t = it * 4u + sg;
+        const uint tt = c_start + t;
+        const uint cur_r = p_r, cur_k = p_k, cur_a12 = p_a12, cur_w12 = p_w12, cur_v = p_v;
+
+        // Prefetch next token in this warp's 4-token stripe while math runs on cur_*
+        if (it + 1u < 4u) {
+          const uint nxt_tt = c_start + (it + 1u) * 4u + sg;
+          if (nxt_tt < T) {
+            const uint64_t tok_n = base_bh + uint64_t(nxt_tt) * uint64_t(C) + uint64_t(ch0);
+            p_r   = load_f16x2_raw(p.r,   tok_n, tok_vec2);
+            p_k   = load_f16x2_raw(p.k,   tok_n, tok_vec2);
+            p_a12 = load_f16x2_raw(p.a12, tok_n, tok_vec2);
+            p_w12 = load_f16x2_raw(p.w12, tok_n, tok_vec2);
+            p_v   = load_f16x2_raw(p.v,   tok_n, tok_vec2);
+          } else {
+            p_r = 0u; p_k = 0u; p_a12 = 0u; p_w12 = 0u; p_v = 0u;
+          }
+        }
+
+        uint u_r = 0u, u_k2 = 0u, u_a = 0u, u_b = 0u, u_v = 0u;
+        vec2 ldv = vec2(0.0);
+        float rkv_dot = 0.0;
+
+        if (tt < T) {
+          const vec2 rv = unpackHalf2x16(cur_r);
+          const vec2 kv = unpackHalf2x16(cur_k);
+          const vec2 a12v = unpackHalf2x16(cur_a12);
+          const vec2 w12v = unpackHalf2x16(cur_w12);
+
+          const vec2 u = kv * c_kk;
+          const float ss = subgroupAdd(dot(u, u));
+          const float inv_d = 1.0 / max(sqrt(ss), 1.0e-12);
+          const vec2 kk = u * inv_d;
+          const vec2 av = 1.0 / (1.0 + exp(-(c_a0 + a12v)));
+
+          // Match exact FP16 rounding of standalone tmix_kk_a_gate intermediates.
+          u_r  = cur_r;
+          u_v  = cur_v;
+          u_k2 = packHalf2x16(kv * fma(av, c_ka, vec2(1.0) - c_ka));
+          u_a  = packHalf2x16(-kk);
+          u_b  = packHalf2x16(kk * av);
+
+          rkv_dot = subgroupAdd(dot(rv * unpackHalf2x16(u_k2), c_rk));
+
+          vec2 wf = w12v + c_w0;
+          if (p.round_w_sum != 0) {
+            wf = vec2(f16vec2(wf));
+          }
+          ldv = NEXP_HALF_LOG2_E / (vec2(1.0) + exp2(clamp(NLOG2_E * wf, vec2(-126.0), vec2(88.0))));
+        }
+        if (lane == 0u) {
+          s_rkv[t] = rkv_dot;
+        }
+
+        // 100%-active 32-lane 0-BC uint stores (0 shuffles!).
+        const uint row_off = t * ROW64 + lane;
+        smem[OFF_V       + row_off] = u_v;
+        smem[OFF_R_TILDE + row_off] = u_r;
+        smem[OFF_K_TILDE + row_off] = u_k2;
+        smem[OFF_A_TILDE + row_off] = u_a;
+        smem[OFF_B_TILDE + row_off] = u_b;
+        const uint ld_off = OFF_LD + t * LD_ROW + ch0;
+        smem[ld_off]      = floatBitsToUint(ldv.x);
+        smem[ld_off + 1u] = floatBitsToUint(ldv.y);
+      }
+    }
+    sync_wg();
+
+    // =========================================================================
+    // Step 1: 4-quarter parallel prefix sum & midpoint scaling (100% active lanes, 0 shuffles!)
+    //   Warp sg (0..3) owns tokens t = 4*sg .. 4*sg+3, lane (0..31) owns channel pair (2*lane, 2*lane+1).
+    // =========================================================================
+    {
+      const uint t_base = sg * 4u;
+      vec2 g_loc[4];
+      vec2 acc_g = vec2(0.0);
+      [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+        const uint ld_off = OFF_LD + (t_base + dt) * LD_ROW + ch0;
+        const vec2 ld = vec2(uintBitsToFloat(smem[ld_off]), uintBitsToFloat(smem[ld_off + 1u]));
+        acc_g += ld;
+        g_loc[dt] = acc_g;
+      }
+      s_qsum[sg][lane] = g_loc[3];
+      sync_wg();
+
+      const vec2 q0 = s_qsum[0][lane];
+      const vec2 q1 = s_qsum[1][lane];
+      const vec2 q2 = s_qsum[2][lane];
+      const vec2 q3 = s_qsum[3][lane];
+      const vec2 gm = q0 + q1;          // g[7] (midpoint)
+      const vec2 e_gm = exp2(gm);
+      const vec2 e_end_m = exp2(q2 + q3);
+      if (sg == 0u) {
+        const vec2 dc = e_gm * e_end_m;
+        s_dc[ch0] = dc.x;
+        s_dc[ch1] = dc.y;
+      }
+
+      const vec2 start_rel = (sg == 0u) ? (-gm) : ((sg == 1u) ? (-q1) : ((sg == 2u) ? vec2(0.0) : q2));
+      vec2 e_prev = exp2(start_rel);
+
+      [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+        const uint t = t_base + dt;
+        const uint row_off = t * ROW64 + lane;
+        const vec2 e_cur = exp2(start_rel + g_loc[dt]);
+        const vec2 e_inv = vec2(1.0) / e_cur;
+
+        const vec2 rv = unpackHalf2x16(smem[OFF_R_TILDE + row_off]);
+        const vec2 kv = unpackHalf2x16(smem[OFF_K_TILDE + row_off]);
+        const vec2 av = unpackHalf2x16(smem[OFF_A_TILDE + row_off]);
+        const vec2 bv = unpackHalf2x16(smem[OFF_B_TILDE + row_off]);
+
+        const uint sc_off = t * SC_ROW + ch0;
+        const vec2 a_sc = av * e_prev;
+        const vec2 r_sc = rv * e_cur;
+        const vec2 b_sc = bv * e_inv;
+        const vec2 k_sc = kv * e_inv;
+        smem[OFF_A_SC + sc_off]      = floatBitsToUint(a_sc.x);
+        smem[OFF_A_SC + sc_off + 1u] = floatBitsToUint(a_sc.y);
+        smem[OFF_R_SC + sc_off]      = floatBitsToUint(r_sc.x);
+        smem[OFF_R_SC + sc_off + 1u] = floatBitsToUint(r_sc.y);
+        smem[OFF_B_SC + sc_off]      = floatBitsToUint(b_sc.x);
+        smem[OFF_B_SC + sc_off + 1u] = floatBitsToUint(b_sc.y);
+        smem[OFF_K_SC + sc_off]      = floatBitsToUint(k_sc.x);
+        smem[OFF_K_SC + sc_off + 1u] = floatBitsToUint(k_sc.y);
+
+        smem[OFF_A_TILDE + row_off] = packHalf2x16(av * (e_prev * e_gm));
+        smem[OFF_R_TILDE + row_off] = packHalf2x16(rv * (e_cur * e_gm));
+        smem[OFF_B_TILDE + row_off] = packHalf2x16(bv * (e_end_m * e_inv));
+        smem[OFF_K_TILDE + row_off] = packHalf2x16(kv * (e_end_m * e_inv));
+
+        e_prev = e_cur;
+      }
+    }
+    sync_wg();
+
+    // =========================================================================
+    // Step 2: 4 warps compute M, L, Pb, Pk (16x16) in full IEEE-754 FP32!
+    //   0-BC stride-65 4x2 outer product per lane (~0.25 us/chunk);
+    //   Warps 0,1 write M_f32, L_f32; Warps 2,3 mask & pack Pb_f16, Pk_f16 directly!
+    // =========================================================================
+    {
+      const uint lhs_base = ((sg >> 1u) == 0u) ? OFF_A_SC : OFF_R_SC;
+      const uint rhs_base = ((sg & 1u) == 0u) ? OFF_B_SC : OFF_K_SC;
+      const uint lr = (lane & 3u) * 4u;    // 0, 4, 8, 12 (4 rows per lane)
+      const uint lc = (lane >> 2u) * 2u;   // 0, 2, ..., 14 (2 cols per lane)
+      vec2 acc0 = vec2(0.0);
+      vec2 acc1 = vec2(0.0);
+      vec2 acc2 = vec2(0.0);
+      vec2 acc3 = vec2(0.0);
+      [[dont_unroll]] for (uint kb = 0u; kb < 64u; kb += 4u) {
+        [[unroll]] for (uint dk = 0u; dk < 4u; ++dk) {
+          const uint k = kb + dk;
+          const float a0 = uintBitsToFloat(smem[lhs_base + (lr + 0u) * SC_ROW + k]);
+          const float a1 = uintBitsToFloat(smem[lhs_base + (lr + 1u) * SC_ROW + k]);
+          const float a2 = uintBitsToFloat(smem[lhs_base + (lr + 2u) * SC_ROW + k]);
+          const float a3 = uintBitsToFloat(smem[lhs_base + (lr + 3u) * SC_ROW + k]);
+          const vec2 b = vec2(
+              uintBitsToFloat(smem[rhs_base + (lc + 0u) * SC_ROW + k]),
+              uintBitsToFloat(smem[rhs_base + (lc + 1u) * SC_ROW + k]));
+          acc0 = fma(vec2(a0), b, acc0);
+          acc1 = fma(vec2(a1), b, acc1);
+          acc2 = fma(vec2(a2), b, acc2);
+          acc3 = fma(vec2(a3), b, acc3);
+        }
+      }
+      if (sg < 2u) {
+        const uint dst_base = OFF_MAT_F32 + sg * TILE16_F;
+        smem[dst_base + (lr + 0u) * ROW16_F + lc + 0u] = floatBitsToUint(acc0.x);
+        smem[dst_base + (lr + 0u) * ROW16_F + lc + 1u] = floatBitsToUint(acc0.y);
+        smem[dst_base + (lr + 1u) * ROW16_F + lc + 0u] = floatBitsToUint(acc1.x);
+        smem[dst_base + (lr + 1u) * ROW16_F + lc + 1u] = floatBitsToUint(acc1.y);
+        smem[dst_base + (lr + 2u) * ROW16_F + lc + 0u] = floatBitsToUint(acc2.x);
+        smem[dst_base + (lr + 2u) * ROW16_F + lc + 1u] = floatBitsToUint(acc2.y);
+        smem[dst_base + (lr + 3u) * ROW16_F + lc + 0u] = floatBitsToUint(acc3.x);
+        smem[dst_base + (lr + 3u) * ROW16_F + lc + 1u] = floatBitsToUint(acc3.y);
+      } else {
+        const uint dst_h16 = (sg == 2u) ? OFF_PB_F16 : OFF_PK_F16;
+        const uint c_pair = lc >> 1u;
+        smem[dst_h16 + (lr + 0u) * ROW16_H + c_pair] = packHalf2x16(vec2(
+            (lc <= lr + 0u) ? acc0.x : 0.0, (lc + 1u <= lr + 0u) ? acc0.y : 0.0));
+        smem[dst_h16 + (lr + 1u) * ROW16_H + c_pair] = packHalf2x16(vec2(
+            (lc <= lr + 1u) ? acc1.x : 0.0, (lc + 1u <= lr + 1u) ? acc1.y : 0.0));
+        smem[dst_h16 + (lr + 2u) * ROW16_H + c_pair] = packHalf2x16(vec2(
+            (lc <= lr + 2u) ? acc2.x : 0.0, (lc + 1u <= lr + 2u) ? acc2.y : 0.0));
+        smem[dst_h16 + (lr + 3u) * ROW16_H + c_pair] = packHalf2x16(vec2(
+            (lc <= lr + 3u) ? acc3.x : 0.0, (lc + 1u <= lr + 3u) ? acc3.y : 0.0));
+      }
+    }
+    sync_wg();
+    // A_sc..K_sc [2880..7039] are now dead!
+
+    // =========================================================================
+    // Step 3: Fully-unrolled subgroupShuffle FP32 triangular solves (Inv & Q)
+    //   Zero dynamic array indexing, 15 coalesced 0-BC LDS per warp, exact FP32 precision!
+    //   (Pb_f16 & Pk_f16 were already masked & packed directly in Step 2!)
+    // =========================================================================
+    if (sg == 0u) {
+      float col[16];
+      col[0] = (lane == 0u) ? 1.0 : 0.0;
+      {
+        const float v_odd = subgroupShuffleXor(col[0], 1u);
+        if (lane < 16u && (lane & 1u) == 0u) {
+          smem[OFF_INV_F16 + (lane >> 1u)] = packHalf2x16(vec2(col[0], v_odd));
+        }
+      }
+      [[unroll]] for (uint r = 1u; r < 16u; ++r) {
+        const float mr = (lane < r) ? uintBitsToFloat(smem[OFF_M_F32 + r * ROW16_F + lane]) : 0.0;
+        float s = (lane == r) ? 1.0 : 0.0;
+        [[unroll]] for (uint j = 0u; j < r; ++j) {
+          s = fma(subgroupShuffle(mr, j), col[j], s);
+        }
+        col[r] = s;
+        const float s_odd = subgroupShuffleXor(s, 1u);
+        if (lane < 16u && (lane & 1u) == 0u) {
+          smem[OFF_INV_F16 + r * ROW16_H + (lane >> 1u)] = packHalf2x16(vec2(s, s_odd));
+        }
+      }
+    } else if (sg == 1u) {
+      float col[16];
+      col[0] = 0.0;
+      if (lane < 8u) {
+        smem[OFF_Q_F16 + lane] = 0u;
+      }
+      [[unroll]] for (uint r = 1u; r < 16u; ++r) {
+        const float mr = (lane < r) ? uintBitsToFloat(smem[OFF_M_F32 + r * ROW16_F + lane]) : 0.0;
+        float s = (lane < r) ? uintBitsToFloat(smem[OFF_L_F32 + r * ROW16_F + lane]) : 0.0;
+        [[unroll]] for (uint j = 0u; j < r; ++j) {
+          s = fma(subgroupShuffle(mr, j), col[j], s);
+        }
+        col[r] = s;
+        const float s_odd = subgroupShuffleXor(s, 1u);
+        if (lane < 16u && (lane & 1u) == 0u) {
+          smem[OFF_Q_F16 + r * ROW16_H + (lane >> 1u)] = packHalf2x16(vec2(s, s_odd));
+        }
+      }
+    }
+    sync_wg();
+    // OFF_MAT_F32 [7040..8319] is now dead -> reuse as OFF_S_TMP!
+
+    // =========================================================================
+    // Step 4: Fused S_acc -> S_f16 (unscaled S_in) AND S_acc *= diag(D_C) in ONE SMEM pass!
+    //         + W_f16 = Inv_f16 * A_tilde
+    // =========================================================================
+    [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+      coopMatStore(S_acc[kb], smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+      sync_sg();
+      [[unroll]] for (uint half_blk = 0u; half_blk < 2u; ++half_blk) {
+        [[unroll]] for (uint br = 0u; br < 4u; ++br) {
+          const uint r = half_blk * 8u + br + l_rhi;
+          const uint s_off = sg_tmp + r * ROW16_F + l_c;
+          const float f = uintBitsToFloat(smem[s_off]);
+          const float f_odd = subgroupShuffleXor(f, 1u);
+          if ((l_c & 1u) == 0u) {
+            smem[OFF_S_F16 + (kb * 16u + r) * ROW64 + sg * 8u + (l_c >> 1u)] = packHalf2x16(vec2(f, f_odd));
+          }
+          smem[s_off] = floatBitsToUint(f * s_dc[kb * 16u + r]);
+        }
+      }
+      sync_sg();
+      coopMatLoad(S_acc[kb], smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+      sync_sg();
+    }
+
+    {
+      FRAG_A f_inv;
+      FRAG_B f_a;
+      coopMatLoad(f_inv, smem, OFF_INV_F16, ROW16_H, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(f_a,   smem, OFF_A_TILDE + sg * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+      ACC w_acc = coopMatMulAdd(f_inv, f_a, ACC(0.0));
+      coopMatStore(w_acc, smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+      sync_sg();
+      pack_f32_tile_to_f16(sg_tmp, OFF_W_F16 + sg * 8u, ROW64, lane);
+    }
+    sync_wg();
+
+    // =========================================================================
+    // Step 5 (Phase B): Column-partitioned Tensor Core MMAs (4 warps, V = sg*16)
+    // =========================================================================
+    FRAG_B fb_v;
+    coopMatLoad(fb_v, smem, OFF_V + sg * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+
+    // B1: U^(w) = Q_f16 * V^(w) + W_f16 * S_f16^(w)  (5 MMAs)
+    FRAG_B fb_u;
+    {
+      FRAG_A fq;
+      coopMatLoad(fq, smem, OFF_Q_F16, ROW16_H, gl_CooperativeMatrixLayoutRowMajor);
+      ACC u_acc = coopMatMulAdd(fq, fb_v, ACC(0.0));
+      [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+        FRAG_A fw;
+        FRAG_B fs;
+        coopMatLoad(fw, smem, OFF_W_F16 + kb * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fs, smem, OFF_S_F16 + (kb * 16u) * ROW64 + sg * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+        u_acc = coopMatMulAdd(fw, fs, u_acc);
+      }
+      coopMatStore(u_acc, smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+      sync_sg();
+      pack_f32_tile_to_f16(sg_tmp, OFF_U_F16 + sg * 8u, ROW64, lane);
+      sync_sg();
+      coopMatLoad(fb_u, smem, OFF_U_F16 + sg * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+    }
+
+    // B2: Y^(w) = R_tilde * S_f16^(w) + Pb_f16 * U^(w) + Pk_f16 * V^(w)  (6 MMAs)
+    {
+      ACC y_acc = ACC(0.0);
+      [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+        FRAG_A fr;
+        FRAG_B fs;
+        coopMatLoad(fr, smem, OFF_R_TILDE + kb * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fs, smem, OFF_S_F16 + (kb * 16u) * ROW64 + sg * 8u, ROW64, gl_CooperativeMatrixLayoutRowMajor);
+        y_acc = coopMatMulAdd(fr, fs, y_acc);
+      }
+      FRAG_A fpb, fpk;
+      coopMatLoad(fpb, smem, OFF_PB_F16, ROW16_H, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(fpk, smem, OFF_PK_F16, ROW16_H, gl_CooperativeMatrixLayoutRowMajor);
+      y_acc = coopMatMulAdd(fpb, fb_u, y_acc);
+      y_acc = coopMatMulAdd(fpk, fb_v, y_acc);
+      coopMatStore(y_acc, smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    sync_wg();
+
+    // =========================================================================
+    // Step 6: Fused tmix_lnx_rkvres_xg epilogue (4 warps x 4 tokens, prefetched g!)
+    //   Y[t, 0..63] lives in OFF_S_TMP + (col/16)*TILE16_F + t*ROW16_F + (col&15)
+    // =========================================================================
+    {
+      // Issue all 4 g global loads upfront so 185-cycle latency overlaps GroupNorm math!
+      uint g_raw[4];
+      [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        const uint tt = c_start + it * 4u + sg;
+        g_raw[it] = (tt < T)
+            ? load_f16x2_raw(p.g, base_bh + uint64_t(tt) * uint64_t(C) + uint64_t(ch0), tok_vec2)
+            : 0u;
+      }
+
+      const uint y_tile = lane >> 3u;           // 0..3 (which 16-col block)
+      const uint y_col0 = (lane & 7u) * 2u;     // 0, 2, ..., 14 inside 16 cols
+      const uint y_base_off = OFF_S_TMP + y_tile * TILE16_F + y_col0;
+
+      [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        const uint t = it * 4u + sg;
+        const uint tt = c_start + t;
+        if (tt < T) {
+          const uint y_off = y_base_off + t * ROW16_F;
+          const vec2 xv = vec2(uintBitsToFloat(smem[y_off]), uintBitsToFloat(smem[y_off + 1u]));
+          const vec2 xv16 = vec2(f16vec2(xv));
+          const float mean = subgroupAdd(xv16.x + xv16.y) * (1.0 / 64.0);
+          const vec2 d = xv16 - vec2(mean);
+          const float var = subgroupAdd(dot(d, d)) * (1.0 / 64.0);
+          const float rstd = inversesqrt(var + 64.0e-5);
+
+          const vec2 vv = unpackHalf2x16(smem[OFF_V + t * ROW64 + lane]);
+          const vec2 gv = unpackHalf2x16(g_raw[it]);
+          const vec2 y_out = (d * rstd * c_lnw + c_lnb + s_rkv[t] * vv) * gv;
+          store_f16x2_global(p.y2, base_bh + uint64_t(tt) * uint64_t(C) + uint64_t(ch0), y_out, tok_vec2);
+        }
+      }
+    }
+
+    // =========================================================================
+    // Step 7 (B3): Pure Tensor Core State Update (S_acc already pre-decayed in Step 4!)
+    //   S_acc = diag(D_C) * S_in + B_tilde^T * U^(w) + K_tilde^T * V^(w)  (8 MMAs, 0 SMEM round-trips!)
+    // =========================================================================
+    [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+      FRAG_A fb_t, fk_t;
+      coopMatLoad(fb_t, smem, OFF_B_TILDE + kb * 8u, ROW64, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(fk_t, smem, OFF_K_TILDE + kb * 8u, ROW64, gl_CooperativeMatrixLayoutColumnMajor);
+      S_acc[kb] = coopMatMulAdd(fb_t, fb_u, S_acc[kb]);
+      S_acc[kb] = coopMatMulAdd(fk_t, fb_v, S_acc[kb]);
+    }
+
+    if (c + 1u < num_chunks) {
+      sync_wg();
+    }
+  }
+
+  // Write final [K=64, V=64] state back via coalesced 16B stores.
+  // Re-sync before reusing sg_tmp (was used for Y_f32 in Step 6).
+  sync_wg();
+  {
+    const uint w_row = lane >> 1u;   // 0..15
+    const uint w_c8  = lane & 1u;    // 0 or 1 (8 halfs = 4 uints)
+    [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+      coopMatStore(S_acc[kb], smem, sg_tmp, ROW16_F, gl_CooperativeMatrixLayoutRowMajor);
+      sync_sg();
+      const uint s_off = sg_tmp + w_row * ROW16_F + w_c8 * 8u;
+      const uvec4 h8 = uvec4(
+          packHalf2x16(vec2(uintBitsToFloat(smem[s_off + 0u]), uintBitsToFloat(smem[s_off + 1u]))),
+          packHalf2x16(vec2(uintBitsToFloat(smem[s_off + 2u]), uintBitsToFloat(smem[s_off + 3u]))),
+          packHalf2x16(vec2(uintBitsToFloat(smem[s_off + 4u]), uintBitsToFloat(smem[s_off + 5u]))),
+          packHalf2x16(vec2(uintBitsToFloat(smem[s_off + 6u]), uintBitsToFloat(smem[s_off + 7u]))));
+      const uint gk = kb * 16u + w_row;
+      const uint gv = v_base + w_c8 * 8u;
+      const uint64_t dst_ptr = state_base + uint64_t(gk * N + gv) * 2ul;
+      if (state_vec8) {
+        U4Buf(dst_ptr).d[0] = h8;
+      } else {
+        const vec2 v0 = unpackHalf2x16(h8.x);
+        const vec2 v1 = unpackHalf2x16(h8.y);
+        const vec2 v2 = unpackHalf2x16(h8.z);
+        const vec2 v3 = unpackHalf2x16(h8.w);
+        F16Buf(dst_ptr + 0ul).d[0]  = float16_t(v0.x);
+        F16Buf(dst_ptr + 2ul).d[0]  = float16_t(v0.y);
+        F16Buf(dst_ptr + 4ul).d[0]  = float16_t(v1.x);
+        F16Buf(dst_ptr + 6ul).d[0]  = float16_t(v1.y);
+        F16Buf(dst_ptr + 8ul).d[0]  = float16_t(v2.x);
+        F16Buf(dst_ptr + 10ul).d[0] = float16_t(v2.y);
+        F16Buf(dst_ptr + 12ul).d[0] = float16_t(v3.x);
+        F16Buf(dst_ptr + 14ul).d[0] = float16_t(v3.y);
+      }
+      sync_sg();
+    }
+  }
+}

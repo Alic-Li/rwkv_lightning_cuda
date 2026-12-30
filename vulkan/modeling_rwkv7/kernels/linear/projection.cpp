@@ -1068,20 +1068,41 @@ inline bool is_cm2_wg256_kind(LinearPlan::Kind k) {
          k == LinearPlan::Cm2_128x64 || k == LinearPlan::Cm2_128x128;
 }
 
+inline std::uint32_t fp16_sm_count() {
+  const std::uint32_t sm = rwkv::vk::caps().sm_count;
+  return sm > 0u ? sm : 128u;
+}
+
 LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguous = true) {
   const auto& caps = rwkv::vk::caps();
   const auto uM = static_cast<std::uint32_t>(M);
   const auto uN = static_cast<std::uint32_t>(N);
+  const std::uint32_t sm = fp16_sm_count();
+  // Preserve Wave 50-65 7.2B (C=4096, F=16384) Split-K schedules tested by fp16_projection_test,
+  // while scaling non-4096 and Prefill targets to the actual GPU SM count (avoiding over-splitting
+  // on 30-80 SM GPUs when a single wave already saturates all SMs).
+  const bool is_7b_shape =
+      (K == 4096 && (N == 4096 || N == 16384 || N == 65536)) ||
+      (K == 16384 && N == 4096);
+  const std::uint32_t wg256_target =
+      (is_7b_shape && M <= 256) ? 188u : std::min(188u, std::max(sm * 2u, 92u));
+  const std::uint32_t wg128_target =
+      (is_7b_shape && M <= 256) ? 320u : std::min(320u, std::max(sm * 3u, 138u));
   LinearPlan p{};
 
-  if (caps.coop_mat2 && contiguous && M >= 8 && K >= 16) {
+  // Dynamic CM2_64x128/128x128 compiles to R=138..244 (1 CTA/SM) while 0-BC CoopMat1 stays at
+  // R=96 (2 CTAs/SM). Keep CM2 for M<=64 (R<=123) and 7.2B M<=256 Wave 50-65 paths, and route
+  // larger dynamic shapes & prefill (M>64 non-7B or M>256) to 0-BC CoopMat1 when available.
+  const bool use_cm2_shape = (M <= 64) || (is_7b_shape && M <= 256);
+  if (caps.coop_mat2 && contiguous && M >= 8 && K >= 16 &&
+      (use_cm2_shape || !caps.coop_f16)) {
     const std::uint32_t gx64 = ceil_div_u32(uN, 64u);
     const std::uint32_t gx128 = ceil_div_u32(uN, 128u);
     const std::uint32_t gy32 = ceil_div_u32(uM, 32u);
     const std::uint32_t gy64 = ceil_div_u32(uM, 64u);
     const std::uint32_t gy128 = ceil_div_u32(uM, 128u);
     p.k_step = 64u;
-    p.target_wgs = 188u;
+    p.target_wgs = wg256_target;
     p.min_k_split = 512u;
     p.max_splits = 4u;
     p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1091,53 +1112,70 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
         p.kind = LinearPlan::Cm2_32x128;
         p.gx = gx128;
         p.gy = gy32;
-        p.target_wgs = 188u;
+        p.target_wgs = wg256_target;
         p.max_splits = (K >= 8192) ? 6u : 4u;
       } else {
         p.kind = LinearPlan::Cm2_32x64;
         p.gx = gx64;
         p.gy = gy32;
-        p.target_wgs = 320u;
+        p.target_wgs = wg128_target;
         p.max_splits = 6u;
       }
     } else if (M <= 64) {
       if (caps.cm2_max_wg_size >= 256u && !transpose_b && K >= 4096) {
-        p.kind = LinearPlan::Cm2_32x128;
-        p.gx = gx128;
-        p.gy = gy32;
-        p.target_wgs = 188u;
-        p.max_splits = 4u;
+        if (is_7b_shape) {
+          p.kind = LinearPlan::Cm2_32x128;
+          p.gx = gx128;
+          p.gy = gy32;
+          p.target_wgs = wg256_target;
+          p.max_splits = 4u;
+        } else {
+          // Use a single 64-row tile (gy=1) so weights are read once instead of twice.
+          p.kind = LinearPlan::Cm2_64x128;
+          p.gx = gx128;
+          p.gy = gy64;
+          p.target_wgs = wg256_target;
+          p.max_splits = 4u;
+        }
       } else if (caps.cm2_max_wg_size >= 256u && N >= 4096) {
         p.kind = LinearPlan::Cm2_64x128;
         p.gx = gx128;
         p.gy = gy64;
-        p.target_wgs = 188u;
+        p.target_wgs = wg256_target;
         p.max_splits = 4u;
       } else {
         p.kind = LinearPlan::Cm2_64x64;
         p.gx = gx64;
         p.gy = gy64;
-        p.target_wgs = 320u;
+        p.target_wgs = wg128_target;
         p.max_splits = 4u;
       }
     } else if (M < 256) {
       if (caps.cm2_max_wg_size >= 256u) {
-        if (N >= 16384) {
-          p.kind = LinearPlan::Cm2_128x128;
-          p.gx = gx128;
-          p.gy = gy128;
+        if (is_7b_shape) {
+          if (N >= 16384) {
+            p.kind = LinearPlan::Cm2_128x128;
+            p.gx = gx128;
+            p.gy = gy128;
+          } else {
+            p.kind = LinearPlan::Cm2_128x64;
+            p.gx = gx64;
+            p.gy = gy128;
+          }
         } else {
-          p.kind = LinearPlan::Cm2_128x64;
-          p.gx = gx64;
-          p.gy = gy128;
+          // Cm2_64x128 stays <=128 regs (2 CTAs/SM, ~29% occ), avoiding the 1-CTA/SM
+          // register cliff of Cm2_128x64 (R=131..138) and Cm2_128x128 (R=186..203).
+          p.kind = LinearPlan::Cm2_64x128;
+          p.gx = gx128;
+          p.gy = gy64;
         }
-        p.target_wgs = 188u;
+        p.target_wgs = wg256_target;
         p.max_splits = 4u;
       } else {
         p.kind = LinearPlan::Cm2_64x64;
         p.gx = gx64;
         p.gy = gy64;
-        p.target_wgs = 320u;
+        p.target_wgs = wg128_target;
         p.max_splits = 4u;
       }
     } else if (M >= 1024 && N >= 128 && K >= 32 && gx128 * gy128 >= 120u) {
@@ -1148,16 +1186,24 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
       p.max_splits = (K >= 8192) ? 6u : 4u;
     } else {
       if (caps.cm2_max_wg_size >= 256u) {
-        p.kind = LinearPlan::Cm2_128x128;
-        p.gx = gx128;
-        p.gy = gy128;
-        p.target_wgs = 188u;
+        if (is_7b_shape && M == 256) {
+          p.kind = LinearPlan::Cm2_128x128;
+          p.gx = gx128;
+          p.gy = gy128;
+        } else {
+          // Prefer 2-CTA/SM Cm2_64x128 (R<=124) over 1-CTA/SM Cm2_128x128 (R=186..203)
+          // for prefill (M > 256) and non-7B large batches.
+          p.kind = LinearPlan::Cm2_64x128;
+          p.gx = gx128;
+          p.gy = gy64;
+        }
+        p.target_wgs = wg256_target;
         p.max_splits = 4u;
       } else {
         p.kind = LinearPlan::Cm2_64x128;
         p.gx = gx128;
         p.gy = gy64;
-        p.target_wgs = 188u;
+        p.target_wgs = wg256_target;
         p.max_splits = 4u;
       }
     }
@@ -1168,12 +1214,14 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
     const std::uint32_t gx128 = ceil_div_u32(uN, 128u);
     const std::uint32_t gy128 = ceil_div_u32(uM, 128u);
     const std::uint32_t gy64 = ceil_div_u32(uM, 64u);
-    if (M >= 512 && N >= 128 && K >= 32 && gx128 * gy128 >= 256u) {
+    // Coop128 uses ~146 regs (1 CTA/SM, 40 KiB SMEM); prefer 2-CTA/SM Coop64x128 (R<=98)
+    // unless M >= 1024 where 128-row weight reuse outweighs the occupancy drop.
+    if (M >= 1024 && N >= 128 && K >= 32 && gx128 * gy128 >= 256u) {
       p.kind = LinearPlan::Coop128;
       p.gx = gx128;
       p.gy = gy128;
       p.k_step = 32u;
-      p.target_wgs = 188u;
+      p.target_wgs = wg256_target;
       p.min_k_split = 512u;
       p.max_splits = 4u;
       p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1186,7 +1234,7 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
       p.gx = gx128;
       p.gy = gy64;
       p.k_step = 32u;
-      p.target_wgs = 188u;
+      p.target_wgs = wg256_target;
       p.min_k_split = 512u;
       p.max_splits = (K >= 8192) ? 6u : 4u;
       p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1196,7 +1244,7 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
     p.gx = ceil_div_u32(uN, 64u);
     p.gy = gy64;
     p.k_step = 32u;
-    p.target_wgs = 188u;
+    p.target_wgs = wg256_target;
     p.min_k_split = 512u;
     p.max_splits = (K >= 8192) ? 6u : 4u;
     p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1928,19 +1976,20 @@ void rwkv7_vk_linear_f16_3way_launch(
   const auto& caps = rwkv::vk::caps();
   if (caps.coop_mat2 && M >= 8 && M <= 256 && K >= 16 &&
       caps.cm2_max_wg_size >= 256u && N >= 128) {
-    Cm2_3WayTile tile = Cm2_3WayTile::T128x128;
-    std::uint32_t bm = 128u;
+    const std::uint32_t sm = fp16_sm_count();
+    const bool is_7b_rkv = (K == 4096 && N == 4096);
+    Cm2_3WayTile tile = (is_7b_rkv && M > 64) ? Cm2_3WayTile::T128x128 : Cm2_3WayTile::T64x128;
+    std::uint32_t bm = (is_7b_rkv && M > 64) ? 128u : 64u;
     if (M <= 32) {
       tile = Cm2_3WayTile::T32x128;
       bm = 32u;
-    } else if (M <= 64) {
-      tile = Cm2_3WayTile::T64x128;
-      bm = 64u;
     }
     const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(N), 128u);
     const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), bm);
     const std::uint32_t base_wgs = 3u * gx * gy;
-    const std::uint32_t target_wgs = (M > 128) ? 360u : 188u;
+    const std::uint32_t target_wgs =
+        is_7b_rkv ? ((M > 128) ? 360u : 188u)
+                  : std::min(188u, std::max(sm * 2u, 92u));
     const std::uint32_t cap_splits = (M > 128) ? 3u : 4u;
 
     std::uint32_t splits = 1u;
