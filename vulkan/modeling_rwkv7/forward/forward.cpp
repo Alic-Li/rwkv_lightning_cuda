@@ -6,6 +6,7 @@
 #include "mtp_config.hpp"
 #include "rwkv/runtime/adapter_options.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
+#include "rwkv/vulkan/w8a16.hpp"
 #include "rwkv7_fast_v4_kernels.vk.hpp"
 
 #include <algorithm>
@@ -194,6 +195,7 @@ struct VkGraphKey {
   int kind = 0;  // 0 = run_backend_forward, 1 = indexed_decode
   const void* weights_ptr = nullptr;
   int B = 0;
+  int T = 1;
   int S = 0;
   bool use_wkv32 = false;
   bool sparse_ffn = false;
@@ -213,7 +215,7 @@ struct VkGraphKey {
 
   bool operator==(const VkGraphKey& o) const {
     return stream == o.stream && kind == o.kind && weights_ptr == o.weights_ptr &&
-           B == o.B && S == o.S && use_wkv32 == o.use_wkv32 &&
+           B == o.B && T == o.T && S == o.S && use_wkv32 == o.use_wkv32 &&
            sparse_ffn == o.sparse_ffn && use_sparse_partials == o.use_sparse_partials &&
            use_f32_head == o.use_f32_head && d_tokens == o.d_tokens && d_slots == o.d_slots &&
            emb == o.emb && x0 == o.x0 && shift == o.shift && wkv == o.wkv &&
@@ -241,6 +243,7 @@ struct VkGraphKeyHash {
     mix(static_cast<std::size_t>(k.kind));
     mix(reinterpret_cast<std::uintptr_t>(k.weights_ptr));
     mix(static_cast<std::size_t>(k.B));
+    mix(static_cast<std::size_t>(k.T));
     mix(static_cast<std::size_t>(k.S));
     mix((k.use_wkv32 ? 1u : 0u) | (k.sparse_ffn ? 2u : 0u) |
         (k.use_sparse_partials ? 4u : 0u) | (k.use_f32_head ? 8u : 0u));
@@ -491,7 +494,13 @@ void run_backend_forward(
   // input. Only real rows are stored. Other routes keep the original layout.
   const std::size_t pad = projection_cache && rows >= 8 ? std::size_t(16 - rows) * C : 0;
   auto& arena = workspace->arena;
-  const bool use_f32_head = weights.head_w && !weights.head_w->is_quantized();
+  const bool w8_f32_head_ok =
+      weights.head_w && weights.head_w->is_int8() &&
+#ifdef __APPLE__
+      !rwkv::vk::caps().use_metal(output_rows) &&
+#endif
+      !(rwkv::vk::caps().tiled_tier3() && output_rows >= 5);
+  const bool use_f32_head = weights.head_w && (!weights.head_w->is_quantized() || w8_f32_head_ok);
   arena.allocate(6 * pad + static_cast<std::size_t>(row_capacity) * C * 20 +
                  static_cast<std::size_t>(output_capacity) * C +
                  static_cast<std::size_t>(row_capacity) * F +
@@ -544,12 +553,14 @@ void run_backend_forward(
 
   const bool sparse_ffn = sparse_enabled(cmix_sparse, rows, C, F);
   if (use_f32_head) {
-    const std::size_t head_ws_need = rwkv7_vk_linear_f16_splitk_bytes(output_rows, C, V, /*transpose_b=*/true);
+    const std::size_t head_ws_need = weights.head_w->is_int8()
+        ? kW8AutoPartialBytes
+        : rwkv7_vk_linear_f16_splitk_bytes(output_rows, C, V, /*transpose_b=*/true);
     if (head_ws_need > lt_workspace.n) {
       lt_workspace.resize(head_ws_need, "alloc head f32out workspace");
     }
   }
-  const bool prefill_chunk = B == 1 && T == 128 && sync_stream;
+  const bool prefill_chunk = B == 1 && T >= 32 && T <= 1024 && sync_stream;
   PrefillGraph* chunk = nullptr;
   const bool graph_eligible =
 #ifdef __APPLE__
@@ -567,6 +578,7 @@ void run_backend_forward(
     graph_key.kind = 0;
     graph_key.weights_ptr = &weights;
     graph_key.B = B;
+    graph_key.T = T;
     graph_key.S = S;
     graph_key.use_wkv32 = use_wkv32;
     graph_key.sparse_ffn = sparse_ffn;
@@ -854,6 +866,13 @@ void run_backend_forward(
           k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
           y2, state.elapsed.p, nullptr, projection);
+    } else if (T >= 16 && !use_wkv32 && !verify && weights.coop_f16 &&
+               rwkv7_wkv_fp16_chunk_dplr_supported(B, T, H)) {
+      rwkv7_wkv_fp16_chunk_dplr_fused_launch(
+          stream, B, T, C, H, layer_state16, r, w12, hp(w.att_w0),
+          k, hp(w.att_k_k), hp(w.att_a0), a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), g,
+          y2, /*round_w_sum=*/T > 16);
     } else {
       rwkv7_tmix_kk_a_gate_launch(stream, B, T, C, H, k, hp(w.att_k_k), hp(w.att_a0), a12,
                                   hp(w.att_k_a), k2, neg_kk, kka);
@@ -964,6 +983,12 @@ void run_backend_forward(
   }
   if (projection_cache) {
     packed_projection_launch(stream, output_rows, final_x, projection_cache->head, out.values.p, PackedOutput::Float);
+  } else if (use_f32_head && weights.head_w->is_int8()) {
+    rwkv7_w8a16_linear_f32_launch(
+        stream, output_rows, C, V, final_x, weights.head_w->i8.p,
+        reinterpret_cast<const half*>(weights.head_w->scale.p),
+        weights.head_w->i8_transposed ? W8BLayout::KN : W8BLayout::NK,
+        out.values.p, lt_workspace.p, lt_workspace.n);
   } else if (use_f32_head) {
     rwkv7_v3a_linear_f16_orig_f32out_launch(
         stream, output_rows, C, V, final_x, hp(weights.head_w),
@@ -1159,6 +1184,7 @@ void run_backend_forward_indexed_decode(
     graph_key.kind = 1;
     graph_key.weights_ptr = &weights;
     graph_key.B = B;
+    graph_key.T = 1;
     graph_key.S = S;
     graph_key.use_wkv32 = use_wkv32;
     graph_key.sparse_ffn = sparse_ffn;

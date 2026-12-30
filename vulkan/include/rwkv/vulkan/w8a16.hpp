@@ -41,6 +41,13 @@ void rwkv7_w8a16_linear_launch(
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0);
 
+// Direct FP32 output variant (e.g. W8A16 LM head logits) — avoids intermediate FP16 logits + conversion.
+void rwkv7_w8a16_linear_f32_launch(
+    cudaStream_t stream, int M, int K, int N,
+    const half* x, const std::int8_t* qweight, const half* scale,
+    W8BLayout layout, float* y_f32, void* workspace = nullptr,
+    std::size_t workspace_bytes = 0, int force_split_k = 0);
+
 // Deferred launches require a compute barrier before reading R, K or V.
 // Fused 3-way NK launch for R/K/V projections (single dispatch on coop_f16 && M >= 16).
 void rwkv7_w8a16_linear_3way_launch(

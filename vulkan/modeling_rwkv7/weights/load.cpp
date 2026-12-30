@@ -487,12 +487,12 @@ void maybe_upload_gpu_emb_ln0_f16(VulkanWeights& weights) {
   const std::size_t bytes = elems * sizeof(half);
   std::size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-  // On discrete GPUs keep the full 4 GiB headroom. On unified-memory / integrated GPUs
-  // (e.g. KosmicKrisp on Apple Silicon reporting a ~4 GiB budget on a 16 GiB Mac), scale
-  // the reserve down so the 256 MiB embedding table can still stay on the GPU.
+  // On discrete GPUs keep 3 GiB headroom (matching CUDA load.cu) so 7.2B W8A16 on 12 GB GPUs
+  // still keeps the embedding table on GPU and enables Vulkan Graph Replay. On unified-memory /
+  // integrated GPUs (e.g. Apple Silicon), scale the reserve down proportionally.
   const std::size_t reserve = rwkv::vk::caps().discrete
-                                  ? (static_cast<std::size_t>(4) << 30)
-                                  : std::min<std::size_t>(static_cast<std::size_t>(4) << 30,
+                                  ? (static_cast<std::size_t>(3) << 30)
+                                  : std::min<std::size_t>(static_cast<std::size_t>(3) << 30,
                                                            std::max<std::size_t>(static_cast<std::size_t>(512) << 20, total_b / 16));
   if (free_b <= bytes + reserve) {
     return;

@@ -12,11 +12,14 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool RELU_SQ = false;
+layout(constant_id = 1) const bool OUT_F32 = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F32V4W { vec4 d[]; };
 
 layout(push_constant) uniform PC {
   uint64_t partial;
@@ -42,7 +45,7 @@ void main() {
   const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
   const bool vec4_ok = ((pc.count & 3ul) == 0ul) &&
                        ((partial & 15ul) == 0ul) &&
-                       ((y & 7ul) == 0ul);
+                       ((y & (OUT_F32 ? 15ul : 7ul)) == 0ul);
 
   if (vec4_ok) {
     const uint64_t vec_count = pc.count >> 2u;
@@ -97,7 +100,8 @@ void main() {
         sum *= sum;
       }
       // Match scalar FP16 conversion. packHalf2x16 truncates on RADV.
-      F16V4W(y + (i << 3u)).d[0] = f16vec4(sum);
+      if (OUT_F32) F32V4W(y + (i << 4u)).d[0] = sum;
+      else F16V4W(y + (i << 3u)).d[0] = f16vec4(sum);
     }
     return;
   }
@@ -114,6 +118,7 @@ void main() {
       sum = max(sum, 0.0);
       sum *= sum;
     }
-    F16W(y + (i << 1u)).d[0] = float16_t(sum);
+    if (OUT_F32) F32W(y + (i << 2u)).d[0] = sum;
+    else F16W(y + (i << 1u)).d[0] = float16_t(sum);
   }
 }

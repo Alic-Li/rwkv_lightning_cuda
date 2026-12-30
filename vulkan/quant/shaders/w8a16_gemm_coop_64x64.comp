@@ -21,6 +21,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool KN = false;
 layout(constant_id = 1) const bool RELU_SQ = false;
+layout(constant_id = 2) const bool OUT_F32 = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
@@ -66,6 +67,14 @@ shared uvec4 smem[2u * STAGE];         // 1280 uvec4 = 20 KiB
 void sync_subgroup() {
   subgroupMemoryBarrierShared();
   subgroupBarrier();
+}
+
+uint perm4(uint r) {
+  return (r & ~5u) | ((r & 1u) << 2u) | ((r & 4u) >> 2u);
+}
+
+uint perm2(uint r) {
+  return (r & ~6u) | ((r & 2u) << 1u) | ((r & 4u) >> 1u);
 }
 
 // Exact IEEE binary16 conversion for 2 signed int8 bytes (already XORed with 0x80).
@@ -116,7 +125,7 @@ void load_b_scalar(uint stage_off, uint n_base, uint k0, uint tid) {
     smem[dst] = uvec4(packed[0], packed[1], packed[2], packed[3]);
     smem[dst + 1u] = uvec4(packed[4], packed[5], packed[6], packed[7]);
   } else {
-    const uint row = tid >> 1u;
+    const uint row = perm2(tid >> 1u);
     const uint chunk = tid & 1u;
     const uint gn = n_base + row;
     const uint gk = k0 + chunk * 16u;
@@ -138,7 +147,7 @@ void load_b_scalar(uint stage_off, uint n_base, uint k0, uint tid) {
 }
 
 void prefetch_fast(uint m_base, uint n_base, uint k0, uint tid, out uvec4 ra[2], out uvec4 rb) {
-  const uint a_row_base = tid >> 2u;
+  const uint a_row_base = perm4(tid >> 2u);
   const uint a_chunk = tid & 3u;
   const uint gk_a = k0 + (a_chunk << 3u);
   [[unroll]] for (uint h = 0u; h < 2u; ++h) {
@@ -155,7 +164,7 @@ void prefetch_fast(uint m_base, uint n_base, uint k0, uint tid, out uvec4 ra[2],
       rb = U32V4R(pc.q + uint64_t(gk) * uint64_t(pc.N) + uint64_t(gn)).d[0];
     }
   } else {
-    const uint gn = n_base + (tid >> 1u);
+    const uint gn = n_base + perm2(tid >> 1u);
     const uint gk = k0 + ((tid & 1u) << 4u);
     if (gn < pc.N && gk < pc.K) {
       rb = U32V4R(pc.q + uint64_t(gn) * uint64_t(pc.K) + uint64_t(gk)).d[0];
@@ -164,7 +173,7 @@ void prefetch_fast(uint m_base, uint n_base, uint k0, uint tid, out uvec4 ra[2],
 }
 
 void store_fast(uint stage_off, uint tid, const uvec4 ra[2], uvec4 rb) {
-  const uint a_row_base = tid >> 2u;
+  const uint a_row_base = perm4(tid >> 2u);
   const uint a_chunk = tid & 3u;
   [[unroll]] for (uint h = 0u; h < 2u; ++h) {
     smem[stage_off + (a_row_base + h * 32u) * A_ROW + a_chunk] = ra[h];
@@ -173,7 +182,7 @@ void store_fast(uint stage_off, uint tid, const uvec4 ra[2], uvec4 rb) {
   if (KN) {
     dst = stage_off + A_STAGE + (tid >> 2u) * B_ROW + ((tid & 3u) << 1u);
   } else {
-    dst = stage_off + A_STAGE + (tid >> 1u) * B_ROW + ((tid & 1u) << 1u);
+    dst = stage_off + A_STAGE + perm2(tid >> 1u) * B_ROW + ((tid & 1u) << 1u);
   }
   uvec4 blo, bhi;
   unpack_i8x16_to_u4x2(rb, blo, bhi);
@@ -182,7 +191,7 @@ void store_fast(uint stage_off, uint tid, const uvec4 ra[2], uvec4 rb) {
 }
 
 void load_stage_scalar(uint stage_off, uint m_base, uint n_base, uint k0, uint tid, bool fast_a, bool fast_b) {
-  const uint a_row_base = tid >> 2u;
+  const uint a_row_base = perm4(tid >> 2u);
   const uint a_chunk = tid & 3u;
   const uint gk_a = k0 + (a_chunk << 3u);
   [[unroll]] for (uint h = 0u; h < 2u; ++h) {
@@ -209,7 +218,7 @@ void load_stage_scalar(uint stage_off, uint m_base, uint n_base, uint k0, uint t
       }
       dst = stage_off + A_STAGE + b_row * B_ROW + (b_chunk << 1u);
     } else {
-      const uint b_row = tid >> 1u;
+      const uint b_row = perm2(tid >> 1u);
       const uint b_chunk = tid & 1u;
       const uint gn = n_base + b_row;
       const uint gk = k0 + (b_chunk << 4u);
@@ -264,7 +273,7 @@ void main() {
   if (t_begin < t_end) {
     if (fast_k32) {
       const uint k_start = t_begin * BK;
-      const uint a_row_base = tid >> 2u;
+      const uint a_row_base = perm4(tid >> 2u);
       const uint a_chunk = tid & 3u;
       const uint a_dst0 = a_row_base * A_ROW + a_chunk;
       const uint a_dst1 = (a_row_base + 32u) * A_ROW + a_chunk;
@@ -289,7 +298,7 @@ void main() {
         pb = pc.q + uint64_t(k_start + b_row) * uint64_t(pc.N) + uint64_t(gn_b);
         b_step = uint64_t(pc.N) * uint64_t(BK);
       } else {
-        const uint b_row = tid >> 1u;
+        const uint b_row = perm2(tid >> 1u);
         const uint b_chunk = tid & 1u;
         const uint gn_b = n_base + b_row;
         b_valid = (gn_b < pc.N);
@@ -439,7 +448,7 @@ void main() {
   const uint col4 = fcol >> 2u;
   const uint64_t mn = uint64_t(pc.M) * uint64_t(pc.N);
   const uint64_t split_off = uint64_t(split_idx) * mn;
-  const bool vec_y = ((pc.N & 3u) == 0u) && ((pc.y & 7ul) == 0ul);
+  const bool vec_y = ((pc.N & 3u) == 0u) && ((pc.y & (OUT_F32 ? 15ul : 7ul)) == 0ul);
   const bool vec_p = ((pc.N & 3u) == 0u) && ((pc.partial & 15ul) == 0ul);
   const bool vec_sc = ((pc.N & 7u) == 0u) && ((pc.scales & 15ul) == 0ul);
 
@@ -475,7 +484,15 @@ void main() {
         const uint64_t out_idx = uint64_t(gm) * uint64_t(pc.N) + uint64_t(gn);
         if (gn + 8u <= pc.N) {
           if (pc.splits == 1u) {
-            if (vec_y) {
+            if (OUT_F32) {
+              if (vec_y) {
+                F32V4W(pc.y + out_idx * 4ul).d[0] = v0;
+                F32V4W(pc.y + (out_idx + 4ul) * 4ul).d[0] = v1;
+              } else {
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) F32W(pc.y + (out_idx + uint64_t(j)) * 4ul).d[0] = v0[j];
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) F32W(pc.y + (out_idx + uint64_t(4u + j)) * 4ul).d[0] = v1[j];
+              }
+            } else if (vec_y) {
               F16V4W(pc.y + out_idx * 2ul).d[0] = f16vec4(v0);
               F16V4W(pc.y + (out_idx + 4ul) * 2ul).d[0] = f16vec4(v1);
             } else {
@@ -495,18 +512,16 @@ void main() {
           [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             if (gn + j < pc.N) {
               if (pc.splits == 1u) {
-                float val = v0[j];
-                if (RELU_SQ) { val = max(val, 0.0); val *= val; }
-                F16W(pc.y + (out_idx + uint64_t(j)) * 2ul).d[0] = float16_t(val);
+                if (OUT_F32) F32W(pc.y + (out_idx + uint64_t(j)) * 4ul).d[0] = v0[j];
+                else F16W(pc.y + (out_idx + uint64_t(j)) * 2ul).d[0] = float16_t(v0[j]);
               } else {
                 F32W(pc.partial + (split_off + out_idx + uint64_t(j)) * 4ul).d[0] = v0[j];
               }
             }
             if (gn + 4u + j < pc.N) {
               if (pc.splits == 1u) {
-                float val = v1[j];
-                if (RELU_SQ) { val = max(val, 0.0); val *= val; }
-                F16W(pc.y + (out_idx + uint64_t(4u + j)) * 2ul).d[0] = float16_t(val);
+                if (OUT_F32) F32W(pc.y + (out_idx + uint64_t(4u + j)) * 4ul).d[0] = v1[j];
+                else F16W(pc.y + (out_idx + uint64_t(4u + j)) * 2ul).d[0] = float16_t(v1[j]);
               } else {
                 F32W(pc.partial + (split_off + out_idx + uint64_t(4u + j)) * 4ul).d[0] = v1[j];
               }

@@ -219,7 +219,7 @@ int main() {
         for (auto& a : x.v) a = half((int(rng() % 15) - 7) / 8.f);
         for (auto& a : w.v) a = static_cast<std::int8_t>(int(rng() % 256) - 128);
         for (auto& a : scale.v) a = half((rng() % 7 + 1) / 512.f);
-        if (m > 12 && caps.coop_f16 && caps.vendor_id == 0x1002) {
+        if (m >= 5 && caps.coop_f16 && caps.vendor_id == 0x1002) {
           // RDNA WMMA cancellation can perturb even dyadic sums before
           // conversion. Keep each 16-term dot positive (16*127 > 15*112)
           // and alternate scale signs to retain both ReLU branches.

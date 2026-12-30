@@ -1,5 +1,7 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -41,6 +43,37 @@ static const std::uint32_t kWkvPair8Spv[] = {
 static const std::uint32_t kWkvColumn4Spv[] = {
 #include "rwkv7_wkv_fp16_one_fused_column4.spv.inc"
 };
+
+static const std::uint32_t kWkvChunkDplrFusedSpv[] = {
+#include "rwkv7_wkv_fp16_chunk_dplr_fused.spv.inc"
+};
+
+static const std::uint32_t kWkvChunkDplrFusedPushSpv[] = {
+#include "rwkv7_wkv_fp16_chunk_dplr_fused_push.spv.inc"
+};
+
+struct WkvChunkFusedParams {
+  std::uint64_t state;
+  std::uint64_t r;
+  std::uint64_t w12;
+  std::uint64_t w0;
+  std::uint64_t k;
+  std::uint64_t k_k;
+  std::uint64_t a0;
+  std::uint64_t a12;
+  std::uint64_t k_a;
+  std::uint64_t v;
+  std::uint64_t r_k;
+  std::uint64_t ln_x_w;
+  std::uint64_t ln_x_b;
+  std::uint64_t g;
+  std::uint64_t y2;
+  std::int32_t T;
+  std::int32_t C;
+  std::int32_t H;
+  std::int32_t round_w_sum;
+};
+static_assert(sizeof(WkvChunkFusedParams) == 136, "WkvChunkFusedParams must match std430 layout");
 
 struct WkvFusedParams {
   std::uint64_t state;
@@ -349,4 +382,90 @@ void rwkv7_wkv_fp16_one_fused_launch(
       static_cast<std::uint32_t>(B * H),
       /*gy=*/1u,
       /*gz=*/1u);
+}
+
+bool rwkv7_wkv_fp16_chunk_dplr_supported(int B, int T, int H) {
+  if (B <= 0 || T < 16 || H <= 0) return false;
+  static const int mode = []() {
+    const char* env = std::getenv("RWKV_VULKAN_WKV_DPLR");
+    if (!env || env[0] == '\0' || std::strcmp(env, "auto") == 0) return 1;  // auto (default on when supported)
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0) return 0;
+    return 2;  // force on ("1")
+  }();
+  if (mode == 0) return false;
+  const auto& caps = rwkv::vk::caps();
+  if (!caps.coop_f16 || !caps.subgroup_arithmetic || !caps.subgroup_shuffle ||
+      caps.subgroup_size != 32u || !caps.subgroup_size_control ||
+      caps.max_wg_size_x < 128u || caps.shared_memory_bytes < 40u * 1024u) {
+    return false;
+  }
+  if (mode == 2) return true;
+  // SM-normalized auto heuristic (mirrors CUDA Round-4): enable for T >= 32
+  // when 16-token chunk padding waste is small (<= 15% at small grid, <= 11% mid, <= 6% large).
+  if (T < 32) return false;
+  const int padded_T = ((T + 15) / 16) * 16;
+  const std::int64_t blocks = static_cast<std::int64_t>(B) * H;
+  const std::int64_t sm = caps.sm_count ? static_cast<std::int64_t>(caps.sm_count) : 46LL;
+  if (blocks <= sm) {
+    return T * 100 >= padded_T * 85;
+  }
+  if (blocks <= sm * 6) {
+    return T >= 48 && T * 100 >= padded_T * 89;
+  }
+  return T >= 64 && T * 100 >= padded_T * 94;
+}
+
+void rwkv7_wkv_fp16_chunk_dplr_fused_launch(
+    cudaStream_t stream, int B, int T, int C, int H,
+    half* state, const half* r, const half* w12, const half* w0,
+    const half* k, const half* k_k, const half* a0, const half* a12, const half* k_a,
+    const half* v, const half* r_k, const half* ln_x_w, const half* ln_x_b, const half* g,
+    half* y2, bool round_w_sum) {
+  if (B <= 0 || T <= 0 || H <= 0 || C != static_cast<std::int64_t>(H) * kHeadSize ||
+      static_cast<std::int64_t>(B) * H > 2147483647LL) {
+    throw std::invalid_argument("invalid chunk DPLR WKV FP16 dimensions or grid size");
+  }
+  const WkvChunkFusedParams params{
+      rwkv::vk::bda(state),
+      rwkv::vk::bda(r),
+      rwkv::vk::bda(w12),
+      rwkv::vk::bda(w0),
+      rwkv::vk::bda(k),
+      rwkv::vk::bda(k_k),
+      rwkv::vk::bda(a0),
+      rwkv::vk::bda(a12),
+      rwkv::vk::bda(k_a),
+      rwkv::vk::bda(v),
+      rwkv::vk::bda(r_k),
+      rwkv::vk::bda(ln_x_w),
+      rwkv::vk::bda(ln_x_b),
+      rwkv::vk::bda(g),
+      rwkv::vk::bda(y2),
+      T,
+      C,
+      H,
+      round_w_sum ? 1 : 0,
+  };
+  if (rwkv::vk::caps().max_push_constant_size >= sizeof(params)) {
+    static const auto pipe_push = rwkv::vk::get_pipeline(
+        "rwkv7_wkv_fp16_chunk_dplr_fused_push",
+        kWkvChunkDplrFusedPushSpv,
+        std::size(kWkvChunkDplrFusedPushSpv),
+        static_cast<std::uint32_t>(sizeof(params)),
+        /*require_subgroup_32=*/true);
+    rwkv::vk::dispatch(stream, pipe_push, &params, static_cast<std::uint32_t>(sizeof(params)),
+                       static_cast<std::uint32_t>(B * H), 1u, 1u);
+    return;
+  }
+  struct Push {
+    std::uint64_t params;
+  } pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
+  static const auto pipe = rwkv::vk::get_pipeline(
+      "rwkv7_wkv_fp16_chunk_dplr_fused",
+      kWkvChunkDplrFusedSpv,
+      std::size(kWkvChunkDplrFusedSpv),
+      static_cast<std::uint32_t>(sizeof(pc)),
+      /*require_subgroup_32=*/true);
+  rwkv::vk::dispatch(stream, pipe, &pc, static_cast<std::uint32_t>(sizeof(pc)),
+                     static_cast<std::uint32_t>(B * H), 1u, 1u);
 }
