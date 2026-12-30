@@ -65,7 +65,8 @@ support Vulkan 1.4 it requests the supported features, resolves
 `vkCmdPipelineBarrier2` per device and uses storage-buffer barriers between
 compute dispatches. Transfer barriers retain their broader scopes. On older
 drivers the standard Tier 3 shaders and barriers work with Vulkan 1.2.
-Vulkan 1.3 cooperative matrix paths remain available on capable devices.
+Tier 2 uses SPIR-V 1.5 and can request full 32-lane subgroups through
+`VK_EXT_subgroup_size_control` on Vulkan 1.2 or core Vulkan 1.3.
 
 The startup field `api` reports the physical device version. `vk14` reports
 the active runtime path, `sync2` the resolved barrier function, `fma16` the
@@ -76,7 +77,8 @@ the device and compiler support it. CMake probes `glslc` and retains the 1.2
 shader if the newer target or GLSL extension is unavailable.
 
 Set `RWKV_VULKAN_DISABLE_VK14=1` before starting the process for a strict
-Vulkan 1.2 comparison. This also excludes cooperative paths requiring 1.3.
+Vulkan 1.2 comparison. This retains Tier 2 on capable devices and excludes
+Tier 1 CM2 shaders, which require Vulkan 1.3.
 To select Tier 3 independently of the API version, set
 `RWKV_VULKAN_DISABLE_COOP=1`.
 
@@ -91,7 +93,7 @@ RWKV_VULKAN_DISABLE_METAL_MATMUL=1 RWKV_VULKAN_DISABLE_VK14=1 ./build-vulkan/rwk
 cmake -S . -B build-vulkan -G Ninja -DRWKV_GPU_BACKEND=VULKAN -DCMAKE_BUILD_TYPE=Release -DRWKV7_STATE_TUNING=OFF
 cmake --build build-vulkan -j$(nproc)
 ctest --test-dir build-vulkan --output-on-failure
-# Verify Tier 2 portable Vulkan 1.3 CoopMat1 fallback (disables VK_NV_cooperative_matrix2):
+# Verify Tier 2 portable CoopMat1 fallback (disables VK_NV_cooperative_matrix2):
 RWKV_VULKAN_DISABLE_COOP2=1 ctest --test-dir build-vulkan --output-on-failure
 # Verify the Vulkan 1.2 API and shader fallback:
 RWKV_VULKAN_DISABLE_VK14=1 ctest --test-dir build-vulkan --output-on-failure
@@ -231,7 +233,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 
 - **3-Tier Runtime Compatibility Architecture (Linear / GEMM / GEMV, FP16 & W8A16)**:
   - **Tier 1** uses workgroup-scope `VK_NV_cooperative_matrix2` where supported. The [projection dispatcher](modeling_rwkv7/kernels/linear/projection.cpp) selects matrix tiles, three-way RKV, low-rank projections and Split-K counts. [CMake](modeling_rwkv7/CMakeLists.txt) lists the compiled variants. W8A16 CM2 is opt-in via `RWKV_VULKAN_W8_CM2=1`.
-  - **Tier 2 — Portable Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`require_subgroup_32=true`, forced via `RWKV_VULKAN_DISABLE_COOP2=1`): 2-stage double-buffered `shared uvec4` tiles (`64x64x32`, `64x128x32`, `128x128x32`) with `fast_k32` incremental-pointer `LDG -> HMMA -> STS` software pipelining, L2 CTA swizzling (`BAND=8`), Split-K with vectorized reducers (`gemv_f16_reduce`, `quant_reduce`), fused 3-way R/K/V dispatch (`gemm_f16_coop_nt_3way`, `w8a16_gemm_coop_3way`), the default fused W8A16 `i8x2_to_h2` CoopMat1 path, and SB6 W4/W6 `asym_gemm_coop`.
+  - **Tier 2 — Portable Vulkan 1.2+ `VK_KHR_cooperative_matrix`** (`require_subgroup_32=true`, forced via `RWKV_VULKAN_DISABLE_COOP2=1`): 2-stage double-buffered `shared uvec4` tiles (`64x64x32`, `64x128x32`, `128x128x32`) with `fast_k32` incremental-pointer `LDG -> HMMA -> STS` software pipelining, L2 CTA swizzling (`BAND=8`), Split-K with vectorized reducers (`gemv_f16_reduce`, `quant_reduce`), fused 3-way R/K/V dispatch (`gemm_f16_coop_nt_3way`, `w8a16_gemm_coop_3way`), the default fused W8A16 `i8x2_to_h2` CoopMat1 path, and SB6 W4/W6 `asym_gemm_coop`.
   - **Tier 3 — Non-cooperative compute with a Vulkan 1.2 baseline** (when cooperative matrix is unavailable or `RWKV_VULKAN_DISABLE_COOP=1`): portable subgroup-size GEMV (`gemv_f16_{nk,kn,nk_3way}`, `w8a16_gemv[_3way]` with `uvec4` 16B loads, exact `i8x2_to_h2`, and `M_ROWS=1/4` spec constants) and tiled `64x64x32` register-blocked GEMMs (`gemm_f16_tiled`, `w8a16_gemm`).
     - Devices with 32-lane subgroups, half arithmetic and storage, at least 128 threads per workgroup and 8 KiB of shared memory are eligible for tiled WAG(V) and blocked W8 projections, including grouped R/K/V. W8 additionally requires int8 arithmetic and storage. The blocked kernels use 8, 12, 16, 24, 32, 40, 48 or 64 rows. W8 Split-K uses GEMM/GEMV targets of 80/64 workgroups on integrated GPUs and stops splitting GEMM at 40 blocks. Apple Tier 3 retains 128/128 and a 120-block cutoff. Discrete GPUs use 280/188 (280/280 on tiled Tier 3) and a 120-block cutoff. K and workspace limits still apply.
     - The 8-row WAG(V) output kernel preserves FP32 activation precision for aligned batches of 16, 24 and 32 with supported ranks, subgroup shuffle and arithmetic, 256 threads and 144 bytes of push constants. Other shapes retain the existing paths.
@@ -245,7 +247,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
   - **Residual fusion** lets add + layer norm consume two, four or five FP32 partial planes on eligible paths. [SplitKResidual](modeling_rwkv7/include/split_k.hpp) tracks the workspace address and plane count. Each reduction preserves the standalone addition order and intermediate FP16 rounding.
   - **Shift updates** for uniform prefill run inside the two mix kernels. The invocation reading the previous shift replaces it with the final token when state updates are enabled.
   - **Fused norm+mix**: `add_layer_norm_tmix_mix6_f16` enabled for `T == 1 && B <= 512`; single-read register-cached `uvec4`/`uvec2` vector paths across normalization, mixing, and `rwkv7_elementwise` (specialized by `SPEC_OP`).
-  - **SB6 W4/W6**: fused `asym_gemm_coop` (`vulkan1.3`) preserving exact IEEE binary16 bit-level rounding.
+  - **SB6 W4/W6**: fused `asym_gemm_coop` (`vulkan1.2`) preserving exact IEEE binary16 bit-level rounding.
 - **Runtime & Submission Overhead**:
   - Single-submit **Vulkan command-buffer graph replay** for `T == 1` decode (`prep_cmd` updates `d_tokens`/`d_slot_indices` via `vkCmdUpdateBuffer` in the same `vkQueueSubmit` as the reusable graph cmdbuf; lazy per-graph persistent `param_buf`).
   - Synchronous `B == 1, T == 128` prefill with GPU token embedding can reuse one command buffer per workspace after warmup. Adapter, verification and external embedding paths remain eager. Profiling disables graph capture.

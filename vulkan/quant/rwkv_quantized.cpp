@@ -802,12 +802,15 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
     return p;
   }
 
-  p.use_gemv = has_coop_f16 ? (M <= 12) : (M <= 8);
+  // With transposed FFN weights, KN GEMV loses to the small CoopMat
+  // tile even at one row on NAVI31. Keep NK and sub-8 CM2 plans intact.
+  const bool coop_kn = has_coop_f16 && kn && !has_cm2;
+  p.use_gemv = !coop_kn && M <= (has_coop_f16 ? 12 : 8);
   p.use_coop = !p.use_gemv && has_coop_f16;
   const std::size_t blocks_64x128 =
       static_cast<std::size_t>(ceil_div(N, 128)) *
       static_cast<std::size_t>(ceil_div(M, 64));
-  // 64x128 (30 KiB) when M>=48 filling >=80 tiles; 64x64 (20 KiB) for M>=48; 32x64 (15 KiB) for 13<=M<48.
+  // 64x128 (30 KiB) when M>=48 filling >=80 tiles; 64x64 (20 KiB) for M>=48; 32x64 (15 KiB) otherwise.
   p.coop_mode = (M >= 48 && blocks_64x128 >= 80) ? 2
                 : (M >= 48) ? 1
                 : 0;

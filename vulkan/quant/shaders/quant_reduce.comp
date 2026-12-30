@@ -1,6 +1,6 @@
 // Split-K FP32 partial -> FP16 output reduction (Vulkan 1.2+):
 //   y[i] = float16_t(sum_{s=0..splits-1} partial[s * count + i])
-// Fast path: 16B vec4 FP32 reads -> 8B uvec2 (4x fp16) writes with unrolled switch(splits)
+// Fast path: 16B vec4 FP32 reads -> 8B f16vec4 writes with unrolled switch(splits)
 // and pointer increment (zero per-split multiplies). Safe scalar fallback otherwise.
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -16,7 +16,7 @@ layout(constant_id = 0) const bool RELU_SQ = false;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer U32V2W { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
 
 layout(push_constant) uniform PC {
   uint64_t partial;
@@ -29,10 +29,6 @@ layout(push_constant) uniform PC {
   uint splits;
   uint pad;
 } pc;
-
-uvec2 pack_f16x4(vec4 v) {
-  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-}
 
 void main() {
 #ifdef RKV
@@ -100,7 +96,8 @@ void main() {
         sum = max(sum, vec4(0.0));
         sum *= sum;
       }
-      U32V2W(y + (i << 3u)).d[0] = pack_f16x4(sum);
+      // Match scalar FP16 conversion. packHalf2x16 truncates on RADV.
+      F16V4W(y + (i << 3u)).d[0] = f16vec4(sum);
     }
     return;
   }

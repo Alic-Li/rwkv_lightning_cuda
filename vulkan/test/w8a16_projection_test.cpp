@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <iterator>
@@ -8,13 +9,52 @@
 
 #include "layer_norm.vk.hpp"
 #include "projection_buffer.hpp"
+#include "rwkv/vulkan/vk_dispatch.hpp"
 #include "rwkv/vulkan/w8a16.hpp"
 #ifdef __APPLE__
 #include "rwkv/vulkan/metal_matmul.hpp"
-#include "rwkv/vulkan/vk_dispatch.hpp"
 #endif
 
 namespace {
+// Exercise dense transposed weights on both sides of the small-row
+// crossover. Keep cancellation cases and exact FP16 results (160*3*3 < 2048).
+void check_kn() {
+  constexpr int rows = 16, k = 160, n = 64;
+  Buffer<half> x(rows * k), scale(n), y((rows + 1) * n);
+  Buffer<std::int8_t> w(k * n);
+  Buffer<float> ws(rows * n * 4);
+  std::mt19937 rng(901);
+  for (auto& a : x.v) a = half(int(rng() % 7) - 3);
+  for (auto& a : w.v) a = int(rng() % 7) - 3;
+  std::fill(scale.v.begin(), scale.v.end(), half(1.f / 1024));
+  x.send();
+  scale.send();
+  w.send();
+  for (int m = 1; m <= rows; ++m) {
+    std::fill(y.v.begin(), y.v.end(), half(-1024.f));
+    y.send();
+    rwkv7_w8a16_linear_launch(nullptr, m, k, n, x.p, w.p, scale.p, W8BLayout::KN,
+                              y.p, ws.p, ws.v.size() * sizeof(float));
+    y.receive();
+    for (int i = 0; i < m * n; ++i) {
+      float sum = 0;
+      for (int j = 0; j < k; ++j) sum += float(x.v[i / n * k + j]) * w.v[j * n + i % n];
+      if (float(y.v[i]) != sum / 1024) throw std::runtime_error("W8A16 KN projection mismatch");
+    }
+    for (int i = m * n; i < (rows + 1) * n; ++i)
+      if (float(y.v[i]) != -1024.f) throw std::runtime_error("W8A16 KN wrote beyond the last row");
+  }
+}
+
+// RADV can fuse the square and FP16 store (v_fma_mixlo_f16). Only a
+// double-rounding midpoint can distinguish it from FP32 then FP16.
+bool matches_fused_square(float x, float square, half expected, half actual) {
+  if (x <= 0 || std::abs(int(expected.x) - int(actual.x)) != 1) return false;
+  if (square != (float(expected) + float(actual)) * 0.5f) return false;
+  const double exact = double(x) * x;
+  return std::abs(exact - float(actual)) < std::abs(exact - float(expected));
+}
+
 #ifdef __APPLE__
 // A successful Vulkan fallback could otherwise conceal a failed slab import.
 // Exercise odd strides in both layouts and reuse the same output for replays.
@@ -147,6 +187,7 @@ void compare_paired(std::mt19937& rng, int m, int k, int n) {
 }  // namespace
 
 int main() {
+  check_kn();
 #ifdef __APPLE__
   check_metal();
 #endif
@@ -154,6 +195,7 @@ int main() {
   // in FP32, including after scaling. Check the final FP16 rounding as well.
 
   std::mt19937 rng(487);
+  const auto& caps = rwkv::vk::caps();
   int cases = 0;
   // Cross tile boundaries in both directions to exercise the pipeline
   // cache. Revisit the 96-row kernel on both sides of the 16-row
@@ -177,6 +219,15 @@ int main() {
         for (auto& a : x.v) a = half((int(rng() % 15) - 7) / 8.f);
         for (auto& a : w.v) a = static_cast<std::int8_t>(int(rng() % 256) - 128);
         for (auto& a : scale.v) a = half((rng() % 7 + 1) / 512.f);
+        if (m > 12 && caps.coop_f16 && caps.vendor_id == 0x1002) {
+          // RDNA WMMA cancellation can perturb even dyadic sums before
+          // conversion. Keep each 16-term dot positive (16*127 > 15*112)
+          // and alternate scale signs to retain both ReLU branches.
+          for (int j = 0; j < m * k * 3; j += 16) x.v[j] = half(16.f);
+          for (int j = 0; j < n * k * 3; j += 16) w.v[j] = 127;
+          for (int j = 0; j < n * 3; ++j)
+            scale.v[j] = half(float(scale.v[j]) * (j % 2 ? -1.f : 1.f) / 32.f);
+        }
         x.send();
         w.send();
         scale.send();
@@ -201,6 +252,7 @@ int main() {
             float v = relu ? std::max(0.f, ref[i]) : ref[i];
             if (relu) v *= v;
             if (float(half(v)) != float(out.v[i])) {
+              if (relu && matches_fused_square(ref[i], v, half(v), out.v[i])) continue;
               std::cerr << "M=" << m << " K=" << k << " N=" << n << " index=" << i << " split=" << split
                         << " relu_sq=" << relu << " expected=" << float(half(v))
                         << " actual=" << float(out.v[i]) << "\n";

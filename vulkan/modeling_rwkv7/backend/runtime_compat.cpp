@@ -1407,7 +1407,11 @@ struct GlobalState {
     // Query properties & features.
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
     VkPhysicalDeviceSubgroupProperties sg_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    // The promoted properties have the same layout on core 1.3 and EXT.
+    const bool core13 = api >= VK_API_VERSION_1_3;
+    const bool has_size_control = core13 || has_ext(ctx->physical, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    VkPhysicalDeviceSubgroupSizeControlProperties sizes{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
     ctx->has_pci_bus_info = has_ext(ctx->physical, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
     ctx->has_memory_budget = has_ext(ctx->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
@@ -1415,9 +1419,9 @@ struct GlobalState {
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     props2.pNext = &driver;
     driver.pNext = &sg_props;
-    if (api >= VK_API_VERSION_1_3) {
-      sg_props.pNext = &p13;
-      if (ctx->has_pci_bus_info) p13.pNext = &pci_props;
+    if (has_size_control) {
+      sg_props.pNext = &sizes;
+      if (ctx->has_pci_bus_info) sizes.pNext = &pci_props;
     } else if (ctx->has_pci_bus_info) {
       sg_props.pNext = &pci_props;
     }
@@ -1429,9 +1433,9 @@ struct GlobalState {
         (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
     ctx->caps.subgroup_arithmetic =
         (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-    if (api >= VK_API_VERSION_1_3) {
-      ctx->caps.min_subgroup = p13.minSubgroupSize;
-      ctx->caps.max_subgroup = p13.maxSubgroupSize;
+    if (has_size_control) {
+      ctx->caps.min_subgroup = sizes.minSubgroupSize;
+      ctx->caps.max_subgroup = sizes.maxSubgroupSize;
     }
     if (ctx->has_pci_bus_info) {
       char buf[64];
@@ -1445,10 +1449,15 @@ struct GlobalState {
     VkPhysicalDeviceVulkan13Features q_v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features q_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features q_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceSubgroupSizeControlFeatures q_sizes{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
     q_v11.pNext = &q_v12;
-    if (api >= VK_API_VERSION_1_3) {
+    if (core13) {
       q_v12.pNext = &q_v13;
       if (has_coop_ext) q_v13.pNext = &q_coop;
+    } else if (has_size_control) {
+      q_v12.pNext = &q_sizes;
+      if (has_coop_ext) q_sizes.pNext = &q_coop;
     }
     const bool has_fma = ctx->caps.vk14 && has_ext(ctx->physical, VK_KHR_SHADER_FMA_EXTENSION_NAME);
     VkPhysicalDeviceShaderFmaFeaturesKHR fma{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
@@ -1470,10 +1479,10 @@ struct GlobalState {
     ctx->caps.shader_i8 = (q_v12.shaderInt8 != 0);
     ctx->caps.storage_8bit = (q_v12.storageBuffer8BitAccess != 0);
     ctx->caps.subgroup_size_control =
-        (api >= VK_API_VERSION_1_3 && q_v13.subgroupSizeControl != 0 &&
-         q_v13.computeFullSubgroups != 0 &&
-         p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
-         (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+        ((core13 ? q_v13.subgroupSizeControl : q_sizes.subgroupSizeControl) &&
+         (core13 ? q_v13.computeFullSubgroups : q_sizes.computeFullSubgroups) &&
+         sizes.minSubgroupSize <= 32 && sizes.maxSubgroupSize >= 32 &&
+         (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
 
     const bool disable_coop = rwkv::vk::coop_disabled_by_env();
     bool enable_coop = false;
@@ -1482,7 +1491,7 @@ struct GlobalState {
     if (!disable_coop && has_coop_ext && q_coop.cooperativeMatrix && ctx->caps.shader_f16 &&
         ctx->caps.storage_16bit && q_v12.vulkanMemoryModel && ctx->caps.subgroup_size_control &&
         ctx->caps.shared_memory_bytes >= 30720u && ctx->caps.max_wg_size_x >= 256u &&
-        p13.maxComputeWorkgroupSubgroups >= 8u) {
+        sizes.maxComputeWorkgroupSubgroups >= 8u) {
       auto query_coop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
           vkGetInstanceProcAddr(ctx->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
       if (query_coop) {
@@ -1521,7 +1530,7 @@ struct GlobalState {
       enable_coop = ctx->caps.coop_f16 || ctx->caps.coop_int8;
     }
 
-    const bool has_cm2_ext = has_ext(ctx->physical, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
+    const bool has_cm2_ext = core13 && has_ext(ctx->physical, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
     bool enable_cm2 = false;
     VkPhysicalDeviceCooperativeMatrix2FeaturesNV q_cm2{};
     q_cm2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV;
@@ -1564,9 +1573,9 @@ struct GlobalState {
     e_v13.computeFullSubgroups = ctx->caps.subgroup_size_control ? VK_TRUE : VK_FALSE;
     if (enable_coop) e_v13.pNext = &e_coop;
 
+    e_v13.maintenance4 = q_v13.maintenance4;  // SPIR-V 1.6 LocalSizeId
     if (ctx->caps.vk14) {
       e_v13.synchronization2 = q_v13.synchronization2;
-      e_v13.maintenance4 = q_v13.maintenance4;  // SPIR-V 1.6 LocalSizeId
       ctx->caps.expect_assume = hints.shaderExpectAssume && q_v13.maintenance4;
       if (ctx->caps.expect_assume) {
         hints.pNext = e_v13.pNext;
@@ -1586,7 +1595,15 @@ struct GlobalState {
     e_v12.shaderInt8 = ctx->caps.shader_i8 ? VK_TRUE : VK_FALSE;
     e_v12.storageBuffer8BitAccess = ctx->caps.storage_8bit ? VK_TRUE : VK_FALSE;
     e_v12.vulkanMemoryModel = q_v12.vulkanMemoryModel ? VK_TRUE : VK_FALSE;
-    if (api >= VK_API_VERSION_1_3) e_v12.pNext = &e_v13;
+    VkPhysicalDeviceSubgroupSizeControlFeatures e_sizes{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+    if (core13) {
+      e_v12.pNext = &e_v13;
+    } else if (ctx->caps.subgroup_size_control) {
+      e_sizes.subgroupSizeControl = e_sizes.computeFullSubgroups = VK_TRUE;
+      if (enable_coop) e_sizes.pNext = &e_coop;
+      e_v12.pNext = &e_sizes;
+    }
 
     VkPhysicalDeviceVulkan11Features e_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e_v12};
     e_v11.storageBuffer16BitAccess = ctx->caps.storage_16bit ? VK_TRUE : VK_FALSE;
@@ -1596,6 +1613,7 @@ struct GlobalState {
     e_f2.features.shaderInt16 = q_f2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
 
     std::vector<const char*> exts;
+    if (!core13 && ctx->caps.subgroup_size_control) exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     if (ctx->caps.fma16) exts.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
     if (enable_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (enable_cm2) exts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
