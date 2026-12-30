@@ -348,6 +348,12 @@ target_include_directories(rwkv7_fast_backend_core PRIVATE
 )
 
 if(RWKV7_FAST_BUILD_TESTS)
+  add_executable(rwkv_vulkan_memory_policy_test "${_vk_root}/test/memory_policy_test.cpp")
+  target_link_libraries(rwkv_vulkan_memory_policy_test PRIVATE rwkv_vulkan_headers)
+  target_include_directories(rwkv_vulkan_memory_policy_test PRIVATE "${_vk_root}/include")
+  rwkv_optimize_target(rwkv_vulkan_memory_policy_test)
+  add_test(NAME rwkv_vulkan_memory_policy_test COMMAND rwkv_vulkan_memory_policy_test)
+
   foreach(_test IN ITEMS allocator fp16_projection w8a16_projection wkv_decode prefill_replay tmix_decode cmix_decode)
     add_executable(rwkv_vulkan_${_test}_test EXCLUDE_FROM_ALL "${_vk_root}/test/${_test}_test.cpp")
     target_link_libraries(rwkv_vulkan_${_test}_test PRIVATE rwkv7_fast_backend_core)

@@ -1165,15 +1165,17 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
   }
 
   if (caps.coop_f16 && M >= 8 && K >= 16) {
+    const std::uint32_t coop_target_wgs = caps.discrete ? 188u : 64u;
     const std::uint32_t gx128 = ceil_div_u32(uN, 128u);
     const std::uint32_t gy128 = ceil_div_u32(uM, 128u);
     const std::uint32_t gy64 = ceil_div_u32(uM, 64u);
-    if (M >= 512 && N >= 128 && K >= 32 && gx128 * gy128 >= 256u) {
+    if (M >= 512 && N >= 128 && K >= 32 && gx128 * gy128 >= 256u &&
+        caps.shared_memory_bytes >= 40960u) {
       p.kind = LinearPlan::Coop128;
       p.gx = gx128;
       p.gy = gy128;
       p.k_step = 32u;
-      p.target_wgs = 188u;
+      p.target_wgs = coop_target_wgs;
       p.min_k_split = 512u;
       p.max_splits = 4u;
       p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1186,7 +1188,7 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
       p.gx = gx128;
       p.gy = gy64;
       p.k_step = 32u;
-      p.target_wgs = 188u;
+      p.target_wgs = coop_target_wgs;
       p.min_k_split = 512u;
       p.max_splits = (K >= 8192) ? 6u : 4u;
       p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1196,7 +1198,7 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
     p.gx = ceil_div_u32(uN, 64u);
     p.gy = gy64;
     p.k_step = 32u;
-    p.target_wgs = 188u;
+    p.target_wgs = coop_target_wgs;
     p.min_k_split = 512u;
     p.max_splits = (K >= 8192) ? 6u : 4u;
     p.max_partial_bytes = kMaxFp16SplitKBytes;
@@ -1217,7 +1219,7 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
     }
     p.gx = ceil_div_u32(uN, 64u);
     p.k_step = 32u;
-    p.target_wgs = 160u;
+    p.target_wgs = caps.discrete ? 160u : 64u;
     p.min_k_split = 1024u;
     p.max_splits = 4u;
     p.max_partial_bytes = kMaxTiledSplitKBytes;
@@ -1260,12 +1262,13 @@ std::uint32_t compute_splits(
     if (split_ffn) base_wgs = 2u * ceil_div_u32(N, 96u);
   }
   if (base_wgs == 0u || base_wgs >= plan.target_wgs) return 1u;
-  if (plan.kind != LinearPlan::Gemv && base_wgs >= 120u &&
+  const auto& caps = rwkv::vk::caps();
+  const std::uint32_t enough_gemm_wgs = caps.discrete ? 120u : 40u;
+  if (plan.kind != LinearPlan::Gemv && base_wgs >= enough_gemm_wgs &&
       (is_cm2_kind(plan.kind) || (M >= 64 && K < 8192))) {
     return 1u;
   }
 
-  const auto& caps = rwkv::vk::caps();
   const std::uint32_t k_tiles = ceil_div_u32(static_cast<std::uint32_t>(K), plan.k_step);
   const std::uint32_t wg_z_cap = caps.max_wg_count[2] ? caps.max_wg_count[2] : 65535u;
   std::uint32_t max_splits = std::min({plan.max_splits, k_tiles, wg_z_cap});
