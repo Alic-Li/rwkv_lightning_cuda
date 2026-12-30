@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "rwkv/vulkan/vk_dispatch.hpp"
+#include "rwkv/vulkan/w8a16.hpp"
 
 namespace {
 
@@ -32,6 +33,14 @@ static const std::uint32_t kCmixSparseDownPartialsSpv[] = {
 
 static const std::uint32_t kCmixSparseDownW8Spv[] = {
 #include "cmix_sparse_down_w8.spv.inc"
+};
+
+static const std::uint32_t kCmixSparseDownW8WideSpv[] = {
+#include "cmix_sparse_down_w8_wide.spv.inc"
+};
+
+static const std::uint32_t kCmixSparseW8RowsSpv[] = {
+#include "cmix_sparse_w8_rows.spv.inc"
 };
 
 static const std::uint32_t kCmixSparseSumW8Spv[] = {
@@ -456,12 +465,45 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
       static_cast<std::uint32_t>(C / 512), static_cast<std::uint32_t>(rows), 1);
 }
 
+bool rwkv7_cmix_sparse_w8_rows(
+    cudaStream_t stream, int rows, int C, int F, const half* preact,
+    const std::int8_t* weight_kn, const half* scales, half* out, bool activated) {
+  const auto& caps = rwkv::vk::caps();
+  if (!caps.tiled_tier3() || !caps.subgroup_shuffle || !caps.subgroup_ballot ||
+      rows < 32 || rows > 65535 || C <= 0 || C % 512 || F <= 0 || F % 256 ||
+      unsigned(C / 512) > caps.max_wg_count[1] || std::uint64_t(rows) * F > UINT32_MAX ||
+      std::uint64_t(C / 16) * F > UINT32_MAX || std::uint64_t(rows) * (C / 4) > UINT32_MAX ||
+      (rwkv::vk::bda(weight_kn) & 15) || ((rwkv::vk::bda(scales) | rwkv::vk::bda(out)) & 7))
+    return false;
+
+  struct RowsPC {
+    std::uint64_t preact, weight, scale, y;
+    std::int32_t C, F;
+  };
+  const RowsPC pc{rwkv::vk::bda(preact), rwkv::vk::bda(weight_kn), rwkv::vk::bda(scales),
+                  rwkv::vk::bda(out), C, F};
+  // Preserve the dense KN reduction order. The sparse shader implements
+  // one plane or two equal planes made of complete 256-feature blocks.
+  const int planes = activated && rows >= 128 ? rwkv7_w8a16_kn_prefill_splits(rows, F, C) : 1;
+  if (planes > 2 || (planes == 2 && F % 512)) return false;
+  const std::uint32_t value = activated ? planes : 0;
+  const VkSpecializationMapEntry entry{0, 0, sizeof(value)};
+  const VkSpecializationInfo spec{1, &entry, sizeof(value), &value};
+  const auto pipe = rwkv::vk::get_pipeline(
+      planes == 2 ? "cmix_sparse_w8_split2" : activated ? "cmix_sparse_w8_activated" : "cmix_sparse_w8_rows",
+      kCmixSparseW8RowsSpv,
+      sizeof(kCmixSparseW8RowsSpv) / sizeof(std::uint32_t), sizeof(pc), true, &spec);
+  rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), rows, C / 512, 1);
+  return true;
+}
+
 void rwkv7_cmix_sparse_w8_launch(
     cudaStream_t stream, int rows, int C, int F, const half* preact,
     const std::int8_t* weight_kn, const half* scales, half* out,
     rwkv7_fast_v4::DeviceBuffer<unsigned char>& workspace) {
   if (rows <= 0 || rows > 65535 || C <= 0 || C % 256 || F <= 0 || F % 256)
     throw std::invalid_argument("invalid sparse W8 FFN shape");
+  if (rwkv7_cmix_sparse_w8_rows(stream, rows, C, F, preact, weight_kn, scales, out, false)) return;
   const int tiles = F / 256;
   workspace.resize(static_cast<std::size_t>(rows) * tiles * C * sizeof(float), "W8 sparse partials");
   const SparseDownPartialsPC down{
@@ -471,10 +513,16 @@ void rwkv7_cmix_sparse_w8_launch(
     std::int32_t channels, tiles;
   };
   const SumPC sum{down.partials, rwkv::vk::bda(scales), rwkv::vk::bda(out), C, tiles};
-  static const auto down_pipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_down_w8", kCmixSparseDownW8Spv, sizeof(kCmixSparseDownW8Spv) / sizeof(std::uint32_t), sizeof(down));
-  static const auto sum_pipe = rwkv::vk::get_pipeline(
+  const auto& caps = rwkv::vk::caps();
+  const bool wide = caps.tiled_tier3() && caps.subgroup_ballot && C % 1024 == 0 &&
+      (rwkv::vk::bda(weight_kn) & 15) == 0 && std::uint64_t(C / 16) * F <= UINT32_MAX;
+  const auto down_pipe = wide
+      ? rwkv::vk::get_pipeline("cmix_sparse_down_w8_wide", kCmixSparseDownW8WideSpv,
+                               std::size(kCmixSparseDownW8WideSpv), sizeof(down))
+      : rwkv::vk::get_pipeline("cmix_sparse_down_w8", kCmixSparseDownW8Spv,
+                               std::size(kCmixSparseDownW8Spv), sizeof(down));
+  const auto sum_pipe = rwkv::vk::get_pipeline(
       "cmix_sparse_sum_w8", kCmixSparseSumW8Spv, sizeof(kCmixSparseSumW8Spv) / sizeof(std::uint32_t), sizeof(sum));
-  rwkv::vk::dispatch(stream, down_pipe, &down, sizeof(down), rows, C / 256, tiles);
+  rwkv::vk::dispatch(stream, down_pipe, &down, sizeof(down), rows, C / (wide ? 1024 : 256), tiles);
   rwkv::vk::dispatch(stream, sum_pipe, &sum, sizeof(sum), C / 256, rows, 1);
 }

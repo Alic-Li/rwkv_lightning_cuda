@@ -406,6 +406,7 @@ struct VkCtx {
 
   // Profiling state (only populated when RWKV_VULKAN_PROFILE=1).
   bool profile_on = false;
+  std::uint32_t profile_max_queries = kProfileMaxQueries;
   bool decode_poll = false;
   bool simultaneous_use = false;
   float timestamp_period_ns = 1.0f;
@@ -686,9 +687,14 @@ struct VkCtx {
       if (profile_on) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kProfileMaxQueries;
-        if (vkCreateQueryPool(device, &qi, nullptr, &s->qp[i]) != VK_SUCCESS) {
-          s->qp[i] = VK_NULL_HANDLE;
+        qi.queryCount = profile_max_queries;
+        if (vkCreateQueryPool(device, &qi, nullptr, &s->qp[i]) != VK_SUCCESS &&
+            profile_max_queries > 4096u) {
+          profile_max_queries = 4096u;
+          qi.queryCount = profile_max_queries;
+          if (vkCreateQueryPool(device, &qi, nullptr, &s->qp[i]) != VK_SUCCESS) {
+            s->qp[i] = VK_NULL_HANDLE;
+          }
         }
       }
     }
@@ -732,7 +738,7 @@ struct VkCtx {
     bi.flags = compute_usage(/*replay=*/false);
     vkBeginCommandBuffer(s->cmd[slot], &bi);
     if (profile_on && s->qp[slot] != VK_NULL_HANDLE) {
-      vkCmdResetQueryPool(s->cmd[slot], s->qp[slot], 0, kProfileMaxQueries);
+      vkCmdResetQueryPool(s->cmd[slot], s->qp[slot], 0, profile_max_queries);
       s->qp_used[slot] = 0;
       s->qp_names[slot].clear();
     }
@@ -741,7 +747,22 @@ struct VkCtx {
     s->dispatches = 0;
   }
 
+  // Device entry points must never be shared between ICDs.
+  PFN_vkCmdPipelineBarrier2 barrier2 = nullptr;
+
   void emit_compute_barrier_locked(RwkvVkStream* s) {
+    if (barrier2) {
+      VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+      mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      dep.memoryBarrierCount = 1;
+      dep.pMemoryBarriers = &mb;
+      barrier2(active_cmd_locked(s), &dep);
+      if (profile_on) profile_barriers.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -1173,6 +1194,8 @@ struct GlobalState {
 
   ~GlobalState() { shutdown(); }
 
+  std::uint32_t instance_api = VK_API_VERSION_1_2;
+
   void ensure_enumerated() {
     if (initialized) return;
     std::string error;
@@ -1181,7 +1204,14 @@ struct GlobalState {
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rwkv_lightning_vulkan";
-    app.apiVersion = VK_API_VERSION_1_3;
+    auto enumerate_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    std::uint32_t loader = 0;
+    if (!enumerate_version || enumerate_version(&loader) != VK_SUCCESS || loader < VK_API_VERSION_1_2)
+      throw std::runtime_error("rwkv-vulkan: Vulkan 1.2 or newer is required");
+    if (!env_true("RWKV_VULKAN_DISABLE_VK14"))
+      instance_api = std::min(loader, VK_API_VERSION_1_4);
+    app.apiVersion = instance_api;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &app;
     if (vkCreateInstance(&ci, nullptr, &enum_instance) != VK_SUCCESS) {
@@ -1199,6 +1229,13 @@ struct GlobalState {
       VkPhysicalDeviceProperties props{};
       vkGetPhysicalDeviceProperties(pd, &props);
       if (props.apiVersion < VK_API_VERSION_1_2) continue;
+#if defined(__APPLE__)
+      // Explicit manifests and system-wide ICD discovery can expose several drivers.
+      VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+      VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+      vkGetPhysicalDeviceProperties2(pd, &properties);
+      if (std::strcmp(driver.driverName, "KosmicKrisp") != 0) continue;
+#endif
       VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
       VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
       vkGetPhysicalDeviceFeatures2(pd, &f2);
@@ -1218,7 +1255,11 @@ struct GlobalState {
     std::lock_guard<std::mutex> lk(mutex);
     ensure_enumerated();
     if (exposed_devices.empty()) {
+#if defined(__APPLE__)
+      throw std::runtime_error("rwkv-vulkan: no usable KosmicKrisp device, check VK_DRIVER_FILES");
+#else
       throw std::runtime_error("rwkv-vulkan: no usable Vulkan device with BDA + int64");
+#endif
     }
     int idx = device_idx >= 0 ? device_idx : g_current_device;
     if (const char* env_dev = std::getenv("RWKV_VULKAN_DEVICE"); device_idx < 0 && env_dev && env_dev[0]) {
@@ -1237,6 +1278,8 @@ struct GlobalState {
     vkGetPhysicalDeviceProperties(ctx->physical, &props);
     vkGetPhysicalDeviceMemoryProperties(ctx->physical, &ctx->mem_props);
 
+    const auto api = std::min(instance_api, props.apiVersion);
+    ctx->caps.vk14 = api >= VK_API_VERSION_1_4;
     ctx->caps.device_name = props.deviceName;
     ctx->caps.vendor_id = props.vendorID;
     ctx->caps.device_id = props.deviceID;
@@ -1250,6 +1293,10 @@ struct GlobalState {
     for (int i = 0; i < 3; ++i) ctx->caps.max_wg_count[i] = props.limits.maxComputeWorkGroupCount[i];
     ctx->timestamp_period_ns = props.limits.timestampPeriod > 0.0f ? props.limits.timestampPeriod : 1.0f;
     ctx->profile_on = env_true("RWKV_VULKAN_PROFILE");
+    // Apple AGX Metal limits MTLCounterHeap to 4096 timestamp queries.
+    if (ctx->caps.vendor_id == 0x106b) {
+      ctx->profile_max_queries = std::min(kProfileMaxQueries, 4096u);
+    }
     const bool nvidia_discrete = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de;
     ctx->simultaneous_use = nvidia_discrete && env_true("RWKV_VULKAN_SIMULTANEOUS_USE");
 #if defined(__linux__)
@@ -1282,8 +1329,10 @@ struct GlobalState {
     ctx->has_memory_budget = has_ext(ctx->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    props2.pNext = &sg_props;
-    if (props.apiVersion >= VK_API_VERSION_1_3) {
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    props2.pNext = &driver;
+    driver.pNext = &sg_props;
+    if (api >= VK_API_VERSION_1_3) {
       sg_props.pNext = &p13;
       if (ctx->has_pci_bus_info) p13.pNext = &pci_props;
     } else if (ctx->has_pci_bus_info) {
@@ -1293,9 +1342,11 @@ struct GlobalState {
     ctx->caps.subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 32;
     ctx->caps.subgroup_ballot =
         (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+    ctx->caps.subgroup_shuffle =
+        (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
     ctx->caps.subgroup_arithmetic =
         (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-    if (props.apiVersion >= VK_API_VERSION_1_3) {
+    if (api >= VK_API_VERSION_1_3) {
       ctx->caps.min_subgroup = p13.minSubgroupSize;
       ctx->caps.max_subgroup = p13.maxSubgroupSize;
     }
@@ -1312,9 +1363,21 @@ struct GlobalState {
     VkPhysicalDeviceVulkan12Features q_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features q_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     q_v11.pNext = &q_v12;
-    if (props.apiVersion >= VK_API_VERSION_1_3) {
+    if (api >= VK_API_VERSION_1_3) {
       q_v12.pNext = &q_v13;
       if (has_coop_ext) q_v13.pNext = &q_coop;
+    }
+    const bool has_fma = ctx->caps.vk14 && has_ext(ctx->physical, VK_KHR_SHADER_FMA_EXTENSION_NAME);
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR hints{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR};
+    if (ctx->caps.vk14) {
+      hints.pNext = q_v13.pNext;
+      q_v13.pNext = &hints;
+      if (has_fma) {
+        fma.pNext = hints.pNext;
+        hints.pNext = &fma;
+      }
     }
     VkPhysicalDeviceFeatures2 q_f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q_v11};
     vkGetPhysicalDeviceFeatures2(ctx->physical, &q_f2);
@@ -1324,7 +1387,7 @@ struct GlobalState {
     ctx->caps.shader_i8 = (q_v12.shaderInt8 != 0);
     ctx->caps.storage_8bit = (q_v12.storageBuffer8BitAccess != 0);
     ctx->caps.subgroup_size_control =
-        (props.apiVersion >= VK_API_VERSION_1_3 && q_v13.subgroupSizeControl != 0 &&
+        (api >= VK_API_VERSION_1_3 && q_v13.subgroupSizeControl != 0 &&
          q_v13.computeFullSubgroups != 0 &&
          p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
          (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
@@ -1418,13 +1481,29 @@ struct GlobalState {
     e_v13.computeFullSubgroups = ctx->caps.subgroup_size_control ? VK_TRUE : VK_FALSE;
     if (enable_coop) e_v13.pNext = &e_coop;
 
+    if (ctx->caps.vk14) {
+      e_v13.synchronization2 = q_v13.synchronization2;
+      e_v13.maintenance4 = q_v13.maintenance4;  // SPIR-V 1.6 LocalSizeId
+      ctx->caps.expect_assume = hints.shaderExpectAssume && q_v13.maintenance4;
+      if (ctx->caps.expect_assume) {
+        hints.pNext = e_v13.pNext;
+        e_v13.pNext = &hints;
+      }
+      ctx->caps.fma16 = has_fma && fma.shaderFmaFloat16 && ctx->caps.shader_f16;
+      if (ctx->caps.fma16) {
+        fma.shaderFmaFloat32 = fma.shaderFmaFloat64 = VK_FALSE;
+        fma.pNext = e_v13.pNext;
+        e_v13.pNext = &fma;
+      }
+    }
+
     VkPhysicalDeviceVulkan12Features e_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     e_v12.bufferDeviceAddress = VK_TRUE;
     e_v12.shaderFloat16 = ctx->caps.shader_f16 ? VK_TRUE : VK_FALSE;
     e_v12.shaderInt8 = ctx->caps.shader_i8 ? VK_TRUE : VK_FALSE;
     e_v12.storageBuffer8BitAccess = ctx->caps.storage_8bit ? VK_TRUE : VK_FALSE;
     e_v12.vulkanMemoryModel = q_v12.vulkanMemoryModel ? VK_TRUE : VK_FALSE;
-    if (props.apiVersion >= VK_API_VERSION_1_3) e_v12.pNext = &e_v13;
+    if (api >= VK_API_VERSION_1_3) e_v12.pNext = &e_v13;
 
     VkPhysicalDeviceVulkan11Features e_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e_v12};
     e_v11.storageBuffer16BitAccess = ctx->caps.storage_16bit ? VK_TRUE : VK_FALSE;
@@ -1434,6 +1513,7 @@ struct GlobalState {
     e_f2.features.shaderInt16 = q_f2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
 
     std::vector<const char*> exts;
+    if (ctx->caps.fma16) exts.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
     if (enable_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (enable_cm2) exts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
     if (ctx->has_memory_budget) exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -1454,6 +1534,10 @@ struct GlobalState {
     if (vkCreateDevice(ctx->physical, &dci, nullptr, &ctx->device) != VK_SUCCESS) {
       throw std::runtime_error("rwkv-vulkan: vkCreateDevice failed on " + ctx->caps.device_name);
     }
+    if (e_v13.synchronization2)
+      ctx->barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+          vkGetDeviceProcAddr(ctx->device, "vkCmdPipelineBarrier2"));
+    ctx->caps.sync2 = ctx->barrier2 != nullptr;
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
 
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -1467,23 +1551,29 @@ struct GlobalState {
 
     if (ctx->caps.coop_mat2) {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
                    ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
                    ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
-                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str());
+                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
+                   VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                   VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
+                   ctx->caps.fma16, ctx->caps.expect_assume);
     } else {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
                    ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
                    ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
-                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str());
+                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
+                   VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                   VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
+                   ctx->caps.fma16, ctx->caps.expect_assume);
     }
 
     contexts[idx] = std::move(ctx);
@@ -1710,7 +1800,7 @@ static void dispatch_impl(
     vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
   }
   if (!s->capturing_graph && ctx->profile_on &&
-      s->qp[s->cur] != VK_NULL_HANDLE && s->qp_used[s->cur] + 2u <= kProfileMaxQueries) {
+      s->qp[s->cur] != VK_NULL_HANDLE && s->qp_used[s->cur] + 2u <= ctx->profile_max_queries) {
     VkMemoryBarrier pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     pre_mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     pre_mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

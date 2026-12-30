@@ -1,0 +1,67 @@
+// One subgroup per row and 512 output channels. Iterate nonzero features
+// in the same order as the two-subgroup compact + partial reduction path.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+// 0 takes raw keys. 1 and 2 take squared keys and match the dense split count.
+layout(constant_id = 0) const uint PLANES = 0;
+const bool ACTIVATED = PLANES != 0;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Input { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Weight { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Scale { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer OutputBuf { f16vec4 d[]; };
+layout(push_constant) uniform PC {
+  uint64_t preact, weight, scale, y;
+  uint C, F;
+} pc;
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint col = gl_WorkGroupID.y * 32 + lane;
+  const uint stride = pc.C / 16;
+  vec4 total[4], first[4];
+  [[unroll]] for (int j = 0; j < 4; ++j) total[j] = vec4(0);
+  for (uint block = 0; block < pc.F; block += 256) {
+    vec4 acc[4];
+    [[unroll]] for (int j = 0; j < 4; ++j) acc[j] = vec4(0);
+    [[unroll]] for (uint s = 0; s < 8; ++s) {
+      const uint base = block + (ACTIVATED ? s * 32 : (s % 4) * 64 + (s / 4) * 32);
+      const float v = max(0.0, float(Input(pc.preact).d[row * pc.F + base + lane]));
+      const float a = ACTIVATED ? v : float(float16_t(v * v));
+      uint mask = subgroupBallot(a != 0.0).x;
+      while (mask != 0) {
+        const uint idx = findLSB(mask);
+        const float act = subgroupShuffle(a, idx);
+        const uvec4 q = Weight(pc.weight).d[(base + idx) * stride + col];
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+          const ivec4 w = ivec4(uvec4(q[j]) << uvec4(24, 16, 8, 0)) >> 24;
+          if (ACTIVATED) total[j] = fma(vec4(act), vec4(w), total[j]);
+          else acc[j] = fma(vec4(act), vec4(w), acc[j]);
+        }
+        mask &= mask - 1;
+      }
+    }
+    [[unroll]] for (int j = 0; j < 4; ++j) total[j] += acc[j];
+    if (PLANES == 2 && block + 256 == pc.F / 2) {
+      [[unroll]] for (int j = 0; j < 4; ++j) {
+        first[j] = total[j];
+        total[j] = vec4(0);
+      }
+    }
+  }
+  [[unroll]] for (uint j = 0; j < 4; ++j) {
+    const vec4 scale = vec4(Scale(pc.scale).d[col * 4 + j]);
+    vec4 result = total[j] * scale;
+    if (PLANES == 2) result += first[j] * scale;
+    OutputBuf(pc.y).d[(row * stride + col) * 4 + j] = f16vec4(result);
+  }
+}

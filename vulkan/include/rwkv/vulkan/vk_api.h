@@ -9,6 +9,31 @@
 #endif
 #include <vulkan/vulkan.h>
 
+// The bundled headers cover core 1.3. Query individual promoted features
+// instead of depending on the layout of VkPhysicalDeviceVulkan14Features.
+#ifndef VK_API_VERSION_1_4
+#define VK_API_VERSION_1_4 VK_MAKE_API_VERSION(0, 1, 4, 0)
+#endif
+#ifndef VK_KHR_shader_expect_assume
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR ((VkStructureType)1000544000)
+typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
+  VkStructureType sType;
+  void* pNext;
+  VkBool32 shaderExpectAssume;
+} VkPhysicalDeviceShaderExpectAssumeFeaturesKHR;
+#endif
+#ifndef VK_KHR_shader_fma
+#define VK_KHR_SHADER_FMA_EXTENSION_NAME "VK_KHR_shader_fma"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR ((VkStructureType)1000579000)
+typedef struct VkPhysicalDeviceShaderFmaFeaturesKHR {
+  VkStructureType sType;
+  void* pNext;
+  VkBool32 shaderFmaFloat16;
+  VkBool32 shaderFmaFloat32;
+  VkBool32 shaderFmaFloat64;
+} VkPhysicalDeviceShaderFmaFeaturesKHR;
+#endif
+
 #ifndef VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME
 #define VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME "VK_NV_cooperative_matrix2"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV \

@@ -1,0 +1,185 @@
+// Aligned Tier 3 W8 projections. Z selects both the projection and the
+// K partition. A single projection uses the same layout with group zero.
+#version 460
+#ifdef FULL_TILE
+#extension GL_EXT_expect_assume : require
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer X { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q { i8vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Scale { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Y { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Partial { float d[]; };
+layout(push_constant, std430) uniform PC {
+  uint64_t x[3], q[3], scales[3], y[3];
+  uint M, K, N, splits;
+  uint64_t partial;
+} pc;
+
+layout(constant_id = 0) const bool RELU_SQ = false;
+layout(constant_id = 1) const bool KN = false;
+
+float activate(float v) {
+  if (!RELU_SQ) return v;
+  v = max(v, 0.0);
+  return v * v;
+}
+
+#ifdef GEMV
+// One workgroup owns all rows. Pair adjacent K vectors and keep the
+// weights in registers for all eight activations, with no shared staging.
+layout(local_size_x = 32) in;
+// Four adjacent KN weights per lane. Each activation is uniform across
+// lanes and reused over the four output columns without staging in shared memory.
+void run_kn() {
+  const uint split = gl_WorkGroupID.z;
+  const uint col = gl_GlobalInvocationID.x;
+  const uint stride = pc.N / 4;
+  const uint first = (pc.K / pc.splits) * split;
+  const uint end = first + pc.K / pc.splits;
+  vec4 sum[8];
+  [[unroll]] for (int i = 0; i < 8; ++i) sum[i] = vec4(0);
+  for (uint k = first; k < end; k += 4) {
+    vec4 w[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j)
+      w[j] = vec4(Q(pc.q[0]).d[(k + j) * stride + col]);
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+      if (i >= pc.M) break;
+      const vec4 a = vec4(X(pc.x[0]).d[(i * pc.K + k) / 4]);
+      [[unroll]] for (int j = 0; j < 4; ++j)
+        sum[i] = fma(vec4(a[j]), w[j], sum[i]);
+    }
+  }
+  [[unroll]] for (uint j = 0; j < 4; ++j) {
+    const uint n = col * 4 + j;
+    const float scale = float(Scale(pc.scales[0]).d[n]);
+    for (uint i = 0; i < pc.M; ++i) {
+      const float v = sum[i][j] * scale;
+      if (pc.splits == 1) Y(pc.y[0]).d[i * pc.N + n] = float16_t(activate(v));
+      else Partial(pc.partial).d[(split * pc.M + i) * pc.N + n] = v;
+    }
+  }
+}
+
+void main() {
+  if (KN) { run_kn(); return; }
+  const uint g = gl_WorkGroupID.z / pc.splits;
+  const uint span = (pc.K / 4) / pc.splits;
+  const uint first = (gl_WorkGroupID.z % pc.splits) * span;
+  const uint n0 = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex;
+  vec2 sum[8];
+  [[unroll]] for (int i = 0; i < 8; ++i) sum[i] = vec2(0);
+  for (uint k = first; k < first + span; k += 2) {
+    [[unroll]] for (uint t = 0; t < 2; ++t) {
+      const vec4 lo = vec4(Q(pc.q[g]).d[min(n0, pc.N - 1) * (pc.K / 4) + k + t]);
+      const vec4 hi = vec4(Q(pc.q[g]).d[min(n0 + 32, pc.N - 1) * (pc.K / 4) + k + t]);
+      [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const vec4 a = vec4(X(pc.x[g]).d[min(i, pc.M - 1) * (pc.K / 4) + k + t]);
+        [[unroll]] for (int z = 0; z < 4; ++z)
+          sum[i] = fma(vec2(a[z]), vec2(lo[z], hi[z]), sum[i]);
+      }
+    }
+  }
+  [[unroll]] for (uint j = 0; j < 2; ++j) {
+    const uint n = n0 + j * 32;
+    if (n >= pc.N) continue;
+    const float scale = float(Scale(pc.scales[g]).d[n]);
+    [[unroll]] for (uint i = 0; i < 8; ++i)
+      if (i < pc.M) {
+        const float v = sum[i][j] * scale;
+        if (pc.splits == 1) Y(pc.y[g]).d[i * pc.N + n] = float16_t(activate(v));
+        else Partial(pc.partial).d[(gl_WorkGroupID.z * pc.M + i) * pc.N + n] = v;
+      }
+  }
+}
+#else
+// K is in units of four. Shared rows are contiguous across the lanes
+// consuming them. Both layouts feed the same FP32 outer product.
+#define BN 64
+#define WG ((BM / TM) * (BN / TN))
+layout(local_size_x = WG) in;
+shared f16vec4 sa[BK / 4][BM];
+shared f16vec4 sb[BK / 4][BN];
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid % (BN / TN), ty = tid / (BN / TN);
+  const uint m0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN;
+#ifdef FULL_TILE
+  // The host only selects this variant for complete, unsplit tiles.
+  assumeEXT(pc.K % 32 == 0 && pc.N % BN == 0 && pc.M % BM == 0);
+  const uint g = gl_WorkGroupID.z;
+  const uint first = 0, end = pc.K / 4;
+#else
+  const uint g = gl_WorkGroupID.z / pc.splits;
+  const uint split = gl_WorkGroupID.z % pc.splits;
+  const uint tiles = pc.K / 32;
+  const uint first = (tiles * split / pc.splits) * 8;
+  const uint end = (tiles * (split + 1) / pc.splits) * 8;
+#endif
+  float acc[TM][TN];
+  [[unroll]] for (int i = 0; i < TM; ++i)
+    [[unroll]] for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
+
+  for (uint k = first; k < end; k += BK / 4) {
+    [[unroll]] for (uint i = 0; i < (BM * BK / 4 + WG - 1) / WG; ++i) {
+      const uint u = tid + i * WG, r = u / (BK / 4), c = u % (BK / 4);
+#ifdef FULL_TILE
+      const uint row = m0 + r;
+#else
+      const uint row = min(m0 + r, pc.M - 1);
+#endif
+      if (r < BM) sa[c][r] = X(pc.x[g]).d[row * (pc.K / 4) + k + c];
+    }
+    if (KN) {
+      // Four adjacent columns per load, transpose 4x4 in registers.
+      for (uint u = tid; u < BN * BK / 16; u += WG) {
+        const uint r = (u % (BN / 4)) * 4, c = u / (BN / 4);
+        f16vec4 w[4];
+        [[unroll]] for (uint j = 0; j < 4; ++j)
+          w[j] = f16vec4(Q(pc.q[g]).d[((k + c) * 4 + j) * (pc.N / 4) + (n0 + r) / 4]);
+        [[unroll]] for (int j = 0; j < 4; ++j)
+          sb[c][r + j] = f16vec4(w[0][j], w[1][j], w[2][j], w[3][j]);
+      }
+    } else {
+      [[unroll]] for (uint i = 0; i < (BN * BK / 4 + WG - 1) / WG; ++i) {
+        const uint u = tid + i * WG, r = u / (BK / 4), c = u % (BK / 4);
+        if (r < BN) sb[c][r] = f16vec4(Q(pc.q[g]).d[(n0 + r) * (pc.K / 4) + k + c]);
+      }
+    }
+    barrier();
+    [[unroll]] for (uint kk = 0; kk < BK / 4; ++kk) {
+      f16vec4 a[TM], b[TN];
+      [[unroll]] for (int i = 0; i < TM; ++i) a[i] = sa[kk][ty + i * (BM / TM)];
+      [[unroll]] for (int j = 0; j < TN; ++j) b[j] = sb[kk][tx + j * (BN / TN)];
+      [[unroll]] for (int z = 0; z < 4; ++z)
+        [[unroll]] for (int i = 0; i < TM; ++i)
+          [[unroll]] for (int j = 0; j < TN; ++j)
+            acc[i][j] = fma(float(a[i][z]), float(b[j][z]), acc[i][j]);
+    }
+    barrier();
+  }
+  [[unroll]] for (int j = 0; j < TN; ++j) {
+    const uint n = n0 + tx + j * (BN / TN);
+    const float scale = float(Scale(pc.scales[g]).d[n]);
+    [[unroll]] for (int i = 0; i < TM; ++i) {
+      const uint m = m0 + ty + i * (BM / TM);
+#ifdef FULL_TILE
+      Y(pc.y[g]).d[m * pc.N + n] = float16_t(activate(acc[i][j] * scale));
+#else
+      if (m >= pc.M) continue;
+      const float v = acc[i][j] * scale;
+      if (pc.splits == 1) Y(pc.y[g]).d[m * pc.N + n] = float16_t(activate(v));
+      else Partial(pc.partial).d[(gl_WorkGroupID.z * pc.M + m) * pc.N + n] = v;
+#endif
+    }
+  }
+}
+#endif

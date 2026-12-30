@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Eight rows and 32 columns per group. The caller checks both tile
+// dimensions, a 32-lane subgroup and K divisible by 32, up to 256.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer In { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Out { float16_t d[]; };
+#include "rank_out_params.glsl"
+
+const uint ROWS = 8;
+shared vec4 act[ROWS / 4][256];
+
+float sigmoid(float v) {
+  float t = exp(-abs(v));
+  return v >= 0.0 ? 1.0 / (1.0 + t) : t / (1.0 + t);
+}
+
+float activate(float v, uint group) {
+  if (group == 0) {
+    float e = exp(-2.0 * min(abs(v), 20.0));
+    float t = (1.0 - e) / (1.0 + e);
+    return v < 0.0 ? -t : t;
+  }
+  return group == 2 ? sigmoid(v) : v;
+}
+
+void main() {
+  const uint g = gl_WorkGroupID.z, K = p.K[g], m = gl_WorkGroupID.y * ROWS;
+  const uint id = gl_LocalInvocationIndex, l = gl_SubgroupInvocationID;
+  // Keep activations in FP32. Transpose K so consecutive lanes can
+  // read the same component of consecutive eight-weight packs.
+  [[unroll]] for (uint r = 0; r < ROWS / 4; ++r) {
+    if (id < K) {
+      vec4 x;
+      [[unroll]] for (uint j = 0; j < 4; ++j)
+        x[j] = activate(float(In(p.x[g]).d[(m + 4 * r + j) * K + id]), g);
+      act[r][(id % 8) * 32 + id / 8] = x;
+    }
+  }
+  barrier();
+
+  // Short ranks use four independent 8-lane dots per subgroup.
+  // Long ranks use all lanes and iterate over four columns.
+  const bool shortRank = K <= 128;
+  const uint col = gl_WorkGroupID.x * 32 +
+      (shortRank ? gl_SubgroupID * 4 + l / 8 : gl_SubgroupID);
+  const uint lane = shortRank ? l % 8 : l;
+  [[unroll]] for (uint c = 0; c < 4; ++c) {
+    if (shortRank && c != 0) break;
+    const uint n = col + c * 8;
+    vec4 sum[ROWS / 4];
+    [[unroll]] for (int i = 0; i < ROWS / 4; ++i) sum[i] = vec4(0);
+    for (uint k = lane; k < K / 8; k += shortRank ? 8 : 32) {
+      uvec4 wt = W(p.wt[g]).d[n * (K / 8) + k];
+      [[unroll]] for (int i = 0; i < ROWS / 4; ++i) {
+        vec4 part = vec4(0);
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+          vec2 v = unpackHalf2x16(wt[j]);
+          part = fma(act[i][k + 64 * j], vec4(v.x), part);
+          part = fma(act[i][k + 64 * j + 32], vec4(v.y), part);
+        }
+        sum[i] += part;
+      }
+    }
+    [[unroll]] for (uint i = 0; i < ROWS / 4; ++i) {
+      vec4 a = sum[i];
+      if (shortRank) {
+        a += subgroupShuffleXor(a, 4);
+        a += subgroupShuffleXor(a, 2);
+        a += subgroupShuffleXor(a, 1);
+      } else {
+        a = subgroupAdd(a);
+      }
+      if (lane == 0) {
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+          uint idx = (m + 4 * i + j) * p.C + n;
+          float val = a[j];
+          if (g == 3) {
+            float v = float(In(p.v).d[idx]), first = float(In(p.v_first).d[idx]);
+            val = v + (first - v) * sigmoid(float(In(p.v0).d[n]) + val);
+          }
+          Out(p.y[g]).d[idx] = float16_t(val);
+        }
+      }
+    }
+  }
+}

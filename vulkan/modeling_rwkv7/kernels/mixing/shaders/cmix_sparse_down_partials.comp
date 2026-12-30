@@ -9,8 +9,8 @@
 
 // Tile-parallel sparse down-projection writing partials[row, f_block, C] for deterministic reduction.
 // TILE = 256 matches HIP's kWaveFfnTile = 256 so the partials buffer size is identical.
-// Grid: (rows, C / 256, F / 256) so rows & c_blocks sharing an f_block stay hot in L2.
-// local_size_x = 64 (4 channels/thread).
+// Grid: (rows, C / channels_per_group, F / 256) so rows & c_blocks sharing an f_block stay hot in L2.
+// local_size_x = 64 (4 channels/thread, or 16 with WIDE).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HalfBuf { float16_t d[]; };
@@ -25,6 +25,9 @@ layout(push_constant) uniform PC {
   int F;
 } pc;
 
+#ifdef WIDE
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Weight { uvec4 d[]; };
+#endif
 #ifdef W8A16
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Float4Buf { vec4 d[]; };
 vec4 unpack_i8x4(uint word) {
@@ -119,6 +122,22 @@ void main() {
 #ifdef W8A16
   // KN layout. Skip the whole group of four signed weights for a zero
   // activation. Apply the per-channel scale once after FP32 reduction.
+#ifdef WIDE
+  // Reuse each compacted feature list over 1024 channels. Keep the
+  // original accumulation order and the same vec4 partial layout.
+  const uint stride = uint(pc.C) / 16u;
+  const uint col = c_block * 64u + tid;
+  vec4 sum[4];
+  [[unroll]] for (int j = 0; j < 4; ++j) sum[j] = vec4(0);
+  for (uint i = 0; i < nnz; ++i) {
+    const uint index = (start_f + s_nnz_ids[i]) * stride + col;
+    uvec4 q = Weight(pc.value_fc).d[index];
+    [[unroll]] for (int j = 0; j < 4; ++j)
+      sum[j] = fma(vec4(s_act[i]), unpack_i8x4(q[j]), sum[j]);
+  }
+  const uint dst = ((row * num_tiles + f_block) * stride + col) * 4u;
+  [[unroll]] for (uint j = 0; j < 4; ++j) Float4Buf(pc.partials).d[dst + j] = sum[j];
+#else
   const uint stride = uint(pc.C) / 4u;
   const uint col = c_block * 64u + tid;
   vec4 sum = vec4(0.0);
@@ -127,6 +146,7 @@ void main() {
     sum = fma(vec4(s_act[i]), unpack_i8x4(UintBuf(pc.value_fc).d[index]), sum);
   }
   Float4Buf(pc.partials).d[(row * num_tiles + f_block) * stride + col] = sum;
+#endif
 #else
   const uint64_t c_bytes = (uint64_t(c_block) * 256ul + uint64_t(tid) * 4ul) * 2ul;
   const uint64_t w_stride = uint64_t(pc.C) * 2ul;

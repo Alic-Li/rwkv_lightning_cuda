@@ -31,6 +31,7 @@ struct DeviceCaps {
   bool storage_8bit = false;
   bool subgroup_arithmetic = false;
   bool subgroup_ballot = false;
+  bool subgroup_shuffle = false;
   bool subgroup_size_control = false;
   std::uint32_t shared_memory_bytes = 0;
   std::uint32_t subgroup_size = 32;
@@ -43,6 +44,19 @@ struct DeviceCaps {
   std::uint32_t vendor_id = 0;
   std::uint32_t device_id = 0;
   bool discrete = false;
+
+  bool vk14 = false;
+  bool sync2 = false;
+  bool fma16 = false;
+  bool expect_assume = false;
+
+  bool tiled_tier3() const {
+    return !coop_f16 && !coop_mat2 && subgroup_size == 32 && shader_f16 && storage_16bit &&
+           max_wg_size_x >= 128 && shared_memory_bytes >= 8192;
+  }
+  bool apple_tier3() const {
+    return vendor_id == 0x106b && tiled_tier3();
+  }
 };
 
 struct PipelineHandle {

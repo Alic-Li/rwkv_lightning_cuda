@@ -20,7 +20,11 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer U3
 
 layout(push_constant) uniform PC {
   uint64_t partial;
+#ifdef RKV
+  uint64_t y[3];
+#else
   uint64_t y;
+#endif
   uint64_t count;
   uint splits;
   uint pad;
@@ -31,16 +35,24 @@ uvec2 pack_f16x4(vec4 v) {
 }
 
 void main() {
+#ifdef RKV
+  const uint group = gl_WorkGroupID.y;
+  const uint64_t partial = pc.partial + group * pc.count * pc.splits * 4ul;
+  const uint64_t y = pc.y[group];
+#else
+  const uint64_t partial = pc.partial;
+  const uint64_t y = pc.y;
+#endif
   const uint64_t stride = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
   const bool vec4_ok = ((pc.count & 3ul) == 0ul) &&
-                       ((pc.partial & 15ul) == 0ul) &&
-                       ((pc.y & 7ul) == 0ul);
+                       ((partial & 15ul) == 0ul) &&
+                       ((y & 7ul) == 0ul);
 
   if (vec4_ok) {
     const uint64_t vec_count = pc.count >> 2u;
     const uint64_t split_bytes = pc.count << 2u;
     for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < vec_count; i += stride) {
-      const uint64_t base_p = pc.partial + (i << 4u);
+      const uint64_t base_p = partial + (i << 4u);
       vec4 sum;
       switch (pc.splits) {
         case 2u: {
@@ -88,7 +100,7 @@ void main() {
         sum = max(sum, vec4(0.0));
         sum *= sum;
       }
-      U32V2W(pc.y + (i << 3u)).d[0] = pack_f16x4(sum);
+      U32V2W(y + (i << 3u)).d[0] = pack_f16x4(sum);
     }
     return;
   }
@@ -96,7 +108,7 @@ void main() {
   const uint64_t split_bytes = pc.count << 2u;
   for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < pc.count; i += stride) {
     float sum = 0.0;
-    uint64_t p = pc.partial + (i << 2u);
+    uint64_t p = partial + (i << 2u);
     for (uint s = 0u; s < pc.splits; ++s) {
       sum += F32R(p).d[0];
       p += split_bytes;
@@ -105,6 +117,6 @@ void main() {
       sum = max(sum, 0.0);
       sum *= sum;
     }
-    F16W(pc.y + (i << 1u)).d[0] = float16_t(sum);
+    F16W(y + (i << 1u)).d[0] = float16_t(sum);
   }
 }

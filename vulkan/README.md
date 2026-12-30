@@ -13,6 +13,40 @@ Place one `.pth` or `.rwkvq` file under `build-vulkan/bundle/` and run `start.sh
 Linux bundles include the Vulkan loader when available at build time. Windows uses the system loader.
 Both require a compatible Vulkan driver.
 
+macOS on Apple Silicon requires KosmicKrisp. The bundle includes the loader and driver.
+For local builds the backend looks for `libkosmickrisp_icd.json` under
+`/usr/local/share/vulkan/icd.d` and `/opt/homebrew/share/vulkan/icd.d`. Set
+`VK_DRIVER_FILES` to the full manifest path for a custom install. Check for
+`driver=KosmicKrisp` in the startup log. See the [M5 W8A16 measurements](doc/apple-m5-w8a16.md)
+for the workload, accuracy checks and timings.
+
+## Vulkan API selection
+
+The backend checks the loader and each physical device at startup. When both
+support Vulkan 1.4 it requests the supported features, resolves
+`vkCmdPipelineBarrier2` per device and uses storage-buffer barriers between
+compute dispatches. Transfer barriers retain their broader scopes. On older
+drivers the standard Tier 3 shaders and barriers work with Vulkan 1.2.
+Vulkan 1.3 cooperative matrix paths remain available on capable devices.
+
+The startup field `api` reports the physical device version. `vk14` reports
+the active runtime path, `sync2` the resolved barrier function, `fma16` the
+enabled optional `VK_KHR_shader_fma` FP16 feature and `hints` the availability
+of shader expect/assume with maintenance4. W8 dots accumulate in FP32 in
+both modes. A Vulkan 1.4 shader handles complete unsplit 64×64 W8 tiles when
+the device and compiler support it. CMake probes `glslc` and retains the 1.2
+shader if the newer target or GLSL extension is unavailable.
+
+Set `RWKV_VULKAN_DISABLE_VK14=1` before starting the process for a strict
+Vulkan 1.2 comparison. This also excludes cooperative paths requiring 1.3.
+To select Tier 3 independently of the API version, set
+`RWKV_VULKAN_DISABLE_COOP=1`.
+
+```sh
+./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
+RWKV_VULKAN_DISABLE_VK14=1 ./build-vulkan/rwkv_model_bench "$MODEL" --cmix-sparse off --batches 1,8,32,64
+```
+
 ## Build & Test
 
 ```sh
@@ -21,7 +55,9 @@ cmake --build build-vulkan -j$(nproc)
 ctest --test-dir build-vulkan --output-on-failure
 # Verify Tier 2 portable Vulkan 1.3 CoopMat1 fallback (disables VK_NV_cooperative_matrix2):
 RWKV_VULKAN_DISABLE_COOP2=1 ctest --test-dir build-vulkan --output-on-failure
-# Verify Tier 3 universal Vulkan 1.2 non-cooperative-matrix fallback:
+# Verify the Vulkan 1.2 API and shader fallback:
+RWKV_VULKAN_DISABLE_VK14=1 ctest --test-dir build-vulkan --output-on-failure
+# Verify Tier 3 independent of the runtime API:
 RWKV_VULKAN_DISABLE_COOP=1 ctest --test-dir build-vulkan --output-on-failure
 ```
 
@@ -87,6 +123,13 @@ The default `no-fc` (server alias `on`) uses the [same row limits as CUDA](../in
 
 Vulkan uses the shared W8 tables, without CUDA's device-specific tune cache. Sparse kernels require subgroup ballot, C divisible by 256 and F divisible by 128 (256 for W8). Unsupported shapes stay dense. With sparsity enabled, the W8 value matrix is stored once in KN layout, also used by dense layers above their thresholds. The portable sparse kernels work without NVIDIA CM2. The compact CM2 path additionally requires finite weights. Floating-point reduction order can change generated text.
 
+On non-cooperative GPUs, eligible W8 layers use sparse pre-activations through 64 rows.
+On eligible 32-lane Tier 3 devices, aligned KN projections can read 16 bytes
+per thread. From 32 rows the value projection can skip the partial buffer entirely. At 128 or
+more rows and at least 2048 channels, aligned layers can skip zero entries in
+the squared key tensor while retaining the dense key epilogue. Set
+`RWKV_VULKAN_CMIX_MAX_ROWS` to override the automatic policy.
+
 ## Benchmarks
 
 The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
@@ -151,7 +194,9 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 - **3-Tier Runtime Compatibility Architecture (Linear / GEMM / GEMV, FP16 & W8A16)**:
   - **Tier 1** uses workgroup-scope `VK_NV_cooperative_matrix2` where supported. The [projection dispatcher](modeling_rwkv7/kernels/linear/projection.cpp) selects matrix tiles, three-way RKV, low-rank projections and Split-K counts. [CMake](modeling_rwkv7/CMakeLists.txt) lists the compiled variants. W8A16 CM2 is opt-in via `RWKV_VULKAN_W8_CM2=1`.
   - **Tier 2 — Portable Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`require_subgroup_32=true`, forced via `RWKV_VULKAN_DISABLE_COOP2=1`): 2-stage double-buffered `shared uvec4` tiles (`64x64x32`, `64x128x32`, `128x128x32`) with `fast_k32` incremental-pointer `LDG -> HMMA -> STS` software pipelining, L2 CTA swizzling (`BAND=8`), Split-K with vectorized reducers (`gemv_f16_reduce`, `quant_reduce`), fused 3-way R/K/V dispatch (`gemm_f16_coop_nt_3way`, `w8a16_gemm_coop_3way`), the default fused W8A16 `i8x2_to_h2` CoopMat1 path, and SB6 W4/W6 `asym_gemm_coop`.
-  - **Tier 3 — Universal Vulkan 1.2 non-coop fallback** (when cooperative matrix is unavailable or `RWKV_VULKAN_DISABLE_COOP=1`): portable subgroup-size GEMV (`gemv_f16_{nk,kn,nk_3way}`, `w8a16_gemv[_3way]` with `uvec4` 16B loads, exact `i8x2_to_h2`, and `M_ROWS=1/4` spec constants) and tiled `64x64x32` register-blocked GEMMs (`gemm_f16_tiled`, `w8a16_gemm`).
+  - **Tier 3 — Non-cooperative compute with a Vulkan 1.2 baseline** (when cooperative matrix is unavailable or `RWKV_VULKAN_DISABLE_COOP=1`): portable subgroup-size GEMV (`gemv_f16_{nk,kn,nk_3way}`, `w8a16_gemv[_3way]` with `uvec4` 16B loads, exact `i8x2_to_h2`, and `M_ROWS=1/4` spec constants) and tiled `64x64x32` register-blocked GEMMs (`gemm_f16_tiled`, `w8a16_gemm`).
+    - Devices with 32-lane subgroups, half arithmetic and storage, at least 128 threads per workgroup and 8 KiB of shared memory are eligible for tiled WAG(V) and blocked W8 projections, including grouped R/K/V. W8 additionally requires int8 arithmetic and storage. The blocked kernels use 8, 12, 16, 24, 32, 40, 48 or 64 rows. W8 Split-K uses GEMM/GEMV targets of 80/64 workgroups on integrated GPUs and stops splitting GEMM at 40 blocks. Apple Tier 3 retains 128/128 and a 120-block cutoff. Discrete GPUs use 280/188 (280/280 on tiled Tier 3) and a 120-block cutoff. K and workspace limits still apply.
+    - The 8-row WAG(V) output kernel preserves FP32 activation precision for aligned batches of 16, 24 and 32 with supported ranks, subgroup shuffle and arithmetic, 256 threads and 144 bytes of push constants. Other shapes retain the existing paths.
   - **W8A16 decode** uses one subgroup per 16×16 tile or eight per 32×64 or 64×64 tile for aligned NK projections with K divisible by 32 and N divisible by 64. Single and 3-way RKV variants share one shader. The single projection keeps the existing Split-K plan.
   - **Fused `ffn_key + ReLU²`**: `RELU_SQ` specialization constant applied in FP32 epilogue (skipped when adapters are attached).
   - **Fused low-rank (`wag`/`wagv`)**: `linear_wagv_rank_in_cm2` / `linear_wagv_rank_out_cm2` (Tier 1) and `linear_wagv_rank_{in,out}_coop` (Tensor Core) with Split-K (`linear_wagv_rank_in_reduce`) and fused `PREACT` (`tanh`/`sigmoid`), plus vectorized `linear_wagv_rank_{in,out}_f16` for small batches.
@@ -179,8 +224,9 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_ALLOW_INTEGRATED` | `0` | Set `1` to allow integrated GPUs even when discrete GPUs exist |
 | `RWKV_VULKAN_SHARED_MEM` | `auto` (`1` on integrated/UMA, `0` on discrete) | Allow BDA slabs and `cudaMemGetInfo` budget queries to spill past small BIOS UMA carveouts into shared GPU system memory (`0`/`1`/`auto`) |
 | `RWKV_PTH_CHUNK_LOAD` | `auto` (`1` on integrated/UMA, `0` on discrete) | Stream `.pth` tensors in 32 MiB chunks during weight load instead of reading the entire archive into host RAM at once |
+| `RWKV_VULKAN_DISABLE_VK14` | `0` | Set `1` to cap the runtime at Vulkan 1.2 and disable synchronization2 and 1.4 shaders |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
-| `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 Vulkan 1.2 fallbacks |
+| `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 without capping the API version |
 | `RWKV_VULKAN_FFN_SPLIT_K` | unset | Set exactly `2` before startup to split eligible dense 16384 → 4096 FFN value projections at B129–255 during Tier 1 decode. Works with either weight layout. Changes FP32 summation order. Leave unset to reproduce previous results. See [accuracy](doc/WAVE58.md#accuracy). |
 | `RWKV_VULKAN_GEMM_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B8–16 decode. The loader checks for room for the cache plus a 4 GiB reserve. Can be enabled together with the B1–7 cache. See [eligibility](doc/WAVE60.md) and [measurements](doc/WAVE61.md). |
 | `RWKV_VULKAN_GEMV_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B1–7 decode. Keeps the original weights for fallback. Requires room for the cache plus a 4 GiB reserve. See [eligibility and measurements](doc/WAVE59.md). |

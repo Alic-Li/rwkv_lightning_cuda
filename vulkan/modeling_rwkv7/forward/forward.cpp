@@ -23,6 +23,14 @@ namespace {
 constexpr int kVkLowrankInRowsMax = 32;
 constexpr int kVkLowrankOutRowsMax = 32;
 
+bool tiled_lowrank(int rows, int channels, int rw, int ra, int rg, int rv) {
+  const auto& caps = rwkv::vk::caps();
+  return caps.tiled_tier3() &&
+         rows > kVkLowrankInRowsMax && rows <= 65535 * 32 &&
+         channels >= kLowrankFusedMinC && channels <= 65535 * 32 &&
+         std::uint64_t(rows) * channels <= UINT32_MAX && ((channels | rw | ra | rg | rv) & 7) == 0;
+}
+
 void validate_slots(const std::vector<std::int32_t>& slots, int capacity) {
   std::vector<bool> used(static_cast<std::size_t>(capacity));
   for (int slot : slots) {
@@ -121,8 +129,17 @@ void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const
     rwkv7_cmix_sparse_w8_launch(stream, rows, C, F, hid, w.ffn_value_w->i8.p,
         reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out, workspace.lt);
   } else if (quantized) {
-    linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C,
-                         hid, w.ffn_value_w, workspace.lt, cmix_out, nullptr, deferred);
+    // Keep the dense key epilogue for prefill. Visit nonzero KN rows
+    // in increasing K order within each dense projection partition.
+    const bool skip_zero = sparse_enabled && fuse_relu && rows >= 128 && C >= 2048 &&
+        cmix_max_rows_override() < 0 &&
+        w.ffn_value_w->is_int8() && w.ffn_value_w->i8_transposed &&
+        rwkv7_cmix_sparse_w8_rows(stream, rows, C, F, hid, w.ffn_value_w->i8.p,
+            reinterpret_cast<const half*>(w.ffn_value_w->scale.p), cmix_out, true);
+    if (!skip_zero) {
+      linear_weight_launch(stream, weights.coop_f16, LinearGroup::AttC2C, rows, F, C,
+                           hid, w.ffn_value_w, workspace.lt, cmix_out, nullptr, deferred);
+    }
   } else if (sparse_value) {
     auto* partials = sparse_partials_for(workspace.sparse_partials, rows, C, F);
     if (rows > 1) {
@@ -697,11 +714,12 @@ void run_backend_forward(
     const bool use_coop_lowrank = weights.coop_f16 && rwkv::vk::caps().coop_f16;
     const auto projection = packed && rows >= 8 ? DecodeProjection::PackedGemm :
         w.att_output_w->is_int8() ? DecodeProjection::W8 : DecodeProjection::Standard;
-    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankInRowsMax);
-    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
+    const bool tiled = tiled_lowrank(rows, C, Rw, Ra, Rg, Rv);
+    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankInRowsMax);
+    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
     const int lr_coop_min_rows = rwkv::vk::caps().coop_mat2 ? 16 : 48;
     const bool use_lowrank_preact =
-        lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows;
+        tiled || (lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows);
 
     half* v_use = v_base;
     bool v_done = false;
@@ -1220,11 +1238,12 @@ void run_backend_forward_indexed_decode(
     }
 
     const bool use_coop_lowrank = weights.coop_f16 && rwkv::vk::caps().coop_f16;
-    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankInRowsMax);
-    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
+    const bool tiled = tiled_lowrank(rows, C, Rw, Ra, Rg, Rv);
+    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankInRowsMax);
+    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
     const int lr_coop_min_rows = rwkv::vk::caps().coop_mat2 ? 16 : 48;
     const bool use_lowrank_preact =
-        lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows;
+        tiled || (lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows);
 
     half* v_use = v_base;
     bool v_done = false;
@@ -1640,8 +1659,9 @@ void run_backend_forward_varlen(
     miss_add(2, xv, v_base);
 
     const bool use_coop_lowrank = weights.coop_f16 && rwkv::vk::caps().coop_f16;
-    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankInRowsMax);
-    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
+    const bool tiled = tiled_lowrank(rows, C, Rw, Ra, Rg, Rv);
+    const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankInRowsMax);
+    const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
 
     half* v_use = v_base;
     bool v_done = false;
@@ -1650,13 +1670,13 @@ void run_backend_forward_varlen(
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
-          w1, a1, g1, v1, nullptr, false, weights.coop_f16);
+          w1, a1, g1, v1, nullptr, false, weights.coop_f16, tiled);
       v1_ready = true;
     } else if (lowrank_in_fused) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
-          w1, a1, g1, nullptr, weights.coop_f16);
+          w1, a1, g1, nullptr, weights.coop_f16, tiled);
     } else {
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -1667,14 +1687,14 @@ void run_backend_forward_varlen(
       rwkv7_v3a_linear_wagv_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, w1, a1, g1, v1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t), hp(w.att_v2_t),
-          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.coop_f16);
+          v_base, v_first, hp(w.att_v0), w12, a12, g, v_out, false, weights.coop_f16, tiled);
       v_use = v_out;
       v_done = true;
     } else if (lowrank_out_fused) {
       rwkv7_v3a_linear_wag_rank_out_f16_launch(
           stream, rows, C, Rw, Ra, Rg, w1, a1, g1,
           hp(w.att_w2_t), hp(w.att_a2_t), hp(w.att_g2_t),
-          w12, a12, g, weights.coop_f16);
+          w12, a12, g, weights.coop_f16, tiled);
     } else {
       linear_rank_out_act_launch(stream, weights.coop_f16, rows, Rw, C, w1, hp(w.att_w2), hp(w.att_w2_t), 1, w_raw, w12);
       linear_rank_out_launch(stream, weights.coop_f16, rows, Ra, C, a1, hp(w.att_a2), hp(w.att_a2_t), a12);
