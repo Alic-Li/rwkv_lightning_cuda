@@ -86,8 +86,10 @@ def main():
         *(["-DCMAKE_CXX_FLAGS=/Zc:preprocessor /EHsc /utf-8 /bigobj"] if WINDOWS else []))
     # Build the GPU regressions on MSVC and Linux even on runners without a device.
     run("cmake", "--build", build, "--parallel", "2", "--target", "bundle_rwkv_lighting_cuda",
-        "rwkv_vulkan_fp16_projection_test", "rwkv_vulkan_cmix_decode_test")
+        "rwkv_vulkan_fp16_projection_test", "rwkv_vulkan_cmix_decode_test",
+        "rwkv_vulkan_memory_policy_test")
     run(build / ("rwkv_vulkan_cmix_decode_test" + SUFFIX), "--policy-only")
+    run(build / ("rwkv_vulkan_memory_policy_test" + SUFFIX))
     package(build)
 
 

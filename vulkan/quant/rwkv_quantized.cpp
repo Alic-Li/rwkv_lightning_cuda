@@ -725,15 +725,16 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
 }
 
 
-int gemm_splits(int M, int K, int N, int tiles, std::size_t blocks, bool use_coop) {
-  if (blocks >= 120) return 1;
+int gemm_splits(int M, int K, int N, int tiles, std::size_t blocks, bool use_coop, bool discrete) {
+  const std::size_t enough_blocks = discrete ? 120 : 40;
+  if (blocks >= enough_blocks) return 1;
   int splits = 1;
   const int max_splits = use_coop ? ((K >= 8192) ? 6 : 4) : 4;
   const std::size_t partial_cap = use_coop ? kW8AutoPartialBytes : (std::size_t(16) << 20);
-  constexpr std::size_t kTargetWgs = 280;
+  const std::size_t target_wgs = discrete ? 280 : 80;
   for (int cand : {2, 3, 4, 6}) {
     if (cand > max_splits) break;
-    if (blocks * static_cast<std::size_t>(splits) >= kTargetWgs) break;
+    if (blocks * static_cast<std::size_t>(splits) >= target_wgs) break;
     if (tiles / cand >= 4 &&
         rwkv7_quantized_workspace_bytes(M, N, cand) <= partial_cap) {
       splits = cand;
@@ -742,9 +743,12 @@ int gemm_splits(int M, int K, int N, int tiles, std::size_t blocks, bool use_coo
   return splits;
 }
 
-constexpr std::size_t kGemvTargetWgs = 188;
-bool gemv_split_candidate(int K, std::size_t blocks) {
-  return K >= 1024 && blocks < kGemvTargetWgs;
+std::size_t gemv_target_wgs(bool discrete) {
+  return discrete ? 188 : 64;
+}
+
+bool gemv_split_candidate(int K, std::size_t blocks, bool discrete) {
+  return K >= 1024 && blocks < gemv_target_wgs(discrete);
 }
 
 }  // namespace
@@ -794,17 +798,18 @@ void rwkv7_w8a16_linear_ex_launch(
     const std::size_t blocks =
         static_cast<std::size_t>(gx) * static_cast<std::size_t>(gy);
     if (use_gemv) {
-      if (gemv_split_candidate(K, blocks)) {
+      const std::size_t target_wgs = gemv_target_wgs(c.discrete);
+      if (gemv_split_candidate(K, blocks, c.discrete)) {
         const int auto_tiles = kn ? ceil_div(K, 32) : tiles;
         while (splits < 32 &&
-               blocks * static_cast<std::size_t>(splits) < kGemvTargetWgs &&
+               blocks * static_cast<std::size_t>(splits) < target_wgs &&
                auto_tiles / (splits * 2) >= 2 &&
                rwkv7_quantized_workspace_bytes(M, N, splits * 2) <= kW8AutoPartialBytes) {
           splits *= 2;
         }
       }
     } else {
-      splits = gemm_splits(M, K, N, tiles, blocks, use_coop);
+      splits = gemm_splits(M, K, N, tiles, blocks, use_coop, c.discrete);
     }
     while (splits > 1 &&
            (!workspace ||
@@ -1003,7 +1008,7 @@ void rwkv7_w8a16_linear_3way_launch(
   if (c.coop_f16 && M >= 13 && M < 16 && workspace &&
       (reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0) {
     const auto narrow_x = aligned_nk_grid_x(c, M, K, N);
-    const int splits = gemm_splits(M, K, N, K / 32, gx, true);
+    const int splits = gemm_splits(M, K, N, K / 32, gx, true, c.discrete);
     const auto bytes = rwkv7_quantized_workspace_bytes(M, N, splits);
     const auto pc = fill_rkv_pc();
     if (narrow_x && splits > 1 && bytes <= workspace_bytes / 3 &&
@@ -1033,8 +1038,8 @@ void rwkv7_w8a16_linear_3way_launch(
       static_cast<std::size_t>(ceil_div(N, rkv_plan.tile_n)) *
       static_cast<std::size_t>(ceil_div(M, rkv_plan.tile_m));
   const bool independent = rkv_plan.use_gemv
-      ? (M >= 8 && M <= 12 && !gemv_split_candidate(K, rkv_blocks))
-      : (gemm_splits(M, K, N, ceil_div(K, rkv_plan.tile_k), rkv_blocks, rkv_plan.use_coop) == 1);
+      ? (M >= 8 && M <= 12 && !gemv_split_candidate(K, rkv_blocks, c.discrete))
+      : (gemm_splits(M, K, N, ceil_div(K, rkv_plan.tile_k), rkv_blocks, rkv_plan.use_coop, c.discrete) == 1);
   const auto project = [&](const half* x, const std::int8_t* q, const half* scale, half* y, bool last) {
     rwkv7_w8a16_linear_ex_launch(stream, M, K, N, x, q, scale, W8BLayout::NK, y, workspace, workspace_bytes,
                                 /*force_split_k=*/0, /*relu_sq=*/false,

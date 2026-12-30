@@ -26,8 +26,9 @@ RWKV_VULKAN_DISABLE_COOP=1 ctest --test-dir build-vulkan --output-on-failure
 ```
 
 - Requires `glslc` (compiles GLSL `.comp` shaders to embedded `.spv.inc` SPIR-V arrays) and Vulkan headers (`vulkan/vulkan_core.h`, found from `VULKAN_SDK`, `/usr/include`, or `vulkan/third_party/include`).
-- Loads `libvulkan.so.1` dynamically at runtime via `dlopen` (no hard link dependency on Vulkan loader).
-- Automatically prefers discrete GPUs and excludes integrated GPUs when a discrete GPU is present.
+- Loads `libvulkan.so.1` / `vulkan-1.dll` dynamically at runtime (no hard link dependency on Vulkan loader).
+- Automatically prefers discrete GPUs and excludes integrated GPUs when a discrete GPU is present (override with `RWKV_VULKAN_ALLOW_INTEGRATED=1`).
+- **Integrated / UMA GPU support (Windows WDDM & Linux APUs)**: when running on an integrated GPU (such as AMD Radeon 780M `gfx1103` or Intel Arc iGPUs), BDA allocations and `cudaMemGetInfo` automatically span both the BIOS `DEVICE_LOCAL` UMA carveout and the shared GPU system memory pool (`RWKV_VULKAN_SHARED_MEM`, preferring uncached write-combined `USWC` heaps for GPU compute bandwidth). `.pth` checkpoints automatically stream in 32 MiB chunks to avoid duplicating multi-GiB weights in unified RAM, synchronous H2D transfers write directly into host-coherent slabs without staging round-trips, `HOST_CACHED` coherent staging accelerates CPU D2H readbacks, and Split-K workgroup targets scale down for integrated CU counts to avoid redundant FP32 partial DRAM traffic.
 
 The allocator returns a shared slab to Vulkan when its last allocation is freed.
 The allocator test checks that live neighbors survive partial frees and that
@@ -36,7 +37,8 @@ repeated bursts return backing memory to baseline while reusing slab slots.
 Optional tests cover FP16 and W8A16 projections, TimeMix, ChannelMix, WKV decode and repeated prefill. The projection checks exercise shape and Split-K changes, three workspace sizes, aligned and offset outputs, partial tiles, empty rank groups and the value residual. The decode test compares state and outputs across batch sizes, including indexed and unaligned state. The prefill test compares logits, shift, WKV state and elapsed counters after each chunk against fresh workspaces. Pass a real model to it.
 
 ```sh
-cmake --build build-vulkan --target rwkv_vulkan_allocator_test
+cmake --build build-vulkan --target rwkv_vulkan_memory_policy_test rwkv_vulkan_allocator_test
+./build-vulkan/rwkv_vulkan_memory_policy_test
 ./build-vulkan/rwkv_vulkan_allocator_test
 cmake --build build-vulkan --target rwkv_vulkan_fp16_projection_test rwkv_vulkan_w8a16_projection_test rwkv_vulkan_wkv_decode_test rwkv_vulkan_prefill_replay_test rwkv_vulkan_tmix_decode_test rwkv_vulkan_cmix_decode_test
 # Verify low-rank projection coverage on devices with subgroups wider than 32 lanes.
@@ -175,6 +177,8 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | --- | --- | --- |
 | `RWKV_VULKAN_DEVICE` | auto (first discrete GPU) | Select explicit Vulkan device index |
 | `RWKV_VULKAN_ALLOW_INTEGRATED` | `0` | Set `1` to allow integrated GPUs even when discrete GPUs exist |
+| `RWKV_VULKAN_SHARED_MEM` | `auto` (`1` on integrated/UMA, `0` on discrete) | Allow BDA slabs and `cudaMemGetInfo` budget queries to spill past small BIOS UMA carveouts into shared GPU system memory (`0`/`1`/`auto`) |
+| `RWKV_PTH_CHUNK_LOAD` | `auto` (`1` on integrated/UMA, `0` on discrete) | Stream `.pth` tensors in 32 MiB chunks during weight load instead of reading the entire archive into host RAM at once |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 Vulkan 1.2 fallbacks |
 | `RWKV_VULKAN_FFN_SPLIT_K` | unset | Set exactly `2` before startup to split eligible dense 16384 → 4096 FFN value projections at B129–255 during Tier 1 decode. Works with either weight layout. Changes FP32 summation order. Leave unset to reproduce previous results. See [accuracy](doc/WAVE58.md#accuracy). |

@@ -164,14 +164,14 @@ PipelineHandle get_reduce_pipe() {
 }
 
 int choose_auto_splits(int M, int N, int groups, int base_blocks,
-                       void* workspace, std::size_t bytes) {
+                       void* workspace, std::size_t bytes, int target_blocks) {
   if (!workspace ||
       reinterpret_cast<std::uintptr_t>(workspace) % alignof(float) != 0 ||
-      groups < 16 || base_blocks >= 256) {
+      groups < 16 || base_blocks >= target_blocks) {
     return 1;
   }
   const int target = std::min(
-      {groups, 16, (256 + base_blocks - 1) / std::max(1, base_blocks)});
+      {groups, 16, (target_blocks + base_blocks - 1) / std::max(1, base_blocks)});
   for (int s = target; s >= 2; --s) {
     if (bytes >= rwkv7_quantized_workspace_bytes(M, N, s)) return s;
   }
@@ -248,9 +248,11 @@ void rwkv7_asym_linear_launch(
   int splits = force_split_k;
   if (splits == 0) {
     if (use_coop) {
-      splits = choose_auto_splits(M, N, groups, grid_x * grid_y, workspace, workspace_bytes);
+      splits = choose_auto_splits(
+          M, N, groups, grid_x * grid_y, workspace, workspace_bytes, c.discrete ? 256 : 40);
     } else if (M <= 8 && (K & 31) == 0) {
-      splits = choose_auto_splits(M, N, groups, grid_x * grid_y, workspace, workspace_bytes);
+      splits = choose_auto_splits(
+          M, N, groups, grid_x * grid_y, workspace, workspace_bytes, c.discrete ? 256 : 64);
     } else {
       splits = 1;
     }

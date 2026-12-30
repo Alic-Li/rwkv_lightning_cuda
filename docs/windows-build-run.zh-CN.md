@@ -204,3 +204,31 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/v1/models
 ```
 
 `rwkv_sessions.db` 和 `uploads` 等运行时文件生成在当前工作目录，已明确配置为由 git 忽略。
+
+## 在 AMD / Intel 核显或非 CUDA 显卡上运行（Vulkan 后端）
+
+在没有 NVIDIA 独显的 Windows 10 / 11 设备上（例如搭载 AMD Ryzen 7 H 255 / Radeon 780M `gfx1103` 或 Intel Arc 核显的轻薄本），无需安装 CUDA Toolkit，直接使用 **Vulkan 后端**即可运行推理：
+
+1. **驱动与内存说明**：
+   - 安装较新的 AMD Software: Adrenalin Edition 或 Intel Arc 显卡驱动（支持 Vulkan 1.3）。
+   - Windows 11 默认会将物理内存的一半划入“共享 GPU 内存”。即使笔记本 BIOS 仅分配了 512 MiB–2 GiB 专用显存（UMA Frame Buffer），Vulkan 后端在核显上也会自动联合使用专用显存与 Windows 共享 GPU 内存池（可通过 `RWKV_VULKAN_SHARED_MEM=0/1` 覆盖），并自动开启 `.pth` 32 MiB 分块流式加载以避免双倍占用物理内存。
+   - 受统一内存带宽限制，核显强烈优先推荐使用 **W8A16（`.rwkvq`）** 或 **SB6 W4/W6（`.rwkvq`）** 量化权重，并保持默认的 `--cmix-sparse no-fc`。若机器同时装有独显但希望强制使用核显，可在启动前设置 `$env:RWKV_VULKAN_ALLOW_INTEGRATED = "1"` 并通过 `$env:RWKV_VULKAN_DEVICE` 选择设备序号。
+
+2. **直接使用预编译包**：
+   - 解压 `rwkv-lightning-*-windows-x64-vulkan.zip`，将单个 `.rwkvq` 或 `.pth` 模型放入解压目录，双击或执行 `start.cmd`（默认监听 `http://127.0.0.1:8000`）；也可按上文方式直接调用 `rwkv_lighting_cuda.exe --model-path ...`。
+
+3. **本地从源码构建 Windows Vulkan 包**（需额外安装 [LunarG Vulkan SDK](https://vulkan.lunarg.com/) 以提供 `glslc.exe`，并在 VS 2022 的 `x64 Native Tools Command Prompt` 下运行）：
+
+```powershell
+cmake -S . -B .\build-vulkan `
+  -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DRWKV_GPU_BACKEND=VULKAN `
+  -DRWKV7_STATE_TUNING=OFF `
+  -DRWKV_BUILD_PEFT_MERGE=OFF `
+  -DRWKV7_FAST_BUILD_TESTS=OFF `
+  -DCMAKE_TOOLCHAIN_FILE="C:/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8 /bigobj"
+
+cmake --build .\build-vulkan -j --target bundle_rwkv_lighting_cuda
+```

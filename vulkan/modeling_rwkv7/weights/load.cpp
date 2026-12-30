@@ -863,7 +863,11 @@ VulkanWeights load_backend_weights(const std::string& model_path, bool chunk_loa
     return load_quantized_model_weights(infer_quantized_model_dims(archive.value()), archive.value(),
                                         sparse && rwkv::vk::caps().subgroup_ballot);
   }
-  auto archive = llm_infer::PthArchive::open(model_path, chunk_load);
+  // Integrated/UMA GPUs share physical RAM between host and device allocations;
+  // streaming .pth tensors in 32 MiB chunks avoids holding a duplicate multi-GiB
+  // archive buffer in host RAM while allocating unified GPU buffers.
+  const bool stream_pth = chunk_load || !rwkv::vk::caps().discrete;
+  auto archive = llm_infer::PthArchive::open(model_path, stream_pth);
   require_result(archive.ok(), archive.status().message());
   auto records = llm_infer::parse_pth_tensor_records(archive.value());
   require_result(records.ok(), records.status().message());

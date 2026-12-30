@@ -201,3 +201,31 @@ A successful response looks like:
 ```
 
 Runtime files such as `rwkv_sessions.db` and `uploads` are generated in the working directory and are intentionally ignored by git.
+
+## Run on AMD / Intel integrated GPUs (Vulkan backend)
+
+On Windows 10 / 11 systems without an NVIDIA GPU (for example laptops with AMD Ryzen 7 H 255 / Radeon 780M `gfx1103` or Intel Arc integrated graphics), use the **Vulkan backend**—no CUDA Toolkit is required:
+
+1. **Driver and unified memory notes**:
+   - Install a current AMD Adrenalin or Intel Arc graphics driver with Vulkan 1.3 support.
+   - Windows 11 exposes up to half of system RAM as Shared GPU Memory. Even when the laptop BIOS reserves only 512 MiB–2 GiB as the dedicated UMA carveout, the Vulkan backend automatically spills into the Windows Shared GPU Memory pool on integrated GPUs (overridable via `RWKV_VULKAN_SHARED_MEM=0/1`) and streams `.pth` checkpoints in 32 MiB chunks so weights are not duplicated in host RAM during load.
+   - Because integrated GPUs are bound by unified LPDDR5x/DDR5 bandwidth, quantized **W8A16 (`.rwkvq`)** or **SB6 W4/W6 (`.rwkvq`)** checkpoints with default `--cmix-sparse no-fc` are strongly recommended over unquantized FP16. On hybrid laptops that also have a discrete GPU, set `$env:RWKV_VULKAN_ALLOW_INTEGRATED = "1"` and pick the device ordinal via `$env:RWKV_VULKAN_DEVICE`.
+
+2. **Run the prebuilt Vulkan package**:
+   - Extract `rwkv-lightning-*-windows-x64-vulkan.zip`, place a `.rwkvq` or `.pth` checkpoint in the bundle folder, and run `start.cmd` (serves on `http://127.0.0.1:8000` by default) or launch `rwkv_lighting_cuda.exe --model-path ...` directly.
+
+3. **Build the Windows Vulkan bundle from source** (requires the [LunarG Vulkan SDK](https://vulkan.lunarg.com/) for `glslc.exe`, run inside an `x64 Native Tools Command Prompt for VS 2022`):
+
+```powershell
+cmake -S . -B .\build-vulkan `
+  -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DRWKV_GPU_BACKEND=VULKAN `
+  -DRWKV7_STATE_TUNING=OFF `
+  -DRWKV_BUILD_PEFT_MERGE=OFF `
+  -DRWKV7_FAST_BUILD_TESTS=OFF `
+  -DCMAKE_TOOLCHAIN_FILE="C:/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+  -DCMAKE_CXX_FLAGS="/Zc:preprocessor /EHsc /utf-8 /bigobj"
+
+cmake --build .\build-vulkan -j --target bundle_rwkv_lighting_cuda
+```

@@ -1,3 +1,4 @@
+#include "rwkv/vulkan/memory_policy.hpp"
 #include "rwkv/vulkan/runtime_compat.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
 
@@ -17,6 +18,9 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 #if defined(__linux__) && defined(__GLIBC__)
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -80,9 +84,11 @@ struct FreeRange {
 struct Slab {
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapped_ptr = nullptr;
   std::uint64_t base_bda = 0;
   std::uint64_t size = 0;
   std::uint64_t backing_size = 0;
+  std::uint32_t heap_index = 0;
   bool dedicated = false;
   std::vector<FreeRange> free_list;
 };
@@ -253,7 +259,9 @@ struct DecodeWait {
       missed = vkGetFenceStatus(device, fence) != VK_NOT_READY;
       if (!missed) {
         while (Clock::now() < limit && vkGetFenceStatus(device, fence) == VK_NOT_READY) {
-#if defined(__x86_64__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+          _mm_pause();
+#elif defined(__x86_64__)
           __builtin_ia32_pause();
 #endif
         }
@@ -348,6 +356,7 @@ struct VkCtx {
   rwkv::vk::DeviceCaps caps;
   bool has_memory_budget = false;
   bool has_pci_bus_info = false;
+  bool allow_shared_mem = false;
   std::atomic<bool> device_lost{false};
   std::string pci_bus_id;
 
@@ -372,6 +381,7 @@ struct VkCtx {
   std::unordered_map<std::uint64_t, AllocRecord> allocs;
   std::uint64_t total_allocated_bytes = 0;
   std::uint64_t total_slab_bytes = 0;
+  std::uint64_t heap_slab_bytes[VK_MAX_MEMORY_HEAPS]{};
 
   // Persistent mapped staging buffer for H2D/D2H transfers (64 MiB ring buffer).
   VkBuffer staging_buf = VK_NULL_HANDLE;
@@ -409,27 +419,12 @@ struct VkCtx {
   std::uint64_t next_graph_id = 1;
   std::unordered_map<std::uint64_t, std::unique_ptr<VkGraph>> graphs;
 
-  std::uint32_t find_mem_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
-                              VkMemoryPropertyFlags preferred = 0) const {
-    if (preferred != 0) {
-      for (std::uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((type_bits & (1u << i)) &&
-            (mem_props.memoryTypes[i].propertyFlags & (required | preferred)) == (required | preferred)) {
-          return i;
-        }
-      }
-    }
-    for (std::uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-      if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & required) == required) {
-        return i;
-      }
-    }
-    throw std::runtime_error("rwkv-vulkan: no suitable memory type found");
-  }
-
   void create_buffer_bda(std::uint64_t size, VkBufferUsageFlags usage,
                          VkMemoryPropertyFlags mem_flags, VkMemoryPropertyFlags mem_prefer,
-                         VkBuffer& out_buf, VkDeviceMemory& out_mem, std::uint64_t& out_bda) {
+                         VkBuffer& out_buf, VkDeviceMemory& out_mem, std::uint64_t& out_bda,
+                         bool allow_shared_fallback = false,
+                         std::uint32_t* out_heap_index = nullptr,
+                         VkMemoryPropertyFlags* out_mem_props = nullptr) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -442,13 +437,30 @@ struct VkCtx {
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device, out_buf, &req);
 
+    const auto candidates = rwkv::vk::rank_memory_types(
+        mem_props, req.memoryTypeBits, mem_flags, mem_prefer, allow_shared_fallback);
+    if (candidates.empty()) {
+      vkDestroyBuffer(device, out_buf, nullptr);
+      out_buf = VK_NULL_HANDLE;
+      throw std::runtime_error("rwkv-vulkan: no suitable memory type found");
+    }
+
     VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.pNext = &afi;
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = find_mem_type(req.memoryTypeBits, mem_flags, mem_prefer);
-    if (vkAllocateMemory(device, &ai, nullptr, &out_mem) != VK_SUCCESS) {
+    bool allocated = false;
+    std::uint32_t chosen_type = 0;
+    for (std::uint32_t mem_type : candidates) {
+      ai.memoryTypeIndex = mem_type;
+      if (vkAllocateMemory(device, &ai, nullptr, &out_mem) == VK_SUCCESS) {
+        chosen_type = mem_type;
+        allocated = true;
+        break;
+      }
+    }
+    if (!allocated) {
       vkDestroyBuffer(device, out_buf, nullptr);
       out_buf = VK_NULL_HANDLE;
       throw std::runtime_error("rwkv-vulkan: vkAllocateMemory failed");
@@ -459,6 +471,12 @@ struct VkCtx {
       out_buf = VK_NULL_HANDLE;
       out_mem = VK_NULL_HANDLE;
       throw std::runtime_error("rwkv-vulkan: vkBindBufferMemory failed");
+    }
+    if (out_heap_index != nullptr) {
+      *out_heap_index = mem_props.memoryTypes[chosen_type].heapIndex;
+    }
+    if (out_mem_props != nullptr) {
+      *out_mem_props = mem_props.memoryTypes[chosen_type].propertyFlags;
     }
     VkBufferDeviceAddressInfo bdi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bdi.buffer = out_buf;
@@ -476,15 +494,37 @@ struct VkCtx {
     }
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device, staging_buf, &req);
+    // Prefer HOST_CACHED coherent RAM so CPU D2H readbacks (logits, tokens, state)
+    // run at cached DRAM speed instead of uncached write-combining (USWC) speed.
+    const auto candidates = rwkv::vk::rank_memory_types(
+        mem_props, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (candidates.empty()) {
+      vkDestroyBuffer(device, staging_buf, nullptr);
+      staging_buf = VK_NULL_HANDLE;
+      throw std::runtime_error("rwkv-vulkan: no suitable staging memory type found");
+    }
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = find_mem_type(
-        req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (vkAllocateMemory(device, &ai, nullptr, &staging_mem) != VK_SUCCESS) {
+    bool allocated = false;
+    for (std::uint32_t mem_type : candidates) {
+      ai.memoryTypeIndex = mem_type;
+      if (vkAllocateMemory(device, &ai, nullptr, &staging_mem) == VK_SUCCESS) {
+        allocated = true;
+        break;
+      }
+    }
+    if (!allocated) {
+      vkDestroyBuffer(device, staging_buf, nullptr);
+      staging_buf = VK_NULL_HANDLE;
       throw std::runtime_error("rwkv-vulkan: allocate staging memory failed");
     }
     if (vkBindBufferMemory(device, staging_buf, staging_mem, 0) != VK_SUCCESS) {
+      vkDestroyBuffer(device, staging_buf, nullptr);
+      vkFreeMemory(device, staging_mem, nullptr);
+      staging_buf = VK_NULL_HANDLE;
+      staging_mem = VK_NULL_HANDLE;
       throw std::runtime_error("rwkv-vulkan: bind staging memory failed");
     }
     if (vkMapMemory(device, staging_mem, 0, staging_size, 0, &staging_ptr) != VK_SUCCESS) {
@@ -848,6 +888,24 @@ struct VkCtx {
     return false;
   }
 
+  bool resolve_host_mapped_dst(const void* ptr, std::size_t bytes, void*& out_host_ptr) {
+    const std::uint64_t addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+    if (addr == 0) return false;
+    std::lock_guard<std::mutex> lk(alloc_mutex);
+    auto it = slabs_by_bda.upper_bound(addr);
+    if (it == slabs_by_bda.begin()) return false;
+    --it;
+    const Slab& slab = *slabs[it->second];
+    if (slab.mapped_ptr != nullptr && addr >= slab.base_bda && addr < slab.base_bda + slab.size) {
+      const std::uint64_t off = addr - slab.base_bda;
+      if (bytes <= slab.size - off) {
+        out_host_ptr = static_cast<std::uint8_t*>(slab.mapped_ptr) + off;
+        return true;
+      }
+    }
+    return false;
+  }
+
   void* alloc_device(std::size_t raw_bytes) {
     if (raw_bytes == 0) raw_bytes = kAllocAlign;
     const std::uint64_t size = align_up(static_cast<std::uint64_t>(raw_bytes), kAllocAlign);
@@ -884,14 +942,25 @@ struct VkCtx {
     slab->size = slab_size;
     slab->backing_size = backing_size;
     slab->dedicated = dedicated;
+    VkMemoryPropertyFlags chosen_mem_props = 0;
     create_buffer_bda(
         backing_size, 0,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-        slab->buffer, slab->memory, slab->base_bda);
+        slab->buffer, slab->memory, slab->base_bda,
+        allow_shared_mem, &slab->heap_index, &chosen_mem_props);
+    constexpr VkMemoryPropertyFlags kHostCoherentVis =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!caps.discrete && sizeof(void*) >= 8 &&
+        (chosen_mem_props & kHostCoherentVis) == kHostCoherentVis) {
+      if (vkMapMemory(device, slab->memory, 0, backing_size, 0, &slab->mapped_ptr) != VK_SUCCESS) {
+        slab->mapped_ptr = nullptr;
+      }
+    }
     // Keep live slab indices stable without growing the table on every burst.
     const auto hole = std::find(slabs.begin(), slabs.end(), nullptr);
     const std::size_t si = static_cast<std::size_t>(hole - slabs.begin());
     const std::uint64_t bda = slab->base_bda;
+    const std::uint32_t heap_idx = slab->heap_index;
     if (slab_size > size) {
       slab->free_list.push_back({size, slab_size - size});
     }
@@ -904,6 +973,9 @@ struct VkCtx {
     allocs[bda] = {si, 0, size};
     total_allocated_bytes += size;
     total_slab_bytes += backing_size;
+    if (heap_idx < VK_MAX_MEMORY_HEAPS) {
+      heap_slab_bytes[heap_idx] += backing_size;
+    }
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(bda));
   }
 
@@ -924,7 +996,17 @@ struct VkCtx {
     if (!slab->dedicated && !return_range(*slab, rec)) return;
     slabs_by_bda.erase(slab->base_bda);
     total_slab_bytes -= slab->backing_size;
+    if (slab->heap_index < VK_MAX_MEMORY_HEAPS) {
+      heap_slab_bytes[slab->heap_index] =
+          heap_slab_bytes[slab->heap_index] > slab->backing_size
+              ? heap_slab_bytes[slab->heap_index] - slab->backing_size
+              : 0;
+    }
     vkDestroyBuffer(device, slab->buffer, nullptr);
+    if (slab->mapped_ptr != nullptr) {
+      vkUnmapMemory(device, slab->memory);
+      slab->mapped_ptr = nullptr;
+    }
     vkFreeMemory(device, slab->memory, nullptr);
     slab.reset();
   }
@@ -1037,11 +1119,20 @@ struct VkCtx {
     for (auto& slab : slabs) {
       if (!slab) continue;
       if (slab->buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, slab->buffer, nullptr);
-      if (slab->memory != VK_NULL_HANDLE) vkFreeMemory(device, slab->memory, nullptr);
+      if (slab->memory != VK_NULL_HANDLE) {
+        if (slab->mapped_ptr != nullptr) {
+          vkUnmapMemory(device, slab->memory);
+          slab->mapped_ptr = nullptr;
+        }
+        vkFreeMemory(device, slab->memory, nullptr);
+      }
     }
     slabs.clear();
     slabs_by_bda.clear();
     allocs.clear();
+    total_allocated_bytes = 0;
+    total_slab_bytes = 0;
+    std::fill(std::begin(heap_slab_bytes), std::end(heap_slab_bytes), 0ull);
     vkDestroyDevice(device, nullptr);
     device = VK_NULL_HANDLE;
     // `instance` is owned by GlobalState::enum_instance (destroyed after contexts.clear()).
@@ -1150,6 +1241,8 @@ struct GlobalState {
     ctx->caps.vendor_id = props.vendorID;
     ctx->caps.device_id = props.deviceID;
     ctx->caps.discrete = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    ctx->allow_shared_mem = rwkv::vk::resolve_allow_shared_mem(
+        ctx->caps.discrete, std::getenv("RWKV_VULKAN_SHARED_MEM"));
     ctx->caps.shared_memory_bytes = props.limits.maxComputeSharedMemorySize;
     ctx->caps.max_push_constant_size = props.limits.maxPushConstantsSize;
     ctx->caps.max_wg_size_x = std::min(props.limits.maxComputeWorkGroupSize[0],
@@ -1238,8 +1331,12 @@ struct GlobalState {
 
     const bool disable_coop = rwkv::vk::coop_disabled_by_env();
     bool enable_coop = false;
+    // Tier 2 cooperative-matrix GEMMs use up to 256 invocations (8 subgroups of 32)
+    // and 30 KiB of shared memory for the baseline 64x128 / W8A16 tiles.
     if (!disable_coop && has_coop_ext && q_coop.cooperativeMatrix && ctx->caps.shader_f16 &&
-        ctx->caps.storage_16bit && q_v12.vulkanMemoryModel && ctx->caps.subgroup_size_control) {
+        ctx->caps.storage_16bit && q_v12.vulkanMemoryModel && ctx->caps.subgroup_size_control &&
+        ctx->caps.shared_memory_bytes >= 30720u && ctx->caps.max_wg_size_x >= 256u &&
+        p13.maxComputeWorkgroupSubgroups >= 8u) {
       auto query_coop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
           vkGetInstanceProcAddr(ctx->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
       if (query_coop) {
@@ -1370,8 +1467,9 @@ struct GlobalState {
 
     if (ctx->caps.coop_mat2) {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
+                   ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
@@ -1379,8 +1477,9 @@ struct GlobalState {
                    ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str());
     } else {
       std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
+                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s)\n",
                    idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
+                   ctx->allow_shared_mem ? 1 : 0,
                    ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                    ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
                    ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
@@ -2070,25 +2169,19 @@ cudaError_t cudaMemGetInfo(std::size_t* free_bytes, std::size_t* total_bytes) {
     VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
     if (ctx->has_memory_budget) mp2.pNext = &budget;
     vkGetPhysicalDeviceMemoryProperties2(ctx->physical, &mp2);
-    std::uint64_t best_free = 0;
-    std::uint64_t best_total = 0;
-    for (std::uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; ++i) {
-      const auto& heap = mp2.memoryProperties.memoryHeaps[i];
-      if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
-      if (heap.size > best_total) {
-        best_total = heap.size;
-        if (ctx->has_memory_budget) {
-          best_free = budget.heapBudget[i] > budget.heapUsage[i]
-                          ? budget.heapBudget[i] - budget.heapUsage[i]
-                          : 0;
-        } else {
-          std::lock_guard<std::mutex> lk(ctx->alloc_mutex);
-          best_free = heap.size > ctx->total_slab_bytes ? heap.size - ctx->total_slab_bytes : 0;
-        }
-      }
+    std::uint64_t slab_snapshot[VK_MAX_MEMORY_HEAPS]{};
+    if (!ctx->has_memory_budget) {
+      std::lock_guard<std::mutex> lk(ctx->alloc_mutex);
+      std::copy(std::begin(ctx->heap_slab_bytes), std::end(ctx->heap_slab_bytes),
+                std::begin(slab_snapshot));
     }
-    *free_bytes = static_cast<std::size_t>(best_free);
-    *total_bytes = static_cast<std::size_t>(best_total);
+    rwkv::vk::compute_device_memory_info(
+        mp2.memoryProperties,
+        ctx->has_memory_budget ? &budget : nullptr,
+        ctx->has_memory_budget ? nullptr : slab_snapshot,
+        ctx->allow_shared_mem,
+        free_bytes,
+        total_bytes);
     return set_err(cudaSuccess);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "cudaMemGetInfo: %s\n", e.what());
@@ -2180,6 +2273,14 @@ static cudaError_t memcpy_impl(void* dst, const void* src, std::size_t count,
       if (!ctx->resolve_bda(dst, db, doff)) return set_err(cudaErrorInvalidValue);
       if (s->capturing_graph != nullptr) {
         s->capturing_graph->capture_failed = true;
+      }
+      if (sync && !ctx->caps.discrete && s->capturing_graph == nullptr) {
+        void* host_dst = nullptr;
+        if (ctx->resolve_host_mapped_dst(dst, count, host_dst)) {
+          if (ctx->any_stream_pending()) ctx->sync_all();
+          std::memcpy(host_dst, src, count);
+          return set_err(cudaSuccess);
+        }
       }
       if (!sync && count <= 65536u && ((doff | count) & 3ull) == 0) {
         std::lock_guard<std::mutex> slk(s->mutex);
