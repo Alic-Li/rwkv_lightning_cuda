@@ -223,7 +223,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_DEVICE` | auto (first discrete GPU) | Select explicit Vulkan device index |
 | `RWKV_VULKAN_ALLOW_INTEGRATED` | `0` | Set `1` to allow integrated GPUs even when discrete GPUs exist |
 | `RWKV_VULKAN_SHARED_MEM` | `auto` (`1` on integrated/UMA, `0` on discrete) | Allow BDA slabs and `cudaMemGetInfo` budget queries to spill past small BIOS UMA carveouts into shared GPU system memory (`0`/`1`/`auto`) |
-| `RWKV_PTH_CHUNK_LOAD` | `auto` (`1` on integrated/UMA, `0` on discrete) | Stream `.pth` tensors in 32 MiB chunks during weight load instead of reading the entire archive into host RAM at once |
+| `RWKV_PTH_CHUNK_LOAD` | `auto` (`1` on integrated/UMA, `0` on discrete) | Stream `.pth` tensors in 32 MiB chunks during weight load instead of reading the entire archive into host RAM at once (`--chunk-load` CLI flag always enables streaming) |
 | `RWKV_VULKAN_DISABLE_VK14` | `0` | Set `1` to cap the runtime at Vulkan 1.2 and disable synchronization2 and 1.4 shaders |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 without capping the API version |

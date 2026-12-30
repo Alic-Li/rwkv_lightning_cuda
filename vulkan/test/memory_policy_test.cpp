@@ -27,6 +27,13 @@ void test_env_resolution() {
   require(!resolve_allow_shared_mem(/*discrete=*/false, "0"), "integrated override=0");
   require(!resolve_allow_shared_mem(/*discrete=*/false, "false"), "integrated override=false");
   require(!resolve_allow_shared_mem(/*discrete=*/false, "OFF"), "integrated override=OFF");
+
+  using rwkv::vk::resolve_pth_chunk_load;
+  require(!resolve_pth_chunk_load(/*cli=*/false, /*discrete=*/true, nullptr), "discrete pth default false");
+  require(resolve_pth_chunk_load(/*cli=*/false, /*discrete=*/false, nullptr), "integrated pth default true");
+  require(resolve_pth_chunk_load(/*cli=*/false, /*discrete=*/true, "1"), "discrete pth env=1");
+  require(!resolve_pth_chunk_load(/*cli=*/false, /*discrete=*/false, "0"), "integrated pth env=0");
+  require(resolve_pth_chunk_load(/*cli=*/true, /*discrete=*/false, "0"), "cli --chunk-load wins over env=0");
 }
 
 // Simulates Windows 11 WDDM on AMD Radeon 780M (gfx1103, e.g. Ryzen 7 H 255 / Lecoo N155A):
@@ -40,7 +47,7 @@ void test_windows_amd_igpu_spillover_and_budget() {
   mp.memoryHeaps[1] = {gib(16), 0};
   mp.memoryHeaps[2] = {mib(256), VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
 
-  mp.memoryTypeCount = 5;
+  mp.memoryTypeCount = 7;
   // Intentionally place the 256 MiB BAR type at index 0 to ensure heap-size ranking wins.
   mp.memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -61,6 +68,17 @@ void test_windows_amd_igpu_spillover_and_budget() {
   mp.memoryTypes[4] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                            VK_MEMORY_PROPERTY_PROTECTED_BIT,
                        0};
+  // VK_AMD_device_coherent_memory uncached types exposed by Windows AMD WDDM drivers
+  // (must be excluded so spillover never hits unenabled / GPU-L2-uncached memory).
+  mp.memoryTypes[5] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                           VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+                           VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD,
+                       0};
+  mp.memoryTypes[6] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+                           VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD,
+                       1};
 
   const std::uint32_t all_types = (1u << mp.memoryTypeCount) - 1u;
   const auto ranked = rwkv::vk::rank_memory_types(
