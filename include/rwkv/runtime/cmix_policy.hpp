@@ -17,16 +17,18 @@ inline bool allow_sparse_2560() {
 }
 
 // CUDA's per-layer limits extend the base no-fc range. A tune cache
-// can replace the measured W8 limits without changing the FP16 policy.
+// can replace the measured W8 limits, and fp16_limit allows GPU-tuned
+// FP16 thresholds while defaulting to 32 for Vulkan and untuned callers.
 inline CmixMode select_layer_cmix(bool enabled, int rows, int channels, int ffn,
-                                  GpuTensor::DType dtype, int w8_limit) {
+                                  GpuTensor::DType dtype, int w8_limit,
+                                  int fp16_limit = 32) {
   if (!enabled || rows <= 0 || dtype == GpuTensor::DType::Asym) return CmixMode::Dense;
   if (rows == 1) return CmixMode::NoFcOne;
   int limit = default_cmix_nofc_max_rows(channels);
   if (dtype == GpuTensor::DType::I8 && channels >= (allow_sparse_2560() ? 2560 : 4096)) {
     limit = std::max(limit, w8_limit);
   } else if (dtype == GpuTensor::DType::F16 && channels % 2560 == 0 && ffn % 1024 == 0) {
-    limit = 32;
+    limit = std::max(limit, fp16_limit);
   }
   return rows <= limit ? CmixMode::NoFcRows2 : CmixMode::Dense;
 }

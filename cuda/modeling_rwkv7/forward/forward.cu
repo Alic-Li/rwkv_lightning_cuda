@@ -774,6 +774,11 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
         ctx.mode == ForwardMode::Varlen &&
         use_wkv_fused_one && !ctx.use_wkv32 &&
         ctx.num_decode_seqs == ctx.num_seqs && rows == ctx.total_tokens;
+    const bool varlen_dplr_fused =
+        ctx.mode == ForwardMode::Varlen &&
+        use_wkv_fused_one && use_wkv_fused_seq && !ctx.use_wkv32 &&
+        ctx.num_seqs > ctx.num_decode_seqs && ctx.max_prefill_len >= 32 &&
+        rwkv7_wkv_fp16_uses_chunk_dplr(ctx.num_seqs - ctx.num_decode_seqs, ctx.max_prefill_len, H);
     if (ctx.mode == ForwardMode::Dense && use_wkv_fused_one && T == 1 && !ctx.use_wkv32) {
       const int profile_wkv_fused = profiler.begin(stream, "wkv_fused");
       rwkv7_wkv_fp16_one_fused_launch(
@@ -801,8 +806,18 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
           v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
           buf.y2, state.elapsed.p, ctx.d_slots);
       profiler.end(stream, profile_wkv_fused);
+    } else if (varlen_dplr_fused) {
+      const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_varlen");
+      rwkv7_wkv_fp16_varlen_fused_launch(
+          stream, ctx.num_seqs, ctx.num_decode_seqs, ctx.max_prefill_len, C, H, layer_state16,
+          ctx.d_cu_seqlens, ctx.d_slots,
+          buf.r, buf.w12, hp(w.att_w0),
+          buf.k, hp(w.att_k_k), hp(w.att_a0), buf.a12, hp(w.att_k_a),
+          v_use, hp(w.att_r_k), hp(w.att_ln_x_w), hp(w.att_ln_x_b), buf.g,
+          buf.y2, state.elapsed.p);
+      profiler.end(stream, profile_wkv_fused);
     } else if (ctx.mode == ForwardMode::Dense && T > 1 &&
-               (ctx.verify || (use_wkv_fused_seq && !ctx.use_wkv32 && !rwkv7_wkv_fp16_uses_chunk_dplr(B, T, H)))) {
+               (ctx.verify || (use_wkv_fused_seq && !ctx.use_wkv32))) {
       const int profile_wkv_fused = profiler.begin(stream, "wkv_fused_seq");
       rwkv7_wkv_fp16_seq_fused_launch(
           stream, B, T, C, H, layer_state16,
@@ -905,19 +920,29 @@ void enqueue_forward_body_shared(const ForwardBodyContext& ctx, bool capturing) 
             ? weights.cmix_sparse_max_rows_by_layer[static_cast<std::size_t>(layer)]
             : weights.cmix_sparse_max_rows;
     const CmixMode cmix_mode = select_layer_cmix(
-        *ctx.cmix_sparse != "off", rows, C, F, w.ffn_value_w->dtype, layer_sparse_max_rows);
+        *ctx.cmix_sparse != "off", rows, C, F, w.ffn_value_w->dtype,
+        layer_sparse_max_rows, weights.cmix_sparse_max_rows);
 
-    const bool fuse_ffn_key_relu2 =
+    const bool fuse_ffn_key_relu2_i8 =
         use_fuse_relu2 && cmix_mode == CmixMode::Dense &&
         !weights.cmix_stats.enabled && !ctx.packed_adapters && !ctx.uniform_adapter &&
         w.ffn_key_w->is_int8();
+    const bool fuse_ffn_key_relu2_f16 =
+        use_fuse_relu2 && cmix_mode == CmixMode::Dense &&
+        !weights.cmix_stats.enabled && !ctx.packed_adapters && !ctx.uniform_adapter &&
+        !w.ffn_key_w->is_quantized();
+    const bool fuse_ffn_key_relu2 = fuse_ffn_key_relu2_i8 || fuse_ffn_key_relu2_f16;
     const int profile_ffn_key = profiler.begin(stream, "ffn_key");
-    if (fuse_ffn_key_relu2) {
+    if (fuse_ffn_key_relu2_i8) {
       rwkv7_w8a16_linear_relu2_launch(
           stream, rows, C, F, buf.mixed, w.ffn_key_w->i8.p,
           reinterpret_cast<const half*>(w.ffn_key_w->scale.p),
           tensor_w8_layout(w.ffn_key_w),
           buf.hid, lt_workspace.p, lt_workspace.n);
+    } else if (fuse_ffn_key_relu2_f16) {
+      rwkv7_v3a_linear_f16_orig_relu2_launch(
+          stream, rows, C, F, buf.mixed, hp(w.ffn_key_w),
+          lt_workspace.p, lt_workspace.n, buf.hid);
     } else {
       linear_orig_layout_launch(stream, path, LinearGroup::FfnKey, rows, C, F, buf.mixed, w.ffn_key_w, lt_workspace.p, lt_workspace.n, buf.hid);
       miss_add(4, buf.mixed, buf.hid);

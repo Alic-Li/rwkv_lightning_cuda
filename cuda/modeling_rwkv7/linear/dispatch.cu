@@ -38,15 +38,11 @@ void linear_orig_layout_launch(
 
   const half* weight_orig = hp(weight_tensor);
   if (path.rows == 1) {
-    if (group == LinearGroup::AttC2C && K >= 2048) {
+    if (K >= 2048 && (K % 8 == 0)) {
       rwkv7_v3a_linear_orig_warp_u4_f16_launch(stream, M, K, N, x, weight_orig, y);
       return;
     }
     if (group == LinearGroup::FfnKey) {
-      if (K == 2560) {
-        rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 128, 2, true, y);
-        return;
-      }
       rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 128, 2, K <= 1024, y);
     } else {
       rwkv7_v3a_linear_orig_rows_exact_f16_launch(stream, M, K, N, x, weight_orig, 128, 2, group != LinearGroup::AttC2C || K < 2048, y);
