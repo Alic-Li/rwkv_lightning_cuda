@@ -10,9 +10,9 @@ namespace {
 // Compare the first B independent rows of the 65-row packed path with
 // the smaller kernels, including indexed state and the dispatch boundaries.
 void compare_decode(std::mt19937& rng, int batch, bool indexed, int offset, int v_offset,
-                    DecodeProjection projection = DecodeProjection::Standard) {
-  constexpr int rows = 65;
-  const int heads = projection == DecodeProjection::PackedGemm ? 64 : 3;
+                    DecodeProjection projection = DecodeProjection::Standard,
+                    int rows = 65, int default_heads = 3) {
+  const int heads = projection == DecodeProjection::PackedGemm ? 64 : default_heads;
   const int channels = heads * 64;
   const int state_size = channels * 64, stride = rows * channels;
   Buffer<half> inputs(13 * stride + 8), initial(rows * state_size + offset);
@@ -73,5 +73,11 @@ int main() {
     compare_decode(rng, batch, false, 0, 0, DecodeProjection::PackedGemm);
   compare_decode(rng, 8, false, 1, 0, DecodeProjection::PackedGemm);
   compare_decode(rng, 8, false, 0, 1, DecodeProjection::PackedGemm);
-  std::cout << "136 bitwise WKV decode state and output matches\n";
+  // The M5 W8 paired route needs at least 512 heads across the batch.
+  // Compare independent rows between two real 32-head paired workloads.
+  for (bool indexed : {false, true}) {
+    compare_decode(rng, 16, indexed, 0, 0, DecodeProjection::W8, 40, 32);
+    compare_decode(rng, 32, indexed, 0, 0, DecodeProjection::W8, 40, 32);
+  }
+  std::cout << "140 bitwise WKV decode state and output matches\n";
 }

@@ -63,6 +63,8 @@ endforeach()
 
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_cmix_mix_f16.comp"
     add_layer_norm_cmix_mix_f16_dense vulkan1.2 -DDENSE_ROWS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_cmix_mix_f16.comp"
+    add_layer_norm_cmix_mix_f16_indexed vulkan1.2 -DDENSE_ROWS -DINDEXED)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_tmix_mix6_f16.comp"
     add_layer_norm_tmix_mix6_f16_dense vulkan1.2 -DDENSE_ROWS)
 
@@ -86,6 +88,7 @@ foreach(_s IN ITEMS
     cmix_sparse_down_t512
     cmix_sparse_down_partials
     cmix_sparse_sum_w8
+    cmix_sparse_w8_rows
     cmix_sparse_sum_tiles
     cmix_sparse_sum64
     cmix_sparse_adapter)
@@ -94,6 +97,8 @@ endforeach()
 
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/mixing/shaders/cmix_sparse_down_partials.comp"
                 cmix_sparse_down_w8 vulkan1.2 -DW8A16)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/mixing/shaders/cmix_sparse_down_partials.comp"
+                cmix_sparse_down_w8_wide vulkan1.2 -DW8A16 -DWIDE)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemv_f16_kn_compact.comp"
                 cmix_sparse_down_compact vulkan1.2 -DSPARSE_PREACT)
 
@@ -116,6 +121,12 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_
                 rwkv7_wkv_fp16_one_fused_column4 vulkan1.2 -DDIRECT_PARAMS -DCOLUMN_STATE -DHEADS_PER_WG=4)
 
 # Linear / GEMM / GEMV
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_rows.comp"
+                linear_wagv_rank_out_rows vulkan1.2 -DDIRECT_PARAMS)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_tiled.comp"
+                linear_wagv_rank_in_tiled vulkan1.2)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_tiled.comp"
+                linear_wagv_rank_out_tiled vulkan1.2 -DRANK_OUT)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
                 linear_wagv_rank_out_f16_push vulkan1.2 -DDIRECT_PARAMS)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_f16.comp"
@@ -235,6 +246,31 @@ endforeach()
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_four_cols vulkan1.2 -DCOLS=4)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm.comp" w8a16_gemm_16x64 vulkan1.2 -DBM=16)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm.comp" w8a16_gemm_32x64 vulkan1.2 -DBM=32)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/quant_reduce.comp" quant_reduce_rkv vulkan1.2 -DRKV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_8 vulkan1.2 -DGEMV)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_12 vulkan1.2 -DBM=12 -DTM=6 -DTN=2 -DBK=8)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_16 vulkan1.2 -DBM=16 -DTM=4 -DTN=4 -DBK=16)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_24 vulkan1.2 -DBM=24 -DTM=6 -DTN=4 -DBK=8)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_32 vulkan1.2 -DBM=32 -DTM=8 -DTN=4 -DBK=8)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_40 vulkan1.2 -DBM=40 -DTM=5 -DTN=4 -DBK=16)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_blocked.comp" w8a16_blocked_48 vulkan1.2 -DBM=48 -DTM=6 -DTN=4 -DBK=8)
+set(_blocked64 "${_vk_root}/quant/shaders/w8a16_blocked.comp")
+set(_tile64 -DBM=64 -DTM=8 -DTN=4 -DBK=8)
+_rwkv_vk_shader("${_blocked64}" w8a16_blocked_64 vulkan1.2 ${_tile64})
+
+# Keep source builds usable with older Vulkan SDKs. Probe the actual
+# target and GLSL extension, including when cross-compiling.
+file(WRITE "${_vk_spirv_dir}/probe14.comp"
+     "#version 460\n#extension GL_EXT_expect_assume : require\nlayout(local_size_x=1) in; void main(){assumeEXT(gl_WorkGroupID.x < 65536);}")
+execute_process(COMMAND "${GLSL_COMPILER}" --target-env=vulkan1.4 -O
+                "${_vk_spirv_dir}/probe14.comp" -o "${_vk_spirv_dir}/probe14.spv"
+                RESULT_VARIABLE _vk14_result ERROR_QUIET)
+if(_vk14_result EQUAL 0)
+  _rwkv_vk_shader("${_blocked64}" w8a16_blocked_64_vk14 vulkan1.4 ${_tile64} -DFULL_TILE)
+  target_compile_definitions(rwkv7_fast_backend_core PRIVATE RWKV_VK14_SHADERS)
+else()
+  message(STATUS "glslc lacks Vulkan 1.4 shader support, using Vulkan 1.2 Tier 3 shaders")
+endif()
 foreach(_s IN ITEMS
     w8a16_gemm_coop
     w8a16_gemm_coop_small

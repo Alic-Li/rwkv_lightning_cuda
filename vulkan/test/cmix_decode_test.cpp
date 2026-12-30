@@ -75,8 +75,8 @@ static void check_policy() {
 
 // Dyadic inputs make the FP32 sums exact. Include an empty row, dense
 // tiles, both signed int8 extremes, and a partial smaller last batch.
-static void check_sparse_w8() {
-  constexpr int C = 512, F = 768, max_rows = 64;
+static void check_sparse_w8(int C) {
+  constexpr int F = 768, max_rows = 64;
   Buffer<half> x(max_rows * F), act(max_rows * F), scale(C), y((max_rows + 1) * C);
   Buffer<std::int8_t> w(F * C);
   rwkv7_fast_v4::DeviceBuffer<unsigned char> ws;
@@ -96,7 +96,7 @@ static void check_sparse_w8() {
   act.send();
   w.send();
   scale.send();
-  for (int rows : {1, 12, 64, 3}) {
+  for (int rows : {1, 5, 8, 12, 31, 32, 64, 3}) {
     std::fill(y.v.begin(), y.v.end(), half(-123));
     y.send();
     rwkv7_cmix_sparse_w8_launch(nullptr, rows, C, F, x.p, w.p, scale.p, y.p, ws);
@@ -126,7 +126,24 @@ static void check_sparse_w8() {
       }
     }
   }
-  std::cout << "4 exact sparse W8 CMix comparisons including guards\n";
+  if (rwkv::vk::caps().tiled_tier3() && rwkv::vk::caps().subgroup_shuffle &&
+      rwkv::vk::caps().subgroup_ballot) {
+    // Already squared activations must follow the unsplit KN GEMM's K order.
+    for (int i = 0; i < max_rows * F; ++i)
+      act.v[i] = half(i % 5 == 0 ? (i % 113) / 113.f : 0.f);
+    act.send();
+    rwkv7_w8a16_linear_launch(nullptr, max_rows, F, C, act.p, w.p, scale.p, W8BLayout::KN, y.p, ws.p, ws.n, 1);
+    y.receive();
+    const auto dense = y.v;
+    std::fill(y.v.begin(), y.v.end(), half(-123));
+    y.send();
+    if (!rwkv7_cmix_sparse_w8_rows(nullptr, max_rows, C, F, act.p, w.p, scale.p, y.p, true))
+      throw std::runtime_error("missing ordered sparse W8 CMix pipeline");
+    y.receive();
+    if (std::memcmp(dense.data(), y.v.data(), dense.size() * sizeof(half)))
+      throw std::runtime_error("ordered sparse W8 CMix mismatch");
+  }
+  std::cout << "8 exact sparse W8 CMix comparisons including guards\n";
 }
 
 // Compare the uniform path with the generic path using identity slots.
@@ -198,7 +215,10 @@ static void check_cmix(std::mt19937& rng, int rows, int channels, int offset, in
 int main(int argc, char** argv) {
   check_policy();
   if (argc == 2 && std::strcmp(argv[1], "--policy-only") == 0) return 0;
-  if (rwkv::vk::caps().subgroup_ballot) check_sparse_w8();
+  if (rwkv::vk::caps().subgroup_ballot) {
+    check_sparse_w8(512);
+    if (rwkv::vk::caps().tiled_tier3()) check_sparse_w8(2048);
+  }
   std::mt19937 rng(37);
   int comparisons = 0;
   for (int split : {0, 4}) {

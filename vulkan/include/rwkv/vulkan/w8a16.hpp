@@ -19,6 +19,10 @@ enum class W8BLayout {
 // subdivide these logical tiles into smaller physical workgroups.
 std::uint32_t rwkv7_w8a16_base_wgs(int M, int N, W8BLayout layout);
 
+// Automatic dense Tier 3 KN plan for the ordered sparse prefill path
+// (M >= 128, K divisible by 256, N divisible by 512).
+int rwkv7_w8a16_kn_prefill_splits(int M, int K, int N);
+
 // Vulkan accepts positive K/N and raw NK/KN layouts. PackedNK is rejected.
 // Concurrent launches require separate output and split-K workspace.
 // With split4 requested, a nonzero return address replaces y. Its four

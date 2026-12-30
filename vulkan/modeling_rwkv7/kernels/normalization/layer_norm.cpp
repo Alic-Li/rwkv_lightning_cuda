@@ -28,6 +28,10 @@ static const std::uint32_t kAddLayerNormTmixMix6F16Spv[] = {
 #include "add_layer_norm_tmix_mix6_f16.spv.inc"
 };
 
+static const std::uint32_t kIndexedCmixSpv[] = {
+#include "add_layer_norm_cmix_mix_f16_indexed.spv.inc"
+};
+
 static const std::uint32_t kDenseCmixSpv[] = {
 #include "add_layer_norm_cmix_mix_f16_dense.spv.inc"
 };
@@ -270,9 +274,18 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
     rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
     return;
   }
-  if (rows <= 16 && !slot_indices && C % 8 == 0 && C <= 4096 && (mask & 15u) == 0 &&
+  if (rows <= 16 && (!slot_indices || caps.apple_tier3()) && C % 8 == 0 && C <= 4096 && (mask & 15u) == 0 &&
       caps.subgroup_size == 32u && caps.min_subgroup == 32u && caps.max_subgroup == 32u) {
-    if (parts.address) {
+    // On KosmicKrisp the generic row reduction rounds differently. Keep
+    // indexed and contiguous decode on the same reduction and prefetch layout.
+    if (slot_indices) {
+      static const auto indexed = rwkv::vk::get_pipeline(
+          "rwkv7_add_layer_norm_cmix_mix_indexed", kIndexedCmixSpv,
+          sizeof(kIndexedCmixSpv) / sizeof(std::uint32_t), sizeof(pc));
+      static const auto split = split_pipeline(
+          "rwkv7_add_layer_norm_cmix_mix_indexed_split4", kIndexedCmixSpv, sizeof(pc));
+      rwkv::vk::dispatch(stream, parts.address ? split : indexed, &pc, sizeof(pc), pc.rows);
+    } else if (parts.address) {
       static const auto fused = split_pipeline(
           "rwkv7_add_layer_norm_cmix_mix_dense_split4", kDenseCmixSpv, sizeof(pc));
       rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), pc.rows);
@@ -347,7 +360,9 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
   const auto mask = params.x | params.residual | params.shift_state | params.weight | params.bias |
       params.x_r | params.x_w | params.x_k | params.x_v | params.x_a | params.x_g |
       params.x_out | params.out_r | params.out_w | params.out_k | params.out_v | params.out_a | params.out_g;
-  const bool prefetch_parts = parts.address && C == 4096 &&
+  // The constant-width prefetch shader contracts the variance reduction
+  // differently on Apple. Use the ordinary split residual pipelines there.
+  const bool prefetch_parts = parts.address && C == 4096 && !rwkv::vk::caps().apple_tier3() &&
       (parts.planes == 5 || (parts.planes == 2 && rows >= 33 && rows <= 64));
   if ((!parts.address || parts.planes == 2 || prefetch_parts) && !slot_indices && C % 8 == 0 && C <= 4096 &&
       std::uint32_t(rows) <= kMaxGrid && (mask & 15u) == 0 &&

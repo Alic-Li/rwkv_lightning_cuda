@@ -91,7 +91,11 @@ void main() {
 #ifdef DENSE_ROWS
   const uint c_octs = pc.C >> 3;
   const uint row = gl_WorkGroupID.x;
+#ifdef INDEXED
+  const int slot = I32In(pc.slot_indices).d[row];
+#else
   const int slot = int(row);
+#endif
   // Read independent inputs before the two row reductions.
   uvec4 weights[2], biases[2], mixes[2], previous[2];
   [[unroll]] for (uint k = 0u; k < 2u; ++k) {
@@ -100,7 +104,11 @@ void main() {
       weights[k] = Uvec4In(pc.weight).d[co];
       biases[k] = Uvec4In(pc.bias).d[co];
       mixes[k] = Uvec4In(pc.x_k).d[co];
+#ifdef INDEXED
+      if (slot >= 0) previous[k] = Uvec4RW(pc.shift_state + uint64_t(slot) * c64 * 2ul).d[co];
+#else
       previous[k] = Uvec4RW(pc.shift_state).d[row * c_octs + co];
+#endif
     }
   }
 #else
@@ -170,7 +178,9 @@ void main() {
             uvec2 yb_hi = pack_f16x4((v_hi[k] - mean) * rstd * unpack_f16x4(wu.zw) + unpack_f16x4(bu.zw));
             vec4 y_lo = unpack_f16x4(yb_lo);
             vec4 y_hi = unpack_f16x4(yb_hi);
-#ifndef DENSE_ROWS
+#ifdef INDEXED
+            if (slot < 0) pr = uvec4(yb_lo, yb_hi);
+#elif !defined(DENSE_ROWS)
             uvec4 pr = (slot >= 0) ? Uvec4RW(sh_row + off).d[0] : uvec4(yb_lo, yb_hi);
 #endif
             Uvec4Out(xo_row + off).d[0] = uvec4(pack_f16x4(v_lo[k]), pack_f16x4(v_hi[k]));

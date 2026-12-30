@@ -16,6 +16,7 @@
 #include "projection.vk.hpp"
 #include "sparse_ffn.vk.hpp"
 #include "transform.vk.hpp"
+#include "time_channel_mix.vk.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
 #include "weights.hpp"
 
@@ -720,6 +721,45 @@ static void check_rank_out_residual(std::mt19937& rng, int m, int n, int k = 96,
   }
 }
 
+void rwkv7_vk_act_f16_launch(cudaStream_t, const half*, half*, std::uint64_t, int);
+
+// Compare the fused path with separate half-rounded projections and activations.
+// Include a partial row tile and four distinct inputs to the second projection.
+static void check_tiled_wagv() {
+  constexpr int m = 40, k = 1024, n = 128, d = m * n, h = m * k;
+  Buffer<half> x(h), w(k * n), first(h), mid(4 * d), ref(4 * d), out(4 * h), expected(4 * h);
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> sample(-0.25f, 0.25f);
+  for (auto* buf : {&x, &w, &first}) {
+    for (auto& v : buf->v) v = half(sample(rng));
+    buf->send();
+  }
+  rwkv7_v3a_linear_wagv_rank_in_f16_launch(
+      nullptr, m, k, n, n, n, n, x.p, x.p, x.p, first.p, w.p, w.p, w.p, w.p,
+      mid.p, mid.p + d, mid.p + 2 * d, mid.p + 3 * d, nullptr, false, false, true);
+  rwkv7_v3a_linear_f16_orig_launch(nullptr, m, k, n, x.p, w.p, ref.p + d);
+  rwkv7_v3a_linear_f16_orig_launch(nullptr, m, k, n, first.p, w.p, ref.p + 3 * d);
+  rwkv7_vk_act_f16_launch(nullptr, ref.p + d, ref.p, d, 1);
+  rwkv7_vk_act_f16_launch(nullptr, ref.p + d, ref.p + 2 * d, d, 2);
+  mid.receive();
+  ref.receive();
+  if (std::memcmp(mid.v.data(), ref.v.data(), mid.v.size() * sizeof(half)))
+    throw std::runtime_error("tiled rank-in activation mismatch");
+
+  rwkv7_v3a_linear_wagv_rank_out_f16_launch(
+      nullptr, m, k, n, n, n, n, mid.p, mid.p + d, mid.p + 2 * d, mid.p + 3 * d,
+      w.p, w.p, w.p, w.p, x.p, first.p, w.p,
+      out.p, out.p + h, out.p + 2 * h, out.p + 3 * h, false, false, true);
+  for (int i = 0; i < 4; ++i)
+    rwkv7_v3a_linear_f16_orig_launch(nullptr, m, n, k, ref.p + i * d, w.p, expected.p + i * h);
+  rwkv7_tmix_vres_gate_launch(nullptr, m, 1, k, x.p, first.p, w.p, expected.p + 3 * h, expected.p + 3 * h);
+  out.receive();
+  expected.receive();
+  if (std::memcmp(out.v.data(), expected.v.data(), out.v.size() * sizeof(half)))
+    throw std::runtime_error("tiled rank-out gate mismatch");
+  std::cout << "Bitwise tiled WAGV projections, activations and gate\n";
+}
+
 int main(int argc, char** argv) {
   // Wave64 must cover every stripe, including the second 32 lanes.
   // Use a separate seed to preserve the existing projection cases.
@@ -728,6 +768,7 @@ int main(int argc, char** argv) {
     for (int k : {2560, 4096}) check_rank_in(rank_rng, m, k, {32, 36, 96, 64});
   std::cout << "12 exact low-rank input shapes including output guards\n";
   if (argc == 2 && std::strcmp(argv[1], "--rank-in-only") == 0) return 0;
+  if (rwkv::vk::caps().tiled_tier3()) check_tiled_wagv();
   check_finite_weights();
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Row);
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Fragment);
@@ -840,4 +881,8 @@ int main(int argc, char** argv) {
     check_rank_out_residual(rng, m, 96, 320, 0, true);
   }
   std::cout << "35 bitwise wide rank-out comparisons and 7 in-place residuals\n";
+  if (rwkv::vk::caps().tiled_tier3()) {
+    for (int m : {16, 24, 32}) compare_rank_out_columns(rng, m, 256);
+    std::cout << "3 bitwise Tier 3 rank-out comparisons with column guards\n";
+  }
 }

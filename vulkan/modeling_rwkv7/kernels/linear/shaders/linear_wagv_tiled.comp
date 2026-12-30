@@ -1,0 +1,97 @@
+// Tier 3 WAG(V), 32 x 32 outputs, 8-wide K steps. Keep the same half
+// rounding points as the separate projection, activation and gate passes.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer X { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Half { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Y { float16_t d[]; };
+#ifdef RANK_OUT
+#include "rank_out_params.glsl"
+#else
+layout(push_constant, std430) uniform RankInParams {
+  uint64_t x[4], wt[4], y[4];
+  uint R[4], M, K;
+} p;
+
+float activate(uint group, float v) {
+  if (group == 0) {
+    const float e = exp(-2.0 * min(abs(v), 20.0));
+    const float t = (1.0 - e) / (1.0 + e);
+    return v < 0.0 ? -t : t;
+  }
+  if (group == 2) {
+    const float e = exp(-abs(v));
+    return v >= 0.0 ? 1.0 / (1.0 + e) : e / (1.0 + e);
+  }
+  return v;
+}
+#endif
+
+shared float16_t output_tile[32][32];
+shared f16vec4 sa[2][32], sb[2][32];
+
+void main() {
+  const uint group = gl_WorkGroupID.z;
+#ifdef RANK_OUT
+  RankOutParams p = RankOutParams(pc.params);
+  const uint K = p.K[group], N = p.C;
+#else
+  const uint K = p.K, N = p.R[group];
+#endif
+  const uint m0 = gl_WorkGroupID.y * 32, n0 = gl_WorkGroupID.x * 32;
+  if (n0 >= N) return;
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid % 8, ty = tid / 8;
+  const uint r = tid / 2, c = tid % 2;
+  float sum[4][4];
+  [[unroll]] for (int i = 0; i < 4; ++i)
+    [[unroll]] for (int j = 0; j < 4; ++j) sum[i][j] = 0.0;
+
+  for (uint k = 0; k < K / 4; k += 2) {
+    sa[c][r] = X(p.x[group]).d[min(m0 + r, p.M - 1) * (K / 4) + k + c];
+    sb[c][r] = X(p.wt[group]).d[min(n0 + r, N - 1) * (K / 4) + k + c];
+    barrier();
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+      f16vec4 a[4], b[4];
+      [[unroll]] for (int i = 0; i < 4; ++i) {
+        a[i] = sa[l][ty + i * 8];
+        b[i] = sb[l][tx + i * 8];
+      }
+      [[unroll]] for (int z = 0; z < 4; ++z)
+        [[unroll]] for (int i = 0; i < 4; ++i)
+          [[unroll]] for (int j = 0; j < 4; ++j)
+            sum[i][j] = fma(float(a[i][z]), float(b[j][z]), sum[i][j]);
+    }
+    barrier();
+  }
+  // A shared half tile materializes the intermediate rounding before
+  // nonlinearities and lets lanes write contiguous columns.
+  [[unroll]] for (uint i = 0; i < 4; ++i)
+    [[unroll]] for (uint j = 0; j < 4; ++j)
+      output_tile[ty + i * 8][tx + j * 8] = float16_t(sum[i][j]);
+  barrier();
+  const uint n = n0 + tid % 32;
+  if (n >= N) return;
+  for (uint row = tid / 32; row < 32; row += 2) {
+    const uint m = m0 + row;
+    if (m >= p.M) break;
+    const uint idx = m * N + n;
+    float value = float(output_tile[row][tid % 32]);
+#ifdef RANK_OUT
+    if (group == 3) {
+      const float v = float(Half(p.v).d[idx]), first = float(Half(p.v_first).d[idx]);
+      const float gate = 1.0 / (1.0 + exp(-(float(Half(p.v0).d[n]) + value)));
+      value = fma(first - v, gate, v);
+    }
+#else
+    value = activate(group, value);
+#endif
+    Y(p.y[group]).d[idx] = float16_t(value);
+  }
+}

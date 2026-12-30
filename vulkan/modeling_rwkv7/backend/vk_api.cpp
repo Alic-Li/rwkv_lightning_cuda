@@ -55,6 +55,7 @@ void apple_configure_default_icd(const std::string& exe_dir) {
   const std::string candidates[] = {
       exe_dir.empty() ? std::string() : exe_dir + "/share/vulkan/icd.d/libkosmickrisp_icd.json",
       "/usr/local/share/vulkan/icd.d/libkosmickrisp_icd.json",
+      "/opt/homebrew/share/vulkan/icd.d/libkosmickrisp_icd.json",
   };
   for (const auto& c : candidates) {
     if (apple_file_exists(c)) {
@@ -83,8 +84,6 @@ void* open_loader() {
   if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0]) {
     candidates.push_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
   }
-  candidates.push_back("libMoltenVK.dylib");
-  candidates.push_back("/usr/local/lib/libMoltenVK.dylib");
   for (const auto& path : candidates) {
     if (void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) return h;
   }
@@ -111,7 +110,11 @@ bool load_vulkan(std::string* error) {
   std::call_once(once, [] {
     void* library = open_loader();
     if (library == nullptr) {
+#if defined(__APPLE__)
+      failure = "no libvulkan.1.dylib found: install the Vulkan loader and KosmicKrisp";
+#else
       failure = "no Vulkan loader found (libvulkan.so.1 / vulkan-1.dll): install the GPU's Vulkan driver";
+#endif
       return;
     }
     std::string missing;

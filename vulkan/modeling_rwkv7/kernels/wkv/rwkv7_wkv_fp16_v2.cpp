@@ -298,7 +298,12 @@ void rwkv7_wkv_fp16_one_fused_launch(
     // the recurrent state must support aligned half pairs.
     // At B16 only the W8 graph benefits from switching off the column path.
     const int first_pair_batch = projection == DecodeProjection::W8 ? 16 : 17;
-    if (B >= first_pair_batch && B < 48 && caps.subgroup_size == 32 && caps.subgroup_arithmetic &&
+    // Apple runs the column kernel faster on small grids. Its FP32
+    // epilogue also matches the packed fallback bitwise on KosmicKrisp.
+    // Retain the existing reduction order for large W8 decode grids.
+    const bool use_pair = !caps.apple_tier3() ||
+        (projection == DecodeProjection::W8 && B * H >= 512);
+    if (use_pair && B >= first_pair_batch && B < 48 && caps.subgroup_size == 32 && caps.subgroup_arithmetic &&
         (params.state & 3ull) == 0 && (params.v & 3ull) == 0) {
       static const auto pair = rwkv::vk::get_pipeline(
           "rwkv7_wkv_fp16_one_fused_pair", kWkvPairSpv,
@@ -306,7 +311,7 @@ void rwkv7_wkv_fp16_one_fused_launch(
       rwkv::vk::dispatch(stream, pair, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
       return;
     }
-    if (B <= 16 && rwkv::vk::caps().subgroup_size == 32) {
+    if ((B <= 16 || (caps.apple_tier3() && B < 48)) && caps.subgroup_size == 32) {
       static const auto column = rwkv::vk::get_pipeline(
           "rwkv7_wkv_fp16_one_fused_column", kWkvColumnSpv,
           sizeof(kWkvColumnSpv) / sizeof(std::uint32_t), sizeof(params));

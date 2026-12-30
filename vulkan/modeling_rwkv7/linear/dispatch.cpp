@@ -217,7 +217,8 @@ void linear_rkv_weight_launch(
       return;
     }
   } else if (wr->is_int8() && wk->is_int8() && wv->is_int8() && !w8a16_dequant_override_min_m()) {
-    if (M >= 1 && M <= 256) {
+    const auto& caps = rwkv::vk::caps();
+    if (M >= 1 && (M <= 256 || caps.tiled_tier3())) {
       workspace.resize(kW8AutoPartialBytes, "alloc W8 workspace");
       rwkv7_w8a16_linear_3way_launch(
           stream, M, K, N, xr, xk, xv,

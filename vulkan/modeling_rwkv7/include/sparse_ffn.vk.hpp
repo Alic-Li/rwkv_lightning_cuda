@@ -38,6 +38,11 @@ void rwkv7_cmix_sparse_down_relu_rows_t512_launch(
     cudaStream_t stream, int B, int T, int C, int F,
     const half* preact, const half* value_fc, half* out);
 
+// Single-pass Tier 3 kernel. Returns false without dispatching if unsupported.
+bool rwkv7_cmix_sparse_w8_rows(
+    cudaStream_t stream, int rows, int C, int F, const half* x,
+    const std::int8_t* weight_kn, const half* scales, half* out, bool activated);
+
 void rwkv7_cmix_sparse_w8_launch(
     cudaStream_t stream, int rows, int C, int F, const half* preact,
     const std::int8_t* weight_kn, const half* scales, half* out,

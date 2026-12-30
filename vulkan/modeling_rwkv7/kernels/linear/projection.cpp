@@ -283,6 +283,15 @@ static const std::uint32_t kLinearWagvRankInF16Spv[] = {
 #include "linear_wagv_rank_in_f16.spv.inc"
 };
 
+static const std::uint32_t kRankOutRowsSpv[] = {
+#include "linear_wagv_rank_out_rows.spv.inc"
+};
+static const std::uint32_t kRankInTiledSpv[] = {
+#include "linear_wagv_rank_in_tiled.spv.inc"
+};
+static const std::uint32_t kRankOutTiledSpv[] = {
+#include "linear_wagv_rank_out_tiled.spv.inc"
+};
 static const std::uint32_t kRankInB8Spv[] = {
 #include "linear_wagv_rank_in_b8.spv.inc"
 };
@@ -585,7 +594,9 @@ struct PipelineCache {
   rwkv::vk::PipelineHandle reduce_3way{};
   rwkv::vk::PipelineHandle linear_t_act{};
   rwkv::vk::PipelineHandle linear_t_vres{};
+  rwkv::vk::PipelineHandle rank_in_tiled{}, rank_out_tiled{};
   rwkv::vk::PipelineHandle rank_in[2]{};            // [m1]
+  rwkv::vk::PipelineHandle rank_out_rows{};
   rwkv::vk::PipelineHandle rank_out_b8{};
   rwkv::vk::PipelineHandle rank_out_wide[2]{};  // 4 or 2 long-rank columns per subgroup
   rwkv::vk::PipelineHandle rank_out[2][2]{};        // [m1][direct]
@@ -2053,6 +2064,16 @@ static bool use_rank_b8(DecodeProjection projection, std::uint32_t rows, std::ui
          caps.subgroup_size == 32 && caps.subgroup_size_control && caps.subgroup_arithmetic;
 }
 
+static void dispatch_rank_in_tiled(cudaStream_t stream, const RankInParams& params) {
+  auto& pipe = pipe_cache().rank_in_tiled;
+  if (!pipe.pipeline)
+    pipe = rwkv::vk::get_pipeline("linear_wagv_rank_in_tiled", kRankInTiledSpv,
+                                  std::size(kRankInTiledSpv), kRankInGemvBytes);
+  const auto rank = *std::max_element(std::begin(params.R), std::end(params.R));
+  rwkv::vk::dispatch(stream, pipe, &params, kRankInGemvBytes, ceil_div_u32(rank, 32),
+                     ceil_div_u32(params.M, 32), params.R[3] ? 4 : 3);
+}
+
 static void dispatch_rank_in_gemv(cudaStream_t stream, const RankInParams& params, int total_R,
                                   DecodeProjection projection) {
   if (use_rank_b8(projection, params.M, params.K) && total_R <= 4 * 512) {
@@ -2111,6 +2132,8 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
       dispatch_wagv_rank_in_coop(
           stream, params, 3u, M, K, Rmax, preact && point == nullptr,
           workspace, workspace_bytes, /*use_cm2=*/false);
+    } else if (preact && !point && K % 8 == 0 && rwkv::vk::caps().tiled_tier3()) {
+      dispatch_rank_in_tiled(stream, params);
     } else {
       dispatch_rank_in_gemv(stream, params, total_R, projection);
     }
@@ -2158,6 +2181,8 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
       dispatch_wagv_rank_in_coop(
           stream, params, 4u, M, K, Rmax, preact && point == nullptr,
           workspace, workspace_bytes, /*use_cm2=*/false);
+    } else if (preact && !point && K % 8 == 0 && rwkv::vk::caps().tiled_tier3()) {
+      dispatch_rank_in_tiled(stream, params);
     } else {
       dispatch_rank_in_gemv(stream, params, total_R, projection);
     }
@@ -2169,7 +2194,19 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
                               std::uint32_t groups, bool preact, DecodeProjection projection) {
   const auto M = params.M, C = params.C;
   const auto& caps = rwkv::vk::caps();
+  if (preact && caps.tiled_tier3() &&
+      std::all_of(params.K, params.K + groups, [](auto k) { return k % 8 == 0; })) {
+    auto& pipe = pipe_cache().rank_out_tiled;
+    if (!pipe.pipeline)
+      pipe = rwkv::vk::get_pipeline("linear_wagv_rank_out_tiled", kRankOutTiledSpv,
+                                    std::size(kRankOutTiledSpv), sizeof(PtrPC));
+    const PtrPC pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
+    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), ceil_div_u32(C, 32), ceil_div_u32(M, 32), groups);
+    return;
+  }
   const bool batch8 = use_rank_b8(projection, M, C);
+  const bool apple_wide = caps.apple_tier3() && M > 1 && M <= 32;
+  const bool pair = !apple_wide && (M < 8 || batch8);
   const bool preactivated_small = lr_cm2_enabled() && preact && M >= 16 && M < 48;
   const bool coop = caps.coop_f16 && M >= 48;
   // The direct CoopMat1 kernel leaves a 64-byte gap between K tiles.
@@ -2185,6 +2222,20 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
     if (groups == 4) full = full && ((params.v | params.v_first | params.v0) & 15u) == 0;
     return full;
   };
+  // Reuse each weight across eight rows without rounding the activation
+  // or changing the short-rank shuffle tree. Keep partial tiles on GEMV.
+  if (caps.tiled_tier3() && !preact && direct && M >= 16 && M <= 32 && M % 8 == 0 &&
+      C % 32 == 0 && C <= UINT32_MAX / M && C / 32 <= caps.max_wg_count[0] &&
+      caps.max_wg_size_x >= 256 &&
+      caps.subgroup_arithmetic && caps.subgroup_shuffle && aligned() &&
+      std::all_of(params.K, params.K + groups, [](auto k) { return k && k <= 256; })) {
+    auto& rows = pipe_cache().rank_out_rows;
+    if (!rows.pipeline)
+      rows = rwkv::vk::get_pipeline("linear_wagv_rank_out_rows", kRankOutRowsSpv,
+                                    std::size(kRankOutRowsSpv), sizeof(params), true);
+    rwkv::vk::dispatch(stream, rows, &params, sizeof(params), C / 32, M / 8, groups);
+    return;
+  }
   // For the 7.2B ranks, put the long gate first and use 128-wide
   // K steps. Every group still writes its own output plane.
   if (M >= 33u && M <= 64u && C == 4096u && preact && direct && lr_cm2_enabled() &&
@@ -2223,23 +2274,26 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
     pipe = get_rank_out_coop_pipe(preact, direct, full);
     gx = ceil_div_u32(C, 64u);
     gy = ceil_div_u32(M, 64u);
-  } else if ((M >= 9 || (M >= 2 && C == 4096 && caps.coop_mat2)) && M <= 15 &&
+  } else if ((apple_wide ||
+              ((M >= 9 || (M >= 2 && C == 4096 && caps.coop_mat2)) && M <= 15)) &&
              direct && C % 32u == 0 && caps.subgroup_size == 32 &&
-             C / (M < 8 || batch8 ? 16u : 32u) <= caps.max_wg_count[0] && aligned() &&
+             C / (pair ? 16u : 32u) <= caps.max_wg_count[0] && aligned() &&
              std::all_of(params.K, params.K + groups, [](auto k) { return k && k <= 512; }) &&
              std::any_of(params.K, params.K + groups, [](auto k) { return k > 128; })) {
     // Two columns per subgroup keep small batches busy. Short ranks
     // always cover 32 columns and discard any excess groups before loading.
-    const bool pair = M < 8 || batch8;
+    // The transposed shared-memory layout also works for four columns
+    // on Apple. The two-column variant is used only on CM2.
+    const bool transposed = batch8 || apple_wide;
     std::uint32_t cols = pair ? 2u : 4u;
-    auto& wide = batch8 ? pipe_cache().rank_out_b8 : pipe_cache().rank_out_wide[pair];
+    auto& wide = transposed ? pipe_cache().rank_out_b8 : pipe_cache().rank_out_wide[pair];
     if (wide.pipeline == VK_NULL_HANDLE) {
       VkSpecializationMapEntry entry{};
       const auto spec = make_uint_spec(&cols, &entry);
       wide = rwkv::vk::get_pipeline(
-          batch8 ? "linear_wagv_rank_out_b8" : pair ? "linear_wagv_rank_out_pair" : "linear_wagv_rank_out_wide",
-          batch8 ? kRankOutB8Spv : kRankOutWideSpv,
-          batch8 ? std::size(kRankOutB8Spv) : std::size(kRankOutWideSpv), sizeof(params),
+          transposed ? "linear_wagv_rank_out_b8" : pair ? "linear_wagv_rank_out_pair" : "linear_wagv_rank_out_wide",
+          transposed ? kRankOutB8Spv : kRankOutWideSpv,
+          transposed ? std::size(kRankOutB8Spv) : std::size(kRankOutWideSpv), sizeof(params),
           /*require_subgroup_32=*/true, &spec);
     }
     pipe = wide;
