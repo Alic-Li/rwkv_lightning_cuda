@@ -674,7 +674,7 @@ __device__ __forceinline__ W8FragB w8_dequant_raw(const uint8_t* tile, int strid
 // with 4x unrolled __ldcs loads for maximal DRAM MLP, zero loop barriers, minimal
 // SMEM (<=128B), 100% coalesced 128B warp loads, and exact FP32 accumulation.
 template <int MaxM, int WarpsPerCta = 2, bool FuseRelu2 = false>
-__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w8a16_packed_gemv_kernel(
+__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : (WarpsPerCta == 4 ? 10 : 4)) void w8a16_packed_gemv_kernel(
     int M,
     int K,
     int N,
@@ -784,7 +784,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w
 // 3-way fused PackedNK Warp-GEMV for M == 1 (blockIdx.y selects matrix 0/1/2),
 // eliminating 2 launches & 2 GPU pipeline drains per layer for att_r/k/v.
 template <int WarpsPerCta = 2>
-__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w8a16_packed_gemv_3way_m1_kernel(
+__global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 10) void w8a16_packed_gemv_3way_m1_kernel(
     int K,
     int N,
     const half* __restrict__ x0,
@@ -803,8 +803,6 @@ __global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w
   const int grp = static_cast<int>(blockIdx.y);
   const half* x = (grp == 0) ? x0 : ((grp == 1) ? x1 : x2);
   const std::int8_t* weight = (grp == 0) ? qw0 : ((grp == 1) ? qw1 : qw2);
-  const half* scales = (grp == 0) ? s0 : ((grp == 1) ? s1 : s2);
-  half* y = (grp == 0) ? y0 : ((grp == 1) ? y1 : y2);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -863,6 +861,8 @@ __global__ __launch_bounds__(WarpsPerCta * 32, WarpsPerCta == 2 ? 12 : 6) void w
   __syncthreads();
 
   if (warp == 0 && lane < 4) {
+    const half* scales = (grp == 0) ? s0 : ((grp == 1) ? s1 : s2);
+    half* y = (grp == 0) ? y0 : ((grp == 1) ? y1 : y2);
     const int out_n = nt * 64 + ns * 8 + lane * 2;
     const float2 sc = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + out_n)));
     float sum0 = 0.0f;
@@ -1601,90 +1601,180 @@ __device__ __forceinline__ void w8a16_mma_4w_bn64_core(
       return h2;
     }
   };
-  if constexpr (kRawTrans) {
-    float2 s_reg[N_GROUPS];
-    if (!split) {
+
+  if (!split) {
+    // Reuse dead A/B staging SMEM to transpose MMA fragments into row-major layout
+    // for 100% coalesced 128B/warp global stores (32.0/32 B vs 16.0/32 B direct stores).
+    // Stride BN+8 (4 banks/row) gives 0-BC half2 stores; BN+16 (8 banks/row) gives 0-BC uint2 stores.
+    constexpr int kOutStride = kRawTrans ? (BN + 16) : (BN + 8);
+    half* y_smem = reinterpret_cast<half*>(shared);
+    if constexpr (kRawTrans) {
+      float2 s_reg[N_GROUPS];
 #pragma unroll
       for (int p = 0; p < kRawPairs; ++p) {
         const int col = block_n + warp_n * (N_GROUPS * 8) + p * 16 + 4 * r;
         s_reg[2 * p]     = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col)));
         s_reg[2 * p + 1] = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col + 2)));
       }
-    }
 #pragma unroll
-    for (int m = 0; m < M_SUBS; ++m) {
-      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
-      const int row1 = row0 + 8;
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int lr0 = (warp_m * M_SUBS + m) * 16 + g;
+        const int lr1 = lr0 + 8;
 #pragma unroll
-      for (int p = 0; p < kRawPairs; ++p) {
-        const int col = block_n + warp_n * (N_GROUPS * 8) + p * 16 + 4 * r;
-        const W8FragC& te = acc[m][2 * p];
-        const W8FragC& to = acc[m][2 * p + 1];
-        if (row0 < M) {
-          if (split) {
-            float* dst = scratch + static_cast<std::int64_t>(row0) * N + col;
-            atomicAdd(dst + 0, te.value[0]);
-            atomicAdd(dst + 1, to.value[0]);
-            atomicAdd(dst + 2, te.value[1]);
-            atomicAdd(dst + 3, to.value[1]);
-          } else {
-            half* dst = y + static_cast<std::int64_t>(row0) * N + col;
-            *reinterpret_cast<half2*>(dst) =
-                apply_relu2(__floats2half2_rn(te.value[0] * s_reg[2 * p].x, to.value[0] * s_reg[2 * p].y));
-            *reinterpret_cast<half2*>(dst + 2) =
-                apply_relu2(__floats2half2_rn(te.value[1] * s_reg[2 * p + 1].x, to.value[1] * s_reg[2 * p + 1].y));
-          }
-        }
-        if (row1 < M) {
-          if (split) {
-            float* dst = scratch + static_cast<std::int64_t>(row1) * N + col;
-            atomicAdd(dst + 0, te.value[2]);
-            atomicAdd(dst + 1, to.value[2]);
-            atomicAdd(dst + 2, te.value[3]);
-            atomicAdd(dst + 3, to.value[3]);
-          } else {
-            half* dst = y + static_cast<std::int64_t>(row1) * N + col;
-            *reinterpret_cast<half2*>(dst) =
-                apply_relu2(__floats2half2_rn(te.value[2] * s_reg[2 * p].x, to.value[2] * s_reg[2 * p].y));
-            *reinterpret_cast<half2*>(dst + 2) =
-                apply_relu2(__floats2half2_rn(te.value[3] * s_reg[2 * p + 1].x, to.value[3] * s_reg[2 * p + 1].y));
-          }
+        for (int p = 0; p < kRawPairs; ++p) {
+          const int lc = warp_n * (N_GROUPS * 8) + p * 16 + 4 * r;
+          const W8FragC& te = acc[m][2 * p];
+          const W8FragC& to = acc[m][2 * p + 1];
+          const half2 h0a = apply_relu2(__floats2half2_rn(te.value[0] * s_reg[2 * p].x, to.value[0] * s_reg[2 * p].y));
+          const half2 h0b = apply_relu2(__floats2half2_rn(te.value[1] * s_reg[2 * p + 1].x, to.value[1] * s_reg[2 * p + 1].y));
+          const half2 h1a = apply_relu2(__floats2half2_rn(te.value[2] * s_reg[2 * p].x, to.value[2] * s_reg[2 * p].y));
+          const half2 h1b = apply_relu2(__floats2half2_rn(te.value[3] * s_reg[2 * p + 1].x, to.value[3] * s_reg[2 * p + 1].y));
+          uint2 u0, u1;
+          u0.x = *reinterpret_cast<const uint32_t*>(&h0a);
+          u0.y = *reinterpret_cast<const uint32_t*>(&h0b);
+          u1.x = *reinterpret_cast<const uint32_t*>(&h1a);
+          u1.y = *reinterpret_cast<const uint32_t*>(&h1b);
+          *reinterpret_cast<uint2*>(y_smem + lr0 * kOutStride + lc) = u0;
+          *reinterpret_cast<uint2*>(y_smem + lr1 * kOutStride + lc) = u1;
         }
       }
-    }
-  } else {
-    float2 s_reg[N_GROUPS];
-    if (!split) {
+    } else {
+      float2 s_reg[N_GROUPS];
 #pragma unroll
       for (int n = 0; n < N_GROUPS; ++n) {
         const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
         s_reg[n] = __half22float2(__ldg(reinterpret_cast<const half2*>(scales + col)));
       }
+#pragma unroll
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int lr0 = (warp_m * M_SUBS + m) * 16 + g;
+        const int lr1 = lr0 + 8;
+#pragma unroll
+        for (int n = 0; n < N_GROUPS; ++n) {
+          const int lc = (warp_n * N_GROUPS + n) * 8 + 2 * r;
+          const W8FragC& total = acc[m][n];
+          *reinterpret_cast<half2*>(y_smem + lr0 * kOutStride + lc) =
+              apply_relu2(__floats2half2_rn(total.value[0] * s_reg[n].x, total.value[1] * s_reg[n].y));
+          *reinterpret_cast<half2*>(y_smem + lr1 * kOutStride + lc) =
+              apply_relu2(__floats2half2_rn(total.value[2] * s_reg[n].x, total.value[3] * s_reg[n].y));
+        }
+      }
     }
+    __syncthreads();
+    const bool y_aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(y) | (static_cast<std::uintptr_t>(N) * sizeof(half))) & 15u) == 0;
+    if (y_aligned16) {
+      constexpr int kOutVec4 = BLOCK_M * (BN / 8);
 #pragma unroll
-    for (int m = 0; m < M_SUBS; ++m) {
-      const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
-      const int row1 = row0 + 8;
+      for (int idx = tid; idx < kOutVec4; idx += 128) {
+        const int lr = idx >> 3;
+        const int lc = (idx & 7) << 3;
+        const int gr = block_m + lr;
+        if (gr < M) {
+          *reinterpret_cast<uint4*>(y + static_cast<std::int64_t>(gr) * N + block_n + lc) =
+              *reinterpret_cast<const uint4*>(y_smem + lr * kOutStride + lc);
+        }
+      }
+    } else {
+      constexpr int kOutH2 = BLOCK_M * (BN / 2);
+      for (int idx = tid; idx < kOutH2; idx += 128) {
+        const int lr = idx >> 5;
+        const int lc = (idx & 31) << 1;
+        const int gr = block_m + lr;
+        if (gr < M) {
+          *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(gr) * N + block_n + lc) =
+              *reinterpret_cast<const half2*>(y_smem + lr * kOutStride + lc);
+        }
+      }
+    }
+  } else if constexpr (BLOCK_M <= 64) {
+    // Stage FP32 split-K partials through dead SMEM for coalesced 32-lane atomicAdd.
+    constexpr int kF32Stride = BN + 8;
+    float* f_smem = reinterpret_cast<float*>(shared);
+    if constexpr (kRawTrans) {
 #pragma unroll
-      for (int n = 0; n < N_GROUPS; ++n) {
-        const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
-        const W8FragC& total = acc[m][n];
-        if (row0 < M) {
-          if (split) {
-            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col, total.value[0]);
-            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col + 1, total.value[1]);
-          } else {
-            *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row0) * N + col) =
-                apply_relu2(__floats2half2_rn(total.value[0] * s_reg[n].x, total.value[1] * s_reg[n].y));
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int lr0 = (warp_m * M_SUBS + m) * 16 + g;
+        const int lr1 = lr0 + 8;
+#pragma unroll
+        for (int p = 0; p < kRawPairs; ++p) {
+          const int lc = warp_n * (N_GROUPS * 8) + p * 16 + 4 * r;
+          const W8FragC& te = acc[m][2 * p];
+          const W8FragC& to = acc[m][2 * p + 1];
+          *reinterpret_cast<float2*>(f_smem + lr0 * kF32Stride + lc)     = make_float2(te.value[0], to.value[0]);
+          *reinterpret_cast<float2*>(f_smem + lr0 * kF32Stride + lc + 2) = make_float2(te.value[1], to.value[1]);
+          *reinterpret_cast<float2*>(f_smem + lr1 * kF32Stride + lc)     = make_float2(te.value[2], to.value[2]);
+          *reinterpret_cast<float2*>(f_smem + lr1 * kF32Stride + lc + 2) = make_float2(te.value[3], to.value[3]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int lr0 = (warp_m * M_SUBS + m) * 16 + g;
+        const int lr1 = lr0 + 8;
+#pragma unroll
+        for (int n = 0; n < N_GROUPS; ++n) {
+          const int lc = (warp_n * N_GROUPS + n) * 8 + 2 * r;
+          const W8FragC& total = acc[m][n];
+          *reinterpret_cast<float2*>(f_smem + lr0 * kF32Stride + lc) = make_float2(total.value[0], total.value[1]);
+          *reinterpret_cast<float2*>(f_smem + lr1 * kF32Stride + lc) = make_float2(total.value[2], total.value[3]);
+        }
+      }
+    }
+    __syncthreads();
+    constexpr int kOutF32 = BLOCK_M * BN;
+    for (int idx = tid; idx < kOutF32; idx += 128) {
+      const int lr = idx >> 6;
+      const int lc = idx & 63;
+      const int gr = block_m + lr;
+      if (gr < M) {
+        atomicAdd(scratch + static_cast<std::int64_t>(gr) * N + block_n + lc,
+                  f_smem[lr * kF32Stride + lc]);
+      }
+    }
+  } else {
+    if constexpr (kRawTrans) {
+#pragma unroll
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
+        const int row1 = row0 + 8;
+#pragma unroll
+        for (int p = 0; p < kRawPairs; ++p) {
+          const int col = block_n + warp_n * (N_GROUPS * 8) + p * 16 + 4 * r;
+          const W8FragC& te = acc[m][2 * p];
+          const W8FragC& to = acc[m][2 * p + 1];
+          if (row0 < M) {
+            float* dst = scratch + static_cast<std::int64_t>(row0) * N + col;
+            atomicAdd(dst + 0, te.value[0]);
+            atomicAdd(dst + 1, to.value[0]);
+            atomicAdd(dst + 2, te.value[1]);
+            atomicAdd(dst + 3, to.value[1]);
+          }
+          if (row1 < M) {
+            float* dst = scratch + static_cast<std::int64_t>(row1) * N + col;
+            atomicAdd(dst + 0, te.value[2]);
+            atomicAdd(dst + 1, to.value[2]);
+            atomicAdd(dst + 2, te.value[3]);
+            atomicAdd(dst + 3, to.value[3]);
           }
         }
-        if (row1 < M) {
-          if (split) {
+      }
+    } else {
+#pragma unroll
+      for (int m = 0; m < M_SUBS; ++m) {
+        const int row0 = block_m + (warp_m * M_SUBS + m) * 16 + g;
+        const int row1 = row0 + 8;
+#pragma unroll
+        for (int n = 0; n < N_GROUPS; ++n) {
+          const int col = block_n + (warp_n * N_GROUPS + n) * 8 + 2 * r;
+          const W8FragC& total = acc[m][n];
+          if (row0 < M) {
+            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col, total.value[0]);
+            atomicAdd(scratch + static_cast<std::int64_t>(row0) * N + col + 1, total.value[1]);
+          }
+          if (row1 < M) {
             atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col, total.value[2]);
             atomicAdd(scratch + static_cast<std::int64_t>(row1) * N + col + 1, total.value[3]);
-          } else {
-            *reinterpret_cast<half2*>(y + static_cast<std::int64_t>(row1) * N + col) =
-                apply_relu2(__floats2half2_rn(total.value[2] * s_reg[n].x, total.value[3] * s_reg[n].y));
           }
         }
       }
@@ -1724,8 +1814,14 @@ __global__ __launch_bounds__(128, MIN_BLOCKS) void w8a16_mma_4w_bn64_3way_kernel
     W8ThreeWayParams params,
     int k_tiles_total) {
   const int grp = static_cast<int>(blockIdx.z);
+  // Compile-time constant indices keep params in constant/register storage instead
+  // of spilling the entire struct into per-thread local memory.
+  const half* x = (grp == 0) ? params.x[0] : ((grp == 1) ? params.x[1] : params.x[2]);
+  const std::int8_t* qw = (grp == 0) ? params.qw[0] : ((grp == 1) ? params.qw[1] : params.qw[2]);
+  const half* s = (grp == 0) ? params.s[0] : ((grp == 1) ? params.s[1] : params.s[2]);
+  half* y = (grp == 0) ? params.y[0] : ((grp == 1) ? params.y[1] : params.y[2]);
   w8a16_mma_4w_bn64_core<BLOCK_M, BK, STAGES, true, false>(
-      M, K, N, params.x[grp], params.qw[grp], params.s[grp], 0, k_tiles_total, params.y[grp], nullptr);
+      M, K, N, x, qw, s, 0, k_tiles_total, y, nullptr);
 }
 
 __global__ void w8a16_zero_f32_kernel(float* data, std::size_t count) {
@@ -1826,21 +1922,30 @@ void launch_mma_4w_bn64(
   int split_k = 1;
   const bool has_ws =
       workspace != nullptr && workspace_bytes >= static_cast<std::size_t>(M) * N * sizeof(float);
+  const int sm = std::max(1, cached_device_info().sm_count);
+  const int grid_tiles = n_tiles * m_tiles;
+  // Avoid applying a split_k tuned on launch_mma_8w<32,128> (when FuseRelu2=false)
+  // to the 2x-wider grid of FuseRelu2=true 4w_bn64<32,32>.
+  const bool tuned_on_other_kernel =
+      FuseRelu2 && M == 32 && (N % 128 == 0) && (!Packed || (N / 128) >= sm * 2);
   if (force_split_k > 0) {
     split_k = force_split_k;
   } else if (!has_ws) {
     split_k = 1;
+  } else if (const int tuned = tuned_on_other_kernel
+                                   ? 0
+                                   : lookup_tuned_split(K, N, Packed ? W8BLayout::PackedNK : W8BLayout::KN, M);
+             tuned > 0) {
+    split_k = tuned;
   } else {
-    const int sm = std::max(1, cached_device_info().sm_count);
-    const int grid_tiles = n_tiles * m_tiles;
     const int target_ctas = (M <= 64) ? (sm * 2) : sm;
     while (grid_tiles * split_k < target_ctas && split_k * 2 <= k_tiles_total / 4 &&
            static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
       split_k *= 2;
     }
-    // For very deep K (e.g. 7.2B FFN value K=16384 at M=128, or 2.9B K=10240 at M=256)
-    // with < 4 CTAs/SM, split_k=2 improves multi-wave occupancy while keeping scratch in L2.
-    if (split_k == 1 && (K >= 16384 || (K >= 10240 && M >= 256)) && grid_tiles < sm * 4 &&
+    // For deep K (e.g. 2.9B/7.2B FFN value K>=10240 at M>=64) with < 4 CTAs/SM,
+    // split_k=2 improves multi-wave occupancy while keeping scratch in L2.
+    if (split_k == 1 && (K >= 16384 || (K >= 10240 && M >= 64)) && grid_tiles < sm * 4 &&
         static_cast<std::size_t>(M) * N * sizeof(float) <= (4u << 20)) {
       split_k = 2;
     }
@@ -2062,6 +2167,23 @@ bool launch_sm80_w8a16_4w(
     return true;
   }
   if (!use_w8a16_prefill_4w()) return false;
+  // For 64 < M <= 96 (e.g. B=80..96), BM=32 uses 3 M-tiles (<=96 rows) instead of
+  // 2 BM=64 tiles (128 rows), cutting wasted M-padding by up to 25% while raising CTA count 1.5x.
+  // For 96 < M <= 128 on narrow N where BM=64 underfills SMs (< 2 CTAs/SM), BM=32 doubles
+  // CTA occupancy without incurring split-K atomicAdd/epilogue overhead.
+  const bool use_mid_bm32 =
+      use_w8a16_decode_4w() &&
+      ((M <= 96) || (M <= 128 && ((M + 63) / 64) * (N / 64) < sm * 2));
+  if (use_mid_bm32) {
+    if (packed) {
+      launch_mma_4w_bn64<32, 32, 4, 5, true, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    } else {
+      launch_mma_4w_bn64<32, 32, 4, 5, false, FuseRelu2>(
+          stream, M, K, N, x, qweight, scale, y, workspace, workspace_bytes, force_split_k);
+    }
+    return true;
+  }
   const bool use_bm128 =
       M >= 512 && use_w8a16_prefill_bm128() &&
       ((M + 127) / 128) * (N / 64) >= sm * 4;
@@ -2140,9 +2262,13 @@ void rwkv7_w8a16_linear_launch(
     // underutilization; the dedicated PackedNK Warp-GEMV hits ~90%+ peak DRAM BW.
     // For M >= 2, Tensor-Core mma<16> has higher throughput than scalar FMA GEMV.
     if (layout == W8BLayout::PackedNK && M == 1 && force_split_k == 0) {
-      const dim3 grid(static_cast<unsigned>(N / 8), 1, 1);
+      const int blocks = N / 8;
+      const int sm = std::max(1, cached_device_info().sm_count);
+      const dim3 grid(static_cast<unsigned>(blocks), 1, 1);
       if (use_w8a16_gemv_2w()) {
         w8a16_packed_gemv_kernel<1, 2, false><<<grid, 64, 0, stream>>>(M, K, N, x, qweight, scale, y);
+      } else if (blocks < sm * 10 && (K / 16) >= 32) {
+        w8a16_packed_gemv_kernel<1, 8, false><<<grid, 256, 0, stream>>>(M, K, N, x, qweight, scale, y);
       } else {
         w8a16_packed_gemv_kernel<1, 4, false><<<grid, 128, 0, stream>>>(M, K, N, x, qweight, scale, y);
       }
@@ -2336,9 +2462,13 @@ void rwkv7_w8a16_linear_relu2_launch(
   const int major = cached_device_info().compute_major;
   if (major >= 8 && (layout == W8BLayout::PackedNK || layout == W8BLayout::KN)) {
     if (layout == W8BLayout::PackedNK && M == 1 && force_split_k == 0) {
-      const dim3 grid(static_cast<unsigned>(N / 8), 1, 1);
+      const int blocks = N / 8;
+      const int sm = std::max(1, cached_device_info().sm_count);
+      const dim3 grid(static_cast<unsigned>(blocks), 1, 1);
       if (use_w8a16_gemv_2w()) {
         w8a16_packed_gemv_kernel<1, 2, true><<<grid, 64, 0, stream>>>(M, K, N, x, qweight, scale, y);
+      } else if (blocks < sm * 10 && (K / 16) >= 32) {
+        w8a16_packed_gemv_kernel<1, 8, true><<<grid, 256, 0, stream>>>(M, K, N, x, qweight, scale, y);
       } else {
         w8a16_packed_gemv_kernel<1, 4, true><<<grid, 128, 0, stream>>>(M, K, N, x, qweight, scale, y);
       }
@@ -2431,6 +2561,10 @@ void rwkv7_w8a16_linear_3way_launch(
       return;
     }
     if (M <= 32) {
+      launch_mma_4w_bn64_3way<32, 32, 4, 5>(stream, M, K, N, params);
+      return;
+    }
+    if (M > 64 && M <= 96) {
       launch_mma_4w_bn64_3way<32, 32, 4, 5>(stream, M, K, N, params);
       return;
     }

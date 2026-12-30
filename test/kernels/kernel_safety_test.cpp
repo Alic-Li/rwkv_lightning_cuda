@@ -132,10 +132,13 @@ void wkv(int B, int T) {
 }
 void wkv_albatross_large_fp16() {
   ScopedEnv dplr_guard("RWKV_WKV_DPLR");
+  // Default (unset) uses SM-normalized auto DPLR for T >= 32 on SM80+, while
+  // RWKV_WKV_DPLR=0 explicitly restores serial Albatross dithered recurrence.
   dplr_guard.set(nullptr);
-  // Default FP16 WKV must keep Albatross dithered recurrence (chunk_dplr is opt-in).
-  require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 64, 64), "chunk_dplr must default off");
-  require(!rwkv7_wkv_fp16_uses_chunk_dplr(4, 128, 64), "chunk_dplr must default off for batch prefill");
+  require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 16, 64), "chunk_dplr auto must stay off for T < 32");
+  dplr_guard.set("0");
+  require(!rwkv7_wkv_fp16_uses_chunk_dplr(1, 64, 64), "chunk_dplr=0 must disable chunk_dplr");
+  require(!rwkv7_wkv_fp16_uses_chunk_dplr(4, 128, 64), "chunk_dplr=0 must disable chunk_dplr for batch prefill");
 
   // Exercise Albatross faster3a_2607 kv_warp_pair (T>1, B*H=1280), kv_warp_pair (T=1, B*H=16000),
   // and kv_vector (T=1, B*H=20480, including negative inactive slot_indices) against exact B=1 one_w0.
