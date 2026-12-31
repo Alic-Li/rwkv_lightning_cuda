@@ -238,7 +238,7 @@ static void check_ffn_transpose(const Buffer<half>& kn) {
   // The 256-row plan already splits at K=8192. Use its first m rows
   // as an independent reference for all shorter two-plane projections.
   const char* option = std::getenv("RWKV_VULKAN_FFN_SPLIT_K");
-  const bool opt_in = option && std::strcmp(option, "2") == 0;
+  const bool split_decode = !option || !*option || std::strcmp(option, "2") == 0;
   const auto pad = (0ull - rwkv::vk::bda(ws.p)) & 255ull;
   rwkv7_vk_linear_f16_ws_launch(nullptr, 256, k, n, x.p, kn.p, false, ws.p, bytes, y.p, nullptr);
   y.receive();
@@ -271,13 +271,13 @@ static void check_ffn_transpose(const Buffer<half>& kn) {
       if (std::memcmp(y.v.data(), ref.data(), ref.size() * sizeof(half)) || partials != ref_partials)
         throw std::runtime_error("FFN transpose changed partials or output");
       if (!direct) {
-        const bool default_split = m <= 128 || m == 256;
-        const bool split = default_split || opt_in;
+        const bool generic_split = m <= 128 || m == 256;
+        const bool split = generic_split || split_decode;
         const std::size_t plane = m * n * sizeof(float);
         const std::size_t two_planes = 2 * plane + 256;
         const auto need = rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false, FfnDecode::Dense);
         if (need != (split ? two_planes : 0) ||
-            rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false) != (default_split ? two_planes : 0))
+            rwkv7_vk_linear_f16_splitk_bytes(m, k, n, false) != (generic_split ? two_planes : 0))
           throw std::runtime_error("FFN decode workspace size mismatch");
         const auto guard = [](unsigned char b) { return b == 0x5a; };
         if (!std::all_of(partials.begin(), partials.begin() + pad, guard) ||
@@ -347,21 +347,23 @@ static void check_attention_three_splits(const Buffer<half>& weight) {
   }
 }
 
-// Use two nonzero inputs per row so we can check every column at the real
-// 7.2B dimensions without doing a full CPU GEMM. The two terms lie on
-// opposite sides of the value projection's Split-K boundary.
-static void check_wide_cm2() {
+// Exercise both checkpoint widths with sparse, exactly representable
+// inputs so every output element can be checked without a CPU GEMM.
+static void check_wide_cm2(int c) {
   const auto& caps = rwkv::vk::caps();
   if (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u) return;
-  constexpr int c = 4096, f = 4 * c, rows = 256;
+  constexpr int rows = 256;
+  const int f = 4 * c;
   Buffer<half> weight(c * f), x(rows * f), y((rows + 1) * f);
-  Buffer<float> ws(5 * rows * c + 64);
+  Buffer<float> ws(9 * rows * c + 64);
   std::mt19937 rng(351);
   for (auto& w : weight.v) w = half((int(rng() % 31) - 15) / 16.f);
   weight.send();
-  check_ffn_compaction(weight);
-  check_ffn_transpose(weight);
-  check_attention_three_splits(weight);
+  if (c == 4096) {
+    check_ffn_compaction(weight);
+    check_ffn_transpose(weight);
+    check_attention_three_splits(weight);
+  }
   enum class Projection { Key, Value, ValueNoWorkspace, Rkv, Attention };
   for (auto op : {Projection::Key, Projection::Value, Projection::ValueNoWorkspace,
                   Projection::Rkv, Projection::Attention}) {
@@ -393,7 +395,8 @@ static void check_wide_cm2() {
       if (op == Projection::Rkv) {
         rwkv7_vk_linear_f16_3way_launch(nullptr, m, c, c, x.p, x.p + rows * c, x.p + 2 * rows * c,
             weight.p, weight.p + c * c, weight.p + 2 * c * c,
-            y.p, y.p + stride, y.p + 2 * stride);
+            y.p, y.p + stride, y.p + 2 * stride,
+            c == 4096 ? nullptr : ws.p, c == 4096 ? 0 : ws.v.size() * sizeof(float));
       } else if (op == Projection::Key) {
         rwkv7_vk_linear_f16_ws_relu_sq_launch(
             nullptr, m, c, f, x.p, weight.p, true, nullptr, 0, y.p);
@@ -526,7 +529,7 @@ static void check_rank_in(std::mt19937& rng, int m, int k, const std::array<int,
     rwkv7_v3a_linear_wagv_rank_in_f16_launch(
         nullptr, m, k, rank[0], rank[1], rank[2], rank[3],
         input(0), input(1), input(2), input(3), weight(0), weight(1), weight(2), weight(3),
-        output(0), output(1), output(2), output(3), nullptr, false, false, false,
+        output(0), output(1), output(2), output(3), false, false, false,
         planes ? ws.p : nullptr, planes ? bytes : 0, defer ? &reduction : nullptr,
         m == 8 && k == 4096 ? DecodeProjection::PackedGemm : DecodeProjection::Standard);
     const char* flag = std::getenv("RWKV_VULKAN_LR_CM2");
@@ -736,7 +739,7 @@ static void check_tiled_wagv() {
   }
   rwkv7_v3a_linear_wagv_rank_in_f16_launch(
       nullptr, m, k, n, n, n, n, x.p, x.p, x.p, first.p, w.p, w.p, w.p, w.p,
-      mid.p, mid.p + d, mid.p + 2 * d, mid.p + 3 * d, nullptr, false, false, true);
+      mid.p, mid.p + d, mid.p + 2 * d, mid.p + 3 * d, false, false, true);
   rwkv7_v3a_linear_f16_orig_launch(nullptr, m, k, n, x.p, w.p, ref.p + d);
   rwkv7_v3a_linear_f16_orig_launch(nullptr, m, k, n, first.p, w.p, ref.p + 3 * d);
   rwkv7_vk_act_f16_launch(nullptr, ref.p + d, ref.p, d, 1);
@@ -772,7 +775,8 @@ int main(int argc, char** argv) {
   check_finite_weights();
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Row);
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Fragment);
-  check_wide_cm2();
+  check_wide_cm2(4096);
+  check_wide_cm2(2560);
   check_vocabulary_head();
   check_wide_gate();
   std::mt19937 rng(816);
@@ -832,7 +836,9 @@ int main(int argc, char** argv) {
     check_rank_in(rng, 65, 4096, {0, 32, 0, 64});
     // The 7.2B gate and value end on half tiles with 64-column groups.
     for (int m : {8, 16, 32, 33}) check_rank_in(rng, m, 4096, {128, 128, 480, 96});
-    std::cout << "56 exact wide FP16 rank-in comparisons\n";
+    for (int m : {5, 7, 11, 13, 16, 32, 64, 128, 256})
+      check_rank_in(rng, m, 2560, {96, 96, 320, 64});
+    std::cout << "92 exact wide FP16 rank-in comparisons\n";
   }
   for (int m : {1, 4, 8, 12, 65, 128}) check_rank_out(rng, m, 72);
   for (int m : {16, 32, 33, 64, 128, 256}) check_rank_out_residual(rng, m, 72);

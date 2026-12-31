@@ -52,10 +52,6 @@ void rwkv7_w8a16_linear_3way_launch(
     void* workspace = nullptr, std::size_t workspace_bytes = 0,
     bool defer_rkv_barrier = false);
 
-void rwkv7_w8a16_dequant_nk_launch(
-    cudaStream_t stream, int K, int N,
-    const std::int8_t* q, const half* s, half* out_f16);
-
 // Lossless INT8 -> FP16 unpack (NK layout, K % 16 == 0). Every int8 value
 // [-128, 127] is represented exactly in FP16 with zero rounding error.
 void rwkv7_w8a16_unpack_nk_launch(

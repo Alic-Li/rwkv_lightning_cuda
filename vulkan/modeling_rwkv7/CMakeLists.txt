@@ -1,5 +1,4 @@
 set(_vk_root "${PROJECT_SOURCE_DIR}/vulkan")
-set(_vk_shader_inc "${CMAKE_CURRENT_SOURCE_DIR}/kernels/tensor/shaders")
 set(_vk_spirv_dir "${CMAKE_CURRENT_BINARY_DIR}/spirv")
 file(MAKE_DIRECTORY "${_vk_spirv_dir}")
 set(_vk_spirv_outputs "")
@@ -25,8 +24,8 @@ function(_rwkv_vk_shader source_abs out_name target_env)
   add_custom_command(
     OUTPUT "${_out}"
     COMMAND "${GLSL_COMPILER}" --target-env=${target_env} -fshader-stage=comp -O -mfmt=num ${ARGN}
-            "-I${_vk_shader_inc}" "${source_abs}" -o "${_out}"
-    DEPENDS "${source_abs}" ${_extra_deps} "${_vk_shader_inc}/common.glsl" "${_vk_shader_inc}/te_common.glsl"
+            "${source_abs}" -o "${_out}"
+    DEPENDS "${source_abs}" ${_extra_deps}
     COMMENT "glslc ${out_name}"
   )
   list(APPEND _vk_spirv_outputs "${_out}")
@@ -40,7 +39,6 @@ foreach(_s IN ITEMS
     bf16_to_f16_transpose_rows
     f16_transpose
     emb_ln0_bf16_to_f16
-    add_f16
     advance_i32
     advance_i32_indexed
     advance_i32_varlen
@@ -82,8 +80,6 @@ foreach(_s IN ITEMS
     tmix_mix6_varlen
     cmix_mix_varlen
     update_shift_state_varlen
-    cmix_sparse_up
-    cmix_sparse_copy_state
     cmix_sparse_down
     cmix_sparse_down_t512
     cmix_sparse_down_partials
@@ -158,6 +154,32 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_coo
                 gemm_f16_coop_nn_offsets_32 vulkan1.2 -DTWO_ROW_TILES)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/ffn_value_offsets.comp"
                 ffn_value_offsets_32 vulkan1.2 -DTWO_ROW_TILES)
+
+# Every aligned kernel loads whole weight tiles. CLIP_ROWS also permits
+# a partial row tile. The host preserves 64-wide logical K partitions.
+macro(_rwkv_aligned_cm2 name bm bn bk)
+  if("${name}" MATCHES "^3way_")
+    set(_cm2_source gemm_f16_cm2_3way.comp)
+  else()
+    set(_cm2_source gemm_f16_cm2.comp)
+  endif()
+  _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/${_cm2_source}"
+                  gemm_f16_cm2_aligned_${name} vulkan1.3 -DBM=${bm} -DBN=${bn} -DBK=${bk}
+                  -DWG=256 -DLOCAL_K_TILES -DALIGNED_TILES ${ARGN})
+endmacro()
+_rwkv_aligned_cm2(128x128 128 128 64)
+_rwkv_aligned_cm2(128x128_t 128 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+_rwkv_aligned_cm2(128x192 128 192 64)
+_rwkv_aligned_cm2(128x96 128 96 64)
+_rwkv_aligned_cm2(64x128_bk128 64 128 128)
+_rwkv_aligned_cm2(64x64 64 64 128)
+_rwkv_aligned_cm2(96x128_t 96 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+_rwkv_aligned_cm2(3way_128x128_t 128 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+_rwkv_aligned_cm2(3way_128x96 128 96 64)
+_rwkv_aligned_cm2(3way_32x96 32 96 128 -DCLIP_ROWS)
+_rwkv_aligned_cm2(3way_64x64 64 64 128)
+_rwkv_aligned_cm2(3way_96x128_t 96 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x96_bk128 vulkan1.3 -DBM=32 -DBN=96 -DBK=128 -DWG=256 -DLOCAL_K_TILES)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x128 vulkan1.3 -DBM=32 -DBN=128 -DBK=64 -DWG=256)
@@ -219,7 +241,6 @@ foreach(_s IN ITEMS
     gemv_f16_reduce_3way
     gemm_f16_tiled
     linear_t_act_f16
-    linear_t_vres_f16
     linear_wagv_rank_in_f16
     linear_wagv_rank_out_f16
     linear_wagv_rank_in_reduce

@@ -14,8 +14,15 @@ const uint ACC_COLS = BN;
 coopmat<float, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator> cm2_product(
     uint64_t a_base, uint64_t b_base, uint M, uint N, uint K,
     uint m_base, uint n_base, uint k_start, uint k_end) {
+  // Select one load path at compile time. The host checks K partitions
+  // and whole BM rows unless CLIP_ROWS zero-fills the last row group.
+#if defined(ALIGNED_TILES) && !defined(CLIP_ROWS)
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV> tlA =
+      createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
+#else
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlA =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+#endif
 #if defined(FULL_VALUE_WEIGHT) || defined(SHIFT_VALUE_TAIL)
   // Both fixed KN schedules read full weight tiles. The shifted one
   // moves the last column tile back inside N before calling cm2_product.
@@ -25,6 +32,8 @@ coopmat<float, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator> c
 #if defined(FULL_VALUE_WEIGHT) && 4096 % BN != 0
 #error FULL_VALUE_WEIGHT requires exact column tiling
 #endif
+#endif
+#if defined(ALIGNED_TILES) || defined(FULL_VALUE_WEIGHT) || defined(SHIFT_VALUE_TAIL)
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV> tlB =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
 #else
@@ -32,12 +41,12 @@ coopmat<float, gl_ScopeWorkgroup, ACC_ROWS, ACC_COLS, gl_MatrixUseAccumulator> c
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
 #endif
 #ifdef LOCAL_K_TILES
-  // The 4096/16384 projections always end on a whole BK tile. Offset
+  // Local projections always end on a whole BK tile. Offset
   // the base by the tile origin, keep the physical row stride and clip
   // the final M/N tile to its actual extent. The slice still spans BM/BN
   // so out-of-range elements in a partial tile load as zero.
   const uint rows = min(uint(BM), M - m_base);
-#ifdef SHIFT_VALUE_TAIL
+#if defined(SHIFT_VALUE_TAIL) || defined(ALIGNED_TILES)
   const uint cols = uint(BN);
 #else
   const uint cols = min(uint(BN), N - n_base);

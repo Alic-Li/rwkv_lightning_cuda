@@ -287,7 +287,7 @@ struct QuantPipeCache {
   rwkv::vk::PipelineHandle gemm_cm2[4][2][2]{};      // [mode: 0=32x64,1=64x64,2=64x128,3=128x128][kn][relu_sq]
   rwkv::vk::PipelineHandle gemm_cm2_3way[3]{};       // [mode: 0=32x64,1=64x64,2=64x128] NK 3-way RKV
   rwkv::vk::PipelineHandle gemv_3way[2]{};           // [m_rows_1] NK 3-way RKV
-  rwkv::vk::PipelineHandle dequant_nk[2]{};          // [apply_scale]
+  rwkv::vk::PipelineHandle unpack_nk{};
   rwkv::vk::PipelineHandle scale_f32_to_f16{};
   rwkv::vk::PipelineHandle reduce_rkv{};
   rwkv::vk::PipelineHandle reduce[2]{};              // [relu_sq]
@@ -608,14 +608,14 @@ rwkv::vk::PipelineHandle get_gemv_3way_pipe(bool m_rows_1) {
   return slot;
 }
 
-rwkv::vk::PipelineHandle get_dequant_pipe(bool apply_scale) {
-  auto& slot = pipe_cache().dequant_nk[apply_scale ? 1 : 0];
+rwkv::vk::PipelineHandle get_unpack_pipe() {
+  auto& slot = pipe_cache().unpack_nk;
   if (slot.pipeline == VK_NULL_HANDLE) {
-    const VkBool32 spec_val = apply_scale ? VK_TRUE : VK_FALSE;
+    const VkBool32 spec_val = VK_FALSE;
     const VkSpecializationMapEntry entry{0, 0, sizeof(VkBool32)};
     const VkSpecializationInfo spec{1, &entry, sizeof(VkBool32), &spec_val};
     slot = rwkv::vk::get_pipeline(
-        apply_scale ? "w8a16_dequant_nk" : "w8a16_unpack_nk",
+        "w8a16_unpack_nk",
         kW8a16DequantNkSpv,
         sizeof(kW8a16DequantNkSpv) / sizeof(std::uint32_t),
         sizeof(W8DequantNkPC),
@@ -1217,28 +1217,6 @@ void rwkv7_w8a16_linear_3way_launch(
   project(xv, qv, sv, v, true);
 }
 
-void rwkv7_w8a16_dequant_nk_launch(
-    cudaStream_t stream, int K, int N,
-    const std::int8_t* q, const half* s, half* out_f16) {
-  if (K <= 0 || N <= 0) return;
-  if ((K & 15) != 0) {
-    throw std::invalid_argument("dequant_nk requires K divisible by 16");
-  }
-  if (!q || !s || !out_f16) {
-    throw std::invalid_argument("invalid dequant_nk arguments");
-  }
-  const std::uint64_t total_vecs =
-      static_cast<std::uint64_t>(N) * static_cast<std::uint64_t>(K >> 4);
-  W8DequantNkPC pc{};
-  pc.q = rwkv::vk::bda(q);
-  pc.scales = rwkv::vk::bda(s);
-  pc.out_f16 = rwkv::vk::bda(out_f16);
-  pc.K = static_cast<std::uint32_t>(K);
-  pc.N = static_cast<std::uint32_t>(N);
-  rwkv::vk::dispatch(stream, get_dequant_pipe(true), &pc, sizeof(pc),
-                     grid_1d(total_vecs, 256), 1, 1);
-}
-
 void rwkv7_w8a16_unpack_nk_launch(
     cudaStream_t stream, int K, int N,
     const std::int8_t* q, half* out_f16) {
@@ -1257,7 +1235,7 @@ void rwkv7_w8a16_unpack_nk_launch(
   pc.out_f16 = rwkv::vk::bda(out_f16);
   pc.K = static_cast<std::uint32_t>(K);
   pc.N = static_cast<std::uint32_t>(N);
-  rwkv::vk::dispatch(stream, get_dequant_pipe(false), &pc, sizeof(pc),
+  rwkv::vk::dispatch(stream, get_unpack_pipe(), &pc, sizeof(pc),
                      grid_1d(total_vecs, 256), 1, 1);
 }
 

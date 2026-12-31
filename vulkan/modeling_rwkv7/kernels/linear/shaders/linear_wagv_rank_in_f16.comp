@@ -68,20 +68,20 @@ void main() {
 
   const uint lane = gl_SubgroupInvocationID;
 #ifdef BATCH8
-  // Two complete four-row tiles. Each lane visits the same K stripes
+  // Clamp the final four-row tile. Each lane visits the same K stripes
   // as the aligned GEMV loop below, sharing one weight across four rows.
-  const uint stride = 4096u / 8u;
+  const uint stride = p.K / 8u;
   float acc[M_ROWS];
   [[unroll]] for (uint j = 0u; j < M_ROWS; ++j) acc[j] = 0.0;
   for (uint i = lane; i < stride; i += 32u) {
     const uvec4 w = U4R(p.wt[group]).d[r * stride + i];
     [[unroll]] for (uint j = 0u; j < M_ROWS; ++j)
-      acc[j] += dot8(w, U4R(p.x[group]).d[(m0 + j) * stride + i]);
+      acc[j] += dot8(w, U4R(p.x[group]).d[min(m0 + j, p.M - 1u) * stride + i]);
   }
   [[unroll]] for (uint j = 0u; j < M_ROWS; ++j) acc[j] = subgroupAdd(acc[j]);
   if (lane == 0u) {
     [[unroll]] for (uint j = 0u; j < M_ROWS; ++j)
-      F16W(p.y[group]).d[(m0 + j) * R + r] = float16_t(acc[j]);
+      if (m0 + j < p.M) F16W(p.y[group]).d[(m0 + j) * R + r] = float16_t(acc[j]);
   }
 #else
   const uint sg_size = gl_SubgroupSize;

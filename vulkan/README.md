@@ -172,6 +172,8 @@ the squared key tensor while retaining the dense key epilogue. Set
 
 ## Benchmarks
 
+[Wave B](doc/WAVE_B.md) compares default-weight FP16 decode with CUDA on the RTX PRO 6000 Blackwell. It covers 7.2B and 2.9B through B256 and reports the numerical effect of the new FFN split default.
+
 The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
 
 Older 7.2B Vulkan runs could skip zeros even with `off`. The 2.9B W8 comparison used `off` on both servers. These older results do not reflect current default performance.
@@ -269,7 +271,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_DISABLE_VK14` | `0` | Set `1` to cap the runtime at Vulkan 1.2 and disable synchronization2 and 1.4 shaders |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 without capping the API version |
-| `RWKV_VULKAN_FFN_SPLIT_K` | unset | Set exactly `2` before startup to split eligible dense 16384 → 4096 FFN value projections at B129–255 during Tier 1 decode. Works with either weight layout. Changes FP32 summation order. Leave unset to reproduce previous results. See [accuracy](doc/WAVE58.md#accuracy). |
+| `RWKV_VULKAN_FFN_SPLIT_K` | `2` | Tier 1 decode uses two K partitions for eligible dense 16384 → 4096 FFN value projections at B129–255 with either weight layout. Set `1` before startup to restore the previous FP32 summation order for those batches. See [accuracy](doc/WAVE_B.md#accuracy). |
 | `RWKV_VULKAN_GEMM_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B8–16 decode. The loader checks for room for the cache plus a 4 GiB reserve. Can be enabled together with the B1–7 cache. See [eligibility](doc/WAVE60.md) and [measurements](doc/WAVE61.md). |
 | `RWKV_VULKAN_GEMV_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B1–7 decode. Keeps the original weights for fallback. Requires room for the cache plus a 4 GiB reserve. See [eligibility and measurements](doc/WAVE59.md). |
 | `RWKV_VULKAN_FFN_TRANSPOSE` | `0` | Set `1` before loading the 4096-wide FP16 PTH model to cache transposed FFN value weights for Tier 1 decode at B33–256. Uses an extra 128 MiB per layer. See [memory requirements](doc/WAVE53.md#optional-ffn-cache) and [dispatch](doc/WAVE55.md#dispatch). |

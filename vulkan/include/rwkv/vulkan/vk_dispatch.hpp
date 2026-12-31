@@ -123,16 +123,8 @@ inline std::uint64_t bda(const void* p) noexcept {
 // Safe for back-to-back dispatches on the same stream; caller must NOT retain it across syncs.
 std::uint64_t upload_params(cudaStream_t stream, const void* data, std::size_t bytes);
 
-// Flush any queued work on `stream` without waiting on the CPU (best-effort).
-void flush_stream(cudaStream_t stream);
-
 // Record a byte-level fill using a small compute shader when offset/size aren't 4-byte aligned.
 void byte_fill(cudaStream_t stream, void* dev_ptr, std::uint8_t value, std::size_t bytes);
-
-// Per-pipeline GPU timestamp profiling (enabled via RWKV_VULKAN_PROFILE=1; zero overhead when off).
-bool profile_enabled();
-void profile_reset();
-void profile_dump(const char* tag = nullptr);
 
 // Minimal Vulkan command-buffer graph capture/replay for single-submit decode.
 // Controlled by RWKV_VULKAN_GRAPHS (default ON when supported; set to 0 to disable).

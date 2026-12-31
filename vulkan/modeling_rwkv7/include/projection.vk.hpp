@@ -52,20 +52,9 @@ void rwkv7_v3a_linear_f16_orig_f32out_launch(
     const half* x, const half* weight_orig,
     void* workspace, std::size_t workspace_bytes, float* y_f32);
 
-void rwkv7_v3a_linear_f16_orig_tuned_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* x, const half* weight_orig,
-    void* workspace, std::size_t workspace_bytes, half* y,
-    bool transpose_weight = true);
-
 void rwkv7_v3a_linear_t_act_f16_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const half* weight_t, int act, half* y);
-
-struct PointCorrections {
-  rwkv7_server::modeling::ProjectionAdapter cells[3]{};
-  half* output[3]{};
-};
 
 // A split rank-in writes FP32 partials. Only the reduction needs both
 // the partial addresses and the final FP16 output addresses.
@@ -91,7 +80,7 @@ void rwkv7_v3a_linear_wag_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg,
     const half* xw, const half* xa, const half* xg,
     const half* w1_t, const half* a1_t, const half* g1_t,
-    half* w1, half* a1, half* g1, const PointCorrections* point = nullptr,
+    half* w1, half* a1, half* g1,
     bool coop_f16 = false, bool preact = false,
     void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr,
     DecodeProjection projection = DecodeProjection::Standard);
@@ -100,7 +89,7 @@ void rwkv7_v3a_linear_wagv_rank_in_f16_launch(
     cudaStream_t stream, int M, int K, int Rw, int Ra, int Rg, int Rv,
     const half* xw, const half* xa, const half* xg, const half* xv,
     const half* w1_t, const half* a1_t, const half* g1_t, const half* v1_t,
-    half* w1, half* a1, half* g1, half* v1, const PointCorrections* point = nullptr,
+    half* w1, half* a1, half* g1, half* v1,
     bool verify4 = false, bool coop_f16 = false, bool preact = false,
     void* workspace = nullptr, std::size_t workspace_bytes = 0, DeferredRankIn* deferred = nullptr,
     DecodeProjection projection = DecodeProjection::Standard);
@@ -121,14 +110,6 @@ void rwkv7_v3a_linear_wagv_rank_out_f16_launch(
     bool preact = false,
     DecodeProjection projection = DecodeProjection::Standard);
 
-void rwkv7_v3a_linear_t_vres_f16_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* x, const half* weight_t,
-    const half* v, const half* v_first, const half* v0, half* y);
-
 void rwkv7_batched_linear_f16_launch(
     cudaStream_t stream, int batches, int M, int K, int N,
     const half* x, const half* weight, bool transpose, half* y);
-
-void rwkv7_mtp_linear4_launch(
-    cudaStream_t stream, int N, const half* x, const half* weight, half* y);

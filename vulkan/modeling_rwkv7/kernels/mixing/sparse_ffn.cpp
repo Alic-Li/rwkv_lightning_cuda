@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <stdexcept>
-#include <utility>
 
 #include "rwkv/vulkan/vk_dispatch.hpp"
 #include "rwkv/vulkan/w8a16.hpp"
@@ -10,14 +9,6 @@
 namespace {
 
 static_assert(sizeof(rwkv7_miss::Linear) == 56, "cmix_sparse_adapter.comp assumes LP64 Linear layout");
-
-static const std::uint32_t kCmixSparseUpSpv[] = {
-#include "cmix_sparse_up.spv.inc"
-};
-
-static const std::uint32_t kCmixSparseCopyStateSpv[] = {
-#include "cmix_sparse_copy_state.spv.inc"
-};
 
 static const std::uint32_t kCmixSparseDownSpv[] = {
 #include "cmix_sparse_down.spv.inc"
@@ -66,38 +57,6 @@ static const std::uint32_t kCmixSparseAdapterSpv[] = {
 inline std::uint64_t ceil_div_u64(std::uint64_t n, std::uint64_t d) {
   return (n + d - 1u) / d;
 }
-
-inline std::pair<std::uint32_t, std::uint32_t> grid_2d(std::uint64_t workgroups) {
-  constexpr std::uint64_t kMaxX = 65535u;
-  if (workgroups <= kMaxX) {
-    return {static_cast<std::uint32_t>(workgroups), 1u};
-  }
-  const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div_u64(workgroups, kMaxX));
-  const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div_u64(workgroups, gy));
-  return {gx, gy};
-}
-
-struct SparseUpPC {
-  std::uint64_t x;
-  std::uint64_t shift_state;
-  std::uint64_t x_k;
-  std::uint64_t key_fc;
-  std::uint64_t act;
-  std::int32_t T;
-  std::int32_t C;
-  std::int32_t F;
-  std::int32_t _pad;
-};
-static_assert(sizeof(SparseUpPC) <= 128);
-
-struct SparseCopyStatePC {
-  std::uint64_t x;
-  std::uint64_t shift_state;
-  std::uint64_t state_pairs;
-  std::int32_t T;
-  std::int32_t C;
-};
-static_assert(sizeof(SparseCopyStatePC) <= 128);
 
 struct SparseDownPC {
   std::uint64_t input_buf;
@@ -246,120 +205,6 @@ void launch_adapter_correction(
 }
 
 }  // namespace
-
-void rwkv7_cmix_sparse_one_launch(
-    cudaStream_t stream, int C, int F,
-    const half* x, half* shift_state, const half* x_k,
-    const half* key_fc, const half* value_fc,
-    half* act_scratch, half* out) {
-  if (C <= 0 || F <= 0 || (C % 256) != 0 || (F % 128) != 0) {
-    throw std::invalid_argument("sparse CMix requires C multiple of 256 and F multiple of 128");
-  }
-  const SparseUpPC upc{
-      rwkv::vk::bda(x),
-      rwkv::vk::bda(shift_state),
-      rwkv::vk::bda(x_k),
-      rwkv::vk::bda(key_fc),
-      rwkv::vk::bda(act_scratch),
-      1,
-      C,
-      F,
-      0,
-  };
-  static const auto upipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_up", kCmixSparseUpSpv, sizeof(kCmixSparseUpSpv) / sizeof(std::uint32_t), sizeof(upc));
-  rwkv::vk::dispatch(stream, upipe, &upc, sizeof(upc), static_cast<std::uint32_t>(F), 1, 1);
-
-  const std::uint64_t state_pairs = static_cast<std::uint64_t>(C >> 1);
-  const SparseCopyStatePC cpc{
-      rwkv::vk::bda(x),
-      rwkv::vk::bda(shift_state),
-      state_pairs,
-      1,
-      C,
-  };
-  static const auto cpipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_copy_state",
-      kCmixSparseCopyStateSpv,
-      sizeof(kCmixSparseCopyStateSpv) / sizeof(std::uint32_t),
-      sizeof(cpc));
-  const auto [cgx, cgy] = grid_2d(ceil_div_u64(state_pairs, 128u));
-  rwkv::vk::dispatch(stream, cpipe, &cpc, sizeof(cpc), cgx, cgy, 1);
-
-  const SparseDownPC dpc{
-      rwkv::vk::bda(act_scratch),
-      rwkv::vk::bda(value_fc),
-      rwkv::vk::bda(out),
-      C,
-      F,
-      0,
-      0,
-  };
-  static const auto dpipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_down", kCmixSparseDownSpv, sizeof(kCmixSparseDownSpv) / sizeof(std::uint32_t), sizeof(dpc));
-  rwkv::vk::dispatch(stream, dpipe, &dpc, sizeof(dpc), static_cast<std::uint32_t>(C / 256), 1, 1);
-}
-
-void rwkv7_cmix_sparse_rows_launch(
-    cudaStream_t stream, int B, int T, int C, int F,
-    const half* x, half* shift_state, const half* x_k,
-    const half* key_fc, const half* value_fc,
-    half* act_scratch, half* out) {
-  if (B <= 0 || T <= 0 || static_cast<std::int64_t>(B) * T > 65535) {
-    throw std::invalid_argument("sparse CMix row count exceeds grid limits");
-  }
-  if (C <= 0 || F <= 0 || (C % 256) != 0 || (F % 128) != 0) {
-    throw std::invalid_argument("sparse CMix requires C multiple of 256 and F multiple of 128");
-  }
-  const int rows = B * T;
-  const SparseUpPC upc{
-      rwkv::vk::bda(x),
-      rwkv::vk::bda(shift_state),
-      rwkv::vk::bda(x_k),
-      rwkv::vk::bda(key_fc),
-      rwkv::vk::bda(act_scratch),
-      T,
-      C,
-      F,
-      0,
-  };
-  static const auto upipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_up", kCmixSparseUpSpv, sizeof(kCmixSparseUpSpv) / sizeof(std::uint32_t), sizeof(upc));
-  rwkv::vk::dispatch(
-      stream, upipe, &upc, sizeof(upc),
-      static_cast<std::uint32_t>(F), static_cast<std::uint32_t>(rows), 1);
-
-  const std::uint64_t state_pairs = static_cast<std::uint64_t>(B) * static_cast<std::uint64_t>(C >> 1);
-  const SparseCopyStatePC cpc{
-      rwkv::vk::bda(x),
-      rwkv::vk::bda(shift_state),
-      state_pairs,
-      T,
-      C,
-  };
-  static const auto cpipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_copy_state",
-      kCmixSparseCopyStateSpv,
-      sizeof(kCmixSparseCopyStateSpv) / sizeof(std::uint32_t),
-      sizeof(cpc));
-  const auto [cgx, cgy] = grid_2d(ceil_div_u64(state_pairs, 128u));
-  rwkv::vk::dispatch(stream, cpipe, &cpc, sizeof(cpc), cgx, cgy, 1);
-
-  const SparseDownPC dpc{
-      rwkv::vk::bda(act_scratch),
-      rwkv::vk::bda(value_fc),
-      rwkv::vk::bda(out),
-      C,
-      F,
-      0,
-      0,
-  };
-  static const auto dpipe = rwkv::vk::get_pipeline(
-      "cmix_sparse_down", kCmixSparseDownSpv, sizeof(kCmixSparseDownSpv) / sizeof(std::uint32_t), sizeof(dpc));
-  rwkv::vk::dispatch(
-      stream, dpipe, &dpc, sizeof(dpc),
-      static_cast<std::uint32_t>(C / 256), static_cast<std::uint32_t>(rows), 1);
-}
 
 void rwkv7_cmix_sparse_multi_launch(
     cudaStream_t stream, int rows, int C, int F,

@@ -28,9 +28,6 @@ void rwkv7_v4_emb_ln0_bf16_to_f16_launch(
     const std::uint16_t* emb_bf16, const std::uint16_t* weight_bf16, const std::uint16_t* bias_bf16,
     std::uint16_t* out_f16, float eps);
 
-void rwkv7_v3a_add_f16_launch(
-    cudaStream_t stream, const half* x, const half* y, half* out, long long elems);
-
 void rwkv7_v3a_advance_i32_launch(cudaStream_t stream, int* x, int amount, long long elems);
 
 void rwkv7_v3a_advance_i32_indexed_launch(
