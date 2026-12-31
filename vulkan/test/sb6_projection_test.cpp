@@ -99,6 +99,21 @@ void run(int bits) {
         if (float(y.v[i]) != 1) throw std::runtime_error("SB6 ReLU square rounding mismatch");
     }
   }
+
+  // 1 + 3 * 2^-11 is halfway above an odd mantissa, so RTE rounds up.
+  // Exercise both aligned vector stores and the odd-count scalar fallback.
+  x.v[K - 1] = half(0x1.8p-10f);
+  x.send();
+  for (int n : {N, N - 1}) {
+    for (bool relu : {false, true}) {
+      rwkv::vk::rwkv7_asym_linear_launch(nullptr, 1, K, n, x.p, q.p, sm.p, y.p, bits,
+                                          workspace.p, workspace.v.size() * sizeof(float), 2, relu);
+      y.receive();
+      const half expected(relu ? 0x1.01p0f : 0x1.008p0f);
+      for (int i = 0; i < n; ++i)
+        if (y.v[i].x != expected.x) throw std::runtime_error("SB6 split-K ties-to-even mismatch");
+    }
+  }
 }
 }  // namespace
 

@@ -55,8 +55,10 @@ struct DeviceCaps {
   bool fma16 = false;
   bool expect_assume = false;
 
+  bool supports_subgroup_32() const { return subgroup_size == 32 || subgroup_size_control; }
+
   bool tiled_tier3() const {
-    return !coop_f16 && !coop_mat2 && subgroup_size == 32 && shader_f16 && storage_16bit &&
+    return !coop_f16 && !coop_mat2 && supports_subgroup_32() && shader_f16 && storage_16bit &&
            max_wg_size_x >= 128 && shared_memory_bytes >= 8192;
   }
   bool apple_tier3() const {

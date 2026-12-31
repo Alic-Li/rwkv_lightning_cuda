@@ -13,6 +13,7 @@
 layout(local_size_x = WG) in;
 layout(constant_id = 0) const bool KN = false;
 layout(constant_id = 1) const bool RELU_SQ = false;
+layout(constant_id = 2) const bool STAGGER = false;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Scales { f16vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Out { f16vec4 d[]; };
@@ -78,6 +79,9 @@ void main() {
   const uint begin = split * span;
   const uint end = min(begin + span, pc.K / 32u);
   const uint stride = KN ? BN / 16u : 2u;
+  // Offset neighboring workgroups within each split so power-of-two
+  // weight strides do not concentrate reads on the same memory channels.
+  const uint shift = STAGGER ? gl_WorkGroupID.x * 7u % max(1u, end - begin) : 0u;
   ACC acc[RM][RN];
   [[unroll]] for (uint r = 0; r < RM; r++) {
     [[unroll]] for (uint c = 0; c < RN; c++) acc[r][c] = ACC(0.0);
@@ -98,7 +102,9 @@ void main() {
     uvec4 inputs[DEPTH][AX], weights[DEPTH][BW];
     [[unroll]] for (uint j = 0; j < DEPTH; j++) {
       if (t + j >= end) break;
-      fetch_tile(group, row, col, (t + j) * 32u, inputs[j], weights[j]);
+      uint k = t + j + shift;
+      if (k >= end) k -= end - begin;
+      fetch_tile(group, row, col, k * 32u, inputs[j], weights[j]);
     }
     [[unroll]] for (uint j = 0; j < DEPTH; j++) {
       if (t + j >= end) break;

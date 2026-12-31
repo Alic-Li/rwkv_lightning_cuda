@@ -97,8 +97,9 @@ shared float s_cum;
 shared bool s_done;
 
 #ifdef NATIVE_HALF
-uint float_to_half_rn_bits(float f) { return packHalf2x16(vec2(f, 0.0)); }
-float half_bits_to_float(uint h) { return unpackHalf2x16(h).x; }
+// Convert before packing. packHalf2x16 can truncate on RADV.
+uint float_to_half_rn_bits(float f) { return packFloat2x16(f16vec2(float16_t(f), 0.0hf)); }
+float half_bits_to_float(uint h) { return float(unpackFloat2x16(h).x); }
 float history_half_val(float x) { return float(float16_t(x)); }
 #else
 // Exact IEEE-754 binary32 -> binary16 round-to-nearest-even bits.

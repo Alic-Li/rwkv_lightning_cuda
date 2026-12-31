@@ -213,7 +213,7 @@ void launch(cudaStream_t stream, int M, int K, int N,
   // GEMV indexes the entire partial allocation in uints. Larger forced
   // split counts can exceed 32 bits even when each output plane fits.
   const bool gemv = M <= 4 && aligned && K % 256 == 0 && force <= K / 256 &&
-                    c.shader_f16 && c.subgroup_shuffle && c.subgroup_size == 32 &&
+                    c.shader_f16 && c.subgroup_shuffle && c.supports_subgroup_32() &&
                     std::uint64_t(M) * N * projections * std::max(force, kMaxAutoSplits) <= UINT32_MAX;
   const bool paired = gemv && M == 1 && N % 8 == 0;
   if (paired) op = kernel("asym_gemv", kGemvSpv, 1, 8);

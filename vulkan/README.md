@@ -235,6 +235,11 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 
 ## Optimization Architecture
 
+See [AMD RDNA measurements](doc/AMD_RDNA.md) for the W7900 decode and
+prefill tables, KHR tile selection and the Tier 3 fallback. Devices with
+a default subgroup of 64 can use wave32 pipelines when compute subgroup
+size control supports 32 lanes.
+
 - **3-Tier Runtime Compatibility Architecture (Linear / GEMM / GEMV, FP16 & W8A16)**:
   - **Tier 1** uses workgroup-scope `VK_NV_cooperative_matrix2` where supported. The [projection dispatcher](modeling_rwkv7/kernels/linear/projection.cpp) selects matrix tiles, three-way RKV, low-rank projections and Split-K counts. [CMake](modeling_rwkv7/CMakeLists.txt) lists the compiled variants. W8A16 CM2 is opt-in via `RWKV_VULKAN_W8_CM2=1`.
   - **Tier 2 — Portable Vulkan 1.2+ `VK_KHR_cooperative_matrix`** (`require_subgroup_32=true`, forced via `RWKV_VULKAN_DISABLE_COOP2=1`): 2-stage double-buffered `shared uvec4` tiles (`64x64x32`, `64x128x32`, `128x128x32`) with `fast_k32` incremental-pointer `LDG -> HMMA -> STS` software pipelining, L2 CTA swizzling (`BAND=8`), Split-K with vectorized reducers (`gemv_f16_reduce`, `quant_reduce`), fused 3-way R/K/V dispatch (`gemm_f16_coop_nt_3way`, `w8a16_gemm_coop_3way`), the default fused W8A16 `i8x2_to_h2` CoopMat1 path, and SB6 W4/W6 `asym_gemm_coop`.

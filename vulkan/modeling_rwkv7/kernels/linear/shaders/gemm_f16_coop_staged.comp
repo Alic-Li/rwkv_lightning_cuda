@@ -1,4 +1,4 @@
-// Aligned KHR 64x128x32. Four tiles of register lookahead and two
+// Aligned KHR BM x BN x 32. Four tiles of register lookahead and two
 // bank-padded shared stages. Keep the original 32-wide K partitions.
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -10,8 +10,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_memory_scope_semantics : require
 
-const uint WG = 256u, BM = 64u, BN = 128u, DEPTH = 4u;
-layout(local_size_x = 256) in;
+#ifndef BM
+#define BM 64
+#define BN 128
+#define WG 256
+#endif
+const uint DEPTH = 4u;
+layout(local_size_x = WG) in;
 layout(constant_id = 0) const bool KN = false;
 layout(constant_id = 1) const bool RELU_SQ = false;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 d[]; };
@@ -19,9 +24,21 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Ou
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Partial { vec4 d[]; };
 
 layout(push_constant) uniform PC {
+#ifdef RKV
+  uint64_t x[3], weight[3], y[3];
+  uint M, N, K, splits;
+  uint64_t partial;
+#else
   uint64_t x, weight, y, partial, sx, sw, sy;
   uint M, N, K, lda, ldb, ldc, splits, pad;
+#endif
 } pc;
+
+#ifdef RKV
+#define PTR(field) pc.field[gl_WorkGroupID.z / pc.splits]
+#else
+#define PTR(field) pc.field
+#endif
 
 #define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -41,12 +58,12 @@ void fetch_tile(uint row, uint col, uint k, out uvec4 a[AX], out uvec4 b[BW]) {
   const uint stride = KN ? BN / 8u : 4u;
   [[unroll]] for (uint i = 0; i < AX; i++) {
     uint id = gl_LocalInvocationIndex + i * WG;
-    a[i] = V4(pc.x).d[(min(row + id / 4u, pc.M - 1u) * pc.K + k) / 8u + id % 4u];
+    a[i] = V4(PTR(x)).d[(min(row + id / 4u, pc.M - 1u) * pc.K + k) / 8u + id % 4u];
   }
   [[unroll]] for (uint i = 0; i < BW; i++) {
     uint id = gl_LocalInvocationIndex + i * WG;
     uint pos = KN ? (k + id / stride) * pc.N + col : (col + id / stride) * pc.K + k;
-    b[i] = V4(pc.weight).d[pos / 8u + id % stride];
+    b[i] = V4(PTR(weight)).d[pos / 8u + id % stride];
   }
 }
 
@@ -63,6 +80,13 @@ void main() {
   const uint begin = split * span;
   const uint end = min(begin + span, pc.K / 32u);
   const uint stride = KN ? BN / 8u : 4u;
+  // Stagger adjacent column tiles to avoid simultaneous reads at the
+  // same offset of power-of-two weight rows. Rotate within each split.
+#ifdef RKV
+  const uint shift = gl_WorkGroupID.x * 7u % max(1u, end - begin);
+#else
+  const uint shift = 0u;
+#endif
   ACC acc[RM][RN];
   [[unroll]] for (uint r = 0; r < RM; r++) {
     [[unroll]] for (uint c = 0; c < RN; c++) acc[r][c] = ACC(0.0);
@@ -72,7 +96,9 @@ void main() {
     uvec4 inputs[DEPTH][AX], weights[DEPTH][BW];
     [[unroll]] for (uint j = 0; j < DEPTH; j++) {
       if (t + j >= end) break;
-      fetch_tile(row, col, (t + j) * 32u, inputs[j], weights[j]);
+      uint k = t + j + shift;
+      if (k >= end) k -= end - begin;
+      fetch_tile(row, col, k * 32u, inputs[j], weights[j]);
     }
     [[unroll]] for (uint j = 0; j < DEPTH; j++) {
       if (t + j >= end) break;
@@ -128,7 +154,7 @@ void main() {
             v = max(v, vec4(0));
             v *= v;
           }
-          Out(pc.y).d[index] = f16vec4(v);
+          Out(PTR(y)).d[index] = f16vec4(v);
         }
       }
       subgroupBarrier();
