@@ -57,18 +57,14 @@ layout(push_constant) uniform PC {
 
 const uint BAND = 8u;
 
-// Minimal shared memory (256..512 B) so driver keeps full SMEM for workgroup-scope coopmat.
-shared float s_scale[BN];
-
-float epilogue_scale(const in uint row, const in uint col, const in float elem) {
-  return elem * s_scale[col];
-}
-
-float epilogue_scale_relusq(const in uint row, const in uint col, const in float elem) {
-  float v = elem * s_scale[col];
+// The final column tile may extend past N. Clamp the scale read too,
+// even though the tensor store will discard those columns.
+float epilogue(const in uint row, const in uint col, const in float elem, const in uint base) {
+  const uint n = min(base + col, pc.N - 1u);
+  float v = elem * float(F16Buf(pc.scales).d[n]);
   if (RELU_SQ) {
     v = max(v, 0.0);
-    v = v * v;
+    v *= v;
   }
   return v;
 }
@@ -132,23 +128,12 @@ void main() {
     acc = coopMatMulAdd(ma, mb, acc);
   }
 
-  const uint tid = gl_LocalInvocationIndex;
-  for (uint i = tid; i < uint(BN); i += uint(WG)) {
-    s_scale[i] = (n_base + i < pc.N) ? float(F16Buf(pc.scales).d[n_base + i]) : 0.0;
-  }
-  barrier();
-
+  coopMatPerElementNV(acc, acc, epilogue, n_base);
   if (splits == 1u) {
-    if (RELU_SQ) {
-      coopMatPerElementNV(acc, acc, epilogue_scale_relusq);
-    } else {
-      coopMatPerElementNV(acc, acc, epilogue_scale);
-    }
     coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> out_f16 =
         coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
     coopMatStoreTensorNV(out_f16, F16Out(pc.y).d, 0, sliceTensorLayoutNV(tlC, m_base, BM, n_base, BN));
   } else {
-    coopMatPerElementNV(acc, acc, epilogue_scale);
     const uint64_t split_off = uint64_t(split_idx) * uint64_t(pc.M) * uint64_t(pc.N);
     coopMatStoreTensorNV(
         acc, F32Out(pc.partial + split_off * 4ul).d, 0,

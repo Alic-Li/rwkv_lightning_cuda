@@ -76,7 +76,7 @@ static void check_policy() {
 // Dyadic inputs make the FP32 sums exact. Include an empty row, dense
 // tiles, both signed int8 extremes, and a partial smaller last batch.
 static void check_sparse_w8(int C) {
-  constexpr int F = 768, max_rows = 64;
+  constexpr int F = 2304, max_rows = 64;
   Buffer<half> x(max_rows * F), act(max_rows * F), scale(C), y((max_rows + 1) * C);
   Buffer<std::int8_t> w(F * C);
   rwkv7_fast_v4::DeviceBuffer<unsigned char> ws;
@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--policy-only") == 0) return 0;
   if (rwkv::vk::caps().subgroup_ballot) {
     check_sparse_w8(512);
-    if (rwkv::vk::caps().tiled_tier3()) check_sparse_w8(2048);
+    check_sparse_w8(2048);
   }
   std::mt19937 rng(37);
   int comparisons = 0;

@@ -1,0 +1,104 @@
+// Four consecutive lanes per SB6 group. A B1 subgroup reuses each
+// activation vector and its sum across two output columns.
+// CUDA GEMV applies scale and offset to FP32 group dots. Only the
+// matrix path (M > 4) consumes individually rounded weights.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "asym_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 2) const uint ROWS = 1;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Sums { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Partial { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Out { float16_t d[]; };
+
+void main() {
+  uint p = gl_WorkGroupID.z / pc.splits;
+  uint split = gl_WorkGroupID.z % pc.splits;
+  uint n = gl_WorkGroupID.x * (ROWS == 1 ? 8u : 4u) + gl_SubgroupID;
+  if (n >= pc.N) return;
+  uint lane = gl_SubgroupInvocationID;
+  uint part = lane % 4u;
+  uint groups = pc.K / 32u, tiles = groups / 8u;
+  uint first = split * (tiles / pc.splits) + min(split, tiles % pc.splits);
+  uint last = first + tiles / pc.splits + uint(split < tiles % pc.splits);
+  if (ROWS == 1) {
+    vec2 a = vec2(0);
+    for (uint t = first; t < last; ++t) {
+      uint g = t * 8u + lane / 4u;
+      uvec4 x = V4(pc.x[p]).d[g * 4u + part];
+      uvec4 w0 = fetch_codes(p, n * groups + g, part);
+      uvec4 w1 = fetch_codes(p, (n + 4u) * groups + g, part);
+      vec2 dot = vec2(0);
+      float s = 0;
+      [[unroll]] for (uint j = 0; j < 4; ++j) {
+        vec2 v = unpackHalf2x16(x[j]);
+        vec2 l = vec2(code_pair(w0, 2 * j)), h = vec2(code_pair(w1, 2 * j));
+        s += v.x + v.y;
+        dot = fma(vec2(l.x, h.x), v.xx, dot);
+        dot = fma(vec2(l.y, h.y), v.yy, dot);
+      }
+      s += subgroupShuffleXor(s, 1);
+      s += subgroupShuffleXor(s, 2);
+      dot += subgroupShuffleXor(dot, 1);
+      dot += subgroupShuffleXor(dot, 2);
+      vec2 sm0 = unpackHalf2x16(w0.w), sm1 = unpackHalf2x16(w1.w);
+      a = fma(dot, vec2(sm0.x, sm1.x), fma(vec2(sm0.y, sm1.y), vec2(s), a));
+    }
+    [[unroll]] for (uint d = 16; d >= 4; d >>= 1) a += subgroupShuffleXor(a, d);
+    if (lane == 0) {
+      [[unroll]] for (uint j = 0; j < 2; ++j) {
+        uint i = n + j * 4u;
+        if (pc.splits > 1) Partial(pc.partial).d[gl_WorkGroupID.z * pc.N + i] = a[j];
+        else Out(pc.y[p]).d[i] = finish4(vec4(a[j])).x;
+      }
+    }
+    return;
+  }
+  float acc[ROWS];
+  [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0;
+  for (uint t = first; t < last; ++t) {
+    uint g = t * 8u + lane / 4u;
+    uvec4 w = fetch_codes(p, n * groups + g, part);
+    vec2 sm = unpackHalf2x16(w.w);
+    vec2 q[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+      if (BITS == 4) {
+        uint byte = w.x >> (j * 8u);
+        q[j] = vec2(byte & 15u, (byte >> 4u) & 15u);
+      } else {
+        q[j] = vec2(code_pair(w, 2 * j));
+      }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+      uvec4 x = V4(pc.x[p]).d[(r * groups + g) * 4u + part];
+      float s = Sums(pc.sums).d[(p * ROWS + r) * groups + g];
+      float dot = 0;
+      [[unroll]] for (uint j = 0; j < 4; ++j) {
+        vec2 a = unpackHalf2x16(x[j]);
+        dot = fma(q[j].x, a.x, dot);
+        dot = fma(q[j].y, a.y, dot);
+      }
+      dot += subgroupShuffleXor(dot, 1);
+      dot += subgroupShuffleXor(dot, 2);
+      acc[r] = fma(dot, sm.x, fma(sm.y, s, acc[r]));
+    }
+  }
+  [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+    float v = acc[r];
+    // All four lanes now hold the same dot, so reduce only across groups.
+    [[unroll]] for (uint d = 16; d >= 4; d >>= 1) v += subgroupShuffleXor(v, d);
+    if (lane == 0) {
+      uint i = r * pc.N + n;
+      if (pc.splits > 1)
+        Partial(pc.partial).d[gl_WorkGroupID.z * pc.M * pc.N + i] = v;
+      else
+        Out(pc.y[p]).d[i] = finish4(vec4(v)).x;
+    }
+  }
+}

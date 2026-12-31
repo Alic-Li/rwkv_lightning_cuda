@@ -359,7 +359,8 @@ void rwkv7_cmix_sparse_w8_launch(
   };
   const SumPC sum{down.partials, rwkv::vk::bda(scales), rwkv::vk::bda(out), C, tiles};
   const auto& caps = rwkv::vk::caps();
-  const bool wide = caps.tiled_tier3() && caps.subgroup_ballot && C % 1024 == 0 &&
+  const bool wide = (caps.tiled_tier3() || (caps.vendor_id == 0x10de && rows >= 32)) &&
+      caps.subgroup_ballot && C % 1024 == 0 &&
       (rwkv::vk::bda(weight_kn) & 15) == 0 && std::uint64_t(C / 16) * F <= UINT32_MAX;
   const auto down_pipe = wide
       ? rwkv::vk::get_pipeline("cmix_sparse_down_w8_wide", kCmixSparseDownW8WideSpv,

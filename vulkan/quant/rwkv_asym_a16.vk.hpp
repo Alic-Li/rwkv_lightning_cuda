@@ -23,6 +23,17 @@ void rwkv7_asym_linear_launch(
     const half* x, const std::uint8_t* q, const half2* sm,
     half* y, int bits,
     void* workspace = nullptr, std::size_t workspace_bytes = 0,
-    int force_split_k = 0);
+    int force_split_k = 0, bool relu_sq = false);
+
+struct AsymProjection {
+  const half* x;
+  const std::uint8_t* q;
+  const half2* sm;
+  half* y;
+};
+
+void rwkv7_asym_rkv_launch(
+    cudaStream_t stream, int M, int K, int N, const AsymProjection (&rkv)[3],
+    int bits, void* workspace, std::size_t workspace_bytes, bool defer_barrier);
 
 }  // namespace rwkv::vk
