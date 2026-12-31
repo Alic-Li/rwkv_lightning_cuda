@@ -27,6 +27,7 @@ layout(local_size_x = 128) in;
 const uint BM = 32u, BN = 32u;
 #endif
 layout(constant_id = 0) const bool RELU_SQ = false;
+layout(constant_id = 1) const bool OUT_F32 = false;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Out { float16_t d[]; };
@@ -265,7 +266,8 @@ void main() {
       }
 #endif
       if (RELU_SQ) { val = max(0.0, val); val *= val; }
-      Out(y).d[index] = float16_t(val);
+      if (OUT_F32) Partial(y).d[index] = val;
+      else Out(y).d[index] = float16_t(val);
     }
   }
 }

@@ -35,6 +35,7 @@
 layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool RELU_SQ = false;
+layout(constant_id = 1) const bool OUT_F32 = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
@@ -224,7 +225,8 @@ void main() {
           val = max(val, 0.0);
           val *= val;
         }
-        F16W(pc.y + out_idx * 2ul).d[0] = float16_t(val);
+        if (OUT_F32) F32W(pc.y + out_idx * 4ul).d[0] = val;
+        else F16W(pc.y + out_idx * 2ul).d[0] = float16_t(val);
       } else {
         F32W(pc.partial + (split_off + out_idx) * 4ul).d[0] = val;
       }

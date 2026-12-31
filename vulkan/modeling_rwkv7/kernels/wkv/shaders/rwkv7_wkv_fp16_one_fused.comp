@@ -196,7 +196,10 @@ void main() {
 }
 #else
 #ifndef COLUMN_STATE
-shared f16vec2 s_smem[HALF2_N][68];
+shared f16vec2 s_smem[HALF2_N][64];
+int swz_col(int j, int c) {
+  return c ^ (((j & 3) << 1) | ((c >> 5) & 1));
+}
 #endif
 #ifndef PACKED_COEFFS
 shared float16_t s_r[HEADS_PER_WG][N];
@@ -292,9 +295,6 @@ void main() {
   const float16_t w_h = compute_w_delta(F16Buf(p.w12 + tok_i_bytes).d[0], p.w0, c_off, elapsed + c_off);
   const float16_t v_h = F16Buf(p.v + tok_i_bytes).d[0];
   const float rk = float(F16Buf(p.r_k + c_bytes).d[0]);
-  const float ln_w = float(F16Buf(p.ln_x_w + c_bytes).d[0]);
-  const float ln_b = float(F16Buf(p.ln_x_b + c_bytes).d[0]);
-  const float gv = float(F16Buf(p.g + tok_i_bytes).d[0]);
 
 #ifdef COLUMN_STATE
   f16vec2 state_reg[HALF2_N];
@@ -304,6 +304,8 @@ void main() {
 #else
   // Pair adjacent K rows on the way into shared memory. The recurrence
   // can then broadcast each vector and access the state as native half2.
+  // XOR-swizzle swz_col(j, c) eliminates all shared-memory bank conflicts
+  // on both 8-thread transpose load/store and 64-lane recurrence accesses.
   if (aligned16) {
     [[unroll]] for (int chunk = 0; chunk < 4; ++chunk) {
       const int j = chunk * 8 + s_row_off;
@@ -313,14 +315,14 @@ void main() {
       [[unroll]] for (int k = 0; k < 4; ++k) {
         const f16vec2 a = unpackFloat2x16(lo[k]);
         const f16vec2 b = unpackFloat2x16(hi[k]);
-        s_smem[j][s_col + 2 * k] = f16vec2(a.x, b.x);
-        s_smem[j][s_col + 2 * k + 1] = f16vec2(a.y, b.y);
+        s_smem[j][swz_col(j, s_col + 2 * k)] = f16vec2(a.x, b.x);
+        s_smem[j][swz_col(j, s_col + 2 * k + 1)] = f16vec2(a.y, b.y);
       }
     }
   } else {
     [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
       const uint64_t addr = state_base + uint64_t(2 * j * N + i) * 2ul;
-      s_smem[j][i] = f16vec2(F16Buf(addr).d[0], F16Buf(addr).d[N]);
+      s_smem[j][swz_col(j, i)] = f16vec2(F16Buf(addr).d[0], F16Buf(addr).d[N]);
     }
   }
 #endif
@@ -367,21 +369,36 @@ void main() {
 #ifdef COLUMN_STATE
 #define STATE_PAIR(j) state_reg[j]
 #else
-#define STATE_PAIR(j) s_smem[j][i]
+#define STATE_PAIR(j) s_smem[j][swz_col(j, i)]
 #endif
 
   // Stage 2: WKV-7 state update (exact f16vec2 FMA order matching rwkv7_wkv_fp16_v2).
+  // Keep full unroll for COLUMN_STATE (register array state_reg[32]); use 4-way
+  // unrolled chunks for s_smem to cut register pressure (~133 -> <=64 regs, 2-3x occ)
+  // while preserving bit-for-bit identical FMA order.
   f16vec2 sa2 = f16vec2(float16_t(0.0), float16_t(0.0));
+#ifdef COLUMN_STATE
   [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
     const f16vec2 sj = STATE_PAIR(j);
     const f16vec2 aj = f16vec2(s_a[head][2 * j], s_a[head][2 * j + 1]);
     sa2 = fma(aj, sj, sa2);
   }
+#else
+  [[dont_unroll]] for (int jb = 0; jb < HALF2_N; jb += 4) {
+    [[unroll]] for (int dj = 0; dj < 4; ++dj) {
+      const int j = jb + dj;
+      const f16vec2 sj = STATE_PAIR(j);
+      const f16vec2 aj = f16vec2(s_a[head][2 * j], s_a[head][2 * j + 1]);
+      sa2 = fma(aj, sj, sa2);
+    }
+  }
+#endif
   const float16_t sa = sa2.x + sa2.y;
   const f16vec2 sa_v = f16vec2(sa, sa);
 
   const f16vec2 vv2 = f16vec2(v_h, v_h);
   f16vec2 y2_acc = f16vec2(float16_t(0.0), float16_t(0.0));
+#ifdef COLUMN_STATE
   [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
     f16vec2 s = STATE_PAIR(j);
 #ifndef PACKED_COEFFS
@@ -400,7 +417,7 @@ void main() {
     f16vec2 t0 = fma(sa_v, bj, s);
     f16vec2 t1 = fma(kj, vv2, t0);
     s = fma(s, wj, t1);
-#if defined(COLUMN_STATE) && HEADS_PER_WG > 1
+#if HEADS_PER_WG > 1
     // The recurrence only needs this updated pair once more, in y2_acc.
     F16Buf(col).d[(2 * j) * N] = s.x;
     F16Buf(col).d[(2 * j + 1) * N] = s.y;
@@ -409,6 +426,32 @@ void main() {
 #endif
     y2_acc = fma(s, rj, y2_acc);
   }
+#else
+  [[dont_unroll]] for (int jb = 0; jb < HALF2_N; jb += 4) {
+    [[unroll]] for (int dj = 0; dj < 4; ++dj) {
+      const int j = jb + dj;
+      f16vec2 s = STATE_PAIR(j);
+#ifndef PACKED_COEFFS
+      const f16vec2 bj = f16vec2(s_b[head][2 * j], s_b[head][2 * j + 1]);
+      const f16vec2 kj = f16vec2(s_k[head][2 * j], s_k[head][2 * j + 1]);
+      const f16vec2 wj = f16vec2(s_w[head][2 * j], s_w[head][2 * j + 1]);
+      const f16vec2 rj = f16vec2(s_r[head][2 * j], s_r[head][2 * j + 1]);
+#else
+      const f16vec4 lo = s_bkwr[head][2 * j];
+      const f16vec4 hi = s_bkwr[head][2 * j + 1];
+      const f16vec2 bj = f16vec2(lo.x, hi.x);
+      const f16vec2 kj = f16vec2(lo.y, hi.y);
+      const f16vec2 wj = f16vec2(lo.z, hi.z);
+      const f16vec2 rj = f16vec2(lo.w, hi.w);
+#endif
+      f16vec2 t0 = fma(sa_v, bj, s);
+      f16vec2 t1 = fma(kj, vv2, t0);
+      s = fma(s, wj, t1);
+      STATE_PAIR(j) = s;
+      y2_acc = fma(s, rj, y2_acc);
+    }
+  }
+#endif
 #undef STATE_PAIR
   const float16_t y_h = y2_acc.x + y2_acc.y;
 
@@ -420,6 +463,11 @@ void main() {
   }
   // B3: publishes updated s_smem for uvec4 writeback AND s_red0 for mean.
   barrier();
+  // Defer epilogue weight/gate loads until after Stage 2 so they don't occupy
+  // live registers across the 64-step recurrence; latency overlaps with B4 + rstd.
+  const float ln_w = float(F16Buf(p.ln_x_w + c_bytes).d[0]);
+  const float ln_b = float(F16Buf(p.ln_x_b + c_bytes).d[0]);
+  const float gv = float(F16Buf(p.g + tok_i_bytes).d[0]);
   const float mean = ((gl_SubgroupSize < 64u) ? sum_red0() : sg_m) * (1.0 / 64.0);
 
   const float d = xv - mean;
@@ -447,8 +495,8 @@ void main() {
       const uint64_t addr = state_base + uint64_t(2 * j * N + s_col) * 2ul;
       uvec4 lo, hi;
       [[unroll]] for (int k = 0; k < 4; ++k) {
-        const f16vec2 a = s_smem[j][s_col + 2 * k];
-        const f16vec2 b = s_smem[j][s_col + 2 * k + 1];
+        const f16vec2 a = s_smem[j][swz_col(j, s_col + 2 * k)];
+        const f16vec2 b = s_smem[j][swz_col(j, s_col + 2 * k + 1)];
         lo[k] = packFloat2x16(f16vec2(a.x, b.x));
         hi[k] = packFloat2x16(f16vec2(a.y, b.y));
       }
@@ -458,8 +506,8 @@ void main() {
   } else {
     [[unroll]] for (int j = 0; j < HALF2_N; ++j) {
       const uint64_t addr = state_base + uint64_t(2 * j * N + i) * 2ul;
-      F16Buf(addr).d[0] = s_smem[j][i].x;
-      F16Buf(addr).d[N] = s_smem[j][i].y;
+      F16Buf(addr).d[0] = s_smem[j][swz_col(j, i)].x;
+      F16Buf(addr).d[N] = s_smem[j][swz_col(j, i)].y;
     }
   }
 #endif

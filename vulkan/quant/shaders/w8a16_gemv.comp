@@ -31,6 +31,7 @@ layout(constant_id = 0) const int M_ROWS = 4;
 layout(constant_id = 1) const bool KN = false;
 layout(constant_id = 2) const bool RELU_SQ = false;
 layout(constant_id = 3) const bool PAIR_N = false;
+layout(constant_id = 4) const bool OUT_F32 = false;
 
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
@@ -179,7 +180,8 @@ void run_pair() {
       if (RELU_SQ) { result = max(result, vec4(0)); result *= result; }
       [[unroll]] for (uint r = 0; r < rows; ++r) {
         const uint64_t pos = uint64_t(m + r) * pc.N + n + c;
-        F16W(pc.y + pos * 2ul).d[0] = float16_t(result[r]);
+        if (OUT_F32) F32W(pc.y + pos * 4ul).d[0] = result[r];
+        else F16W(pc.y + pos * 2ul).d[0] = float16_t(result[r]);
       }
     }
   }
@@ -248,7 +250,8 @@ void run_kn() {
             res = max(res, 0.0);
             res *= res;
           }
-          F16W(pc.y + o * 2ul).d[0] = float16_t(res);
+          if (OUT_F32) F32W(pc.y + o * 4ul).d[0] = res;
+          else F16W(pc.y + o * 2ul).d[0] = float16_t(res);
         } else {
           F32W(pc.partial + (split_off + o) * 4ul).d[0] = res;
         }
@@ -462,7 +465,8 @@ void main() {
           r0 = max(r0, 0.0);
           r0 *= r0;
         }
-        F16W(pc.y + o0 * 2ul).d[0] = float16_t(r0);
+        if (OUT_F32) F32W(pc.y + o0 * 4ul).d[0] = r0;
+        else F16W(pc.y + o0 * 2ul).d[0] = float16_t(r0);
       } else {
         F32W(pc.partial + (split_off + o0) * 4ul).d[0] = r0;
       }
@@ -475,7 +479,8 @@ void main() {
             r1 = max(r1, 0.0);
             r1 *= r1;
           }
-          F16W(pc.y + o1 * 2ul).d[0] = float16_t(r1);
+          if (OUT_F32) F32W(pc.y + o1 * 4ul).d[0] = r1;
+          else F16W(pc.y + o1 * 2ul).d[0] = float16_t(r1);
         } else {
           F32W(pc.partial + (split_off + o1) * 4ul).d[0] = r1;
         }
@@ -488,7 +493,8 @@ void main() {
             r2 = max(r2, 0.0);
             r2 *= r2;
           }
-          F16W(pc.y + o2 * 2ul).d[0] = float16_t(r2);
+          if (OUT_F32) F32W(pc.y + o2 * 4ul).d[0] = r2;
+          else F16W(pc.y + o2 * 2ul).d[0] = float16_t(r2);
         } else {
           F32W(pc.partial + (split_off + o2) * 4ul).d[0] = r2;
         }
@@ -501,7 +507,8 @@ void main() {
             r3 = max(r3, 0.0);
             r3 *= r3;
           }
-          F16W(pc.y + o3 * 2ul).d[0] = float16_t(r3);
+          if (OUT_F32) F32W(pc.y + o3 * 4ul).d[0] = r3;
+          else F16W(pc.y + o3 * 2ul).d[0] = float16_t(r3);
         } else {
           F32W(pc.partial + (split_off + o3) * 4ul).d[0] = r3;
         }

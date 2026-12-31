@@ -119,6 +119,10 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_
                 rwkv7_wkv_fp16_one_fused_pair8 vulkan1.2 -DDIRECT_PARAMS -DPAIR_STATE -DHEADS_PER_WG=8)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_one_fused.comp"
                 rwkv7_wkv_fp16_one_fused_column4 vulkan1.2 -DDIRECT_PARAMS -DCOLUMN_STATE -DHEADS_PER_WG=4)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_chunk_dplr_fused.comp"
+                rwkv7_wkv_fp16_chunk_dplr_fused vulkan1.2)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/wkv/shaders/rwkv7_wkv_fp16_chunk_dplr_fused.comp"
+                rwkv7_wkv_fp16_chunk_dplr_fused_push vulkan1.2 -DDIRECT_PARAMS)
 
 # Linear / GEMM / GEMV
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_rows.comp"
@@ -292,6 +296,7 @@ _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_ge
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_tail vulkan1.2 -DTAIL_ROWS)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemv.comp" w8a16_gemv_four_cols_tail vulkan1.2 -DTAIL_ROWS -DCOLS=4)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_16x32_tail vulkan1.2 -DTAIL_ROWS -DTWO_SUBGROUPS)
+_rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_16x32_3way_tail vulkan1.2 -DTAIL_ROWS -DTWO_SUBGROUPS -DRKV)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_narrow_tail vulkan1.2 -DTAIL_ROWS)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_narrow_3way_tail vulkan1.2 -DTAIL_ROWS -DRKV)
 _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_coop_narrow.comp" w8a16_gemm_coop_bands_tail vulkan1.2 -DTAIL_ROWS -DDOUBLE_ROWS)
