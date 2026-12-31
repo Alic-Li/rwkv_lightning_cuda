@@ -349,17 +349,30 @@ static void check_attention_three_splits(const Buffer<half>& weight) {
 
 // Exercise both checkpoint widths with sparse, exactly representable
 // inputs so every output element can be checked without a CPU GEMM.
-static void check_wide_cm2(int c) {
+static void check_wide_projections(int c) {
   const auto& caps = rwkv::vk::caps();
-  if (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u) return;
+  const bool staged = caps.vendor_id == 0x1002 && caps.coop_f16;
+  if (!staged && (!caps.coop_mat2 || caps.cm2_max_wg_size < 256u)) return;
   constexpr int rows = 256;
   const int f = 4 * c;
   Buffer<half> weight(c * f), x(rows * f), y((rows + 1) * f);
   Buffer<float> ws(9 * rows * c + 64);
   std::mt19937 rng(351);
-  for (auto& w : weight.v) w = half((int(rng() % 31) - 15) / 16.f);
+  if (staged) {
+    // RDNA WMMA can perturb cancelling sums and halfway squares. Keep
+    // all four products of each dot the same sign, alternating columns
+    // for ReLU. Key sums are multiples of 1/32 up to 44/32, so even
+    // their squares are exactly representable in binary16.
+    for (int col = 0; col < f; ++col)
+      for (int j = 0; j < c; ++j) {
+        const int sign = (col % 2) == (j >= c / 2) ? 1 : -1;
+        weight.v[col * c + j] = half(sign * (1 + int(rng() % 4)) / 8.f);
+      }
+  } else {
+    for (auto& w : weight.v) w = half((int(rng() % 31) - 15) / 16.f);
+  }
   weight.send();
-  if (c == 4096) {
+  if (!staged && c == 4096) {
     check_ffn_compaction(weight);
     check_ffn_transpose(weight);
     check_attention_three_splits(weight);
@@ -368,6 +381,7 @@ static void check_wide_cm2(int c) {
   for (auto op : {Projection::Key, Projection::Value, Projection::ValueNoWorkspace,
                   Projection::Rkv, Projection::Attention}) {
     const bool value = op == Projection::Value || op == Projection::ValueNoWorkspace;
+    if (staged && value) continue;  // KN uses the original shader.
     const int k = value ? f : c;
     const int n = op == Projection::Key ? f : c;
     const int groups = op == Projection::Rkv ? 3 : 1;
@@ -420,14 +434,14 @@ static void check_wide_cm2(int c) {
             if (float(y.v[g * stride + r * n + col]) != float(half(ref))) {
               std::cerr << "M=" << m << " K=" << k << " N=" << n << " group=" << g
                         << " row=" << r << " column=" << col << '\n';
-              throw std::runtime_error("wide CM2 projection or guard mismatch");
+              throw std::runtime_error("wide projection or guard mismatch");
             }
           }
         }
       }
     }
   }
-  std::cout << "Wide CM2 FFN, RKV and attention projections matched all rows and guards\n";
+  std::cout << "Wide FFN, RKV and attention projections matched all rows and guards\n";
 }
 
 // Exercise the actual vocabulary width, including a partial 96-column
@@ -776,8 +790,8 @@ int main(int argc, char** argv) {
   check_finite_weights();
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Row);
   check_packed_projection(rwkv7_server::modeling::PackedLayout::Fragment);
-  check_wide_cm2(4096);
-  check_wide_cm2(2560);
+  check_wide_projections(4096);
+  check_wide_projections(2560);
   check_vocabulary_head();
   check_wide_gate();
   std::mt19937 rng(816);

@@ -22,6 +22,15 @@ static const std::uint32_t kAligned64x64_bk64[] = {
 #include "gemm_f16_cm2_aligned_64x64_bk64.spv.inc"
 };
 
+static const std::uint32_t kStaged16[] = {
+#include "gemm_f16_coop_staged_16x64.spv.inc"
+};
+static const std::uint32_t kStaged32[] = {
+#include "gemm_f16_coop_staged_32x64.spv.inc"
+};
+static const std::uint32_t kStaged64[] = {
+#include "gemm_f16_coop_staged_64x64.spv.inc"
+};
 static const std::uint32_t kStagedGemm[] = {
 #include "gemm_f16_coop_staged.spv.inc"
 };
@@ -1046,7 +1055,7 @@ inline rwkv::vk::PipelineHandle get_rank_out_pipe(bool m1, bool direct) {
       m1 ? "linear_wagv_rank_out_f16_m1" : "linear_wagv_rank_out_f16_m4",
       direct ? kLinearWagvRankOutF16PushSpv : kLinearWagvRankOutF16Spv,
       (direct ? sizeof(kLinearWagvRankOutF16PushSpv) : sizeof(kLinearWagvRankOutF16Spv)) / sizeof(std::uint32_t),
-      direct ? sizeof(RankOutParams) : sizeof(PtrPC), /*require_subgroup_32=*/false, &spec);
+      direct ? sizeof(RankOutParams) : sizeof(PtrPC), rwkv::vk::caps().supports_subgroup_32(), &spec);
   return slot;
 }
 
@@ -1277,7 +1286,8 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
   }
 
   // Universal Vulkan 1.2 non-coop fallback: pick BM matching small/medium M to avoid padding waste.
-  if (M >= 8) {
+  // On wave64 RDNA, GEMV still beats the portable tiled kernel through 32 rows.
+  if (M >= 8 && !(caps.vendor_id == 0x1002 && caps.tiled_tier3() && M <= 32 && K >= 1024 && N >= 1024)) {
     if (M <= 16) {
       p.kind = LinearPlan::Tiled16;
       p.gy = ceil_div_u32(uM, 16u);
@@ -1518,6 +1528,33 @@ rwkv::vk::PipelineHandle aligned_projection(
   return {};
 }
 
+// RDNA3 prefers 64 columns even for large NK grids. Single and grouped
+// projections share the same push layout and FP32 Split-K planes.
+bool dispatch_staged_nk(cudaStream_t stream, const Rkv3WayPC& pc, unsigned groups,
+                        bool relu_sq, bool barrier) {
+  const auto& caps = rwkv::vk::caps();
+  if (caps.vendor_id != 0x1002 || !caps.coop_f16 || pc.M > 256 ||
+      pc.K < 2048 || pc.N < 2048 || pc.K % 32 || pc.N % 64 ||
+      std::uint64_t(pc.K) * pc.N > UINT32_MAX ||
+      std::uint64_t(pc.M) * pc.N * pc.splits > UINT32_MAX ||
+      pc.N / 64 > caps.max_wg_count[0]) return false;
+  for (unsigned g = 0; g < groups; ++g)
+    if ((pc.x[g] | pc.w[g] | pc.y[g]) & 15u) return false;
+
+  const VkBool32 flag = relu_sq;
+  constexpr VkSpecializationMapEntry entry{1, 0, sizeof(flag)};
+  const VkSpecializationInfo spec{1, &entry, sizeof(flag), &flag};
+  const auto launch = [&](unsigned rows, const char* name, const auto& code) {
+    const auto pipe = rwkv::vk::get_pipeline(name, code, std::size(code), sizeof(pc), true, &spec);
+    const auto submit = barrier ? rwkv::vk::dispatch : rwkv::vk::dispatch_no_barrier;
+    submit(stream, pipe, &pc, sizeof(pc), pc.N / 64, ceil_div_u32(pc.M, rows), groups * pc.splits);
+  };
+  if (pc.M <= 16) launch(16, "gemm_f16_coop_staged_16x64", kStaged16);
+  else if (pc.M <= 32) launch(32, "gemm_f16_coop_staged_32x64", kStaged32);
+  else launch(64, "gemm_f16_coop_staged_64x64", kStaged64);
+  return true;
+}
+
 void dispatch_gemm_f16_strided(
     cudaStream_t stream, int batches, int M, int K, int N,
     const half* x, const half* weight, bool transpose_b,
@@ -1588,11 +1625,15 @@ void dispatch_gemm_f16_strided(
     pipe = aligned_projection(pc, transpose_b, out_f32, relu_sq, gx, gy);
   // Tier 2. Only stage complete weight tiles. The shader clamps the
   // final activation rows and suppresses stores outside the batch.
-  if ((plan.kind == LinearPlan::Coop64x128 || plan.kind == LinearPlan::Coop64) &&
+  const bool coop = plan.kind == LinearPlan::Coop64x128 || plan.kind == LinearPlan::Coop64;
+  const bool staged = coop && batches == 1 && contiguous && transpose_b && !out_f32 &&
+      dispatch_staged_nk(stream, {{pc.a}, {pc.b}, {pc.c}, pc.M, pc.N, pc.K, splits, partial_addr},
+                         1, pipe_rsq, emit_barrier || splits > 1);
+  if (coop && !staged &&
       batches == 1 && M >= 48 && M <= 256 && contiguous && !out_f32 &&
       K >= 2048 && N >= 2048 && K % 32 == 0 && N % 128 == 0 &&
       ((pc.a | pc.b | pc.c) & 15u) == 0 && std::uint64_t(K) * N <= UINT32_MAX &&
-      rwkv::vk::caps().vendor_id == 0x10de && rwkv::vk::caps().shared_memory_bytes >= 30720u &&
+      rwkv::vk::caps().vendor_id != 0x1002 && rwkv::vk::caps().shared_memory_bytes >= 30720u &&
       rwkv::vk::caps().max_wg_size_x >= 256) {
     const VkBool32 flags[] = {!transpose_b, pipe_rsq};
     constexpr VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}};
@@ -1601,7 +1642,7 @@ void dispatch_gemm_f16_strided(
                                   sizeof(pc), true, &spec);
     gx = pc.N / 128;
   }
-  if (!pipe.pipeline) switch (plan.kind) {
+  if (!staged && !pipe.pipeline) switch (plan.kind) {
     case LinearPlan::Cm2_128x128_bk32: pipe = get_cm2_pipe(Cm2Tile::T128x128_bk32, transpose_b, out_f32, pipe_rsq, pc); break;
     case LinearPlan::Cm2_128x128:
       // FP32 vocabulary head. Cover 129..160 rows with one tile and
@@ -1825,10 +1866,9 @@ void dispatch_gemm_f16_strided(
   }
 
   const std::uint32_t gz = (splits > 1u) ? splits : static_cast<std::uint32_t>(batches);
-  if (emit_barrier || splits > 1u) {
-    rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, gz);
-  } else {
-    rwkv::vk::dispatch_no_barrier(stream, pipe, &pc, sizeof(pc), gx, gy, gz);
+  if (!staged) {
+    const auto submit = emit_barrier || splits > 1u ? rwkv::vk::dispatch : rwkv::vk::dispatch_no_barrier;
+    submit(stream, pipe, &pc, sizeof(pc), gx, gy, gz);
   }
 
   // Only decode TimeMix supports the five- and six-plane KN reductions.
@@ -2012,7 +2052,7 @@ static void dispatch_wagv_rank_in_coop(
   const std::uint32_t active_wgs = columns * gy;
   const auto& caps = rwkv::vk::caps();
   const bool tall = use_cm2 && M > 192 && M <= 256 && K >= 3072 && K % 256 == 0;
-  bool staged = caps.coop_f16 && caps.vendor_id == 0x10de && K >= 1024 &&
+  bool staged = caps.coop_f16 && K >= 1024 &&
                 (M <= 64 || (use_cm2 && M <= 256 && compact_width(K))) &&
                 (K < 3072 || (use_cm2 && K <= 4096)) &&
                 K % 256 == 0 && columns <= caps.max_wg_count[0];
@@ -2025,7 +2065,12 @@ static void dispatch_wagv_rank_in_coop(
   if (workspace != nullptr && workspace_bytes > 0u && K >= 512 && active_wgs > 0u) {
     // A grid of 18..52 workgroups leaves most of a large GPU idle.
     // The workspace bound below also covers the borrowed FFN buffer.
-    const std::uint32_t target = staged && (active_wgs <= 64 || (M > 64 && active_wgs <= 224)) ? 8u :
+    // Keep the original RDNA reduction boundaries. Eight planes
+    // change cancellation results on RADV for the 2560-wide rank input.
+    const bool eight_planes = staged && caps.vendor_id != 0x1002 &&
+                              (active_wgs <= 64 || (M > 64 && active_wgs <= 224));
+    const std::uint32_t target = !caps.discrete && staged ? (active_wgs < 20 ? 4u : active_wgs < 40 ? 2u : 1u) :
+        eight_planes ? 8u :
         tall && active_wgs <= 224u ? 4u :
         (active_wgs < 64u || (use_cm2 && active_wgs < 96u && M <= 128)) ? 4u :
         active_wgs < 160u ? 2u : 1u;
@@ -2283,6 +2328,7 @@ void rwkv7_vk_linear_f16_3way_launch(
     rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), gx, gy, 3u);
     return;
   }
+  if (dispatch_staged_nk(stream, pc, 3, false, true)) return;
   const auto pipe = get_coop_nt_3way_pipe();
   const std::uint32_t gx = ceil_div_u32(static_cast<std::uint32_t>(N), 64u);
   const std::uint32_t gy = ceil_div_u32(static_cast<std::uint32_t>(M), 64u);
@@ -2511,7 +2557,7 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
     gy = ceil_div_u32(M, 64u);
   } else if ((apple_wide ||
               ((M >= 9 || (M >= 2 && C >= 2048 && caps.coop_mat2)) && M <= 15)) &&
-             direct && C % 32u == 0 && caps.subgroup_size == 32 &&
+             direct && C % 32u == 0 && caps.supports_subgroup_32() &&
              C / (pair ? 16u : 32u) <= caps.max_wg_count[0] && aligned() &&
              std::all_of(params.K, params.K + groups, [](auto k) { return k && k <= 512; }) &&
              std::any_of(params.K, params.K + groups, [](auto k) { return k > 128; })) {
@@ -2537,7 +2583,7 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
   } else {
     const bool m1 = (M == 1);
     pipe = get_rank_out_pipe(m1, direct);
-    const auto num_sg = std::max(1u, 256u / (caps.subgroup_size ? caps.subgroup_size : 32u));
+    const auto num_sg = std::max(1u, 256u / (caps.supports_subgroup_32() || !caps.subgroup_size ? 32u : caps.subgroup_size));
     gx = ceil_div_u32(C, num_sg);
     gy = ceil_div_u32(M, m1 ? 1u : 4u);
   }

@@ -13,6 +13,11 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const bool RELU_SQ = false;
 
+// RADV can fuse the W8 square with narrowing even with precise. Taking
+// the integer min with a quiet NaN forces the FP32 result to materialize
+// while preserving every nonnegative value, including +inf.
+const uint kQuietNaN = 0x7fc00000u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4R { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
@@ -49,7 +54,8 @@ void main() {
     const uint64_t split_bytes = pc.count << 2u;
     for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < vec_count; i += stride) {
       const uint64_t base_p = partial + (i << 4u);
-      vec4 sum;
+      // Preserve the FP32 reduction tree and W8 square before narrowing.
+      precise vec4 sum;
       switch (pc.splits) {
         case 2u: {
           const vec4 s0 = F32V4R(base_p).d[0];
@@ -92,35 +98,46 @@ void main() {
           break;
         }
       }
-      if (RELU_SQ) {
 #ifdef SB6
-        // Preserve the FP16 projection boundary before ReLU².
-        sum = vec4(f16vec4(sum));
-#endif
-        sum = max(sum, vec4(0.0));
-        sum *= sum;
+      // Match finish4 in asym_common.glsl, including the FP16 square.
+      f16vec4 h = f16vec4(sum);
+      if (RELU_SQ) {
+        h = max(h, f16vec4(0.0hf));
+        h *= h;
       }
-      // Match scalar FP16 conversion. packHalf2x16 truncates on RADV.
-      F16V4W(y + (i << 3u)).d[0] = f16vec4(sum);
+#else
+      if (RELU_SQ) {
+        sum = max(sum, vec4(0.0));
+        sum = uintBitsToFloat(min(floatBitsToUint(sum * sum), kQuietNaN));
+      }
+      f16vec4 h = f16vec4(sum);
+#endif
+      F16V4W(y + (i << 3u)).d[0] = h;
     }
     return;
   }
 
   const uint64_t split_bytes = pc.count << 2u;
   for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < pc.count; i += stride) {
-    float sum = 0.0;
+    precise float sum = 0.0;
     uint64_t p = partial + (i << 2u);
     for (uint s = 0u; s < pc.splits; ++s) {
       sum += F32R(p).d[0];
       p += split_bytes;
     }
-    if (RELU_SQ) {
 #ifdef SB6
-      sum = float(float16_t(sum));
-#endif
-      sum = max(sum, 0.0);
-      sum *= sum;
+    float16_t h = float16_t(sum);
+    if (RELU_SQ) {
+      h = max(h, 0.0hf);
+      h *= h;
     }
-    F16W(y + (i << 1u)).d[0] = float16_t(sum);
+#else
+    if (RELU_SQ) {
+      sum = max(sum, 0.0);
+      sum = uintBitsToFloat(min(floatBitsToUint(sum * sum), kQuietNaN));
+    }
+    float16_t h = float16_t(sum);
+#endif
+    F16W(y + (i << 1u)).d[0] = h;
   }
 }

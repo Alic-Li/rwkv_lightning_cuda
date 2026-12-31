@@ -30,7 +30,8 @@ vec4 unpack_f16x4(uvec2 p) {
 }
 
 uvec2 pack_f16x4(vec4 v) {
-  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  // Match scalar FP16 stores. packHalf2x16 can truncate on RADV.
+  return uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw)));
 }
 
 vec4 apply_gate4(vec4 vv, vec4 vf, vec4 v0v, vec4 v12v) {
@@ -89,7 +90,7 @@ void main() {
       const vec2 vf = unpackHalf2x16(UintBuf(pc.v_first + off).d[0]);
       const vec2 v12v = unpackHalf2x16(UintBuf(pc.v12 + off).d[0]);
       const vec2 gate = 1.0 / (1.0 + exp(-(v0v + v12v)));
-      UintBuf(pc.out_ + off).d[0] = packHalf2x16(fma(vf - vv, gate, vv));
+      UintBuf(pc.out_ + off).d[0] = packFloat2x16(f16vec2(fma(vf - vv, gate, vv)));
     }
     return;
   }

@@ -64,6 +64,26 @@ void check_aligned_widths() {
   x.send();
   scale.send();
   w.send();
+  // Cross both 16-row and 32-row boundaries with distinct R/K/V inputs.
+  // Automatic dispatch exercises paired GEMV on Tier 3 and KHR on RDNA3.
+  for (int rows : {4, 5, 8, 9, 12, 13, 16, 17, 32, 33, 64}) {
+    std::fill(y.v.begin(), y.v.end(), half(-1024.f));
+    y.send();
+    const int stride = (rows + 1) * n;
+    rwkv7_w8a16_linear_3way_launch(nullptr, rows, k, n, x.p, x.p + rows * k, x.p + 2 * rows * k,
+        w.p, w.p, w.p, scale.p, scale.p, scale.p, y.p, y.p + stride, y.p + 2 * stride,
+        ws.p, ws.v.size() * sizeof(float));
+    y.receive();
+    for (int g = 0; g < 3; ++g) {
+      for (int r = 0; r <= rows; ++r) {
+        for (int c = 0; c < n; ++c) {
+          const float ref = r == rows ? -1024.f : w.v[c * k + column(g * rows + r)] * float(scale.v[c]);
+          if (float(y.v[g * stride + r * n + c]) != ref)
+            throw std::runtime_error("wide W8 RKV projection or guard mismatch");
+        }
+      }
+    }
+  }
   for (bool kn : {false, true}) {
     for (int split : {1, 4, 5, splits}) {
       std::fill(y.v.begin(), y.v.end(), half(-1024.f));
@@ -327,7 +347,8 @@ int main() {
             float v = relu ? std::max(0.f, ref[i]) : ref[i];
             if (relu) v *= v;
             if (float(half(v)) != float(out.v[i])) {
-              if (relu && matches_fused_square(ref[i], v, half(v), out.v[i])) continue;
+              // Only unsplit shaders may fuse the square with the FP16 store.
+              if (split == 1 && relu && matches_fused_square(ref[i], v, half(v), out.v[i])) continue;
               std::cerr << "M=" << m << " K=" << k << " N=" << n << " index=" << i << " split=" << split
                         << " relu_sq=" << relu << " expected=" << float(half(v))
                         << " actual=" << float(out.v[i]) << "\n";

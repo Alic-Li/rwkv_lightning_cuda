@@ -140,6 +140,16 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_
                 linear_wagv_rank_out_b8 vulkan1.2 -DDIRECT_PARAMS -DWIDE_COLUMNS -DBATCH8)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_f16.comp"
                 linear_wagv_rank_in_b8 vulkan1.2 -DBATCH8)
+# Aligned NK, one or three projections. Two 16-column fragments per wave.
+foreach(_rows IN ITEMS 16 32 64)
+  if(_rows EQUAL 16)
+    set(_threads 64)
+  else()
+    set(_threads 128)
+  endif()
+  _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_coop_staged.comp"
+                  gemm_f16_coop_staged_${_rows}x64 vulkan1.2 -DRKV -DBM=${_rows} -DBN=64 -DWG=${_threads})
+endforeach()
 # Tier 2 uses SPIR-V 1.5 so Vulkan 1.2 devices with subgroup size control
 # can run the same cooperative shaders. CM2 stays on SPIR-V 1.6.
 foreach(_s IN ITEMS
@@ -338,6 +348,7 @@ foreach(_s IN ITEMS
   _rwkv_vk_shader("${_vk_root}/quant/shaders/${_s}.comp" "${_s}" vulkan1.2)
 endforeach()
 set(_w8_wide "${_vk_root}/quant/shaders/w8a16_gemm_coop_wide.comp")
+_rwkv_vk_shader("${_w8_wide}" w8a16_wide16 vulkan1.2 -DBM=16 -DBN=64 -DWG=64)
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide32 vulkan1.2 -DBM=32 -DBN=64 -DWG=128)
 _rwkv_vk_shader("${_w8_wide}" w8a16_square64 vulkan1.2 -DBM=64 -DBN=64 -DWG=128 -DPREFETCH_DEPTH=6)
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide64 vulkan1.2 -DBM=64 -DBN=128 -DWG=256)
