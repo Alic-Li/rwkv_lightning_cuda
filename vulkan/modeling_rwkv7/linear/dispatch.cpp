@@ -2,6 +2,7 @@
 
 #include "elementwise.vk.hpp"
 #include "projection.vk.hpp"
+#include "rwkv_asym_a16.vk.hpp"
 #include "rwkv/vulkan/vk_dispatch.hpp"
 #include "rwkv/vulkan/w8a16.hpp"
 
@@ -10,18 +11,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
-
-// Forward declaration for SB6 W4/W6 asymmetric quantization launcher (Phase 3 Subagent 5).
-namespace rwkv::vk {
-std::size_t rwkv7_asym_workspace_bytes(int M, int N, int splits);
-void rwkv7_asym_gather_rows_launch(
-    cudaStream_t stream, int rows, int K,
-    const std::int32_t* ids, const std::uint8_t* q, const half2* sm, half* out, int bits);
-void rwkv7_asym_linear_launch(
-    cudaStream_t stream, int M, int K, int N,
-    const half* x, const std::uint8_t* q, const half2* sm, half* y, int bits,
-    void* workspace = nullptr, std::size_t workspace_bytes = 0, int force_split_k = 0);
-}  // namespace rwkv::vk
 
 // Defined in projection.cpp.
 void rwkv7_vk_act_f16_launch(
@@ -41,6 +30,11 @@ void rwkv7_vk_linear_f16_ws_nb_launch(
 namespace rwkv7_server::modeling {
 
 namespace {
+
+void reserve_sb6_workspace(DeviceBuffer<unsigned char>& workspace) {
+  constexpr std::size_t bytes = std::size_t(32) << 20;
+  if (workspace.n < bytes) workspace.resize(bytes, "alloc SB6 workspace");
+}
 
 int w8a16_dequant_override_min_m() {
   static const int env_override = []() {
@@ -68,10 +62,7 @@ void linear_weight_launch(
   }
 
   if (w->is_asym()) {
-    constexpr std::size_t kSb6WorkspaceBytes = std::size_t(32) << 20;
-    if (workspace.n < kSb6WorkspaceBytes) {
-      workspace.resize(kSb6WorkspaceBytes, "alloc SB6 workspace");
-    }
+    reserve_sb6_workspace(workspace);
     rwkv::vk::rwkv7_asym_linear_launch(
         stream, M, K, N, x, w->planes.p,
         reinterpret_cast<const half2*>(w->scale.p), y,
@@ -106,7 +97,7 @@ void linear_weight_launch(
         stream, M, K, N, x, w->i8.p,
         reinterpret_cast<const half*>(w->scale.p), w->i8_transposed ? W8BLayout::KN : W8BLayout::NK,
         y, workspace.p, workspace.n, 0, false, true,
-        deferred && deferred->planes == 4 ? &deferred->address : nullptr);
+        deferred ? &deferred->address : nullptr, deferred ? &deferred->planes : nullptr);
     return;
   }
 
@@ -132,8 +123,11 @@ void linear_weight_relu_sq_launch(
   }
 
   if (w->is_asym()) {
-    linear_weight_launch(stream, coop_f16, group, M, K, N, x, w, workspace, y, adapter);
-    rwkv7_relu_square_launch(stream, y, y, static_cast<long long>(M) * static_cast<long long>(N));
+    reserve_sb6_workspace(workspace);
+    rwkv::vk::rwkv7_asym_linear_launch(
+        stream, M, K, N, x, w->planes.p,
+        reinterpret_cast<const half2*>(w->scale.p), y,
+        w->quant_bits, workspace.p, workspace.n, 0, /*relu_sq=*/true);
     return;
   }
 
@@ -170,6 +164,20 @@ void linear_rkv_weight_launch(
     const GpuTensor* wr, const GpuTensor* wk, const GpuTensor* wv,
     DeviceBuffer<unsigned char>& workspace,
     half* r, half* k, half* v, RkvBarrier barrier) {
+  if (wr->is_asym() && wk->is_asym() && wv->is_asym() &&
+      wr->quant_bits == wk->quant_bits && wr->quant_bits == wv->quant_bits) {
+    auto projection = [=](const half* x, const GpuTensor* w, half* y) {
+      if (w->shape.size() != 2 || w->shape[0] != N || w->shape[1] != K)
+        throw std::runtime_error("quantized projection shape mismatch: " + w->name);
+      return rwkv::vk::AsymProjection{x, w->planes.p, reinterpret_cast<const half2*>(w->scale.p), y};
+    };
+    const rwkv::vk::AsymProjection rkv[] = {
+        projection(xr, wr, r), projection(xk, wk, k), projection(xv, wv, v)};
+    reserve_sb6_workspace(workspace);
+    rwkv::vk::rwkv7_asym_rkv_launch(stream, M, K, N, rkv, wr->quant_bits,
+                                   workspace.p, workspace.n, barrier == RkvBarrier::DeferOutput);
+    return;
+  }
   if (!wr->is_quantized() && !wk->is_quantized() && !wv->is_quantized()) {
     if (M >= 1 && M < 8 && K >= 16) {
       rwkv7_vk_linear_f16_3way_launch(
@@ -263,6 +271,7 @@ void linear_ffn_value_dense_launch(
   // At 33..64 rows the NK grid alone would choose four K partitions.
   // Expose only the workspace for the original KN plan (two partitions),
   // even when another projection has already grown the shared buffer.
+  if (ffn == FfnDecode::Dense && M >= 5 && M <= 7) ffn = FfnDecode::SmallDense;
   const bool nk = weight_nk && K == 16384 && N == 4096 && M >= 33 && M <= 256;
   const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false, ffn);
   if (need > workspace.n) {

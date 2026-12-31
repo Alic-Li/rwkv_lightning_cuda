@@ -28,6 +28,14 @@ static const std::uint32_t kAddLayerNormTmixMix6F16Spv[] = {
 #include "add_layer_norm_tmix_mix6_f16.spv.inc"
 };
 
+static const std::uint32_t kW8CmixSpv[] = {
+#include "add_layer_norm_cmix_mix_f16_w8.spv.inc"
+};
+
+static const std::uint32_t kW8TmixSpv[] = {
+#include "add_layer_norm_tmix_mix6_f16_w8.spv.inc"
+};
+
 static const std::uint32_t kIndexedCmixSpv[] = {
 #include "add_layer_norm_cmix_mix_f16_indexed.spv.inc"
 };
@@ -268,6 +276,14 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
   // batches ran faster with the generic shader in full decode sweeps.
   const auto mask = pc.x | pc.residual | pc.shift_state | pc.weight | pc.bias | pc.x_k | pc.x_out | pc.mixed;
   const auto& caps = rwkv::vk::caps();
+  if (parts.address && (parts.planes == 5 || parts.planes == 8)) {
+    static const auto five = split_pipeline(
+        "rwkv7_add_layer_norm_cmix_mix_f16_split5", kW8CmixSpv, sizeof(pc), 5);
+    static const auto eight = split_pipeline(
+        "rwkv7_add_layer_norm_cmix_mix_f16_split8", kW8CmixSpv, sizeof(pc), 8);
+    rwkv::vk::dispatch(stream, parts.planes == 5 ? five : eight, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
   if (parts.address && parts.planes == 2) {
     static const auto fused = split_pipeline(
         "rwkv7_add_layer_norm_cmix_mix_f16_split2", kAddLayerNormCmixMixF16Spv, sizeof(pc), 2);
@@ -401,6 +417,18 @@ void rwkv7_v3a_add_layer_norm_tmix_mix6_indexed_f16_launch(
   struct Push {
     std::uint64_t params_ptr;
   } pc{rwkv::vk::upload_params(stream, &params, sizeof(params))};
+  if (parts.address && parts.planes == 8) {
+    static const auto fused = split_pipeline(
+        "rwkv7_add_layer_norm_tmix_mix6_f16_split8", kW8TmixSpv, sizeof(pc), 8);
+    rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
+  if (parts.address && parts.planes == 6) {
+    static const auto fused = split_pipeline(
+        "rwkv7_add_layer_norm_tmix_mix6_f16_split6", kAddLayerNormTmixMix6F16Spv, sizeof(pc), 6);
+    rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
+    return;
+  }
   if (parts.address && parts.planes == 5) {
     static const auto fused = split_pipeline(
         "rwkv7_add_layer_norm_tmix_mix6_f16_split5", kAddLayerNormTmixMix6F16Spv, sizeof(pc), 5);

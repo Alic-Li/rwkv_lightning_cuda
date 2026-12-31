@@ -1,5 +1,4 @@
 #include "rwkv/vulkan/metal_matmul.hpp"
-#include "adapter_merge.hpp"
 #include "adapter_table.hpp"
 #include "forward.hpp"
 #include "linear.hpp"
@@ -23,6 +22,8 @@ namespace {
 
 constexpr int kVkLowrankInRowsMax = 32;
 constexpr int kVkLowrankOutRowsMax = 32;
+// Fused rank-out on nonzero layers needs V1 from fused rank-in.
+static_assert(kVkLowrankOutRowsMax <= kVkLowrankInRowsMax);
 
 #ifdef __APPLE__
 // Metal executes eagerly. A caller already capturing must record every
@@ -54,10 +55,12 @@ void validate_slots(const std::vector<std::int32_t>& slots, int capacity) {
   }
 }
 
-// At 4096 channels the FP16 RKV multiply uses a single K partition.
-// Submit it before rank-in so both can share the latter's barrier.
+// RKV can share the rank-in output barrier when it uses separate scratch.
+// Keep the grouped partial reductions for smaller multi-part projections.
 bool direct_rkv_first(const LayerWeights& w, int rows, int channels) {
-  return channels == 4096 && rows <= 256 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
+  return channels >= kLowrankFusedMinC && channels % 256 == 0 && rows <= 256 &&
+      (rows > 128 || 3 * (channels / 128) > 188 / 2 ||
+       (rows >= 8 && rows <= 64 && channels >= 2048 && channels < 3072)) && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
       !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() && !w.att_value_w->is_quantized();
 }
 
@@ -115,7 +118,12 @@ void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const
       ? kDefaultQuantizedCmixSparseMaxRows : weights.cmix_sparse_max_rows_by_layer[layer];
   const bool decode = tokens_per_row == 1 && !adapter_present;
   const bool non_coop = !weights.coop_f16 && !rwkv::vk::caps().coop_mat2;
-  const auto route = select_ffn_route(sparse_enabled, rows, C, F, *w.ffn_value_w, limit,
+  // At the top of the per-layer sparse range, dense KN is faster
+  // on NVIDIA. Only narrow the default, leaving explicit limits intact.
+  const bool dense_w8 = decode && rows > 48 && C >= 3072 && w.ffn_value_w->is_int8() &&
+      cmix_max_rows_override() < 0 && !std::getenv("RWKV_VULKAN_SPARSE_MAX_ROWS") &&
+      rwkv::vk::caps().coop_f16 && rwkv::vk::caps().vendor_id == 0x10de;
+  const auto route = select_ffn_route(sparse_enabled && !dense_w8, rows, C, F, *w.ffn_value_w, limit,
                                       decode, weights.finite_ffn_value, non_coop);
   const bool sparse_value = route.sparse_preact;
   const bool fuse_relu = tokens_per_row > 0 && !adapter_present && !sparse_value;
@@ -556,7 +564,7 @@ void run_backend_forward(
       !metal_forward(weights, rows) && !rwkv::vk::graph_is_capturing(stream) &&
 #endif
       (T == 1 || prefill_chunk) && use_gpu_emb && !adapter_present && !verify && (embed_in == nullptr) &&
-      rwkv::vk::graphs_enabled() && !rwkv::vk::profile_enabled();
+      rwkv::vk::graphs_enabled();
   if (!prefill_chunk || !graph_eligible) workspace->prefill_graph.reset();
   std::uint64_t capturing_gid = 0;
   VkGraphKey graph_key;
@@ -795,7 +803,7 @@ void run_backend_forward(
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
-          w1, a1, g1, v1, nullptr, false, weights.coop_f16, use_lowrank_preact,
+          w1, a1, g1, v1, false, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
           lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr, projection);
       v1_ready = true;
@@ -803,7 +811,7 @@ void run_backend_forward(
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
-          w1, a1, g1, nullptr, weights.coop_f16, use_lowrank_preact,
+          w1, a1, g1, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
           lowrank_in_splitk ? rank_bytes : 0, group_splits ? &rank_reduce : nullptr, projection);
     } else {
@@ -838,13 +846,8 @@ void run_backend_forward(
     if (layer != 0 && !v_done) {
       if (!v1_ready)
         linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-      if (lowrank_out_fused) {
-        rwkv7_v3a_linear_t_vres_f16_launch(
-            stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
-      } else {
-        linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-      }
+      linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
+      rwkv7_tmix_vres_gate_launch(stream, B, T, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
       v_use = v_out;
     }
 
@@ -874,19 +877,27 @@ void run_backend_forward(
     const bool fold_split4 = !adapter_present && rows >= 8 && rwkv::vk::caps().coop_mat2 &&
         (rows <= 128 || (T == 1 && rows == 256 && !w.att_output_w->is_quantized() &&
                          !w.ffn_value_w->is_quantized()));
-    const bool fold_split2 = T == 1 && !save_prefixes && !adapter_present &&
-        rows >= 97 && rows <= 256 && C == 4096 && F == 16384 &&
+    const bool fold_fp16 = T == 1 && !save_prefixes && !adapter_present &&
+        (rows >= 97 || (rows >= 65 && C >= 2048 && C < 3072)) && rows <= 256 &&
+        C % 256 == 0 && F == 4LL * C &&
         rwkv::vk::caps().coop_mat2 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
         !w.att_output_w->is_quantized() && !w.ffn_value_w->is_quantized();
-    const bool defer = fold_split4 || fold_split2;
+    const bool defer = fold_split4 || fold_fp16;
     SplitKResidual att_parts{}, ffn_parts{};
-    if (fold_split2) att_parts.planes = ffn_parts.planes = 2;
+    // Contiguous decode can also consume the sequential W8 reductions.
+    // Prefill, verification and plain add + norm require exactly four.
+    if (fold_split4 && T == 1 && !save_prefixes && rows >= 49 && rows <= 128 &&
+        C >= 3072 && C % 256 == 0 && F == 4LL * C &&
+        w.att_output_w->is_int8() && w.ffn_value_w->is_int8())
+      att_parts.planes = ffn_parts.planes = 0;
+    // Let the projection report the actual count after checking scratch.
+    if (fold_fp16 && !packed) att_parts.planes = ffn_parts.planes = 0;
     // Attention keeps four planes. Request the FFN's own split count
     // only when the next TimeMix can consume the partials directly.
     // Packed B16 was faster with the standalone reduction.
-    if (fold_split4 && T == 1 && rows <= 64 && !(packed && rows == 16) && C == 4096 && F == 16384 &&
+    if (fold_split4 && T == 1 && rows <= 64 && !(packed && rows == 16) && C % 256 == 0 && F == 4LL * C &&
         !w.ffn_value_w->is_quantized() && rwkv::vk::caps().cm2_max_wg_size >= 256u)
-      ffn_parts.planes = rows <= 32 ? 5 : 2;
+      ffn_parts.planes = 0;
     if (packed && fold_split4) {
       // Match the original four 1024-wide K partitions. Layer norm
       // consumes the workspace directly and preserves the pairwise sum.
@@ -1082,7 +1093,7 @@ void run_backend_forward_indexed_decode(
   // rows are stored. Other routes keep the original arena layout.
   const std::size_t pad = projection_cache && rows >= 8 ? std::size_t(16 - rows) * C : 0;
   auto& arena = workspace->arena;
-  arena.allocate(5 * pad + static_cast<std::size_t>(rows) * C * 21 +
+  arena.allocate(5 * pad + static_cast<std::size_t>(rows) * C * 19 +
                  static_cast<std::size_t>(output_rows) * C +
                  static_cast<std::size_t>(rows) * F +
                  static_cast<std::size_t>(rows) * kLowrankMax * 4 +
@@ -1149,7 +1160,7 @@ void run_backend_forward_indexed_decode(
       !metal_forward(weights, rows) && !rwkv::vk::graph_is_capturing(stream) &&
 #endif
       use_gpu_emb && !packed_adapters && !uniform_adapter &&
-      rwkv::vk::graphs_enabled() && !rwkv::vk::profile_enabled();
+      rwkv::vk::graphs_enabled();
   std::uint64_t capturing_gid = 0;
   VkGraphKey graph_key;
   const unsigned char* pre_lt_p = lt_workspace.p;
@@ -1322,7 +1333,7 @@ void run_backend_forward_indexed_decode(
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
-          w1, a1, g1, v1, nullptr, false, weights.coop_f16, use_lowrank_preact,
+          w1, a1, g1, v1, false, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
           lowrank_in_splitk ? rank_bytes : 0);
       v1_ready = true;
@@ -1330,7 +1341,7 @@ void run_backend_forward_indexed_decode(
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
-          w1, a1, g1, nullptr, weights.coop_f16, use_lowrank_preact,
+          w1, a1, g1, weights.coop_f16, use_lowrank_preact,
           lowrank_in_splitk ? rank_scratch : nullptr,
           lowrank_in_splitk ? rank_bytes : 0);
     } else {
@@ -1363,13 +1374,8 @@ void run_backend_forward_indexed_decode(
     } else if (!v_done) {
       if (!v1_ready)
         linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-      if (lowrank_out_fused) {
-        rwkv7_v3a_linear_t_vres_f16_launch(
-            stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
-      } else {
-        linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, B, 1, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-      }
+      linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
+      rwkv7_tmix_vres_gate_launch(stream, B, 1, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
       v_use = v_out;
     }
 
@@ -1547,7 +1553,7 @@ void run_backend_forward_varlen(
   const int output_rows = std::max(1, num_outputs);
   const bool sparse_ffn = sparse_enabled(cmix_sparse, rows, C, F);
 
-  workspace->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 21 +
+  workspace->varlen_arena.allocate(static_cast<std::size_t>(rows) * C * 19 +
                                    static_cast<std::size_t>(output_rows) * C +
                                    static_cast<std::size_t>(rows) * F +
                                    static_cast<std::size_t>(rows) * kLowrankMax * 4 +
@@ -1731,13 +1737,13 @@ void run_backend_forward_varlen(
       rwkv7_v3a_linear_wagv_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, Rv, xw, xa, xg, xv,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t), hp(w.att_v1_t),
-          w1, a1, g1, v1, nullptr, false, weights.coop_f16, tiled);
+          w1, a1, g1, v1, false, weights.coop_f16, tiled);
       v1_ready = true;
     } else if (lowrank_in_fused) {
       rwkv7_v3a_linear_wag_rank_in_f16_launch(
           stream, rows, C, Rw, Ra, Rg, xw, xa, xg,
           hp(w.att_w1_t), hp(w.att_a1_t), hp(w.att_g1_t),
-          w1, a1, g1, nullptr, weights.coop_f16, tiled);
+          w1, a1, g1, weights.coop_f16, tiled);
     } else {
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rw, xw, hp(w.att_w1), hp(w.att_w1_t), w1);
       linear_rank_in_launch(stream, weights.coop_f16, rows, C, Ra, xa, hp(w.att_a1), hp(w.att_a1_t), a1);
@@ -1768,13 +1774,8 @@ void run_backend_forward_varlen(
     } else if (!v_done) {
       if (!v1_ready)
         linear_rank_in_launch(stream, weights.coop_f16, rows, C, Rv, xv, hp(w.att_v1), hp(w.att_v1_t), v1);
-      if (lowrank_out_fused) {
-        rwkv7_v3a_linear_t_vres_f16_launch(
-            stream, rows, Rv, C, v1, hp(w.att_v2_t), v_base, v_first, hp(w.att_v0), v_out);
-      } else {
-        linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
-        rwkv7_tmix_vres_gate_launch(stream, 1, rows, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
-      }
+      linear_rank_out_launch(stream, weights.coop_f16, rows, Rv, C, v1, hp(w.att_v2), hp(w.att_v2_t), w_raw);
+      rwkv7_tmix_vres_gate_launch(stream, 1, rows, C, v_base, v_first, hp(w.att_v0), w_raw, v_out);
       v_use = v_out;
     }
 

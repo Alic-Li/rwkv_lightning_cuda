@@ -1,0 +1,75 @@
+// Portable SIMT outer product. Each 32-weight group is dequantized once
+// for BM rows. No assumptions about subgroup width or shuffle support.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#include "asym_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Out { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Partial { float d[]; };
+
+const uint BN = 64u;
+const uint TM = BM / 8u;
+shared uvec4 a[4][BM];
+shared uvec4 b[4][BN];
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint tx = tid % 16u, ty = tid / 16u;
+  uint p = gl_WorkGroupID.z / pc.splits;
+  uint split = gl_WorkGroupID.z % pc.splits;
+  uint row = gl_WorkGroupID.y * BM, col = gl_WorkGroupID.x * BN;
+  uint groups = pc.K / 32u;
+  uint first = split * (groups / pc.splits) + min(split, groups % pc.splits);
+  uint last = first + groups / pc.splits + uint(split < groups % pc.splits);
+  vec4 acc[TM];
+  [[unroll]] for (uint i = 0; i < TM; ++i) acc[i] = vec4(0);
+
+  for (uint g = first; g < last; ++g) {
+    [[unroll]] for (uint i = 0; i < (BM + 31) / 32; ++i) {
+      uint r = tid / 4u + i * 32u;
+      if (r < BM) {
+        uint m = min(row + r, pc.M - 1u);
+        a[tid % 4u][r] = V4(pc.x[p]).d[(m * groups + g) * 4u + tid % 4u];
+      }
+    }
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+      uint n = tid / 4u + i * 32u;
+      b[tid % 4u][n] = dequant8(fetch_codes(p, (col + n) * groups + g, tid % 4u));
+    }
+    barrier();
+    [[unroll]] for (uint part = 0; part < 4; ++part) {
+      uvec4 w[4], x[TM];
+      [[unroll]] for (uint j = 0; j < 4; ++j) w[j] = b[part][tx + j * 16u];
+      [[unroll]] for (uint i = 0; i < TM; ++i) x[i] = a[part][ty + i * 8u];
+      [[unroll]] for (uint k = 0; k < 4; ++k) {
+        vec4 lo, hi;
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+          vec2 pair = unpackHalf2x16(w[j][k]);
+          lo[j] = pair.x;
+          hi[j] = pair.y;
+        }
+        [[unroll]] for (uint i = 0; i < TM; ++i) {
+          vec2 pair = unpackHalf2x16(x[i][k]);
+          acc[i] = fma(hi, vec4(pair.y), fma(lo, vec4(pair.x), acc[i]));
+        }
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint i = 0; i < TM; ++i) {
+    uint m = row + ty + i * 8u;
+    if (m >= pc.M) break;
+    f16vec4 h = finish4(acc[i]);
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+      uint index = m * pc.N + col + tx + j * 16u;
+      if (pc.splits == 1) Out(pc.y[p]).d[index] = h[j];
+      else Partial(partial_plane()).d[index] = acc[i][j];
+    }
+  }
+}

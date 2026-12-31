@@ -1,8 +1,8 @@
 // Fused 3-way W8A16 VK_NV_cooperative_matrix2 GEMM for R/K/V projections (Vulkan 1.3, require_subgroup_32=true):
-//   y[g][M, N] = x[g][M, K] * (q[g][N, K] * scales[g][N])^T  for g = gl_WorkGroupID.z in {0, 1, 2}
+//   y[g][M, N] = x[g][M, K] * (q[g][N, K] * scales[g][N])^T  for g = gl_WorkGroupID.z / splits
 // Tile dimensions are supplied via -DBM/-DBN/-DBK/-DWG macros.
 // NK layout with tensorViewNV<2, false, 1, 0>, exact int8 -> f16 OpCooperativeMatrixConvertNV,
-// L2 CTA swizzle (BAND=8), and minimal SMEM (s_scale[BN]).
+// L2 CTA swizzle (BAND=8), and projection-major FP32 partials.
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
@@ -42,22 +42,24 @@ layout(push_constant) uniform PC {
   uint M;
   uint K;
   uint N;
-  uint _pad;
+  uint splits;
+  uint64_t partial;
 } pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float d[]; };
 
 const uint BAND = 8u;
 
-shared float s_scale[BN];
-
-float epilogue_scale(const in uint row, const in uint col, const in float elem) {
-  return elem * s_scale[col];
+float epilogue_scale(const in uint row, const in uint col, const in float elem,
+                     const in uint base, const in uint g) {
+  return elem * float(F16Buf(pc.scales[g]).d[min(base + col, pc.N - 1u)]);
 }
 
 void main() {
-  const uint g = gl_WorkGroupID.z;
+  const uint g = gl_WorkGroupID.z / pc.splits;
+  const uint split = gl_WorkGroupID.z % pc.splits;
   const uint64_t x_ptr = pc.x[g];
   const uint64_t q_ptr = pc.q[g];
-  const uint64_t s_ptr = pc.scales[g];
   const uint64_t y_ptr = pc.y[g];
 
   const uint num_m = (pc.M + uint(BM) - 1u) / uint(BM);
@@ -88,7 +90,11 @@ void main() {
   coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
       coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
 
-  for (uint k = 0u; k < pc.K; k += uint(BK)) {
+  const uint tiles = (pc.K + BK - 1u) / BK;
+  const uint span = (tiles + pc.splits - 1u) / pc.splits;
+  const uint end = min(tiles, (split + 1u) * span);
+  for (uint t = split * span; t < end; ++t) {
+    const uint k = t * BK;
     coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
     coopMatLoadTensorNV(ma, F16Buf(x_ptr).d, 0, sliceTensorLayoutNV(tlA, m_base, BM, k, BK));
 
@@ -100,13 +106,13 @@ void main() {
     acc = coopMatMulAdd(ma, mb, acc);
   }
 
-  const uint tid = gl_LocalInvocationIndex;
-  for (uint i = tid; i < uint(BN); i += uint(WG)) {
-    s_scale[i] = (n_base + i < pc.N) ? float(F16Buf(s_ptr).d[n_base + i]) : 0.0;
+  coopMatPerElementNV(acc, acc, epilogue_scale, n_base, g);
+  if (pc.splits > 1u) {
+    const uint64_t offset = uint64_t(gl_WorkGroupID.z) * pc.M * pc.N;
+    coopMatStoreTensorNV(acc, F32Out(pc.partial + offset * 4ul).d, 0,
+                         sliceTensorLayoutNV(tlC, m_base, BM, n_base, BN));
+    return;
   }
-  barrier();
-
-  coopMatPerElementNV(acc, acc, epilogue_scale);
 
   coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> out_f16 =
       coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);

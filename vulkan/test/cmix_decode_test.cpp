@@ -76,7 +76,7 @@ static void check_policy() {
 // Dyadic inputs make the FP32 sums exact. Include an empty row, dense
 // tiles, both signed int8 extremes, and a partial smaller last batch.
 static void check_sparse_w8(int C) {
-  constexpr int F = 768, max_rows = 64;
+  constexpr int F = 2304, max_rows = 64;
   Buffer<half> x(max_rows * F), act(max_rows * F), scale(C), y((max_rows + 1) * C);
   Buffer<std::int8_t> w(F * C);
   rwkv7_fast_v4::DeviceBuffer<unsigned char> ws;
@@ -152,7 +152,7 @@ static void check_cmix(std::mt19937& rng, int rows, int channels, int offset, in
   const int count = rows * channels;
   const int stride = count + 8;
   Buffer<half> x(count + offset), residual(count), coeff(3 * channels);
-  Buffer<float> planes(4 * count);
+  Buffer<float> planes(std::max(4, splits) * count);
   Buffer<half> plain(3 * stride), indexed(3 * stride);
   Buffer<std::int32_t> slots(rows);
   for (int i = 0; i < rows; ++i) slots.v[i] = i;
@@ -177,6 +177,8 @@ static void check_cmix(std::mt19937& rng, int rows, int channels, int offset, in
     for (int i = 0; i < count; ++i) {
       float sum = planes.v[i] + planes.v[count + i];
       if (splits == 4) sum += planes.v[2 * count + i] + planes.v[3 * count + i];
+      if (splits == 5 || splits == 8)
+        for (int s = 2; s < splits; ++s) sum += planes.v[s * count + i];
       residual.v[i] = half(sum);
     }
     residual.send();
@@ -217,7 +219,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--policy-only") == 0) return 0;
   if (rwkv::vk::caps().subgroup_ballot) {
     check_sparse_w8(512);
-    if (rwkv::vk::caps().tiled_tier3()) check_sparse_w8(2048);
+    check_sparse_w8(2048);
   }
   std::mt19937 rng(37);
   int comparisons = 0;
@@ -233,6 +235,10 @@ int main(int argc, char** argv) {
   }
   for (int rows : {97, 128, 256}) {
     check_cmix(rng, rows, 4096, 0, 2);
+    comparisons += 2;
+  }
+  for (int rows : {49, 64, 97, 128}) {
+    check_cmix(rng, rows, 4096, 0, rows <= 64 ? 8 : 5);
     comparisons += 2;
   }
   std::cout << comparisons << " bitwise ChannelMix state and output comparisons\n";

@@ -31,7 +31,9 @@ layout(constant_id = 0) const int M_ROWS = 4;
 layout(constant_id = 1) const bool KN = false;
 layout(constant_id = 2) const bool RELU_SQ = false;
 layout(constant_id = 3) const bool PAIR_N = false;
+layout(constant_id = 4) const bool PARTIAL_STRIPE = false;
 
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I8x4R { i8vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8R { int8_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4R { uvec4 d[]; };
@@ -51,7 +53,7 @@ layout(push_constant) uniform PC {
   uint splits;
 } pc;
 
-shared float s_x[4][32];
+shared float s_x[4][128];
 
 float dot16_unpacked(vec4 w0, vec4 w1, vec4 w2, vec4 w3, uvec4 xa, uvec4 xb) {
   const vec2 x0 = unpackHalf2x16(xa.x);
@@ -89,14 +91,14 @@ uint i8x2_to_h2(uint pair_u8) {
 }
 
 void unpack_i8_vec16(uvec4 qv, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
-#if COLS == 4
-  // Signed unpacking shortens the four-column path. Keep the packed
-  // half conversion below for the two-column and generic pipelines.
-  w0 = vec4(unpack8(int(qv.x)));
-  w1 = vec4(unpack8(int(qv.y)));
-  w2 = vec4(unpack8(int(qv.z)));
-  w3 = vec4(unpack8(int(qv.w)));
-#else
+  // Use signed unpacking for partial weight stripes. Preserve the packed conversion for full two-column stripes.
+  if (COLS == 4 || PARTIAL_STRIPE) {
+    w0 = vec4(unpack8(int(qv.x)));
+    w1 = vec4(unpack8(int(qv.y)));
+    w2 = vec4(unpack8(int(qv.z)));
+    w3 = vec4(unpack8(int(qv.w)));
+    return;
+  }
   const uint x0 = qv.x ^ 0x80808080u;
   const uint x1 = qv.y ^ 0x80808080u;
   const uint x2 = qv.z ^ 0x80808080u;
@@ -105,7 +107,6 @@ void unpack_i8_vec16(uvec4 qv, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w
   w1 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x1))), vec2(unpackFloat2x16(i8x2_to_h2(x1 >> 16u))));
   w2 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x2))), vec2(unpackFloat2x16(i8x2_to_h2(x2 >> 16u))));
   w3 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x3))), vec2(unpackFloat2x16(i8x2_to_h2(x3 >> 16u))));
-#endif
 }
 
 // Match the generic NK reduction exactly. A full group uses even and odd
@@ -138,11 +139,14 @@ void run_pair() {
   }
   for (uint t = 0; t < pc.K; t += 2560u) {
     uvec4 weights[5][COLS];
-    [[unroll]] for (uint i = 0; i < 5; ++i)
+    [[unroll]] for (uint i = 0; i < 5; ++i) {
+      if (PARTIAL_STRIPE && t + i * 512u >= pc.K) break;
       [[unroll]] for (uint c = 0; c < COLS; ++c)
         weights[i][c] = U32V4R(q + uint64_t(c) * pc.K + t + i * 512u).d[0];
+    }
     [[unroll]] for (uint i = 0; i < 5; ++i) {
       const uint k = t + i * 512u;
+      if (PARTIAL_STRIPE && k >= pc.K) break;
       uvec4 lo[4], hi[4];
       [[unroll]] for (uint r = 0; r < rows; ++r) {
         const uint64_t addr = x + (uint64_t(r) * pc.K + k) * 2ul;
@@ -185,73 +189,59 @@ void run_pair() {
   }
 }
 
+// Portable fallback for shapes that cannot use the blocked KN kernel.
+// Stage a full workgroup of K at once. Each vector covers four adjacent
+// output columns, so even a short final tile never crosses an input row.
 void run_kn() {
   const uint tid = gl_LocalInvocationIndex;
-  const uint n = gl_WorkGroupID.x * 128u + tid;
+  const bool vectorized = (pc.N & 3u) == 0u && (pc.q & 3ul) == 0ul;
+  const uint cols = vectorized ? 4u : 1u;
+  const uint n = gl_WorkGroupID.x * 128u + tid * cols;
+  const bool valid = tid * cols < 128u && n < pc.N;
   const uint m0 = gl_WorkGroupID.y * uint(M_ROWS);
-  if (m0 >= pc.M) return;
+  const uint rows = min(uint(M_ROWS), pc.M - m0);
+  const uint split = gl_WorkGroupID.z;
+  const uint first = uint(uint64_t(pc.K) * split / pc.splits);
+  const uint end = uint(uint64_t(pc.K) * (split + 1u) / pc.splits);
+  vec4 sum[M_ROWS];
+  [[unroll]] for (int r = 0; r < M_ROWS; ++r) sum[r] = vec4(0.0);
 
-  const uint split_idx = gl_WorkGroupID.z;
-  const uint k_begin = uint((int64_t(pc.K) * int64_t(split_idx)) / int64_t(pc.splits));
-  const uint k_end   = uint((int64_t(pc.K) * int64_t(split_idx + 1u)) / int64_t(pc.splits));
-  const uint m_cnt = (M_ROWS == 1) ? 1u : min(uint(M_ROWS), pc.M - m0);
-  const bool is_active = (n < pc.N);
-
-  float sum[M_ROWS];
-  [[unroll]] for (int r = 0; r < M_ROWS; ++r) sum[r] = 0.0;
-
-  for (uint k0 = k_begin; k0 < k_end; k0 += 32u) {
-    const uint k_len = min(32u, k_end - k0);
-    if (tid < 32u && tid < k_len) {
-      const uint gk = k0 + tid;
-      if (M_ROWS == 1) {
-        s_x[0][tid] = float(F16R(pc.x + (uint64_t(m0) * uint64_t(pc.K) + uint64_t(gk)) * 2ul).d[0]);
-      } else {
-        [[unroll]] for (uint r = 0u; r < uint(M_ROWS); ++r) {
-          if (r < m_cnt) {
-            s_x[r][tid] = float(F16R(pc.x + (uint64_t(m0 + r) * uint64_t(pc.K) + uint64_t(gk)) * 2ul).d[0]);
-          }
-        }
+  for (uint k = first; k < end; k += 128u) {
+    const uint count = min(128u, end - k);
+    if (tid < count) {
+      [[unroll]] for (uint r = 0; r < M_ROWS; ++r) {
+        if (r >= rows) break;
+        const uint64_t pos = uint64_t(m0 + r) * pc.K + k + tid;
+        s_x[r][tid] = float(F16R(pc.x + pos * 2ul).d[0]);
       }
     }
     barrier();
-
-    if (is_active) {
-      uint64_t q_ptr = pc.q + uint64_t(k0) * uint64_t(pc.N) + uint64_t(n);
-      const uint64_t n_step = uint64_t(pc.N);
-      for (uint kk = 0u; kk < k_len; ++kk) {
-        const float w = float(I8R(q_ptr).d[0]);
-        q_ptr += n_step;
-        if (M_ROWS == 1) {
-          sum[0] = fma(s_x[0][kk], w, sum[0]);
-        } else {
-          sum[0] = fma(s_x[0][kk], w, sum[0]);
-          if (m_cnt > 1u) sum[1] = fma(s_x[1][kk], w, sum[1]);
-          if (m_cnt > 2u) sum[2] = fma(s_x[2][kk], w, sum[2]);
-          if (m_cnt > 3u) sum[3] = fma(s_x[3][kk], w, sum[3]);
+    if (valid) {
+      uint64_t q = pc.q + uint64_t(k) * pc.N + n;
+      for (uint j = 0; j < count; ++j) {
+        const vec4 w = vectorized ? vec4(I8x4R(q).d[0]) : vec4(float(I8R(q).d[0]));
+        q += pc.N;
+        [[unroll]] for (uint r = 0; r < M_ROWS; ++r) {
+          if (r >= rows) break;
+          sum[r] = fma(vec4(s_x[r][j]), w, sum[r]);
         }
       }
     }
     barrier();
   }
-
-  if (is_active) {
-    const float scale = float(F16R(pc.scales + uint64_t(n) * 2ul).d[0]);
-    const uint64_t mn = uint64_t(pc.M) * uint64_t(pc.N);
-    const uint64_t split_off = uint64_t(split_idx) * mn;
-    [[unroll]] for (int r = 0; r < M_ROWS; ++r) {
-      if (uint(r) < m_cnt) {
-        float res = sum[r] * scale;
-        const uint64_t o = uint64_t(m0 + uint(r)) * uint64_t(pc.N) + uint64_t(n);
-        if (pc.splits == 1u) {
-          if (RELU_SQ) {
-            res = max(res, 0.0);
-            res *= res;
-          }
-          F16W(pc.y + o * 2ul).d[0] = float16_t(res);
-        } else {
-          F32W(pc.partial + (split_off + o) * 4ul).d[0] = res;
-        }
+  if (!valid) return;
+  for (uint c = 0; c < cols; ++c) {
+    const float scale = float(F16R(pc.scales).d[n + c]);
+    [[unroll]] for (uint r = 0; r < M_ROWS; ++r) {
+      if (r >= rows) break;
+      float v = sum[r][c] * scale;
+      const uint64_t pos = uint64_t(m0 + r) * pc.N + n + c;
+      if (pc.splits == 1u) {
+        if (RELU_SQ) { v = max(v, 0.0); v *= v; }
+        F16W(pc.y + pos * 2ul).d[0] = float16_t(v);
+      } else {
+        const uint64_t offset = uint64_t(split) * pc.M * pc.N;
+        F32W(pc.partial + (offset + pos) * 4ul).d[0] = v;
       }
     }
   }

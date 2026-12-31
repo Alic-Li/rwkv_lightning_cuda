@@ -341,16 +341,12 @@ struct RwkvVkStream {
   VkPipeline bound_pipeline = VK_NULL_HANDLE;
   VkGraph* capturing_graph = nullptr;
   std::uint32_t dispatches = 0;
-  std::uint64_t seq = 0;
-  std::uint64_t completed_seq = 0;
-  std::uint64_t slot_seq[2] = {0, 0};
   std::mutex mutex;
 };
 
 struct RwkvVkEvent {
   VkCtx* ctx = nullptr;
   RwkvVkStream* stream = nullptr;
-  std::uint64_t target_seq = 0;
   std::chrono::steady_clock::time_point record_time{};
   bool recorded = false;
   bool disable_timing = false;
@@ -372,6 +368,7 @@ struct VkCtx {
   PFN_vkGetMemoryMetalHandlePropertiesEXT metal_properties = nullptr;
 #endif
   bool has_memory_budget = false;
+  bool pipeline_robustness = false;
   bool has_pci_bus_info = false;
   bool allow_shared_mem = false;
   std::atomic<bool> device_lost{false};
@@ -793,7 +790,6 @@ struct VkCtx {
     check_vk(wr, "vkWaitForFences");
     s->submitted[slot] = false;
     vkResetFences(device, 1, &s->fence[slot]);
-    if (s->slot_seq[slot] > s->completed_seq) s->completed_seq = s->slot_seq[slot];
     harvest_queries_locked(s, slot);
     vkResetCommandPool(device, s->pool[slot], 0);
   }
@@ -855,15 +851,7 @@ struct VkCtx {
   }
 
   void emit_transfer_barrier_locked(RwkvVkStream* s) {
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(
-        active_cmd_locked(s),
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0, 1, &mb, 0, nullptr, 0, nullptr);
+    emit_transfer_barrier_cmd(active_cmd_locked(s));
     if (profile_on) profile_barriers.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -887,8 +875,6 @@ struct VkCtx {
       s->recording = false;
       s->bound_pipeline = VK_NULL_HANDLE;
       s->dispatches = 0;
-      s->seq += 1;
-      s->slot_seq[slot] = s->seq;
       VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
       si.commandBufferCount = 1;
       si.pCommandBuffers = &s->cmd[slot];
@@ -1381,7 +1367,6 @@ struct GlobalState {
       ctx->profile_max_queries = std::min(kProfileMaxQueries, 4096u);
     }
     const bool nvidia_discrete = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de;
-    ctx->simultaneous_use = nvidia_discrete && env_true("RWKV_VULKAN_SIMULTANEOUS_USE");
 #if defined(__linux__)
     ctx->decode_poll = nvidia_discrete && env_true("RWKV_VULKAN_DECODE_POLL") &&
                        !env_true("RWKV_VULKAN_DISABLE_DECODE_POLL");
@@ -1472,6 +1457,12 @@ struct GlobalState {
       }
     }
     VkPhysicalDeviceFeatures2 q_f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q_v11};
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT robustness{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+    if (has_ext(ctx->physical, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME)) {
+      robustness.pNext = q_f2.pNext;
+      q_f2.pNext = &robustness;
+    }
     vkGetPhysicalDeviceFeatures2(ctx->physical, &q_f2);
 
     ctx->caps.shader_f16 = (q_v12.shaderFloat16 != 0);
@@ -1527,7 +1518,7 @@ struct GlobalState {
           }
         }
       }
-      enable_coop = ctx->caps.coop_f16 || ctx->caps.coop_int8;
+      enable_coop = ctx->caps.coop_f16;
     }
 
     const bool has_cm2_ext = core13 && has_ext(ctx->physical, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
@@ -1553,6 +1544,13 @@ struct GlobalState {
       }
     }
 
+    // On NVIDIA 620.73.04, sustained CM2 workloads can fault even with
+    // graph replay disabled. Apply the recording hint to both eager and
+    // captured compute buffers. Fence waits still serialize their reuse.
+    const char* simultaneous = std::getenv("RWKV_VULKAN_SIMULTANEOUS_USE");
+    ctx->simultaneous_use = nvidia_discrete &&
+        (simultaneous && *simultaneous ? env_true("RWKV_VULKAN_SIMULTANEOUS_USE") : enable_cm2);
+
     // Build device create feature chain.
     VkPhysicalDeviceCooperativeMatrix2FeaturesNV e_cm2{};
     e_cm2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV;
@@ -1574,8 +1572,8 @@ struct GlobalState {
     if (enable_coop) e_v13.pNext = &e_coop;
 
     e_v13.maintenance4 = q_v13.maintenance4;  // SPIR-V 1.6 LocalSizeId
+    if (core13) e_v13.synchronization2 = q_v13.synchronization2;
     if (ctx->caps.vk14) {
-      e_v13.synchronization2 = q_v13.synchronization2;
       ctx->caps.expect_assume = hints.shaderExpectAssume && q_v13.maintenance4;
       if (ctx->caps.expect_assume) {
         hints.pNext = e_v13.pNext;
@@ -1613,6 +1611,12 @@ struct GlobalState {
     e_f2.features.shaderInt16 = q_f2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
 
     std::vector<const char*> exts;
+    if (robustness.pipelineRobustness) {
+      robustness.pNext = e_f2.pNext;
+      e_f2.pNext = &robustness;
+      exts.push_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+      ctx->pipeline_robustness = true;
+    }
     if (!core13 && ctx->caps.subgroup_size_control) exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     if (ctx->caps.fma16) exts.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
     if (enable_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -1690,32 +1694,23 @@ struct GlobalState {
     ctx->create_param_ring();
     ctx->default_stream = ctx->create_stream();
 
+    char cm2_details[64]{};
     if (ctx->caps.coop_mat2) {
-      std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=1, cm2_wg=%u, cm2_dim=%u, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
-                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
-                   ctx->allow_shared_mem ? 1 : 0,
-                   ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
-                   ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim,
-                   ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
-                   ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
-                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
-                   VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-                   VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
-                   ctx->caps.fma16, ctx->caps.expect_assume, metal_log);
-    } else {
-      std::fprintf(stderr,
-                   "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=0, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
-                   idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
-                   ctx->allow_shared_mem ? 1 : 0,
-                   ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
-                   ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
-                   ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
-                   ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
-                   VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-                   VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
-                   ctx->caps.fma16, ctx->caps.expect_assume, metal_log);
+      std::snprintf(cm2_details, sizeof(cm2_details), ", cm2_wg=%u, cm2_dim=%u",
+                    ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim);
     }
+    std::fprintf(stderr,
+                 "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=%d%s, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
+                 idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
+                 ctx->allow_shared_mem ? 1 : 0,
+                 ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
+                 ctx->caps.coop_mat2 ? 1 : 0, cm2_details,
+                 ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,
+                 ctx->caps.subgroup_size, ctx->caps.shared_memory_bytes,
+                 ctx->pci_bus_id.empty() ? "n/a" : ctx->pci_bus_id.c_str(), driver.driverName,
+                 VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion), ctx->caps.vk14, ctx->caps.sync2,
+                 ctx->caps.fma16, ctx->caps.expect_assume, metal_log);
 
     contexts[idx] = std::move(ctx);
     return contexts[idx].get();
@@ -1896,6 +1891,12 @@ PipelineHandle get_pipeline(
   sg_info.requiredSubgroupSize = 32;
 
   VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  VkPipelineRobustnessCreateInfoEXT robustness{VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
+  if (ctx->pipeline_robustness) {
+    robustness.storageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+    robustness.uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+    pci.pNext = &robustness;
+  }
   pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   pci.stage.module = module;
@@ -2084,13 +2085,6 @@ std::uint64_t upload_params(cudaStream_t stream, const void* data, std::size_t b
   return ctx->param_bda + off;
 }
 
-void flush_stream(cudaStream_t stream) {
-  VkCtx* ctx = g_state().get_ctx();
-  RwkvVkStream* s = resolve_stream(ctx, stream);
-  std::lock_guard<std::mutex> lk(s->mutex);
-  ctx->submit_locked(s, false);
-}
-
 void byte_fill(cudaStream_t stream, void* dev_ptr, std::uint8_t value, std::size_t bytes) {
   if (bytes == 0) return;
   VkCtx* ctx = g_state().get_ctx();
@@ -2107,29 +2101,6 @@ void byte_fill(cudaStream_t stream, void* dev_ptr, std::uint8_t value, std::size
   const std::uint32_t gx = static_cast<std::uint32_t>(
       std::min<std::uint64_t>((bytes + 255ull) / 256ull, 65535ull));
   dispatch(stream, ctx->byte_fill_pipe, &pc, sizeof(pc), gx, 1, 1);
-}
-
-bool profile_enabled() {
-  if (!g_state_alive.load(std::memory_order_acquire)) return false;
-  return env_true("RWKV_VULKAN_PROFILE");
-}
-
-void profile_reset() {
-  if (!g_state_alive.load(std::memory_order_acquire)) return;
-  VkCtx* ctx = g_state().get_ctx();
-  if (!ctx->profile_on) return;
-  ctx->sync_all();
-  std::lock_guard<std::mutex> plk(ctx->profile_mutex);
-  ctx->profile_stats.clear();
-  ctx->profile_barriers.store(0, std::memory_order_relaxed);
-}
-
-void profile_dump(const char* tag) {
-  if (!g_state_alive.load(std::memory_order_acquire)) return;
-  VkCtx* ctx = g_state().get_ctx();
-  if (!ctx->profile_on) return;
-  ctx->sync_all();
-  ctx->profile_dump_locked(tag);
 }
 
 bool graphs_enabled() {
@@ -2780,7 +2751,6 @@ cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
     ctx->submit_locked(s, false);
     event->ctx = ctx;
     event->stream = s;
-    event->target_seq = s->seq;
     event->recorded = true;
     if (!event->disable_timing) {
       event->record_time = std::chrono::steady_clock::now();

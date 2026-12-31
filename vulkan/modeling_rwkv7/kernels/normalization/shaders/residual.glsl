@@ -23,12 +23,32 @@ uvec2 residual4(uint64_t addr, uint64_t offset, uint64_t step) {
   if (!FUSED) return Uvec2In(addr + offset).d[0];
   uint64_t p = addr + offset * 2ul;
 #ifdef TMIX_FFN_RESIDUAL
+  if (PLANES == 6u) {
+    // Keep the same three pair sums as gemv_f16_reduce.
+    vec4 a = Partial(p).d[0] + Partial(p + step).d[0];
+    vec4 b = Partial(p + 2ul * step).d[0] + Partial(p + 3ul * step).d[0];
+    vec4 c = Partial(p + 4ul * step).d[0] + Partial(p + 5ul * step).d[0];
+    return rounded_residual((a + b) + c);
+  }
+#endif
+#ifdef W8_DECODE_RESIDUAL
+  if (PLANES == 5u || PLANES == 8u) {
+#elif defined(TMIX_FFN_RESIDUAL)
   if (PLANES == 5u) {
-    // gemv_f16_reduce uses its sequential default case for five splits.
+#endif
+#if defined(TMIX_FFN_RESIDUAL) || defined(W8_DECODE_RESIDUAL)
+    // The FP16 five-plane and W8 five/eight-plane reductions sum in order.
     vec4 acc = vec4(0.0) + Partial(p).d[0] + Partial(p + step).d[0];
     acc += Partial(p + 2ul * step).d[0];
     acc += Partial(p + 3ul * step).d[0];
     acc += Partial(p + 4ul * step).d[0];
+#ifdef W8_DECODE_RESIDUAL
+    if (PLANES == 8u) {
+      acc += Partial(p + 5ul * step).d[0];
+      acc += Partial(p + 6ul * step).d[0];
+      acc += Partial(p + 7ul * step).d[0];
+    }
+#endif
     return rounded_residual(acc);
   }
 #endif

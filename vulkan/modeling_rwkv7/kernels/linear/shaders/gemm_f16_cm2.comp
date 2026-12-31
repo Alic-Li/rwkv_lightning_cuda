@@ -86,6 +86,10 @@ void main() {
   const uint N = 4096u;
   const uint K = 16384u;
   const uint splits = uint(FIXED_FFN_VALUE_SPLITS);
+#elif defined(ALIGNED_TILES)
+  const uint N = pc.N & ~7u;
+  const uint K = pc.K & ~7u;
+  const uint splits = pc.splits;
 #else
   const uint N = ROWS != 0u ? COLS : pc.N;
   const uint K = ROWS != 0u ? INNER : pc.K;
@@ -100,7 +104,7 @@ void main() {
   const uint pos = id - band * per_band;
   const uint width = min(BAND, num_n - band * BAND);
   const uint m_base = (pos / width) * uint(BM);
-#ifdef SHIFT_VALUE_TAIL
+#if defined(SHIFT_VALUE_TAIL) || defined(ALIGNED_TILES)
   // At N=4096, BN=96 the last two tiles read [3936,4032) and
   // [4000,4096). Clip the earlier store at 4000 so no writes overlap.
   const uint col = band * BAND + pos % width;
@@ -130,7 +134,7 @@ void main() {
 
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
-#ifdef SHIFT_VALUE_TAIL
+#if defined(SHIFT_VALUE_TAIL) || defined(ALIGNED_TILES)
   tlC = setTensorLayoutDimensionNV(tlC, M, limit);
   tlC = setTensorLayoutStrideNV(tlC, N, 1);
 #else

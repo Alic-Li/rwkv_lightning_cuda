@@ -93,6 +93,10 @@ void main() {
         }
       }
       if (RELU_SQ) {
+#ifdef SB6
+        // Preserve the FP16 projection boundary before ReLU².
+        sum = vec4(f16vec4(sum));
+#endif
         sum = max(sum, vec4(0.0));
         sum *= sum;
       }
@@ -111,6 +115,9 @@ void main() {
       p += split_bytes;
     }
     if (RELU_SQ) {
+#ifdef SB6
+      sum = float(float16_t(sum));
+#endif
       sum = max(sum, 0.0);
       sum *= sum;
     }

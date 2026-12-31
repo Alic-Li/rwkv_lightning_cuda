@@ -1,5 +1,5 @@
 // 3-way fused R/K/V GEMM: C_g[M, N] = A_g[M, K] * B_g[N, K]^T for g in 0..2 (R, K, V).
-// Single-path gl_CooperativeMatrixClampModeConstantNV so NVVM preserves TMA/workgroup-scope pipelining.
+// Choose clamping at compile time to preserve workgroup-scope pipelining.
 // Supports Split-K (splits > 1) writing FP32 partials[group][split_idx][M, N] to pc.partial.
 // Tile sizes via -DBM/-DBN/-DBK/-DWG (default 64x64x64, WG=128).
 #version 460
@@ -59,6 +59,10 @@ void main() {
   const uint N = 4096u;
   const uint K = 4096u;
   const uint splits = 1u;
+#elif defined(ALIGNED_TILES)
+  const uint N = pc.N & ~7u;
+  const uint K = pc.K & ~7u;
+  const uint splits = pc.splits;
 #else
   const uint N = ROWS != 0u ? COLS : pc.N;
   const uint K = ROWS != 0u ? INNER : pc.K;
@@ -76,7 +80,13 @@ void main() {
   const uint pos = id - band * per_band;
   const uint width = min(BAND, num_n - band * BAND);
   const uint m_base = (pos / width) * uint(BM);
+#ifdef ALIGNED_TILES
+  const uint col = band * BAND + pos % width;
+  const uint n_base = min(col * uint(BN), N - uint(BN));
+  const uint limit = col + 1u == num_n ? N : N - uint(BN);
+#else
   const uint n_base = (band * BAND + pos % width) * uint(BN);
+#endif
 
   if (m_base >= M || n_base >= N) return;
 
@@ -94,7 +104,12 @@ void main() {
 
   tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC =
       createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+#ifdef ALIGNED_TILES
+  tlC = setTensorLayoutDimensionNV(tlC, M, limit);
+  tlC = setTensorLayoutStrideNV(tlC, N, 1);
+#else
   tlC = setTensorLayoutDimensionNV(tlC, M, N);
+#endif
   const tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tlC_tile =
       sliceTensorLayoutNV(tlC, m_base, uint(BM), n_base, uint(BN));
 

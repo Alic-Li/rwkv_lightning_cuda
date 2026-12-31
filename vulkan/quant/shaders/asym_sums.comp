@@ -1,0 +1,22 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "asym_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer InputX { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Sums { float d[]; };
+
+void main() {
+  uint p = gl_WorkGroupID.y;
+  uint g = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  uint count = pc.M * (pc.K / 32u);
+  if (g >= count) return;
+  float s = float(InputX(pc.x[p]).d[g * 32u + gl_SubgroupInvocationID]);
+  [[unroll]] for (uint d = 16; d > 0; d >>= 1) s += subgroupShuffleXor(s, d);
+  if (gl_SubgroupInvocationID == 0) Sums(pc.sums).d[p * count + g] = s;
+}

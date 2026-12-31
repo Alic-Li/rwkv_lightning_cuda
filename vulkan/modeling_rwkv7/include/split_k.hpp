@@ -7,5 +7,7 @@
 // The planes are contiguous FP32 arrays in the shared linear workspace.
 struct SplitKResidual {
   std::uint64_t address = 0;
+  // Zero accepts any supported decode reduction. The projection fills
+  // in the actual plane count when returning a nonzero address.
   std::uint32_t planes = 4;
 };

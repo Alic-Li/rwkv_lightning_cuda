@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 
 #include "rwkv/vulkan/vk_dispatch.hpp"
@@ -19,6 +20,21 @@ static const std::uint32_t kScoreRowsSpv[] = {
 static const std::uint32_t kSampleRowsSpv[] = {
 #include "sampling_sample_rows.spv.inc"
 };
+
+static const std::uint32_t kScoreRowsSg[] = {
+#include "sampling_score_rows_sg.spv.inc"
+};
+static const std::uint32_t kSampleRowsSg[] = {
+#include "sampling_sample_rows_sg.spv.inc"
+};
+static const std::uint32_t kSampleRowsHalf[] = {
+#include "sampling_sample_rows_half.spv.inc"
+};
+
+bool wide_sampling(const rwkv::vk::DeviceCaps& caps) {
+  return caps.subgroup_arithmetic && caps.max_wg_size_x >= 512 &&
+         (caps.subgroup_size == 32 || caps.subgroup_size == 64);
+}
 
 struct alignas(8) SetupRandPush {
   std::uint64_t states;
@@ -89,6 +105,9 @@ rwkv::vk::PipelineHandle setup_rand_pipe() {
 }
 
 rwkv::vk::PipelineHandle score_rows_pipe() {
+  if (wide_sampling(rwkv::vk::caps()))
+    return rwkv::vk::get_pipeline("sampling_score_rows_sg", kScoreRowsSg,
+                                  std::size(kScoreRowsSg), sizeof(ScoreRowsPush));
   return rwkv::vk::get_pipeline(
       "sampling_score_rows",
       kScoreRowsSpv,
@@ -98,6 +117,13 @@ rwkv::vk::PipelineHandle score_rows_pipe() {
 }
 
 rwkv::vk::PipelineHandle sample_rows_pipe() {
+  const auto& caps = rwkv::vk::caps();
+  if (caps.shader_f16 && wide_sampling(caps) && caps.shared_memory_bytes >= 40 * 1024)
+    return rwkv::vk::get_pipeline("sampling_sample_rows_sg", kSampleRowsSg,
+                                  std::size(kSampleRowsSg), sizeof(SampleRowsPush));
+  if (caps.shader_f16)
+    return rwkv::vk::get_pipeline("sampling_sample_rows_half", kSampleRowsHalf,
+                                  std::size(kSampleRowsHalf), sizeof(SampleRowsPush));
   return rwkv::vk::get_pipeline(
       "sampling_sample_rows",
       kSampleRowsSpv,

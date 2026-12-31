@@ -1,0 +1,87 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+// One 16x16 accumulator per subgroup. Prefetch eight K tiles in
+// registers, alternating two padded shared tiles. The host guarantees
+// whole 32-column ranks, whole K partitions and aligned FP32 planes.
+#define BM 32
+#define BN 32
+#define WG 128
+#define DEPTH 8
+layout(local_size_x = WG) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Partial { vec4 d[]; };
+layout(push_constant, std430) uniform RankInParams {
+  uint64_t x[4], wt[4], y[4];
+  uint R[4], M, K, groups, splits;
+} p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint STAGE = (BM + BN) * 5u;
+const uint A = BM * 4u / WG;
+const uint B = BN * 4u / WG;
+shared uvec4 tile[2 * STAGE];
+
+void main() {
+  uint id = gl_WorkGroupID.x;
+  uint a = p.R[0] / BN, b = a + p.R[1] / BN, c = b + p.R[2] / BN;
+  uint g = uint(id >= a) + uint(id >= b) + uint(id >= c);
+  uint col = (id - (id >= c ? c : id >= b ? b : id >= a ? a : 0u)) * BN;
+  uint row = gl_WorkGroupID.y * BM;
+  uint split = gl_WorkGroupID.z;
+  uint span = p.K / 32u / p.splits;
+  uint tid = gl_LocalInvocationIndex, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint m = sg / (BN / 16u) * 16u, n = sg % (BN / 16u) * 16u;
+  ACC acc = ACC(0.0);
+  for (uint t = 0; t < span; t += DEPTH) {
+    uvec4 x[DEPTH][A], w[DEPTH][B];
+    [[unroll]] for (uint j = 0; j < DEPTH; j++) {
+      if (t + j >= span) break;
+      uint k = (split * span + t + j) * 4u;
+      [[unroll]] for (uint i = 0; i < A; i++) {
+        uint r = tid + i * WG;
+        x[j][i] = Input(p.x[g]).d[min(row + r/4u, p.M-1u) * (p.K/8u) + k + r%4u];
+      }
+      [[unroll]] for (uint i = 0; i < B; i++) {
+        uint r = tid + i * WG;
+        w[j][i] = Input(p.wt[g]).d[(col + r/4u) * (p.K/8u) + k + r%4u];
+      }
+    }
+    [[unroll]] for (uint j = 0; j < DEPTH; j++) {
+      if (t + j >= span) break;
+      uint base = (j % 2u) * STAGE;
+      [[unroll]] for (uint i = 0; i < A; i++) {
+        uint r = tid + i * WG;
+        tile[base + r/4u*5u + r%4u] = x[j][i];
+      }
+      [[unroll]] for (uint i = 0; i < B; i++) {
+        uint r = tid + i * WG;
+        tile[base + (BM + r/4u)*5u + r%4u] = w[j][i];
+      }
+      barrier();
+      [[unroll]] for (uint f = 0; f < 2; f++) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> xa;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> wb;
+        coopMatLoad(xa, tile, base + m*5u + f*2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(wb, tile, base + (BM+n)*5u + f*2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(xa, wb, acc);
+      }
+    }
+  }
+  barrier();
+  coopMatStore(acc, tile, sg * 80u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint j = 0; j < 2; j++) {
+    uint r = j*8u + lane/4u;
+    uint dest = row + m + r;
+    if (dest >= p.M) continue;
+    vec4 v = uintBitsToFloat(tile[sg * 80u + r*5u + lane%4u]);
+    uint index = (dest * p.R[g] + col + n)/4u + lane%4u;
+    Partial(p.y[g]).d[split * p.M * (p.R[g] / 4u) + index] = v;
+  }
+}

@@ -2,11 +2,24 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 
-// Albatross GPU sampling (matching hip/sampling.hip & BlinkDL/Albatross faster3a_2607/app4b.py).
-// Uses pure Vulkan 1.2 core features (no shaderFloat64, no float atomics).
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#extension GL_EXT_control_flow_attributes : require
+#ifdef NATIVE_HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#ifdef SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define THREADS 512
+#define STRIPES 16
+#else
+#define THREADS 128
+#define STRIPES 4
+#endif
 
-const int kThreads = 256;
+layout(local_size_x = THREADS) in;
+const int kThreads = THREADS;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VecBuf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer HistBuf { uvec4 d[]; };
 const int kCache = 1024;
 const float kFltMax = 3.4028234663852886e+38;
 const float kNegInf = -1.0 / 0.0;
@@ -66,19 +79,28 @@ layout(push_constant) uniform Push {
   int pad0;
 } pc;
 
+#ifdef SUBGROUP
+shared uvec2 s_best[16];
+shared float s_mass[16];
+shared float s_total;
+#else
 shared uint64_t s_best[kThreads];
 shared float s_mass[kThreads];
+#endif
 shared int s_ids[kCache];
 shared int s_size;
 shared float s_draw;
-
-shared uint s_counts[16];
-shared vec4 s_bin_mass[kThreads];
-shared vec4 s_weights[4];
+shared uvec2 bins[256 * STRIPES];
+shared float tree[512];
 shared uint64_t s_prefix;
-shared uint s_cum_u;
-shared float s_cum_f;
+shared float s_cum;
+shared bool s_done;
 
+#ifdef NATIVE_HALF
+uint float_to_half_rn_bits(float f) { return packHalf2x16(vec2(f, 0.0)); }
+float half_bits_to_float(uint h) { return unpackHalf2x16(h).x; }
+float history_half_val(float x) { return float(float16_t(x)); }
+#else
 // Exact IEEE-754 binary32 -> binary16 round-to-nearest-even bits.
 uint float_to_half_rn_bits(float f) {
   uint bits = floatBitsToUint(f);
@@ -143,6 +165,8 @@ float history_half_val(float x) {
   return half_bits_to_float(float_to_half_rn_bits(x));
 }
 
+#endif
+
 // Descending key ordering finite floats numerically, breaking ties by lower token ID.
 // 24 bits suffice for vocab <= 2^20.
 uint64_t sort_key(float score, int token) {
@@ -169,131 +193,180 @@ float uniform_f32(inout uint64_t state, uint64_t inc) {
   return float(r >> 8) * (1.0 / 16777216.0);
 }
 
-// 16-way radix select for top-k counting (core Vulkan uint atomicAdd).
-// Key is 56 bits: shift walks 52, 48, ..., 0 (14 passes).
-uint64_t select_key_count(uint64_t values_addr, int vocab, uint target) {
-  FloatRWBuf values_buf = FloatRWBuf(values_addr);
-  int t = int(gl_LocalInvocationID.x);
+// The first byte of a positive float fixes all but one exponent bit.
+// Within each bucket, express every weight as a 25-bit integer times
+// a common power of two. Split at bit 12 for deterministic uint atomics.
+// Even at 2^20 tokens each stripe sees at most 2^18 contributions.
+void insert_value(float v, int id, int shift, uint64_t prefix, bool weighted, bool compact) {
+  uint64_t key = sort_key(v, id);
+  if ((key >> (shift + 8)) != prefix || (weighted && !(v > 0.0))) return;
+  uint bucket = 255u - (uint(key >> shift) & 255u);
+  uint at = bucket * STRIPES + gl_LocalInvocationIndex % STRIPES;
+  if (weighted) {
+    uint bits = floatBitsToUint(v);
+    uint e = bits >> 23;
+    uint mant = bits & 0x7fffffu;
+    uint units = e == 0u ? mant : (mant | 0x800000u) << uint(e > 1u && (e & 1u) != 0u);
+    atomicAdd(bins[at].x, units & 4095u);
+    atomicAdd(bins[at].y, units >> 12);
+  } else {
+    atomicAdd(bins[at].x, 1u);
+  }
+  if (compact) {
+    int pos = atomicAdd(s_size, 1);
+    if (pos < kCache) s_ids[pos] = id;
+  }
+}
+
+// One descending search for counts or mass. Compact only a matching
+// prefix. On overflow discard the entire list and continue the full scan.
+uint64_t select_key(uint64_t addr, bool cached, int size, float target, float denom, bool weighted) {
+  int t = int(gl_LocalInvocationIndex);
   if (t == 0) {
     s_prefix = 0UL;
-    s_cum_u = 0u;
+    s_cum = 0.0;
+    s_done = false;
   }
   barrier();
-
-  for (int shift = 52; shift >= 0; shift -= 4) {
-    if (t < 16) s_counts[t] = 0u;
+  for (int shift = 48; shift >= 0; shift -= 8) {
+    for (int i = t; i < 256 * STRIPES; i += kThreads) bins[i] = uvec2(0);
+    bool compact = !cached && shift <= 32;
+    if (compact && t == 0) s_size = 0;
     barrier();
-
     uint64_t prefix = s_prefix;
-    for (int i = t; i < vocab; i += kThreads) {
-      float v = values_buf.d[i];
-      uint64_t key = sort_key(v, i);
-      if ((key >> (shift + 4)) == prefix) {
-        uint bucket = 15u - uint((key >> shift) & 15UL);
-        atomicAdd(s_counts[bucket], 1u);
+    if (!cached && (size & 3) == 0 && (addr & 15UL) == 0UL) {
+      for (int j = t; j < size / 4; j += kThreads) {
+        vec4 v = VecBuf(addr).d[j];
+        [[unroll]] for (int i = 0; i < 4; ++i)
+          insert_value(v[i], 4*j+i, shift, prefix, weighted, compact);
+      }
+    } else {
+      for (int j = t; j < size; j += kThreads) {
+        int id = cached ? s_ids[j] : j;
+        insert_value(FloatBuf(addr).d[id], id, shift, prefix, weighted, compact);
       }
     }
     barrier();
-
+    if (compact && s_size <= kCache) {
+      cached = true;
+      size = s_size;
+    }
+    for (int b = t; b < 256; b += kThreads) {
+      uint lo = 0u;
+      uint64_t hi = 0UL;
+      [[unroll]] for (int j = 0; j < STRIPES; ++j) {
+        lo += bins[b * STRIPES + j].x;
+        if (weighted) hi += bins[b * STRIPES + j].y;
+      }
+      int first_byte = shift == 48 ? 255 - b : int(prefix >> (40 - shift));
+      int exponent = max(1, (first_byte & 127) * 2);
+      tree[256+b] = weighted ? ldexp(float((hi << 12) + lo), exponent - 150) : float(lo);
+    }
+    barrier();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (t < stride) {
+        int node = stride + t;
+        tree[node] = tree[2*node] + tree[2*node+1];
+      }
+      barrier();
+    }
     if (t == 0) {
-      uint cum = s_cum_u;
-      uint chosen = 15u;
-      for (uint b = 0u; b < 16u; ++b) {
-        uint c = s_counts[b];
-        if (c == 0u) continue;
-        chosen = b;
-        if (cum + c >= target) break;
-        cum += c;
+      int node = 1;
+      float cum = s_cum;
+      while (node < 256) {
+        node *= 2;
+        float left = tree[node];
+        if ((left == 0.0 || (cum + left) / denom < target) && tree[node+1] > 0.0) {
+          cum += left;
+          ++node;
+        }
       }
-      // The caller only tests key >= cutoff. If the bucket ends at K,
-      // its lower bound selects exactly K items, even with tied scores.
-      s_cum_u = cum + s_counts[chosen] == target ? target : cum;
-      s_prefix = (prefix << 4) | uint64_t(15u - chosen);
+      s_prefix = (prefix << 8) | uint64_t(511 - node);
+      // A lower bound suffices when the selected bucket ends exactly at K.
+      s_done = !weighted && cum + tree[node] == target;
+      s_cum = shift == 0 ? cum + tree[node] : cum;
     }
     barrier();
-    if (s_cum_u == target) return s_prefix << shift;
+    if (s_done) return s_prefix << shift;
   }
   return s_prefix;
 }
 
-// 16-way radix select for weighted CDF lookup (zero float atomics, pure FP32 tree reduction).
-uint64_t select_key_weighted(uint64_t values_addr, bool use_cache, int size,
-                             float target, float denominator) {
-  FloatRWBuf values_buf = FloatRWBuf(values_addr);
-  int t = int(gl_LocalInvocationID.x);
-  if (t == 0) {
-    s_prefix = 0UL;
-    s_cum_f = 0.0;
-  }
+#ifdef SUBGROUP
+uvec2 best_pair(uvec2 key) {
+  uint high = subgroupMax(key.x);
+  return uvec2(high, subgroupMax(key.x == high ? key.y : 0u));
+}
+#endif
+
+int best_token(uint64_t best, int t) {
+#ifdef SUBGROUP
+  uvec2 pair = best_pair(uvec2(best >> 32, best));
+  if (subgroupElect()) s_best[gl_SubgroupID] = pair;
   barrier();
-
-  for (int shift = 52; shift >= 0; shift -= 4) {
-    uint64_t prefix = s_prefix;
-
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
-    float acc8 = 0.0, acc9 = 0.0, acc10 = 0.0, acc11 = 0.0;
-    float acc12 = 0.0, acc13 = 0.0, acc14 = 0.0, acc15 = 0.0;
-
-    for (int i = t; i < size; i += kThreads) {
-      int id = use_cache ? s_ids[i] : i;
-      float v = values_buf.d[id];
-      if (v == 0.0) continue;
-      uint64_t key = sort_key(v, id);
-      if ((key >> (shift + 4)) == prefix) {
-        uint bucket = 15u - uint((key >> shift) & 15UL);
-        if (bucket == 0u) acc0 += v;
-        else if (bucket == 1u) acc1 += v;
-        else if (bucket == 2u) acc2 += v;
-        else if (bucket == 3u) acc3 += v;
-        else if (bucket == 4u) acc4 += v;
-        else if (bucket == 5u) acc5 += v;
-        else if (bucket == 6u) acc6 += v;
-        else if (bucket == 7u) acc7 += v;
-        else if (bucket == 8u) acc8 += v;
-        else if (bucket == 9u) acc9 += v;
-        else if (bucket == 10u) acc10 += v;
-        else if (bucket == 11u) acc11 += v;
-        else if (bucket == 12u) acc12 += v;
-        else if (bucket == 13u) acc13 += v;
-        else if (bucket == 14u) acc14 += v;
-        else acc15 += v;
-      }
-    }
-
-    // Reduce four independent bins per barrier, preserving each bin's
-    // original FP32 addition tree and the serial CDF traversal below.
-    vec4 bins[4] = vec4[4](vec4(acc0, acc1, acc2, acc3), vec4(acc4, acc5, acc6, acc7),
-                           vec4(acc8, acc9, acc10, acc11), vec4(acc12, acc13, acc14, acc15));
-    for (int group = 0; group < 4; ++group) {
-      s_bin_mass[t] = bins[group];
-      barrier();
-      for (int d = kThreads / 2; d > 0; d >>= 1) {
-        if (t < d) s_bin_mass[t] += s_bin_mass[t + d];
-        barrier();
-      }
-      if (t == 0) s_weights[group] = s_bin_mass[0];
-      barrier();
-    }
-
-    if (t == 0) {
-      float cum = s_cum_f;
-      uint chosen = 15u;
-      for (uint b = 0u; b < 16u; ++b) {
-        float w = s_weights[b / 4u][b % 4u];
-        if (w == 0.0) continue;
-        chosen = b;
-        float end = cum + w;
-        if ((end / denominator) >= target) break;
-        cum = end;
-      }
-      s_cum_f = cum;
-      s_prefix = (prefix << 4) | uint64_t(15u - chosen);
-      if (shift == 0) s_cum_f = cum + s_weights[chosen / 4u][chosen % 4u];
-    }
+  uint lane = gl_SubgroupInvocationID;
+  return token_id(best_pair(lane < gl_NumSubgroups ? s_best[lane] : uvec2(0)).y);
+#else
+  s_best[t] = best;
+  barrier();
+  for (int d = kThreads / 2; d > 0; d >>= 1) {
+    if (t < d && s_best[t + d] > s_best[t]) s_best[t] = s_best[t + d];
     barrier();
   }
-  return s_prefix;
+  return token_id(s_best[0]);
+#endif
+}
+
+float total_mass(float total, int t) {
+#ifdef SUBGROUP
+  float sum = subgroupAdd(total);
+  if (subgroupElect()) s_mass[gl_SubgroupID] = sum;
+  barrier();
+  // Broadcast a single sum because it controls branches with workgroup
+  // barriers. The order of floating-point subgroup adds is unspecified.
+  if (gl_SubgroupID == 0u) {
+    uint lane = gl_SubgroupInvocationID;
+    float mass = subgroupAdd(lane < gl_NumSubgroups ? s_mass[lane] : 0.0);
+    if (subgroupElect()) s_total = mass;
+  }
+  barrier();
+  return s_total;
+#else
+  s_mass[t] = total;
+  barrier();
+  for (int d = kThreads / 2; d > 0; d >>= 1) {
+    if (t < d) s_mass[t] += s_mass[t + d];
+    barrier();
+  }
+  return s_mass[0];
+#endif
+}
+
+float adjust(float x, int i, inout uint hw, RowSamplingOptions opt) {
+  if (isnan(x)) x = 0.0;
+  if (opt.skip_penalties == 0) {
+    uint pres_bits = hw & 0xffffu;
+    float count = half_bits_to_float(hw >> 16);
+    float pres = half_bits_to_float(pres_bits);
+    if (opt.frequency != 0.0) {
+      precise float fma_val = fma(-opt.frequency, count, x);
+      x = history_half_val(fma_val);
+    }
+    if (opt.presence != 0.0) {
+      precise float sub_val = x - pres;
+      x = history_half_val(sub_val);
+    }
+    precise float dec_val = count * opt.decay;
+    uint new_count_bits = float_to_half_rn_bits(dec_val);
+    hw = pres_bits | (new_count_bits << 16);
+  }
+  x = max(-kFltMax, min(x, kFltMax));
+  if (opt.force_reasoning_mask != 0 && (i == 111 || i == 754)) x = -kFltMax;
+  if (opt.allowed != 0UL) {
+    UintBuf mask_buf = UintBuf(opt.allowed);
+    if ((mask_buf.d[i >> 5] & (1u << (i & 31))) == 0u) x = kNegInf;
+  }
+  return x;
 }
 
 void main() {
@@ -330,50 +403,37 @@ void main() {
   U64Buf states_buf = U64Buf(pc.states);
 
   uint64_t best = 0UL;
-  for (int i = t; i < pc.vocab; i += kThreads) {
-    float x = logits_buf.d[i];
-    if (isnan(x)) x = 0.0;
-    if (opt.skip_penalties == 0) {
-      uint hw = hist_buf.d[i];
-      uint pres_bits = hw & 0xffffu;
-      float count = half_bits_to_float(hw >> 16);
-      float pres = half_bits_to_float(pres_bits);
-      if (opt.frequency != 0.0) {
-        precise float fma_val = fma(-opt.frequency, count, x);
-        x = history_half_val(fma_val);
+  if ((pc.vocab & 3) == 0 && ((logits_addr | hist_addr | values_addr) & 15UL) == 0UL) {
+    for (int j = t; j < pc.vocab / 4; j += kThreads) {
+      vec4 v = VecBuf(logits_addr).d[j];
+      uvec4 h = uvec4(0);
+      if (opt.skip_penalties == 0) h = HistBuf(hist_addr).d[j];
+      [[unroll]] for (int a = 0; a < 4; ++a) {
+        v[a] = adjust(v[a], 4*j+a, h[a], opt);
+        uint64_t key = sort_key(v[a], 4*j+a);
+        if (key > best) best = key;
       }
-      if (opt.presence != 0.0) {
-        precise float sub_val = x - pres;
-        x = history_half_val(sub_val);
-      }
-      precise float dec_val = count * opt.decay;
-      uint new_count_bits = float_to_half_rn_bits(dec_val);
-      hist_buf.d[i] = pres_bits | (new_count_bits << 16);
+      if (opt.skip_penalties == 0) HistBuf(hist_addr).d[j] = h;
+      if (opt.top_k > 1) VecBuf(values_addr).d[j] = v;
     }
-    x = max(-kFltMax, min(x, kFltMax));
-    if (opt.force_reasoning_mask != 0 && (i == 111 || i == 754)) x = -kFltMax;
-    if (opt.allowed != 0UL) {
-      UintBuf mask_buf = UintBuf(opt.allowed);
-      if ((mask_buf.d[i >> 5] & (1u << (i & 31))) == 0u) x = kNegInf;
+  } else {
+    for (int i = t; i < pc.vocab; i += kThreads) {
+      uint h = opt.skip_penalties == 0 ? hist_buf.d[i] : 0u;
+      float x = adjust(logits_buf.d[i], i, h, opt);
+      if (opt.skip_penalties == 0) hist_buf.d[i] = h;
+      if (opt.top_k > 1) values_buf.d[i] = x;
+      uint64_t key = sort_key(x, i);
+      if (key > best) best = key;
     }
-    if (opt.top_k > 1) values_buf.d[i] = x;
-    uint64_t key = sort_key(x, i);
-    if (key > best) best = key;
   }
-
-  s_best[t] = best;
-  barrier();
-  for (int d = kThreads / 2; d > 0; d >>= 1) {
-    if (t < d && s_best[t + d] > s_best[t]) s_best[t] = s_best[t + d];
-    barrier();
-  }
-  int winner = token_id(s_best[0]);
+  memoryBarrierBuffer();
+  int winner = best_token(best, t);
 
   if (opt.top_k > 1) {
     float maximum = values_buf.d[winner] / opt.temperature;
     uint64_t cutoff = 0UL;
     if (opt.top_k < pc.vocab) {
-      cutoff = select_key_count(values_addr, pc.vocab, uint(opt.top_k));
+      cutoff = select_key(values_addr, false, pc.vocab, float(opt.top_k), 1.0, false);
     }
 
     if (t == 0) {
@@ -402,26 +462,20 @@ void main() {
       values_buf.d[i] = mass;
     }
 
-    s_mass[t] = total;
-    barrier();
-    for (int d = kThreads / 2; d > 0; d >>= 1) {
-      if (t < d) s_mass[t] += s_mass[t + d];
-      barrier();
-    }
-
+    memoryBarrierBuffer();
+    float denominator = total_mass(total, t);
     int size = cache ? s_size : pc.vocab;
-    float denominator = s_mass[0];
     float first = 1.0 / denominator;
     if (opt.top_p > first) {
       float mass = 1.0;
       if (opt.top_p < 1.0) {
-        select_key_weighted(values_addr, cache, size, opt.top_p, denominator);
-        mass = s_cum_f / denominator;
+        select_key(values_addr, cache, size, opt.top_p, denominator, true);
+        mass = s_cum / denominator;
         barrier();
       }
       float target = s_draw * mass;
       if (target > first) {
-        winner = token_id(select_key_weighted(values_addr, cache, size, target, denominator));
+        winner = token_id(select_key(values_addr, cache, size, target, denominator, true));
       }
     }
   }

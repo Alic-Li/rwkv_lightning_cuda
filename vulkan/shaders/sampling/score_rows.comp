@@ -2,7 +2,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define THREADS 512
+#else
+#define THREADS 128
+#endif
+layout(local_size_x = THREADS) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VecBuf { vec4 d[]; };
 
 struct RowSamplingOptions {
   float presence;
@@ -40,7 +48,26 @@ layout(push_constant) uniform Push {
   int pad;
 } pc;
 
-shared float buf[256];
+shared float buf[THREADS];
+
+float reduce(float x, int t, bool maximum) {
+#ifdef SUBGROUP
+  float v = maximum ? subgroupMax(x) : subgroupAdd(x);
+  if (subgroupElect()) buf[gl_SubgroupID] = v;
+  barrier();
+  uint lane = gl_SubgroupInvocationID;
+  v = lane < gl_NumSubgroups ? buf[lane] : (maximum ? -1.0 / 0.0 : 0.0);
+  return maximum ? subgroupMax(v) : subgroupAdd(v);
+#else
+  buf[t] = x;
+  barrier();
+  for (int k = THREADS / 2; k > 0; k >>= 1) {
+    if (t < k) buf[t] = maximum ? max(buf[t], buf[t+k]) : buf[t] + buf[t+k];
+    barrier();
+  }
+  return buf[0];
+#endif
+}
 
 void main() {
   int b = int(gl_WorkGroupID.x);
@@ -59,36 +86,31 @@ void main() {
   FloatBuf logits_buf = FloatBuf(row_addr);
 
   float m = uintBitsToFloat(0xff800000u);  // -INFINITY
-  for (int j = t; j < pc.vocab; j += 256) {
-    float v = logits_buf.d[j];
-    m = max(m, v);
+  bool aligned = (row_addr & 15UL) == 0UL && (pc.vocab & 3) == 0;
+  if (aligned) {
+    for (int j = t; j < pc.vocab / 4; j += THREADS) {
+      vec4 x = VecBuf(row_addr).d[j];
+      m = max(m, max(max(x.x, x.y), max(x.z, x.w)));
+    }
+  } else {
+    for (int j = t; j < pc.vocab; j += THREADS) m = max(m, logits_buf.d[j]);
   }
-  buf[t] = m;
+  m = reduce(m, t, true);
   barrier();
-  for (int k = 128; k > 0; k >>= 1) {
-    if (t < k) buf[t] = max(buf[t], buf[t + k]);
-    barrier();
-  }
-  m = buf[0];
-  barrier();
-
   float sum = 0.0;
-  for (int j = t; j < pc.vocab; j += 256) {
-    float v = logits_buf.d[j];
-    sum += exp(v - m);
+  if (aligned) {
+    for (int j = t; j < pc.vocab / 4; j += THREADS)
+      sum += dot(exp(VecBuf(row_addr).d[j] - m), vec4(1.0));
+  } else {
+    for (int j = t; j < pc.vocab; j += THREADS) sum += exp(logits_buf.d[j] - m);
   }
-  buf[t] = sum;
-  barrier();
-  for (int k = 128; k > 0; k >>= 1) {
-    if (t < k) buf[t] += buf[t + k];
-    barrier();
-  }
+  sum = reduce(sum, t, false);
 
   if (t == 0) {
     FloatRWBuf res_buf = FloatRWBuf(pc.result);
     if (id >= 0 && id < pc.vocab) {
       float lv = logits_buf.d[id];
-      res_buf.d[b] = (lv - m) - log(buf[0]);
+      res_buf.d[b] = (lv - m) - log(sum);
     } else {
       res_buf.d[b] = uintBitsToFloat(0x7fc00000u);  // NaN
     }

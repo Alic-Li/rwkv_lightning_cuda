@@ -172,6 +172,10 @@ the squared key tensor while retaining the dense key epilogue. Set
 
 ## Benchmarks
 
+[Wave G](doc/WAVE_G_FINAL.md) records the Xid 13 investigation, NVIDIA command buffer workaround and Release verification. On discrete NVIDIA CM2 devices, leave `RWKV_VULKAN_SIMULTANEOUS_USE` unset to use the workaround.
+
+[Wave B](doc/WAVE_B.md) compares default-weight FP16 decode with CUDA on the RTX PRO 6000 Blackwell. It covers 7.2B and 2.9B through B256 and reports the numerical effect of the new FFN split default.
+
 The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
 
 Older 7.2B Vulkan runs could skip zeros even with `off`. The 2.9B W8 comparison used `off` on both servers. These older results do not reflect current default performance.
@@ -237,7 +241,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
   - **Tier 3 — Non-cooperative compute with a Vulkan 1.2 baseline** (when cooperative matrix is unavailable or `RWKV_VULKAN_DISABLE_COOP=1`): portable subgroup-size GEMV (`gemv_f16_{nk,kn,nk_3way}`, `w8a16_gemv[_3way]` with `uvec4` 16B loads, exact `i8x2_to_h2`, and `M_ROWS=1/4` spec constants) and tiled `64x64x32` register-blocked GEMMs (`gemm_f16_tiled`, `w8a16_gemm`).
     - Devices with 32-lane subgroups, half arithmetic and storage, at least 128 threads per workgroup and 8 KiB of shared memory are eligible for tiled WAG(V) and blocked W8 projections, including grouped R/K/V. W8 additionally requires int8 arithmetic and storage. The blocked kernels use 8, 12, 16, 24, 32, 40, 48 or 64 rows. W8 Split-K uses GEMM/GEMV targets of 80/64 workgroups on integrated GPUs and stops splitting GEMM at 40 blocks. Apple Tier 3 retains 128/128 and a 120-block cutoff. Discrete GPUs use 280/188 (280/280 on tiled Tier 3) and a 120-block cutoff. K and workspace limits still apply.
     - The 8-row WAG(V) output kernel preserves FP32 activation precision for aligned batches of 16, 24 and 32 with supported ranks, subgroup shuffle and arithmetic, 256 threads and 144 bytes of push constants. Other shapes retain the existing paths.
-  - **W8A16 decode** uses one subgroup per 16×16 tile or eight per 32×64 or 64×64 tile for aligned NK projections with K divisible by 32 and N divisible by 64. Single and 3-way RKV variants share one shader. The single projection keeps the existing Split-K plan.
+  - **W8A16 decode** on NVIDIA switches from NK GEMV to KHR at 5 rows when both dimensions are at least 3072, or 9 rows for smaller projections. For K divisible by 32 and N divisible by 64, [the wide kernel](quant/shaders/w8a16_gemm_coop_wide.comp) handles KN and larger NK grids, including grouped R/K/V through 256 rows. Split-K uses the physical grid and the available FP32 workspace. See [Wave C measurements](doc/WAVE_C_W8A16.md).
   - **Fused `ffn_key + ReLU²`**: `RELU_SQ` specialization constant applied in FP32 epilogue (skipped when adapters are attached).
   - **Fused low-rank (`wag`/`wagv`)**: `linear_wagv_rank_in_cm2` / `linear_wagv_rank_out_cm2` (Tier 1) and `linear_wagv_rank_{in,out}_coop` (Tensor Core) with Split-K (`linear_wagv_rank_in_reduce`) and fused `PREACT` (`tanh`/`sigmoid`), plus vectorized `linear_wagv_rank_{in,out}_f16` for small batches.
   - **Head fusion**: FP16 `head` projects directly to FP32 logits via `rwkv7_v3a_linear_f16_orig_f32out_launch`.
@@ -269,7 +273,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_DISABLE_VK14` | `0` | Set `1` to cap the runtime at Vulkan 1.2 and disable synchronization2 and 1.4 shaders |
 | `RWKV_VULKAN_DISABLE_COOP2` | `0` | Set `1` to disable Tier 1 `VK_NV_cooperative_matrix2` and use Tier 2 `VK_KHR_cooperative_matrix` |
 | `RWKV_VULKAN_DISABLE_COOP` | `0` | Set `1` to disable all cooperative-matrix paths (`coop_mat2` & `coop_f16`) and force Tier 3 without capping the API version |
-| `RWKV_VULKAN_FFN_SPLIT_K` | unset | Set exactly `2` before startup to split eligible dense 16384 → 4096 FFN value projections at B129–255 during Tier 1 decode. Works with either weight layout. Changes FP32 summation order. Leave unset to reproduce previous results. See [accuracy](doc/WAVE58.md#accuracy). |
+| `RWKV_VULKAN_FFN_SPLIT_K` | `2` | Tier 1 decode uses two K partitions for eligible dense 16384 → 4096 FFN value projections at B129–255 with either weight layout. Set `1` before startup to restore the previous FP32 summation order for those batches. See [accuracy](doc/WAVE_B.md#accuracy). |
 | `RWKV_VULKAN_GEMM_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B8–16 decode. The loader checks for room for the cache plus a 4 GiB reserve. Can be enabled together with the B1–7 cache. See [eligibility](doc/WAVE60.md) and [measurements](doc/WAVE61.md). |
 | `RWKV_VULKAN_GEMV_CACHE` | `0` | Set `1` before loading a 4096-wide FP16 PTH model for Tier 1 B1–7 decode. Keeps the original weights for fallback. Requires room for the cache plus a 4 GiB reserve. See [eligibility and measurements](doc/WAVE59.md). |
 | `RWKV_VULKAN_FFN_TRANSPOSE` | `0` | Set `1` before loading the 4096-wide FP16 PTH model to cache transposed FFN value weights for Tier 1 decode at B33–256. Uses an extra 128 MiB per layer. See [memory requirements](doc/WAVE53.md#optional-ffn-cache) and [dispatch](doc/WAVE55.md#dispatch). |
@@ -280,7 +284,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_PROFILE` | `0` | Set `1` for per-pipeline GPU timestamp profiling (`VkQueryPool`, auto-disables graphs, dumps top 30 on exit) |
 | `RWKV_VULKAN_ASYNC_DECODE` | `1` | Enable asynchronous decode submissions |
 | `RWKV_VULKAN_DECODE_POLL` | `0` | Opt into [predictive sleep and up to 100 µs of polling](doc/WAVE38.md) for synchronous decode on Linux with discrete NVIDIA GPUs. `RWKV_VULKAN_DISABLE_DECODE_POLL=1` overrides it. Async serving uses ordinary waits. |
-| `RWKV_VULKAN_SIMULTANEOUS_USE` | `0` | Opt into the [NVIDIA driver workaround](doc/WAVE47.md) for compute command buffers on discrete NVIDIA GPUs. |
+| `RWKV_VULKAN_SIMULTANEOUS_USE` | automatic | Defaults to `1` on discrete NVIDIA devices using CM2, otherwise `0`. Applies to eager and captured compute. Explicit `1` also works on other discrete NVIDIA tiers. Explicit `0` restores the recording mode that triggered [Xid 13](doc/WAVE_G_FINAL.md) on driver 620.73.04. |
 | `RWKV_VULKAN_SPARSE_PARTIALS` | auto | FP16 tile-parallel reduction on supported shapes through B8. Set `0` to use single-pass sparse kernels. |
 | `RWKV_VULKAN_SPARSE_MAX_ROWS` | unset | Optional lower cap on the shared per-layer limits. Zero disables sparse routing. This cannot override `--cmix-sparse off`. |
 | `RWKV_VULKAN_GPU_EMB` | `1` | Keep preprocessed `emb+ln0` FP16 table resident on GPU when VRAM permits |
@@ -303,7 +307,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
   - `linear/` — [projection dispatch](modeling_rwkv7/kernels/linear/projection.cpp), [optional packed weights](modeling_rwkv7/kernels/linear/packed_projection.cpp), [CM2 multiply](modeling_rwkv7/kernels/linear/shaders/cm2_product.glsl), portable GEMM and GEMV, Split-K reducers and low-rank shaders
 - `modeling_rwkv7/adapters/` — `table.cpp`, `miss/miss_kernels.cpp`, `nora/nora_kernels.cpp` + shaders
 - `modeling_rwkv7/mtp/` — OpenMOSE MTP (`weights.cpp`, `kernels.cpp`, `attention.cpp`, `drafter.cpp`, `speculative_decode.cpp` + 14 shaders)
-- `quant/` — W8A16 (`rwkv_quantized.cpp`, opt-in CM2 `w8a16_gemm_cm2[_3way]`, default coopmat `w8a16_gemm_coop[_64x64|_small|_narrow|_3way]`, `w8a16_gemv[_3way]`, `w8a16_gemm`, `quant_reduce`) and SB6 W4/W6 (`rwkv_asym_a16.{cpp,vk.hpp}`, `asym_gemm_coop`, `asym_linear`)
+- `quant/` — W8A16 (`rwkv_quantized.cpp`, opt-in CM2 `w8a16_gemm_cm2[_3way]`, default coopmat `w8a16_gemm_coop[_64x64|_small|_narrow|_wide|_3way]`, `w8a16_gemv[_3way]`, `w8a16_gemm`, `quant_reduce`) and SB6 W4/W6 (`rwkv_asym_a16.{cpp,vk.hpp}`, `asym_gemm_coop`, `asym_linear`)
 - `sampling.{h,cpp}` + `shaders/sampling/` — Albatross GPU sampling (pure Vulkan 1.2 16-way radix top-k/top-p)
 - `rwkv7_fast_v4.cpp` — `ModelBackend` entry points
 - `third_party/include/` — pure Khronos Vulkan C headers (`vulkan/`, `vk_video/`, Apache-2.0)

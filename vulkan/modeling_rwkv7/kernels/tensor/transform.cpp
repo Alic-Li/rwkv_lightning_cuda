@@ -24,10 +24,6 @@ static const std::uint32_t kEmbLn0Bf16ToF16Spv[] = {
 #include "emb_ln0_bf16_to_f16.spv.inc"
 };
 
-static const std::uint32_t kAddF16Spv[] = {
-#include "add_f16.spv.inc"
-};
-
 static const std::uint32_t kAdvanceI32Spv[] = {
 #include "advance_i32.spv.inc"
 };
@@ -154,22 +150,6 @@ void rwkv7_v4_emb_ln0_bf16_to_f16_launch(
   static const auto pipe = rwkv::vk::get_pipeline(
       "rwkv7_emb_ln0_bf16_to_f16", kEmbLn0Bf16ToF16Spv, sizeof(kEmbLn0Bf16ToF16Spv) / 4, sizeof(pc));
   rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), std::min(static_cast<std::uint32_t>(V), kMaxGrid));
-}
-
-void rwkv7_v3a_add_f16_launch(
-    cudaStream_t stream, const half* x, const half* y, half* out, long long elems) {
-  if (elems <= 0) return;
-  if (elems & 1) throw std::invalid_argument("add_f16 requires an even element count");
-  const std::uint64_t pairs = static_cast<std::uint64_t>(elems) >> 1;
-  struct Push {
-    std::uint64_t x;
-    std::uint64_t y;
-    std::uint64_t out_;
-    std::uint64_t n_pairs;
-  } pc{rwkv::vk::bda(x), rwkv::vk::bda(y), rwkv::vk::bda(out), pairs};
-  static const auto pipe = rwkv::vk::get_pipeline(
-      "rwkv7_add_f16", kAddF16Spv, sizeof(kAddF16Spv) / 4, sizeof(pc));
-  rwkv::vk::dispatch(stream, pipe, &pc, sizeof(pc), grid_1d(pairs));
 }
 
 void rwkv7_v3a_advance_i32_launch(cudaStream_t stream, int* x, int amount, long long elems) {

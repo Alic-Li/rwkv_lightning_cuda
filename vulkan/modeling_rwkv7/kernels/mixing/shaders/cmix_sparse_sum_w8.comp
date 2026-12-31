@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -18,7 +19,15 @@ void main() {
   const uint row = gl_WorkGroupID.y;
   const uint col = gl_GlobalInvocationID.x;
   vec4 sum = vec4(0.0);
-  for (uint tile = 0; tile < pc.tiles; ++tile)
+  // Keep the original serial sum but issue a stripe of loads together.
+  uint tile = 0;
+  for (; tile + 8u <= pc.tiles; tile += 8u) {
+    vec4 partial[8];
+    [[unroll]] for (uint i = 0; i < 8; ++i)
+      partial[i] = Float4Buf(pc.partials).d[(row * pc.tiles + tile + i) * stride + col];
+    [[unroll]] for (uint i = 0; i < 8; ++i) sum += partial[i];
+  }
+  for (; tile < pc.tiles; ++tile)
     sum += Float4Buf(pc.partials).d[(row * pc.tiles + tile) * stride + col];
   OutputBuf(pc.out_).d[row * stride + col] = f16vec4(sum * vec4(Scales(pc.scales).d[col]));
 }

@@ -88,6 +88,22 @@ static const std::uint32_t kW8a16GemmCoopSpv[] = {
 #include "w8a16_gemm_coop.spv.inc"
 };
 
+static const std::uint32_t kWide128[] = {
+#include "w8a16_wide128.spv.inc"
+};
+static const std::uint32_t kWide32[] = {
+#include "w8a16_wide32.spv.inc"
+};
+static const std::uint32_t kSquare64[] = {
+#include "w8a16_square64.spv.inc"
+};
+static const std::uint32_t kWide64[] = {
+#include "w8a16_wide64.spv.inc"
+};
+static const std::uint32_t kWide96[] = {
+#include "w8a16_wide96.spv.inc"
+};
+
 static const std::uint32_t kBandsSpv[] = {
 #include "w8a16_gemm_coop_bands.spv.inc"
 };
@@ -123,6 +139,9 @@ static const std::uint32_t kTwoSubgroupSpv[] = {
 };
 static const std::uint32_t kTwoSubgroupTailSpv[] = {
 #include "w8a16_gemm_coop_16x32_tail.spv.inc"
+};
+static const std::uint32_t kTwoSubgroup3WayTailSpv[] = {
+#include "w8a16_gemm_coop_16x32_3way_tail.spv.inc"
 };
 static const std::uint32_t kTwoSubgroup3WaySpv[] = {
 #include "w8a16_gemm_coop_16x32_3way.spv.inc"
@@ -234,6 +253,12 @@ struct W8Rkv3WayPC {
 static_assert(sizeof(W8Rkv3WayPC) == 112 && sizeof(W8Rkv3WayPC) <= 128,
               "W8Rkv3WayPC must fit in push constants");
 
+struct BlockedPC {
+  W8Rkv3WayPC projections;
+  std::uint64_t partial;
+};
+static_assert(sizeof(BlockedPC) == 120);
+
 struct W8DequantNkPC {
   std::uint64_t q;
   std::uint64_t scales;
@@ -275,10 +300,11 @@ inline std::uint32_t grid_1d(std::uint64_t items, std::uint32_t block_size) {
 struct QuantPipeCache {
   int device = -1;
   rwkv::vk::PipelineHandle blocked[std::size(kBlockedTiles) + 1][2][2]{};
-  rwkv::vk::PipelineHandle paired[3][2]{};           // [linear, relu_sq, four columns][tail]
+  rwkv::vk::PipelineHandle paired[3][2][2]{};       // [linear, relu_sq, four columns][tail rows][tail K]
   rwkv::vk::PipelineHandle gemv[2][2][2]{};          // [m_rows_1][kn][relu_sq]
   rwkv::vk::PipelineHandle gemm[3][2]{};             // [0=16x64,1=32x64,2=64x64][relu_sq] non-coop fallback
   rwkv::vk::PipelineHandle gemm_coop[2][2]{};        // [kn][relu_sq] 64x128
+  rwkv::vk::PipelineHandle wide[5][2][2]{};  // [tile][kn][relu_sq]
   // [16, 32, 48, two 64s, single 64, 96][linear, relu_sq, RKV][tail]
   rwkv::vk::PipelineHandle narrow[6][3][2]{};
   rwkv::vk::PipelineHandle gemm_coop_small[2][2]{};  // [kn][relu_sq] 32x64
@@ -287,7 +313,7 @@ struct QuantPipeCache {
   rwkv::vk::PipelineHandle gemm_cm2[4][2][2]{};      // [mode: 0=32x64,1=64x64,2=64x128,3=128x128][kn][relu_sq]
   rwkv::vk::PipelineHandle gemm_cm2_3way[3]{};       // [mode: 0=32x64,1=64x64,2=64x128] NK 3-way RKV
   rwkv::vk::PipelineHandle gemv_3way[2]{};           // [m_rows_1] NK 3-way RKV
-  rwkv::vk::PipelineHandle dequant_nk[2]{};          // [apply_scale]
+  rwkv::vk::PipelineHandle unpack_nk{};
   rwkv::vk::PipelineHandle scale_f32_to_f16{};
   rwkv::vk::PipelineHandle reduce_rkv{};
   rwkv::vk::PipelineHandle reduce[2]{};              // [relu_sq]
@@ -304,13 +330,14 @@ QuantPipeCache& pipe_cache() {
   return cache;
 }
 
-rwkv::vk::PipelineHandle get_paired_pipe(bool relu_sq, bool four_cols, bool tail) {
-  auto& slot = pipe_cache().paired[four_cols ? 2 : int(relu_sq)][tail];
+rwkv::vk::PipelineHandle get_paired_pipe(bool relu_sq, bool four_cols, bool tail, bool partial_stripe) {
+  auto& slot = pipe_cache().paired[four_cols ? 2 : int(relu_sq)][tail][partial_stripe];
   if (slot.pipeline == VK_NULL_HANDLE) {
-    const VkBool32 data[] = {relu_sq, VK_TRUE};
+    const VkBool32 data[] = {relu_sq, VK_TRUE, partial_stripe};
     const VkSpecializationMapEntry entries[] = {
-        {2, 0, sizeof(VkBool32)}, {3, sizeof(VkBool32), sizeof(VkBool32)}};
-    const VkSpecializationInfo spec{2, entries, sizeof(data), data};
+        {2, 0, sizeof(VkBool32)}, {3, sizeof(VkBool32), sizeof(VkBool32)},
+        {4, 2 * sizeof(VkBool32), sizeof(VkBool32)}};
+    const VkSpecializationInfo spec{3, entries, sizeof(data), data};
     const auto create = [&](const char* name, const auto& spv) {
       return rwkv::vk::get_pipeline(name, spv, sizeof(spv) / sizeof(std::uint32_t),
                                     sizeof(W8LinearPC), true, &spec);
@@ -429,9 +456,11 @@ int narrow_bands(int M) {
 }
 
 // Subdivide the logical grid after planning Split-K to keep its sum order.
+// This narrow shader handles at most two row bands. Larger batches use
+// the wide or general-purpose GEMM.
 std::uint32_t aligned_nk_grid_x(const rwkv::vk::DeviceCaps& caps, int M, int K, int N) {
   if (K % 32 || N % 64) return 0;
-  if (M <= 12 || M > 128) return 0;
+  if (M < 5 || M > 128) return 0;
   if (M > 32 && caps.max_wg_size_x < 256u) return 0;
   if (M > 32 && caps.shared_memory_bytes < 20u * 1024u + 64u) return 0;
   const std::uint32_t gx = N / (narrow_bands(M) == 4 ? 64u : 32u);
@@ -463,7 +492,7 @@ rwkv::vk::PipelineHandle get_narrow_pipe(int M, bool rkv, bool relu_sq, bool tal
         {"w8_single64", "w8_single64_rsq", "w8_single64_3way"},
         {nullptr, nullptr, nullptr}};
     static const char* tail_names[6][3] = {
-        {"w8_narrow16_tail", "w8_narrow16_tail_rsq", nullptr},
+        {"w8_narrow16_tail", "w8_narrow16_tail_rsq", "w8_narrow16_tail_3way"},
         {"w8_narrow32_tail", "w8_narrow32_tail_rsq", "w8_narrow32_tail_3way"},
         {"w8_narrow48", "w8_narrow48_rsq", "w8_narrow48_3way"},
         {"w8_bands64_tail", "w8_bands64_tail_rsq", "w8_bands64_tail_3way"},
@@ -486,7 +515,7 @@ rwkv::vk::PipelineHandle get_narrow_pipe(int M, bool rkv, bool relu_sq, bool tal
       if (bands == 3) slot = rkv ? create(kThreeBands3WaySpv) : create(kThreeBandsSpv);
       else if (bands == 4) slot = rkv ? create(kBands3WayTailSpv) : create(kBandsTailSpv);
       else if (bands == 2) slot = rkv ? create(kNarrow3WayTailSpv) : create(kNarrowTailSpv);
-      else slot = create(kTwoSubgroupTailSpv);
+      else slot = rkv ? create(kTwoSubgroup3WayTailSpv) : create(kTwoSubgroupTailSpv);
     } else if (bands == 4) {
       slot = rkv ? create(kBands3WaySpv) : create(kBandsSpv);
     } else if (bands == 1) {
@@ -585,7 +614,7 @@ rwkv::vk::PipelineHandle get_gemm_cm2_3way_pipe(int mode) {
         sizeof(kW8a16GemmCm2_3Way_64x128Spv) / sizeof(std::uint32_t),
     };
     slot = rwkv::vk::get_pipeline(
-        kNames[mode], kSpv[mode], kWords[mode], sizeof(W8Rkv3WayPC),
+        kNames[mode], kSpv[mode], kWords[mode], sizeof(BlockedPC),
         /*require_subgroup_32=*/true);
   }
   return slot;
@@ -608,14 +637,14 @@ rwkv::vk::PipelineHandle get_gemv_3way_pipe(bool m_rows_1) {
   return slot;
 }
 
-rwkv::vk::PipelineHandle get_dequant_pipe(bool apply_scale) {
-  auto& slot = pipe_cache().dequant_nk[apply_scale ? 1 : 0];
+rwkv::vk::PipelineHandle get_unpack_pipe() {
+  auto& slot = pipe_cache().unpack_nk;
   if (slot.pipeline == VK_NULL_HANDLE) {
-    const VkBool32 spec_val = apply_scale ? VK_TRUE : VK_FALSE;
+    const VkBool32 spec_val = VK_FALSE;
     const VkSpecializationMapEntry entry{0, 0, sizeof(VkBool32)};
     const VkSpecializationInfo spec{1, &entry, sizeof(VkBool32), &spec_val};
     slot = rwkv::vk::get_pipeline(
-        apply_scale ? "w8a16_dequant_nk" : "w8a16_unpack_nk",
+        "w8a16_unpack_nk",
         kW8a16DequantNkSpv,
         sizeof(kW8a16DequantNkSpv) / sizeof(std::uint32_t),
         sizeof(W8DequantNkPC),
@@ -692,12 +721,6 @@ void reduce_rkv(cudaStream_t stream, const W8Rkv3WayPC& args, const void* partia
   submit(stream, pipe, &pc, sizeof(pc), grid_1d(pc.count / 4, 256), 3, 1);
 }
 
-struct BlockedPC {
-  W8Rkv3WayPC projections;
-  std::uint64_t partial;
-};
-static_assert(sizeof(BlockedPC) == 120);
-
 bool dispatch_blocked(cudaStream_t stream, W8Rkv3WayPC args, int groups, bool kn, bool relu,
                       std::uint64_t partial, unsigned splits, bool barrier) {
   const auto& caps = rwkv::vk::caps();
@@ -740,6 +763,115 @@ bool dispatch_blocked(cudaStream_t stream, W8Rkv3WayPC args, int groups, bool kn
   return true;
 }
 
+struct WideTile {
+  unsigned m, n, threads;
+  const char* name;
+  const std::uint32_t* code;
+  std::size_t words;
+};
+
+constexpr WideTile kWideTiles[] = {
+    {32, 64, 128, "w8_wide32", kWide32, std::size(kWide32)},
+    {64, 128, 256, "w8_wide64", kWide64, std::size(kWide64)},
+    {96, 64, 128, "w8_wide96", kWide96, std::size(kWide96)},
+    {128, 128, 256, "w8_wide128", kWide128, std::size(kWide128)},
+    {64, 64, 128, "w8_square64", kSquare64, std::size(kSquare64)},
+};
+
+// Prefer the narrow NK kernels for smaller projections. A 96-row tile
+// avoids padding 65..96 to 128 and also handles odd multiples of 64 columns.
+const WideTile* wide_tile(const rwkv::vk::DeviceCaps& caps, int M, int K, int N, bool kn, bool rkv = false) {
+  if (!caps.coop_f16 || caps.vendor_id != 0x10de || M > 256 || K % 32 || N % 64 ||
+      (!kn && M <= 48) || std::uint64_t(M) * K > UINT32_MAX || std::uint64_t(K) * N > UINT32_MAX)
+    return nullptr;
+  const bool wide = std::min(K, N) >= 3072;
+  if (!kn && !rkv && M <= 64 && !wide) return nullptr;
+  int mode = 1;
+  if (M <= 32) mode = 0;
+  else if (N % 128 || (wide && ((M > 64 && M <= 96) || (N > K && M > 128 && M <= 192)))) mode = 2;
+  else if (!rkv && wide && M > 192) mode = 3;
+  // Keep the 64x128 tile for NK contractions. A vocabulary projection
+  // has enough independent columns to cover the rows in a single pass.
+  const bool head = !kn && N >= 32768 && N > K && N % 128 == 0;
+  if (wide && !rkv && M > 48 && M <= 64 && (kn || head)) mode = 4;
+  if (wide && !rkv && M > 96 && M <= 128) {
+    if (N > K) mode = head ? 3 : 4;
+    if (kn && K > N && N % 128 == 0) mode = 3;
+  }
+  const auto& tile = kWideTiles[mode];
+  if (caps.max_wg_size_x < tile.threads || caps.shared_memory_bytes < (tile.m + tile.n) * 160u ||
+      N / tile.n > caps.max_wg_count[0] || unsigned(ceil_div(M, tile.m)) > caps.max_wg_count[1])
+    return nullptr;
+  return &tile;
+}
+
+int wide_splits(const WideTile& tile, int M, int K, int N, unsigned groups) {
+  const unsigned blocks = (N / tile.n) * ceil_div(M, tile.m) * groups;
+  if (K < 512) return 1;
+  // Count physical workgroups, including all three projections. Long K
+  // benefits from filling another wave even after the grid reaches 120.
+  // Large expansions already have enough columns and cost more to reduce.
+  int splits = 1;
+  if (groups == 3 && K == N && K >= 3072 && tile.m == 64 && tile.n == 128 && M <= 128) {
+    splits = M <= 64 ? 3 : 5;
+  } else if (tile.m == 64 && tile.n == 64 && M <= 64) {
+    splits = N >= 32768 && N > K ? 1 : 16;
+  } else if (groups == 1 && tile.m == 32 && M <= 32 && N >= 2048 && N < 3072 && K == 4LL * N) {
+    splits = 16;
+  } else if (groups == 1 && tile.m == 64 && M > 128 && M <= 192 && K == 4LL * N && blocks == 96) {
+    splits = 10;
+  } else if (groups == 1 && tile.m == 128 && M > 192 && blocks <= 256 && N > K) {
+    splits = 2;
+  } else if (groups == 1 && M > 96 && K == N && K >= 3072 && blocks == 64) {
+    splits = 5;
+  } else if (tile.m == 128 && K > N && M <= 128) {
+    splits = 5;
+  } else if (groups > 1) {
+    if (blocks <= 192) splits = 4;
+    else if (blocks < 256 || (blocks > 352 && blocks < 448)) splits = 2;
+  } else if (N > K) {
+    if (blocks < 224 || (tile.m == 96 && M <= 96 && blocks < 320)) splits = 2;
+  } else if (blocks < 56 || (tile.m == 96 && blocks <= 64) || (K > N && M <= 64 && blocks <= 128)) {
+    splits = 8;
+  } else if (K > N && blocks < 64) {
+    splits = 6;
+  } else if (K > N && blocks < 80 && tile.m == 64) {
+    splits = 5;
+  } else if (K > N && tile.m == 128 && blocks <= 128) {
+    splits = 8;
+  } else if (tile.m == 64 && M > 128 && M <= 192 && blocks >= 96 && blocks <= 128) {
+    splits = 3;
+  } else if (blocks <= 128) {
+    splits = 4;
+  } else if (blocks <= 224) {
+    splits = 2;
+  }
+  while (splits > 1 && (K / 32 < splits * 4 ||
+         rwkv7_quantized_workspace_bytes(M, N, splits) > kW8AutoPartialBytes / groups))
+    splits /= 2;
+  return splits;
+}
+
+bool dispatch_wide(cudaStream_t stream, const WideTile& tile, W8Rkv3WayPC args, unsigned groups,
+                   bool kn, bool relu, std::uint64_t partial, unsigned splits, bool barrier) {
+  if ((splits > 1 && (partial & 15u)) || std::uint64_t(args.M) * args.N > UINT32_MAX / (groups * splits) ||
+      groups * splits > rwkv::vk::caps().max_wg_count[2]) return false;
+  for (unsigned i = 0; i < groups; ++i)
+    if (((args.x[i] | args.q[i]) & 15u) || ((args.y[i] | args.scales[i]) & 7u)) return false;
+  auto& pipe = pipe_cache().wide[&tile - kWideTiles][kn][relu];
+  if (!pipe.pipeline) {
+    const VkBool32 data[] = {kn, relu};
+    const VkSpecializationMapEntry entries[] = {{0, 0, sizeof(data[0])}, {1, sizeof(data[0]), sizeof(data[1])}};
+    const VkSpecializationInfo spec{2u, entries, sizeof(data), data};
+    pipe = rwkv::vk::get_pipeline(tile.name, tile.code, tile.words, sizeof(BlockedPC), true, &spec);
+  }
+  args.splits = splits;
+  const BlockedPC pc{args, partial};
+  const auto submit = barrier ? rwkv::vk::dispatch : rwkv::vk::dispatch_no_barrier;
+  submit(stream, pipe, &pc, sizeof(pc), args.N / tile.n, ceil_div(args.M, tile.m), groups * splits);
+  return true;
+}
+
 struct W8TilePlan {
   bool use_gemv = false;
   bool use_coop = false;
@@ -750,9 +882,15 @@ struct W8TilePlan {
   int tile_k = 32;
 };
 
+// A second four-row GEMV pass becomes expensive sooner when both
+// dimensions are large. Keep the previous crossover on other vendors.
+int crossover(int K, int N) {
+  if (rwkv::vk::caps().vendor_id != 0x10de) return 13;
+  return std::min(K, N) >= 3072 ? 5 : std::min(K, N) >= 2048 ? 7 : 9;
+}
+
 W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
                           bool has_cm2, std::uint32_t cm2_max_wg_size, int K = 0) {
-  (void)K;
   W8TilePlan p{};
   if (has_cm2 && M >= 8) {
     p.use_cm2 = true;
@@ -805,7 +943,7 @@ W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
   // With transposed FFN weights, KN GEMV loses to the small CoopMat
   // tile even at one row on NAVI31. Keep NK and sub-8 CM2 plans intact.
   const bool coop_kn = has_coop_f16 && kn && !has_cm2;
-  p.use_gemv = !coop_kn && M <= (has_coop_f16 ? 12 : 8);
+  p.use_gemv = !coop_kn && (has_coop_f16 ? M < crossover(K, N) : M <= 8);
   p.use_coop = !p.use_gemv && has_coop_f16;
   const std::size_t blocks_64x128 =
       static_cast<std::size_t>(ceil_div(N, 128)) *
@@ -901,8 +1039,8 @@ void rwkv7_w8a16_linear_ex_launch(
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace,
     std::size_t workspace_bytes, int force_split_k,
-    bool relu_sq, bool emit_barrier, std::uint64_t* split4) {
-  if (split4) *split4 = 0;
+    bool relu_sq, bool emit_barrier, std::uint64_t* deferred, std::uint32_t* planes) {
+  if (deferred) *deferred = 0;
   if (M <= 0 || K <= 0 || N <= 0) return;
   if (layout != W8BLayout::NK && layout != W8BLayout::KN) {
     throw std::invalid_argument(
@@ -920,7 +1058,9 @@ void rwkv7_w8a16_linear_ex_launch(
     if (rwkv::vk::metal_matmul(stream, &job, 1)) return;
   }
 #endif
-  const auto plan = select_w8_tile(M, N, kn, c.coop_f16, w8_cm2_enabled(c), c.cm2_max_wg_size, K);
+  // Explicit partitions may be finer than the CM2 kernel's 64-element K tile.
+  const bool cm2 = w8_cm2_enabled(c) && force_split_k <= ceil_div(K, 64);
+  const auto plan = select_w8_tile(M, N, kn, c.coop_f16, cm2, c.cm2_max_wg_size, K);
   const bool use_gemv = plan.use_gemv;
   const bool use_coop = plan.use_coop;
   const bool use_cm2 = plan.use_cm2;
@@ -929,6 +1069,7 @@ void rwkv7_w8a16_linear_ex_launch(
   const int tile_m = plan.tile_m;
   const int tile_k = plan.tile_k;
 
+  const auto* wide = use_coop && !use_cm2 ? wide_tile(c, M, K, N, kn) : nullptr;
   const int tiles = ceil_div(K, tile_k);
   const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div(N, tile_n));
   const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div(M, tile_m));
@@ -951,7 +1092,20 @@ void rwkv7_w8a16_linear_ex_launch(
         }
       }
     } else {
-      splits = gemm_splits(M, K, N, tiles, blocks, use_coop, policy);
+      splits = wide ? wide_splits(*wide, M, K, N, 1) : gemm_splits(M, K, N, tiles, blocks, use_coop, policy);
+      // The narrow kernels subdivide N after the generic plan. Four
+      // partitions suffice for long reductions with >=96 column groups.
+      if (use_coop && !use_cm2 && !wide && !kn && c.vendor_id == 0x10de && K % 32 == 0 && N % 64 == 0) {
+        // The three-band shader processes 33..48 rows in one workgroup
+        // along M. Counting two 32-row tiles suppresses Split-K until M=48.
+        if (M > 32 && M < 48 && aligned_nk_grid_x(c, M, K, N))
+          splits = gemm_splits(M, K, N, tiles, gx, true, policy);
+        if (M <= 48 && N / 32 >= 96 && splits > 4) splits = 4;
+        if (M >= 7 && M <= 32 && N >= 2048 && N < 3072 && K == 4LL * N) splits = 8;
+        if (M >= 7 && M <= 12 && K == N && N >= 2048 && N < 3072) splits = 10;
+        if (M >= 49 && M <= 64 && std::min(K, N) >= 2048 && std::min(K, N) < 3072 && N / 64 < 224)
+          splits = N > K ? 2 : 8;
+      }
     }
     while (splits > 1 &&
            (!workspace ||
@@ -1003,8 +1157,11 @@ void rwkv7_w8a16_linear_ex_launch(
       dispatch_blocked(stream, single, 1, kn, mat_relu_sq, pc.partial, splits, emit_barrier || splits > 1)) {
     if (splits == 1) return;
     // Split projections share the portable reduction below.
+  } else if (wide && dispatch_wide(stream, *wide, single, 1, kn, mat_relu_sq, pc.partial,
+                                   splits, emit_barrier || splits > 1)) {
+    if (splits == 1) return;
   } else if (use_gemv && !kn && c.coop_f16 && c.subgroup_size == 32 && splits == 1 &&
-      M >= 4 && K % 2560 == 0 && N % 8 == 0 &&
+      M >= 4 && K % 512 == 0 && N % 8 == 0 &&
       gy <= c.max_wg_count[0] && std::uint32_t(N / 8) <= c.max_wg_count[1] && ((pc.x | pc.q) & 15u) == 0) {
     // With 9–12 rows, place all three row groups for eight output
     // columns in one workgroup. FFN key keeps the two-column kernel.
@@ -1012,7 +1169,7 @@ void rwkv7_w8a16_linear_ex_launch(
                            c.max_wg_size_x >= 192u && std::uint32_t(N / 8) <= c.max_wg_count[0];
     dispatch_x = four_cols ? N / 8 : gy;
     dispatch_y = four_cols ? 1 : N / 8;
-    pipe = get_paired_pipe(mat_relu_sq, four_cols, M % 4 != 0);
+    pipe = get_paired_pipe(mat_relu_sq, four_cols, M % 4 != 0, (K / 512) % 5 != 0);
   } else if (use_gemv) {
     pipe = get_gemv_pipe(M == 1, kn, mat_relu_sq);
   } else if (use_cm2) {
@@ -1039,9 +1196,11 @@ void rwkv7_w8a16_linear_ex_launch(
 
   // quant_reduce uses the same pairwise tree as residual.glsl only
   // on its aligned vector path. Preserve the scalar fallback ordering.
-  if (split4 && splits == 4 && !relu_sq && N % 4 == 0 &&
-      (pc.partial & 15u) == 0 && (pc.y & 7u) == 0) {
-    *split4 = pc.partial;
+  const bool decode = planes && *planes == 0;
+  if (deferred && (splits == 4 || (decode && (splits == 5 || splits == 8))) &&
+      !relu_sq && N % 4 == 0 && (pc.partial & 15u) == 0 && (pc.y & 7u) == 0) {
+    if (planes) *planes = splits;
+    *deferred = pc.partial;
     return;
   }
   if (splits > 1) {
@@ -1116,7 +1275,7 @@ void rwkv7_w8a16_linear_3way_launch(
       return;
     }
   }
-  if (M <= 7 && K >= 128 && N >= 64) {
+  if ((!c.coop_f16 || M < crossover(K, N)) && M <= 7 && K >= 128 && N >= 64) {
     const int m_rows = (M == 1) ? 1 : 4;
     const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div(N, 4));
     const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div(M, m_rows));
@@ -1147,15 +1306,33 @@ void rwkv7_w8a16_linear_3way_launch(
     const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div(N, tile_n));
     const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div(M, tile_m));
     if (gx <= c.max_wg_count[0] && gy <= c.max_wg_count[1] && 3u <= c.max_wg_count[2]) {
-      const W8Rkv3WayPC pc = fill_rkv_pc();
-      submit(stream, get_gemm_cm2_3way_pipe(mode), &pc, sizeof(pc), gx, gy, 3u);
+      auto args = fill_rkv_pc();
+      unsigned splits = gemm_splits(M, K, N, ceil_div(K, 64), std::size_t(gx) * gy * 3, true, policy);
+      if (!workspace || (reinterpret_cast<std::uintptr_t>(workspace) & 15u) || N % 4 ||
+          splits * 3 > c.max_wg_count[2] ||
+          rwkv7_quantized_workspace_bytes(M, N, splits) > workspace_bytes / 3) splits = 1;
+      args.splits = splits;
+      const BlockedPC pc{args, rwkv::vk::bda(workspace)};
+      const auto launch = splits == 1 ? submit : rwkv::vk::dispatch;
+      launch(stream, get_gemm_cm2_3way_pipe(mode), &pc, sizeof(pc), gx, gy, 3u * splits);
+      if (splits > 1) reduce_rkv(stream, args, workspace, splits, defer_rkv_barrier);
       return;
     }
   }
 
+  if (const auto* wide = wide_tile(c, M, K, N, false, true)) {
+    auto args = fill_rkv_pc();
+    int splits = wide_splits(*wide, M, K, N, 3);
+    if (!workspace || rwkv7_quantized_workspace_bytes(M, N, splits) > workspace_bytes / 3) splits = 1;
+    if (dispatch_wide(stream, *wide, args, 3, false, false, rwkv::vk::bda(workspace),
+                      splits, splits > 1 || !defer_rkv_barrier)) {
+      if (splits > 1) reduce_rkv(stream, args, workspace, splits, defer_rkv_barrier);
+      return;
+    }
+  }
   const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div(N, 64));
   const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div(M, 64));
-  if (c.coop_f16 && M >= 16 && M <= 128 &&
+  if (c.coop_f16 && M >= crossover(K, N) && M <= 256 &&
       gx <= c.max_wg_count[0] && gy <= c.max_wg_count[1] && 3u <= c.max_wg_count[2]) {
     const W8Rkv3WayPC pc = fill_rkv_pc();
     const auto aligned_gx = aligned_nk_grid_x(c, M, K, N);
@@ -1169,37 +1346,6 @@ void rwkv7_w8a16_linear_3way_launch(
     }
     return;
   }
-  // Between the GEMV and three-way kernels, R/K/V can each require
-  // Split-K. Keep their individual K partitions but use disjoint planes
-  // so one barrier suffices before the three independent reductions.
-  if (c.coop_f16 && M >= 13 && M < 16 && workspace &&
-      (reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0) {
-    const auto narrow_x = aligned_nk_grid_x(c, M, K, N);
-    const int splits = gemm_splits(M, K, N, K / 32, gx, true, policy);
-    const auto bytes = rwkv7_quantized_workspace_bytes(M, N, splits);
-    const auto pc = fill_rkv_pc();
-    if (narrow_x && splits > 1 && bytes <= workspace_bytes / 3 &&
-        ((pc.x[0] | pc.x[1] | pc.x[2] | pc.q[0] | pc.q[1] | pc.q[2]) & 15u) == 0) {
-      const auto pipe = get_narrow_pipe(M, false, false);
-      auto* scratch = static_cast<float*>(workspace);
-      const std::size_t stride = bytes / sizeof(float);
-      for (int i = 0; i < 3; ++i) {
-        const W8LinearPC proj{pc.x[i], pc.q[i], pc.scales[i], pc.y[i],
-                              rwkv::vk::bda(scratch + i * stride), pc.M, pc.K, pc.N,
-                              0u, static_cast<std::uint32_t>(splits)};
-        rwkv::vk::dispatch_no_barrier(stream, pipe, &proj, sizeof(proj), narrow_x, 1, splits);
-      }
-      rwkv::vk::memory_barrier(stream);
-      half* outputs[] = {r, k, v};
-      for (int i = 0; i < 3; ++i)
-        launch_reduce(stream, scratch + i * stride, outputs[i], std::size_t(M) * N, splits,
-                      false, i == 2 && !defer_rkv_barrier);
-      return;
-    }
-  }
-  // At 8–12 rows, separate GEMVs preserve the original reduction order
-  // of each row group. Without Split-K they use disjoint outputs
-  // and no scratch, so only the consumer needs a barrier.
   const auto rkv_plan = select_w8_tile(M, N, /*kn=*/false, c.coop_f16, w8_cm2_enabled(c), c.cm2_max_wg_size, K);
   const std::size_t rkv_blocks =
       static_cast<std::size_t>(ceil_div(N, rkv_plan.tile_n)) *
@@ -1215,28 +1361,6 @@ void rwkv7_w8a16_linear_3way_launch(
   project(xr, qr, sr, r, false);
   project(xk, qk, sk, k, false);
   project(xv, qv, sv, v, true);
-}
-
-void rwkv7_w8a16_dequant_nk_launch(
-    cudaStream_t stream, int K, int N,
-    const std::int8_t* q, const half* s, half* out_f16) {
-  if (K <= 0 || N <= 0) return;
-  if ((K & 15) != 0) {
-    throw std::invalid_argument("dequant_nk requires K divisible by 16");
-  }
-  if (!q || !s || !out_f16) {
-    throw std::invalid_argument("invalid dequant_nk arguments");
-  }
-  const std::uint64_t total_vecs =
-      static_cast<std::uint64_t>(N) * static_cast<std::uint64_t>(K >> 4);
-  W8DequantNkPC pc{};
-  pc.q = rwkv::vk::bda(q);
-  pc.scales = rwkv::vk::bda(s);
-  pc.out_f16 = rwkv::vk::bda(out_f16);
-  pc.K = static_cast<std::uint32_t>(K);
-  pc.N = static_cast<std::uint32_t>(N);
-  rwkv::vk::dispatch(stream, get_dequant_pipe(true), &pc, sizeof(pc),
-                     grid_1d(total_vecs, 256), 1, 1);
 }
 
 void rwkv7_w8a16_unpack_nk_launch(
@@ -1257,7 +1381,7 @@ void rwkv7_w8a16_unpack_nk_launch(
   pc.out_f16 = rwkv::vk::bda(out_f16);
   pc.K = static_cast<std::uint32_t>(K);
   pc.N = static_cast<std::uint32_t>(N);
-  rwkv::vk::dispatch(stream, get_dequant_pipe(false), &pc, sizeof(pc),
+  rwkv::vk::dispatch(stream, get_unpack_pipe(), &pc, sizeof(pc),
                      grid_1d(total_vecs, 256), 1, 1);
 }
 
