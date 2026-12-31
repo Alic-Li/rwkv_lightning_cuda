@@ -25,15 +25,16 @@ int rwkv7_w8a16_kn_prefill_splits(int M, int K, int N);
 
 // Vulkan accepts positive K/N and raw NK/KN layouts. PackedNK is rejected.
 // Concurrent launches require separate output and split-K workspace.
-// With split4 requested, a nonzero return address replaces y. Its four
-// contiguous FP32 planes must be consumed before workspace reuse.
+// A nonzero deferred address replaces y until workspace reuse. By default
+// accept only four FP32 planes. A zero plane count opts into decode
+// reductions and receives the actual count on successful deferral.
 void rwkv7_w8a16_linear_ex_launch(
     cudaStream_t stream, int M, int K, int N,
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace = nullptr,
     std::size_t workspace_bytes = 0, int force_split_k = 0,
     bool relu_sq = false, bool emit_barrier = true,
-    std::uint64_t* split4 = nullptr);
+    std::uint64_t* deferred = nullptr, std::uint32_t* planes = nullptr);
 
 void rwkv7_w8a16_linear_launch(
     cudaStream_t stream, int M, int K, int N,

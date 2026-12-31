@@ -172,6 +172,8 @@ the squared key tensor while retaining the dense key epilogue. Set
 
 ## Benchmarks
 
+[Wave G](doc/WAVE_G_FINAL.md) records the Xid 13 investigation, NVIDIA command buffer workaround and Release verification. On discrete NVIDIA CM2 devices, leave `RWKV_VULKAN_SIMULTANEOUS_USE` unset to use the workaround.
+
 [Wave B](doc/WAVE_B.md) compares default-weight FP16 decode with CUDA on the RTX PRO 6000 Blackwell. It covers 7.2B and 2.9B through B256 and reports the numerical effect of the new FFN split default.
 
 The [RTX PRO 6000 report](doc/HTTP_7B_pro6000.md) compares Vulkan with CUDA on g1n 7.2B. The [Radeon Pro W7900 report](doc/HTTP_7B_w7900.md) compares Vulkan with HIP on g1l 7.2B. Both separate `no-fc` and `off` on the same GPU and report end-to-end latency, throughput, sampling and independent requests.
@@ -282,7 +284,7 @@ Both `rwkv_model_bench` and `rwkv_prefill_bench` build with `-DRWKV_GPU_BACKEND=
 | `RWKV_VULKAN_PROFILE` | `0` | Set `1` for per-pipeline GPU timestamp profiling (`VkQueryPool`, auto-disables graphs, dumps top 30 on exit) |
 | `RWKV_VULKAN_ASYNC_DECODE` | `1` | Enable asynchronous decode submissions |
 | `RWKV_VULKAN_DECODE_POLL` | `0` | Opt into [predictive sleep and up to 100 µs of polling](doc/WAVE38.md) for synchronous decode on Linux with discrete NVIDIA GPUs. `RWKV_VULKAN_DISABLE_DECODE_POLL=1` overrides it. Async serving uses ordinary waits. |
-| `RWKV_VULKAN_SIMULTANEOUS_USE` | `0` | Opt into the [NVIDIA driver workaround](doc/WAVE47.md) for compute command buffers on discrete NVIDIA GPUs. |
+| `RWKV_VULKAN_SIMULTANEOUS_USE` | automatic | Defaults to `1` on discrete NVIDIA devices using CM2, otherwise `0`. Applies to eager and captured compute. Explicit `1` also works on other discrete NVIDIA tiers. Explicit `0` restores the recording mode that triggered [Xid 13](doc/WAVE_G_FINAL.md) on driver 620.73.04. |
 | `RWKV_VULKAN_SPARSE_PARTIALS` | auto | FP16 tile-parallel reduction on supported shapes through B8. Set `0` to use single-pass sparse kernels. |
 | `RWKV_VULKAN_SPARSE_MAX_ROWS` | unset | Optional lower cap on the shared per-layer limits. Zero disables sparse routing. This cannot override `--cmix-sparse off`. |
 | `RWKV_VULKAN_GPU_EMB` | `1` | Keep preprocessed `emb+ln0` FP16 table resident on GPU when VRAM permits |

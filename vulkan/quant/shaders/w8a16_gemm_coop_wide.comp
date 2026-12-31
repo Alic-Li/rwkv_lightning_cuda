@@ -32,7 +32,10 @@ layout(push_constant) uniform PC {
 // vectors, which also fits in the space reserved for the NK tile.
 const uint STAGE = (BM + BN) * 5u;
 shared uvec4 tile[2 * STAGE];
-const uint DEPTH = 4u;
+#ifndef PREFETCH_DEPTH
+#define PREFETCH_DEPTH 4
+#endif
+const uint DEPTH = PREFETCH_DEPTH;
 const uint RN = 2u;
 const uint RM = BM / (WG / 32u / (BN / (RN * 16u))) / 16u;
 const uint BP = KN ? BN / 8u + 1u : 5u;

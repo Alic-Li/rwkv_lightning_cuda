@@ -505,11 +505,12 @@ static void check_nk(std::mt19937& rng, int m, int k, int n) {
 // The same inputs must survive routing to FP16 outputs or FP32 Split-K
 // planes. Offset the second output by one half when using scratch so
 // the scalar reducer runs alongside the vectorized groups.
-static void check_rank_in(std::mt19937& rng, int m, int k, const std::array<int, 4>& rank) {
+static void check_rank_in(std::mt19937& rng, int m, int k, const std::array<int, 4>& rank,
+                          int max_planes = 4) {
   const int width = *std::max_element(rank.begin(), rank.end());
   const int pitch = m * width + 64;  // Leave a full column tile after the largest output.
   Buffer<half> x(4 * m * k), w(4 * width * k), y(4 * pitch);
-  Buffer<float> ws(4 * 4 * m * width + 256);
+  Buffer<float> ws(max_planes * 4 * m * width + 256);
   for (auto& a : x.v) a = half((int(rng() % 15) - 7) / 16.f);
   for (auto& a : w.v) a = half((int(rng() % 15) - 7) / 16.f);
   x.send();
@@ -517,7 +518,7 @@ static void check_rank_in(std::mt19937& rng, int m, int k, const std::array<int,
   auto input = [&](int g) { return x.p + g * m * k; };
   auto weight = [&](int g) { return w.p + g * width * k; };
   struct Case { int planes; bool defer; };
-  const Case cases[] = {{0, false}, {2, false}, {4, false}, {4, true}};
+  const Case cases[] = {{0, false}, {2, false}, {4, false}, {max_planes, true}};
   for (const auto [planes, defer] : cases) {
     DeferredRankIn reduction{};
     const bool shifted = planes != 0;
@@ -830,6 +831,10 @@ int main(int argc, char** argv) {
   for (int m : {4, 8, 12}) check_rank_in(rng, m, 2560, {32, 36, 96, 64});
   for (int m : {32, 256}) check_rank_in(rng, m, 640, {0, 36, 0, 64});
   std::cout << "32 exact FP16 rank-in comparisons\n";
+  if (rwkv::vk::caps().coop_f16) {
+    // Exercise the eight-plane path, including the short final row tile.
+    for (int m : {17, 64}) check_rank_in(rng, m, 2560, {96, 96, 320, 64}, 8);
+  }
   if (rwkv::vk::caps().coop_mat2 && rwkv::vk::caps().cm2_max_wg_size >= 256u) {
     // Check the real hidden width with both full and partial row tiles.
     for (int m : {16, 17, 32, 33, 127, 128, 129, 256, 257}) check_rank_in(rng, m, 4096, {32, 32, 96, 64});

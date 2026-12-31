@@ -97,7 +97,7 @@ void linear_weight_launch(
         stream, M, K, N, x, w->i8.p,
         reinterpret_cast<const half*>(w->scale.p), w->i8_transposed ? W8BLayout::KN : W8BLayout::NK,
         y, workspace.p, workspace.n, 0, false, true,
-        deferred && deferred->planes == 4 ? &deferred->address : nullptr);
+        deferred ? &deferred->address : nullptr, deferred ? &deferred->planes : nullptr);
     return;
   }
 
@@ -271,6 +271,7 @@ void linear_ffn_value_dense_launch(
   // At 33..64 rows the NK grid alone would choose four K partitions.
   // Expose only the workspace for the original KN plan (two partitions),
   // even when another projection has already grown the shared buffer.
+  if (ffn == FfnDecode::Dense && M >= 5 && M <= 7) ffn = FfnDecode::SmallDense;
   const bool nk = weight_nk && K == 16384 && N == 4096 && M >= 33 && M <= 256;
   const std::size_t need = rwkv7_vk_linear_f16_splitk_bytes(M, K, N, /*transpose_b=*/false, ffn);
   if (need > workspace.n) {

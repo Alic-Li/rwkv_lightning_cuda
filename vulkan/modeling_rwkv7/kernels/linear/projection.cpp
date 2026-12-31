@@ -12,6 +12,19 @@
 
 namespace {
 
+static const std::uint32_t kAligned3way_32x64[] = {
+#include "gemm_f16_cm2_aligned_3way_32x64.spv.inc"
+};
+static const std::uint32_t kAligned3way_64x64_t[] = {
+#include "gemm_f16_cm2_aligned_3way_64x64_t.spv.inc"
+};
+static const std::uint32_t kAligned64x64_bk64[] = {
+#include "gemm_f16_cm2_aligned_64x64_bk64.spv.inc"
+};
+
+static const std::uint32_t kStagedGemm[] = {
+#include "gemm_f16_coop_staged.spv.inc"
+};
 static const std::uint32_t kGemmF16CoopNtSpv[] = {
 #include "gemm_f16_coop_nt.spv.inc"
 };
@@ -40,6 +53,21 @@ static const std::uint32_t kGemmF16CoopNt3WaySpv[] = {
 #include "gemm_f16_coop_nt_3way.spv.inc"
 };
 
+static const std::uint32_t kAligned128x192_t[] = {
+#include "gemm_f16_cm2_aligned_128x192_t.spv.inc"
+};
+static const std::uint32_t kAligned128x96Clip[] = {
+#include "gemm_f16_cm2_aligned_128x96_clip.spv.inc"
+};
+static const std::uint32_t kAligned32x64[] = {
+#include "gemm_f16_cm2_aligned_32x64.spv.inc"
+};
+static const std::uint32_t kAligned64x64_t[] = {
+#include "gemm_f16_cm2_aligned_64x64_t.spv.inc"
+};
+static const std::uint32_t kAligned64x96[] = {
+#include "gemm_f16_cm2_aligned_64x96.spv.inc"
+};
 static const std::uint32_t kAligned64x128Bk128[] = {
 #include "gemm_f16_cm2_aligned_64x128_bk128.spv.inc"
 };
@@ -69,12 +97,6 @@ static const std::uint32_t kAligned3way_128x128_t[] = {
 };
 static const std::uint32_t kAligned3way_128x96[] = {
 #include "gemm_f16_cm2_aligned_3way_128x96.spv.inc"
-};
-static const std::uint32_t kAligned3way_32x96[] = {
-#include "gemm_f16_cm2_aligned_3way_32x96.spv.inc"
-};
-static const std::uint32_t kAligned3way_64x64[] = {
-#include "gemm_f16_cm2_aligned_3way_64x64.spv.inc"
 };
 
 static const std::uint32_t kGemmF16Cm2_32x64Spv[] = {
@@ -229,12 +251,22 @@ static const std::uint32_t kGemmF16Cm2_3Way128x160Spv[] = {
 #include "gemm_f16_cm2_3way_128x160.spv.inc"
 };
 
+static const std::uint32_t kRankInTall[] = {
+#include "linear_wagv_rank_in_cm2_tall.spv.inc"
+};
+static const std::uint32_t kRankInSplit[] = {
+#include "linear_wagv_rank_in_split.spv.inc"
+};
+
 static const std::uint32_t kLinearWagvRankInCm2Spv[] = {
 #include "linear_wagv_rank_in_cm2.spv.inc"
 };
 
 static const std::uint32_t kLinearWagvRankInCm2Bk128Spv[] = {
 #include "linear_wagv_rank_in_cm2_bk128.spv.inc"
+};
+static const std::uint32_t kRankInWide[] = {
+#include "linear_wagv_rank_in_cm2_wide.spv.inc"
 };
 
 static const std::uint32_t kRankOutSmallSpv[] = {
@@ -603,7 +635,7 @@ struct PipelineCache {
   rwkv::vk::PipelineHandle cm2[6][2][2][2]{};       // [tile][transpose_b][out_f32][relu_sq]
   rwkv::vk::PipelineHandle cm2_128_bk32[2][2][2]{}; // [transpose_b][out_f32][relu_sq]
   rwkv::vk::PipelineHandle cm2_3way[5]{};           // [32x64, 32x128, 64x64, 64x128, 128x128]
-  rwkv::vk::PipelineHandle rank_in_cm2[2][2]{};     // [bk128][preact]
+  rwkv::vk::PipelineHandle rank_in_cm2[3][2]{};     // [standard, fixed wide, dynamic wide][preact]
   rwkv::vk::PipelineHandle rank_out_cm2[2]{};
   rwkv::vk::PipelineHandle rank_out_small[2]{};
   rwkv::vk::PipelineHandle gemv_nk_3way[2]{};       // [m1]
@@ -775,12 +807,20 @@ inline rwkv::vk::PipelineHandle get_cm2_3way_pipe(Cm2_3WayTile tile, const Rkv3W
   return pipe;
 }
 
-inline rwkv::vk::PipelineHandle get_rank_in_cm2_pipe(bool preact, bool bk128) {
-  auto& slot = pipe_cache().rank_in_cm2[bk128][preact];
+inline rwkv::vk::PipelineHandle get_rank_in_cm2_pipe(bool preact, bool bk128, int k) {
+  // Keep the fixed inner stride for the original wide kernel. Materializing
+  // the stride from push constants slowed the small 4096-wide batches.
+  const bool dynamic = bk128 && k != 4096;
+  auto& slot = pipe_cache().rank_in_cm2[dynamic ? 2 : int(bk128)][preact];
   if (slot.pipeline != VK_NULL_HANDLE) return slot;
   VkBool32 flag = preact ? VK_TRUE : VK_FALSE;
   VkSpecializationMapEntry entry{};
   const VkSpecializationInfo spec = make_bool_spec(&flag, &entry);
+  if (dynamic) {
+    slot = rwkv::vk::get_pipeline("linear_wagv_rank_in_cm2_wide", kRankInWide, std::size(kRankInWide),
+                                  sizeof(RankInParams), false, &spec);
+    return slot;
+  }
   const char* name = bk128
       ? (preact ? "linear_wagv_rank_in_cm2_bk128_preact" : "linear_wagv_rank_in_cm2_bk128")
       : (preact ? "linear_wagv_rank_in_cm2_preact" : "linear_wagv_rank_in_cm2");
@@ -1098,13 +1138,14 @@ inline bool is_cm2_wg256_kind(LinearPlan::Kind k) {
          k == LinearPlan::Cm2_128x64 || k == LinearPlan::Cm2_128x128;
 }
 
-LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguous = true) {
+LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguous = true, bool dense_decode = false) {
   const auto& caps = rwkv::vk::caps();
   const auto uM = static_cast<std::uint32_t>(M);
   const auto uN = static_cast<std::uint32_t>(N);
   LinearPlan p{};
 
-  if (caps.coop_mat2 && contiguous && M >= 8 && K >= 16) {
+  const bool small_kn = dense_decode && M >= 5 && M <= 7 && !transpose_b && K == 4LL * N && N >= 2048 && N % 256 == 0;
+  if (caps.coop_mat2 && contiguous && (M >= 8 || small_kn) && K >= 16) {
     const std::uint32_t gx64 = ceil_div_u32(uN, 64u);
     const std::uint32_t gx128 = ceil_div_u32(uN, 128u);
     const std::uint32_t gy32 = ceil_div_u32(uM, 32u);
@@ -1275,12 +1316,30 @@ LinearPlan make_linear_plan(int M, int K, int N, bool transpose_b, bool contiguo
   return p;
 }
 
+// A 256-thread CM2 workgroup can occupy an entire SM. Fit two row
+// groups (including all K partitions) into the existing 188-group target.
+constexpr std::uint32_t kCm2Wave = 188u;
+inline bool compact_width(std::uint32_t c) {
+  return c >= 2048 && 2u * ceil_div_u32(c, 32u) <= kCm2Wave;
+}
+
 std::uint32_t compute_splits(
     const LinearPlan& plan, int batches, int M, int K, int N,
     std::size_t avail_bytes, bool ffn_decode = false) {
   if (batches != 1 || M <= 0 || K <= 0 || N <= 0) return 1u;
   if (static_cast<std::uint32_t>(K) < plan.min_k_split) return 1u;
   std::uint32_t base_wgs = plan.gx * plan.gy;
+  // Count the actual two row tiles for aligned square attention
+  // and the KN down projection. The narrow grid fits four partitions.
+  if (is_cm2_wg256_kind(plan.kind) && M > 128 && M < 256 && N % 256 == 0 &&
+      N >= 2048 && (K == N || (ffn_decode && K == 4LL * N))) {
+    if (compact_width(N)) {
+      base_wgs = 2u * ceil_div_u32(N, 128u);
+    } else if (M > 160 && K == N && 8u * ceil_div_u32(N, 192u) <= kCm2Wave &&
+               rwkv::vk::caps().cm2_max_dim >= 192u) {
+      base_wgs = 2u * ceil_div_u32(N, 192u);
+    }
+  }
   if (ffn_decode && plan.kind == LinearPlan::Cm2_128x64 &&
       M > 128 && M < 256 && K == 16384 && N == 4096) {
     // The existing 96-column FFN schedules fit two row groups and
@@ -1292,6 +1351,8 @@ std::uint32_t compute_splits(
     }();
     if (split_ffn) base_wgs = 2u * ceil_div_u32(N, 96u);
   }
+  if (is_cm2_wg256_kind(plan.kind) && M <= 128 && N == 4LL * K &&
+      K >= 2048 && K % 256 == 0 && N / 64 <= kCm2Wave) return 1u;
   if (base_wgs == 0u || base_wgs >= plan.target_wgs) return 1u;
   const auto& caps = rwkv::vk::caps();
   const std::uint32_t enough_gemm_wgs = caps.discrete ? 120u : 40u;
@@ -1341,13 +1402,6 @@ rwkv::vk::PipelineHandle dynamic_cm2_pipe(const char* name, const Params& pc) {
   return pipe;
 }
 
-// A 256-thread CM2 workgroup can occupy an entire SM. Fit two row
-// groups (including all K partitions) into the existing 188-group target.
-constexpr std::uint32_t kCm2Wave = 188u;
-inline bool compact_width(std::uint32_t c) {
-  return c >= 2048 && 2u * ceil_div_u32(c, 32u) <= kCm2Wave;
-}
-
 // Aligned modules read complete weight tiles. They either cover whole
 // rows or clamp only A. Keep the original Split-K plan, including the
 // reduction order, when changing the physical workgroup grid.
@@ -1361,6 +1415,69 @@ rwkv::vk::PipelineHandle aligned_projection(
   const bool attention = transpose_b && !out_f32 && !relu_sq && k == n;
   const bool head = transpose_b && out_f32 && !relu_sq && n >= 32768 && pc.splits == 1;
   constexpr std::uint32_t nt = 2u, nt_relu = nt | 4u, nt_f32 = nt | 1u;
+  // Compact attention uses the same four planes as ChannelMix. A
+  // 64-column grid covers the output exactly, including partial M tiles.
+  if (compact_width(n) && attention && m <= 64 && pc.splits == 4u) {
+    gx = n / 64u;
+    gy = ceil_div_u32(m, 32u);
+    return dynamic_cm2_pipe<kAligned32x64, nt>("gemm_f16_cm2_aligned_32x64_attention", pc);
+  }
+  if (compact_width(n) && value && m > 32 && m <= 128 && pc.splits == 4u) {
+    gx = n / 64u;
+    gy = ceil_div_u32(m, 64u);
+    if (m <= 64)
+      return dynamic_cm2_pipe<kAligned64x64_t>("gemm_f16_cm2_aligned_64x64_t_value", pc);
+    return dynamic_cm2_pipe<kAligned64x64_bk64>("gemm_f16_cm2_aligned_64x64_value", pc);
+  }
+  // Shift the last weight tile back into N and clip its predecessor's
+  // store. CLIP_ROWS also handles the final partial batch tile.
+  if (m > 128 && m < 256 && compact_width(n) && (value || attention) && pc.splits == 4u) {
+    gx = n / 128u;
+    gy = 2u;
+    if (m <= 192)
+      return value
+          ? dynamic_cm2_pipe<kAligned96x128_t>("gemm_f16_cm2_aligned_96x128_t_value", pc)
+          : dynamic_cm2_pipe<kAligned96x128_t, nt>("gemm_f16_cm2_aligned_96x128_t_attention", pc);
+    return value
+        ? dynamic_cm2_pipe<kAligned128x128_t>("gemm_f16_cm2_aligned_128x128_t_value", pc)
+        : dynamic_cm2_pipe<kAligned128x128_t, nt>("gemm_f16_cm2_aligned_128x128_t_attention", pc);
+  }
+  // Keep the existing schedules for small tails and the full 256 rows.
+  if (m > 160 && m < 256 && rwkv::vk::caps().cm2_max_dim >= 192u &&
+      ((key && !compact_width(k)) || (attention && pc.splits == 4u)) &&
+      2u * pc.splits * ceil_div_u32(n, 192u) <= kCm2Wave && n >= 3072) {
+    gx = ceil_div_u32(n, 192u);
+    gy = 2u;
+    return key
+        ? dynamic_cm2_pipe<kAligned128x192_t, nt_relu>("gemm_f16_cm2_aligned_128x192_t_key", pc)
+        : dynamic_cm2_pipe<kAligned128x192_t, nt>("gemm_f16_cm2_aligned_128x192_t_attention", pc);
+  }
+  if (value && m > 192 && m < 256 && pc.splits == 2u && n >= 3072 && 4u * ceil_div_u32(n, 96u) <= kCm2Wave) {
+    gx = ceil_div_u32(n, 96u);
+    gy = 2u;
+    return dynamic_cm2_pipe<kAligned128x96Clip>("gemm_f16_cm2_aligned_128x96_clip_value", pc);
+  }
+  if ((value || attention) && m > 96 && m <= 128 && pc.splits == 2u &&
+      n >= 3072 && 4u * ceil_div_u32(n, 96u) <= kCm2Wave) {
+    gx = ceil_div_u32(n, 96u);
+    gy = 2u;
+    return value
+        ? dynamic_cm2_pipe<kAligned64x96>("gemm_f16_cm2_aligned_64x96_value", pc)
+        : dynamic_cm2_pipe<kAligned64x96, nt>("gemm_f16_cm2_aligned_64x96_attention", pc);
+  }
+  if (key && m <= 64 && compact_width(k)) {
+    gx = n / 64;
+    gy = 1;
+    if (m <= 32) return dynamic_cm2_pipe<kAligned32x64, nt_relu>("gemm_f16_cm2_aligned_32x64_key", pc);
+    return dynamic_cm2_pipe<kAligned64x64_t, nt_relu>("gemm_f16_cm2_aligned_64x64_t_key", pc);
+  }
+  if (key && m > 64 && m < 128 && compact_width(k)) {
+    gx = n / 128u;
+    gy = 1u;
+    return m <= 96
+        ? dynamic_cm2_pipe<kAligned96x128_t, nt_relu>("gemm_f16_cm2_aligned_96x128_t_key", pc)
+        : dynamic_cm2_pipe<kAligned128x128_t, nt_relu>("gemm_f16_cm2_aligned_128x128_t_key", pc);
+  }
   if (key && m >= 128 && compact_width(k)) {
     gx = n / 128u;
     gy = 2u;
@@ -1413,7 +1530,7 @@ void dispatch_gemm_f16_strided(
   if (batches <= 0 || M <= 0 || K <= 0 || N <= 0) return;
 
   const bool contiguous = (lda == K) && (ldb == (transpose_b ? K : N)) && (ldc == N);
-  const LinearPlan plan = make_linear_plan(M, K, N, transpose_b, contiguous);
+  const LinearPlan plan = make_linear_plan(M, K, N, transpose_b, contiguous, ffn == FfnDecode::SmallDense);
   std::uint64_t partial_addr = 0ull;
   std::uint32_t splits = 1u;
   if (!force_no_split && workspace != nullptr && workspace_bytes > 0u && batches == 1) {
@@ -1465,8 +1582,25 @@ void dispatch_gemm_f16_strided(
         ? dynamic_cm2_pipe<kGemmF16Cm2_128x96ValueSplitTSpv>("gemm_f16_cm2_128x96_value_split_t", pc)
         : dynamic_cm2_pipe<kGemmF16Cm2_128x96Spv>("gemm_f16_cm2_128x96_nn_f16", pc);
   };
-  if (batches == 1 && is_cm2_wg256_kind(plan.kind))
+  if (batches == 1 && (is_cm2_wg256_kind(plan.kind) ||
+      (plan.kind == LinearPlan::Cm2_64x64 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
+       M <= 64 && transpose_b && K == N)))
     pipe = aligned_projection(pc, transpose_b, out_f32, relu_sq, gx, gy);
+  // Tier 2. Only stage complete weight tiles. The shader clamps the
+  // final activation rows and suppresses stores outside the batch.
+  if ((plan.kind == LinearPlan::Coop64x128 || plan.kind == LinearPlan::Coop64) &&
+      batches == 1 && M >= 48 && M <= 256 && contiguous && !out_f32 &&
+      K >= 2048 && N >= 2048 && K % 32 == 0 && N % 128 == 0 &&
+      ((pc.a | pc.b | pc.c) & 15u) == 0 && std::uint64_t(K) * N <= UINT32_MAX &&
+      rwkv::vk::caps().vendor_id == 0x10de && rwkv::vk::caps().shared_memory_bytes >= 30720u &&
+      rwkv::vk::caps().max_wg_size_x >= 256) {
+    const VkBool32 flags[] = {!transpose_b, pipe_rsq};
+    constexpr VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}};
+    const VkSpecializationInfo spec{2, entries, sizeof(flags), flags};
+    pipe = rwkv::vk::get_pipeline("gemm_f16_coop_staged", kStagedGemm, std::size(kStagedGemm),
+                                  sizeof(pc), true, &spec);
+    gx = pc.N / 128;
+  }
   if (!pipe.pipeline) switch (plan.kind) {
     case LinearPlan::Cm2_128x128_bk32: pipe = get_cm2_pipe(Cm2Tile::T128x128_bk32, transpose_b, out_f32, pipe_rsq, pc); break;
     case LinearPlan::Cm2_128x128:
@@ -1697,10 +1831,9 @@ void dispatch_gemm_f16_strided(
     rwkv::vk::dispatch_no_barrier(stream, pipe, &pc, sizeof(pc), gx, gy, gz);
   }
 
-  // Match the vector reduction in the next add + norm. Five planes
-  // use sequential addition and are only requested by decode TimeMix.
+  // Only decode TimeMix supports the five- and six-plane KN reductions.
   if (deferred && (deferred->planes == splits || deferred->planes == 0u) &&
-      (splits == 2u || splits == 4u || (splits == 5u && !transpose_b)) &&
+      (splits == 2u || splits == 4u || ((splits == 5u || splits == 6u) && !transpose_b)) &&
       contiguous && !out_f32 && !relu_sq &&
       (N & 3) == 0 && (pc.c & 15ull) == 0) {
     deferred->planes = splits;
@@ -1747,7 +1880,7 @@ void dispatch_act_f16(cudaStream_t stream, const half* x, half* y, std::uint64_t
 std::size_t rwkv7_vk_linear_f16_splitk_bytes(
     int M, int K, int N, bool transpose_b, FfnDecode ffn) {
   if (M <= 0 || K <= 0 || N <= 0) return 0u;
-  const LinearPlan plan = make_linear_plan(M, K, N, transpose_b);
+  const LinearPlan plan = make_linear_plan(M, K, N, transpose_b, true, ffn == FfnDecode::SmallDense);
   const std::uint32_t splits = compute_splits(plan, 1, M, K, N, plan.max_partial_bytes, ffn != FfnDecode::None);
   if (splits <= 1u) return 0u;
   return static_cast<std::size_t>(splits) * static_cast<std::size_t>(M) *
@@ -1877,10 +2010,25 @@ static void dispatch_wagv_rank_in_coop(
     columns += ceil_div_u32(params.R[g], 32u);
   }
   const std::uint32_t active_wgs = columns * gy;
+  const auto& caps = rwkv::vk::caps();
+  const bool tall = use_cm2 && M > 192 && M <= 256 && K >= 3072 && K % 256 == 0;
+  bool staged = caps.coop_f16 && caps.vendor_id == 0x10de && K >= 1024 &&
+                (M <= 64 || (use_cm2 && M <= 256 && compact_width(K))) &&
+                (K < 3072 || (use_cm2 && K <= 4096)) &&
+                K % 256 == 0 && columns <= caps.max_wg_count[0];
+  for (std::uint32_t g = 0; staged && g < groups; ++g) {
+    staged = params.R[g] % 32 == 0 && ((params.x[g] | params.wt[g]) & 15u) == 0 &&
+             std::uint64_t(params.R[g]) * K <= UINT32_MAX;
+  }
 
   std::uint32_t splits = 1u;
   if (workspace != nullptr && workspace_bytes > 0u && K >= 512 && active_wgs > 0u) {
-    const std::uint32_t target = (active_wgs < 64u) ? 4u : (active_wgs < 160u) ? 2u : 1u;
+    // A grid of 18..52 workgroups leaves most of a large GPU idle.
+    // The workspace bound below also covers the borrowed FFN buffer.
+    const std::uint32_t target = staged && (active_wgs <= 64 || (M > 64 && active_wgs <= 224)) ? 8u :
+        tall && active_wgs <= 224u ? 4u :
+        (active_wgs < 64u || (use_cm2 && active_wgs < 96u && M <= 128)) ? 4u :
+        active_wgs < 160u ? 2u : 1u;
     const std::uint32_t k_tiles = ceil_div_u32(static_cast<std::uint32_t>(K), k_step);
     const std::uint32_t wg_z_cap = rwkv::vk::caps().max_wg_count[2] ? rwkv::vk::caps().max_wg_count[2] : 65535u;
     std::uint32_t cand = std::min({target, k_tiles, wg_z_cap / groups});
@@ -1927,16 +2075,25 @@ static void dispatch_wagv_rank_in_coop(
   params.groups = groups;
   params.splits = splits;
 
-  // Keep the logical split plan above. Every partition must contain
-  // whole 128-element tiles so the FP32 partials cover the same K ranges.
-  // Keep the 128-thread projection at 33..127 rows. The wider column
-  // tile helps a single row tile and large grids, but slowed mid-size decode.
-  const bool wide_rank = (M >= 16 && M <= 32) || (M >= 128 && M <= 256);
-  const bool bk128 = use_cm2 && K == 4096 && wide_rank && K % (128u * splits) == 0u &&
+  // Only use a wider K tile when each partition contains whole tiles.
+  // On narrower models the 32-column grid keeps more workgroups active
+  // when the workspace schedule drops to two splits above 128 rows.
+  const bool wide_rank = M >= 16 && M <= 256 && (M <= 128 || K >= 3072);
+  staged = staged && splits > 1 && K % (32u * splits) == 0;
+  const bool tall_split = tall && splits > 1u;
+  const bool bk128 = !staged && !tall_split && use_cm2 && K >= 2048 && wide_rank && K % (128u * splits) == 0u &&
                      rwkv::vk::caps().cm2_max_wg_size >= 256u;
-  const auto pipe = use_cm2
-      ? get_rank_in_cm2_pipe(splits == 1u && use_preact, bk128)
-      : get_rank_in_coop_pipe(splits == 1u && use_preact);
+  rwkv::vk::PipelineHandle pipe{};
+  if (staged) {
+    pipe = rwkv::vk::get_pipeline("linear_wagv_rank_in_split", kRankInSplit, std::size(kRankInSplit),
+                                  sizeof(params), true);
+  } else if (tall_split) {
+    pipe = rwkv::vk::get_pipeline("linear_wagv_rank_in_cm2_tall", kRankInTall, std::size(kRankInTall),
+                                  sizeof(params));
+  } else {
+    pipe = use_cm2 ? get_rank_in_cm2_pipe(splits == 1u && use_preact, bk128, K)
+                   : get_rank_in_coop_pipe(splits == 1u && use_preact);
+  }
   // Only the physical grid uses the wider columns. Recompute the
   // ceiling per group because each rank can end on a partial tile.
   if (bk128) {
@@ -1945,11 +2102,11 @@ static void dispatch_wagv_rank_in_coop(
       columns += ceil_div_u32(params.R[g], 64u);
     }
   }
-  const bool compact = use_cm2 && columns <= rwkv::vk::caps().max_wg_count[0];
+  const bool compact = staged || (use_cm2 && columns <= caps.max_wg_count[0]);
   const std::uint32_t gx = compact ? columns : ceil_div_u32(Rmax, bk128 ? 64u : 32u);
   const std::uint32_t gz = compact ? splits : groups * splits;
   const auto submit = deferred && splits > 1u ? rwkv::vk::dispatch_no_barrier : rwkv::vk::dispatch;
-  submit(stream, pipe, &params, sizeof(params), gx, gy, gz);
+  submit(stream, pipe, &params, sizeof(params), gx, tall_split ? ceil_div_u32(params.M, 64u) : gy, gz);
 
   if (splits > 1u) {
     std::uint64_t max_items = 0ull;
@@ -2016,7 +2173,10 @@ void rwkv7_vk_linear_f16_3way_launch(
 
     std::uint32_t splits = 1u;
     std::uint64_t partial_addr = 0ull;
-    if (workspace != nullptr && workspace_bytes > 0u && K >= 512 && base_wgs < target_wgs) {
+    // 64-column RKV tiles already expose 96..132 independent groups
+    // across the three projections. Write the final half values directly.
+    const bool direct = M <= 64 && K == N && K % 256 == 0 && compact_width(pc.K);
+    if (!direct && workspace != nullptr && workspace_bytes > 0u && K >= 512 && base_wgs < target_wgs) {
       const std::uint64_t raw = rwkv::vk::bda(workspace);
       const std::uint64_t aligned = align_up_u64(raw, 256ull);
       const std::size_t pad = static_cast<std::size_t>(aligned - raw);
@@ -2047,18 +2207,18 @@ void rwkv7_vk_linear_f16_3way_launch(
     const bool aligned = K == N && K % 256 == 0 && K >= 2048 &&
         ((pc.x[0] | pc.x[1] | pc.x[2] | pc.w[0] | pc.w[1] | pc.w[2]) & 15u) == 0;
     const bool narrow = aligned && compact_width(pc.K);
-    if (narrow && M > 128 && M <= 192) {
+    if (narrow && direct) {
+      physical_gx = pc.N / 64u;
+      pipe = M <= 32
+          ? dynamic_cm2_pipe<kAligned3way_32x64>("gemm_f16_cm2_aligned_3way_32x64", pc)
+          : dynamic_cm2_pipe<kAligned3way_64x64_t>("gemm_f16_cm2_aligned_3way_64x64_t", pc);
+    } else if (narrow && use_96_rows(pc.M)) {
       pipe = dynamic_cm2_pipe<kAligned3way_96x128_t>("gemm_f16_cm2_aligned_3way_96x128_t", pc);
-    } else if (narrow && (M == 128 || M > 192)) {
+    } else if (narrow && M > 96) {
       pipe = dynamic_cm2_pipe<kAligned3way_128x128_t>("gemm_f16_cm2_aligned_3way_128x128_t", pc);
     } else if (aligned && M == 128 && splits == 1u && 3u * ceil_div_u32(pc.N, 96u) <= kCm2Wave) {
       physical_gx = ceil_div_u32(pc.N, 96u);
       pipe = dynamic_cm2_pipe<kAligned3way_128x96>("gemm_f16_cm2_aligned_3way_128x96", pc);
-    } else if (narrow && (M <= 32 || M == 64) && ceil_div_u32(pc.K / 64u, splits) % 2 == 0) {
-      physical_gx = ceil_div_u32(pc.N, M <= 32 ? 96u : 64u);
-      pipe = M <= 32
-          ? dynamic_cm2_pipe<kAligned3way_32x96>("gemm_f16_cm2_aligned_3way_32x96", pc)
-          : dynamic_cm2_pipe<kAligned3way_64x64>("gemm_f16_cm2_aligned_3way_64x64", pc);
     } else if (M <= 32 && K == 4096 && N == 4096) {
       physical_gx = ceil_div_u32(pc.N, 96u);
       pipe = dynamic_cm2_pipe<kGemmF16Cm2_3Way32x96Bk128Spv>("gemm_f16_cm2_3way_32x96_bk128", pc);
@@ -2149,7 +2309,7 @@ static void dispatch_rank_in_tiled(cudaStream_t stream, const RankInParams& para
 static void dispatch_rank_in_gemv(cudaStream_t stream, const RankInParams& params, int total_R,
                                   DecodeProjection projection) {
   const auto& caps = rwkv::vk::caps();
-  const bool small = projection == DecodeProjection::Standard && params.M >= 5 && params.M <= 15 &&
+  const bool small = projection != DecodeProjection::PackedGemm && params.M >= 5 && params.M <= 15 &&
       params.K >= 2048 && params.K % 256 == 0 && caps.coop_mat2 && caps.subgroup_size == 32 &&
       caps.subgroup_size_control && caps.subgroup_arithmetic;
   if ((small || use_rank_b8(projection, params.M, params.K)) && total_R <= 4 * 512) {
@@ -2350,7 +2510,7 @@ static void dispatch_rank_out(cudaStream_t stream, const RankOutParams& params,
     gx = ceil_div_u32(C, 64u);
     gy = ceil_div_u32(M, 64u);
   } else if ((apple_wide ||
-              ((M >= 9 || (M >= 2 && C == 4096 && caps.coop_mat2)) && M <= 15)) &&
+              ((M >= 9 || (M >= 2 && C >= 2048 && caps.coop_mat2)) && M <= 15)) &&
              direct && C % 32u == 0 && caps.subgroup_size == 32 &&
              C / (pair ? 16u : 32u) <= caps.max_wg_count[0] && aligned() &&
              std::all_of(params.K, params.K + groups, [](auto k) { return k && k <= 512; }) &&

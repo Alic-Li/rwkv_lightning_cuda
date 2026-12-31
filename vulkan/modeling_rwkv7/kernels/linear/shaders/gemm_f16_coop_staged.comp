@@ -1,0 +1,137 @@
+// Aligned KHR 64x128x32. Four tiles of register lookahead and two
+// bank-padded shared stages. Keep the original 32-wide K partitions.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+const uint WG = 256u, BM = 64u, BN = 128u, DEPTH = 4u;
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool KN = false;
+layout(constant_id = 1) const bool RELU_SQ = false;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Out { f16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Partial { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x, weight, y, partial, sx, sw, sy;
+  uint M, N, K, lda, ldb, ldc, splits, pad;
+} pc;
+
+#define FRAG_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRAG_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Five vectors per 32 halves. The KN tile uses 32 rows of BN/8 + 1
+// vectors, which also fits in the space reserved for the NK tile.
+const uint STAGE = (BM + BN) * 5u;
+shared uvec4 tile[2 * STAGE];
+
+const uint RN = 2u;
+const uint RM = BM / (WG / 32u / (BN / (RN * 16u))) / 16u;
+const uint BP = KN ? BN / 8u + 1u : 5u;
+const uint AX = BM * 4u / WG;
+const uint BW = BN * 4u / WG;
+void fetch_tile(uint row, uint col, uint k, out uvec4 a[AX], out uvec4 b[BW]) {
+  const uint stride = KN ? BN / 8u : 4u;
+  [[unroll]] for (uint i = 0; i < AX; i++) {
+    uint id = gl_LocalInvocationIndex + i * WG;
+    a[i] = V4(pc.x).d[(min(row + id / 4u, pc.M - 1u) * pc.K + k) / 8u + id % 4u];
+  }
+  [[unroll]] for (uint i = 0; i < BW; i++) {
+    uint id = gl_LocalInvocationIndex + i * WG;
+    uint pos = KN ? (k + id / stride) * pc.N + col : (col + id / stride) * pc.K + k;
+    b[i] = V4(pc.weight).d[pos / 8u + id % stride];
+  }
+}
+
+void main() {
+  const uint split = gl_WorkGroupID.z % pc.splits;
+  const uint tid = gl_LocalInvocationIndex;
+  const uint sg = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint row = gl_WorkGroupID.y * BM;
+  const uint col = gl_WorkGroupID.x * BN;
+  const uint m = sg / (BN / (16u * RN)) * 16u * RM;
+  const uint n = sg % (BN / (16u * RN)) * 16u * RN;
+  const uint span = (pc.K / 32u + pc.splits - 1u) / pc.splits;
+  const uint begin = split * span;
+  const uint end = min(begin + span, pc.K / 32u);
+  const uint stride = KN ? BN / 8u : 4u;
+  ACC acc[RM][RN];
+  [[unroll]] for (uint r = 0; r < RM; r++) {
+    [[unroll]] for (uint c = 0; c < RN; c++) acc[r][c] = ACC(0.0);
+  }
+
+  for (uint t = begin; t < end; t += DEPTH) {
+    uvec4 inputs[DEPTH][AX], weights[DEPTH][BW];
+    [[unroll]] for (uint j = 0; j < DEPTH; j++) {
+      if (t + j >= end) break;
+      fetch_tile(row, col, (t + j) * 32u, inputs[j], weights[j]);
+    }
+    [[unroll]] for (uint j = 0; j < DEPTH; j++) {
+      if (t + j >= end) break;
+      uvec4 a[AX] = inputs[j], b[BW] = weights[j];
+      const uint base = ((t+j) & 1u) * STAGE;
+      [[unroll]] for (uint i = 0; i < AX; i++) {
+        uint id = tid + i * WG;
+        tile[base + id / 4u * 5u + id % 4u] = a[i];
+      }
+      [[unroll]] for (uint i = 0; i < BW; i++) {
+        uint id = tid + i * WG;
+        tile[base + BM * 5u + id / stride * BP + id % stride] = b[i];
+      }
+      barrier();
+      [[unroll]] for (uint f = 0; f < 2; f++) {
+        FRAG_B wb[RN];
+        [[unroll]] for (uint c = 0; c < RN; c++) {
+          uint pos = base + BM * 5u;
+          if (KN)
+            coopMatLoad(wb[c], tile, pos + f * 16u * BP + n / 8u + c * 2u, BP,
+                        gl_CooperativeMatrixLayoutRowMajor);
+          else
+            coopMatLoad(wb[c], tile, pos + (n + c * 16u) * BP + f * 2u, BP,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint r = 0; r < RM; r++) {
+          FRAG_A xa;
+          coopMatLoad(xa, tile, base + (m + r * 16u) * 5u + f * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+          [[unroll]] for (uint c = 0; c < RN; c++)
+            acc[r][c] = coopMatMulAdd(xa, wb[c], acc[r][c]);
+        }
+      }
+    }
+  }
+  // All subgroups must finish reading before the epilogue reuses tile.
+  barrier();
+  const uint pitch = 5u;
+  [[unroll]] for (uint c = 0; c < RN; c++) {
+    const uint gn = (col + n) / 4u + c * 4u + (lane % 4u);
+
+    [[unroll]] for (uint r = 0; r < RM; r++) {
+      coopMatStore(acc[r][c], tile, sg * 16u * pitch, pitch, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupBarrier();
+      [[unroll]] for (uint j = 0; j < 2; j++) {
+        const uint rr = j * 8u + lane / 4u;
+        if (row + m + r * 16u + rr >= pc.M) continue;
+        vec4 v = uintBitsToFloat(tile[(sg * 16u + rr) * pitch + (lane % 4u)]);
+        uint index = (row + m + r * 16u + rr) * (pc.N / 4u) + gn;
+        if (pc.splits > 1u)
+          Partial(pc.partial).d[gl_WorkGroupID.z * pc.M * (pc.N / 4u) + index] = v;
+        else {
+          if (RELU_SQ) {
+            v = max(v, vec4(0));
+            v *= v;
+          }
+          Out(pc.y).d[index] = f16vec4(v);
+        }
+      }
+      subgroupBarrier();
+    }
+  }
+}

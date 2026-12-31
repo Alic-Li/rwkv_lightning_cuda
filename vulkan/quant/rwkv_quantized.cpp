@@ -94,6 +94,9 @@ static const std::uint32_t kWide128[] = {
 static const std::uint32_t kWide32[] = {
 #include "w8a16_wide32.spv.inc"
 };
+static const std::uint32_t kSquare64[] = {
+#include "w8a16_square64.spv.inc"
+};
 static const std::uint32_t kWide64[] = {
 #include "w8a16_wide64.spv.inc"
 };
@@ -301,7 +304,7 @@ struct QuantPipeCache {
   rwkv::vk::PipelineHandle gemv[2][2][2]{};          // [m_rows_1][kn][relu_sq]
   rwkv::vk::PipelineHandle gemm[3][2]{};             // [0=16x64,1=32x64,2=64x64][relu_sq] non-coop fallback
   rwkv::vk::PipelineHandle gemm_coop[2][2]{};        // [kn][relu_sq] 64x128
-  rwkv::vk::PipelineHandle wide[4][2][2]{};  // [tile][kn][relu_sq]
+  rwkv::vk::PipelineHandle wide[5][2][2]{};  // [tile][kn][relu_sq]
   // [16, 32, 48, two 64s, single 64, 96][linear, relu_sq, RKV][tail]
   rwkv::vk::PipelineHandle narrow[6][3][2]{};
   rwkv::vk::PipelineHandle gemm_coop_small[2][2]{};  // [kn][relu_sq] 32x64
@@ -772,6 +775,7 @@ constexpr WideTile kWideTiles[] = {
     {64, 128, 256, "w8_wide64", kWide64, std::size(kWide64)},
     {96, 64, 128, "w8_wide96", kWide96, std::size(kWide96)},
     {128, 128, 256, "w8_wide128", kWide128, std::size(kWide128)},
+    {64, 64, 128, "w8_square64", kSquare64, std::size(kSquare64)},
 };
 
 // Prefer the narrow NK kernels for smaller projections. A 96-row tile
@@ -786,6 +790,14 @@ const WideTile* wide_tile(const rwkv::vk::DeviceCaps& caps, int M, int K, int N,
   if (M <= 32) mode = 0;
   else if (N % 128 || (wide && ((M > 64 && M <= 96) || (N > K && M > 128 && M <= 192)))) mode = 2;
   else if (!rkv && wide && M > 192) mode = 3;
+  // Keep the 64x128 tile for NK contractions. A vocabulary projection
+  // has enough independent columns to cover the rows in a single pass.
+  const bool head = !kn && N >= 32768 && N > K && N % 128 == 0;
+  if (wide && !rkv && M > 48 && M <= 64 && (kn || head)) mode = 4;
+  if (wide && !rkv && M > 96 && M <= 128) {
+    if (N > K) mode = head ? 3 : 4;
+    if (kn && K > N && N % 128 == 0) mode = 3;
+  }
   const auto& tile = kWideTiles[mode];
   if (caps.max_wg_size_x < tile.threads || caps.shared_memory_bytes < (tile.m + tile.n) * 160u ||
       N / tile.n > caps.max_wg_count[0] || unsigned(ceil_div(M, tile.m)) > caps.max_wg_count[1])
@@ -800,7 +812,21 @@ int wide_splits(const WideTile& tile, int M, int K, int N, unsigned groups) {
   // benefits from filling another wave even after the grid reaches 120.
   // Large expansions already have enough columns and cost more to reduce.
   int splits = 1;
-  if (groups > 1) {
+  if (groups == 3 && K == N && K >= 3072 && tile.m == 64 && tile.n == 128 && M <= 128) {
+    splits = M <= 64 ? 3 : 5;
+  } else if (tile.m == 64 && tile.n == 64 && M <= 64) {
+    splits = N >= 32768 && N > K ? 1 : 16;
+  } else if (groups == 1 && tile.m == 32 && M <= 32 && N >= 2048 && N < 3072 && K == 4LL * N) {
+    splits = 16;
+  } else if (groups == 1 && tile.m == 64 && M > 128 && M <= 192 && K == 4LL * N && blocks == 96) {
+    splits = 10;
+  } else if (groups == 1 && tile.m == 128 && M > 192 && blocks <= 256 && N > K) {
+    splits = 2;
+  } else if (groups == 1 && M > 96 && K == N && K >= 3072 && blocks == 64) {
+    splits = 5;
+  } else if (tile.m == 128 && K > N && M <= 128) {
+    splits = 5;
+  } else if (groups > 1) {
     if (blocks <= 192) splits = 4;
     else if (blocks < 256 || (blocks > 352 && blocks < 448)) splits = 2;
   } else if (N > K) {
@@ -860,7 +886,7 @@ struct W8TilePlan {
 // dimensions are large. Keep the previous crossover on other vendors.
 int crossover(int K, int N) {
   if (rwkv::vk::caps().vendor_id != 0x10de) return 13;
-  return std::min(K, N) >= 3072 ? 5 : 9;
+  return std::min(K, N) >= 3072 ? 5 : std::min(K, N) >= 2048 ? 7 : 9;
 }
 
 W8TilePlan select_w8_tile(int M, int N, bool kn, bool has_coop_f16,
@@ -1013,8 +1039,8 @@ void rwkv7_w8a16_linear_ex_launch(
     const half* x, const std::int8_t* qweight, const half* scale,
     W8BLayout layout, half* y, void* workspace,
     std::size_t workspace_bytes, int force_split_k,
-    bool relu_sq, bool emit_barrier, std::uint64_t* split4) {
-  if (split4) *split4 = 0;
+    bool relu_sq, bool emit_barrier, std::uint64_t* deferred, std::uint32_t* planes) {
+  if (deferred) *deferred = 0;
   if (M <= 0 || K <= 0 || N <= 0) return;
   if (layout != W8BLayout::NK && layout != W8BLayout::KN) {
     throw std::invalid_argument(
@@ -1075,6 +1101,8 @@ void rwkv7_w8a16_linear_ex_launch(
         if (M > 32 && M < 48 && aligned_nk_grid_x(c, M, K, N))
           splits = gemm_splits(M, K, N, tiles, gx, true, policy);
         if (M <= 48 && N / 32 >= 96 && splits > 4) splits = 4;
+        if (M >= 7 && M <= 32 && N >= 2048 && N < 3072 && K == 4LL * N) splits = 8;
+        if (M >= 7 && M <= 12 && K == N && N >= 2048 && N < 3072) splits = 10;
         if (M >= 49 && M <= 64 && std::min(K, N) >= 2048 && std::min(K, N) < 3072 && N / 64 < 224)
           splits = N > K ? 2 : 8;
       }
@@ -1168,9 +1196,11 @@ void rwkv7_w8a16_linear_ex_launch(
 
   // quant_reduce uses the same pairwise tree as residual.glsl only
   // on its aligned vector path. Preserve the scalar fallback ordering.
-  if (split4 && splits == 4 && !relu_sq && N % 4 == 0 &&
-      (pc.partial & 15u) == 0 && (pc.y & 7u) == 0) {
-    *split4 = pc.partial;
+  const bool decode = planes && *planes == 0;
+  if (deferred && (splits == 4 || (decode && (splits == 5 || splits == 8))) &&
+      !relu_sq && N % 4 == 0 && (pc.partial & 15u) == 0 && (pc.y & 7u) == 0) {
+    if (planes) *planes = splits;
+    *deferred = pc.partial;
     return;
   }
   if (splits > 1) {

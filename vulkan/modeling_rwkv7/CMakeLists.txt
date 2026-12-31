@@ -72,6 +72,12 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_l
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/add_layer_norm_tmix_mix6_f16.comp"
     add_layer_norm_tmix_mix6_f16_prefetch vulkan1.2 -DDENSE_ROWS -DPREFETCH_4096)
 
+# Keep sequential W8 decode reductions separate from ordinary FP16 shaders.
+foreach(_s IN ITEMS add_layer_norm_cmix_mix_f16 add_layer_norm_tmix_mix6_f16)
+  _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/normalization/shaders/${_s}.comp"
+                  "${_s}_w8" vulkan1.2 -DW8_DECODE_RESIDUAL)
+endforeach()
+
 # Mixing & sparse FFN
 foreach(_s IN ITEMS
     tmix_mix6
@@ -137,6 +143,7 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_
 # Tier 2 uses SPIR-V 1.5 so Vulkan 1.2 devices with subgroup size control
 # can run the same cooperative shaders. CM2 stays on SPIR-V 1.6.
 foreach(_s IN ITEMS
+    gemm_f16_coop_staged
     gemm_f16_coop_nt
     gemm_f16_coop_nn
     gemm_f16_coop_nn_offsets
@@ -170,17 +177,23 @@ macro(_rwkv_aligned_cm2 name bm bn bk)
                   gemm_f16_cm2_aligned_${name} vulkan1.3 -DBM=${bm} -DBN=${bn} -DBK=${bk}
                   -DWG=256 -DLOCAL_K_TILES -DALIGNED_TILES ${ARGN})
 endmacro()
+_rwkv_aligned_cm2(3way_32x64 32 64 128 -DCLIP_ROWS)
+_rwkv_aligned_cm2(3way_64x64_t 64 64 128 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+_rwkv_aligned_cm2(64x64_bk64 64 64 64 -DCLIP_ROWS)
 _rwkv_aligned_cm2(128x128 128 128 64)
 _rwkv_aligned_cm2(128x128_t 128 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
 _rwkv_aligned_cm2(128x192 128 192 64)
+_rwkv_aligned_cm2(128x192_t 128 192 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
+_rwkv_aligned_cm2(128x96_clip 128 96 64 -DCLIP_ROWS -DHEAD_COLUMN_BAND)
+_rwkv_aligned_cm2(64x96 64 96 128 -DCLIP_ROWS)
+_rwkv_aligned_cm2(32x64 32 64 128 -DCLIP_ROWS)
+_rwkv_aligned_cm2(64x64_t 64 64 128 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
 _rwkv_aligned_cm2(128x96 128 96 64)
 _rwkv_aligned_cm2(64x128_bk128 64 128 128)
 _rwkv_aligned_cm2(64x64 64 64 128)
 _rwkv_aligned_cm2(96x128_t 96 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
 _rwkv_aligned_cm2(3way_128x128_t 128 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
 _rwkv_aligned_cm2(3way_128x96 128 96 64)
-_rwkv_aligned_cm2(3way_32x96 32 96 128 -DCLIP_ROWS)
-_rwkv_aligned_cm2(3way_64x64 64 64 128)
 _rwkv_aligned_cm2(3way_96x128_t 96 128 64 -DCLIP_ROWS -DTRANSPOSE_PRODUCT)
 
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2.comp" gemm_f16_cm2_32x64 vulkan1.3 -DBM=32 -DBN=64 -DBK=64 -DWG=128)
@@ -223,6 +236,12 @@ _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/gemm_f16_cm2_3way.comp" gemm_f16_cm2_3way_128x128 vulkan1.3 -DBM=128 -DBN=128 -DBK=64 -DWG=256)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp" linear_wagv_rank_in_cm2 vulkan1.3 -DBM=32 -DBN=32 -DBK=64 -DWG=128)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp" linear_wagv_rank_in_cm2_bk128 vulkan1.3 -DBM=32 -DBN=64 -DBK=128 -DWG=256 -DFIXED_INNER=4096)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp"
+                linear_wagv_rank_in_cm2_wide vulkan1.3 -DBM=32 -DBN=64 -DBK=128 -DWG=256)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_cm2.comp"
+                linear_wagv_rank_in_cm2_tall vulkan1.3 -DBM=64 -DBN=32 -DBK=64 -DWG=128)
+_rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_in_split.comp"
+                linear_wagv_rank_in_split vulkan1.2)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
                 linear_wagv_rank_out_small vulkan1.2)
 _rwkv_vk_shader("${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear/shaders/linear_wagv_rank_out_small.comp"
@@ -320,6 +339,7 @@ foreach(_s IN ITEMS
 endforeach()
 set(_w8_wide "${_vk_root}/quant/shaders/w8a16_gemm_coop_wide.comp")
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide32 vulkan1.2 -DBM=32 -DBN=64 -DWG=128)
+_rwkv_vk_shader("${_w8_wide}" w8a16_square64 vulkan1.2 -DBM=64 -DBN=64 -DWG=128 -DPREFETCH_DEPTH=6)
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide64 vulkan1.2 -DBM=64 -DBN=128 -DWG=256)
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide128 vulkan1.2 -DBM=128 -DBN=128 -DWG=256)
 _rwkv_vk_shader("${_w8_wide}" w8a16_wide96 vulkan1.2 -DBM=96 -DBN=64 -DWG=128)
@@ -357,6 +377,9 @@ _rwkv_vk_shader("${_vk_root}/quant/shaders/w8a16_gemm_cm2_3way.comp" w8a16_gemm_
 foreach(_s IN ITEMS setup_rand score_rows sample_rows)
   _rwkv_vk_shader("${_vk_root}/shaders/sampling/${_s}.comp" "sampling_${_s}" vulkan1.2)
 endforeach()
+_rwkv_vk_shader("${_vk_root}/shaders/sampling/score_rows.comp" sampling_score_rows_sg vulkan1.2 -DSUBGROUP)
+_rwkv_vk_shader("${_vk_root}/shaders/sampling/sample_rows.comp" sampling_sample_rows_half vulkan1.2 -DNATIVE_HALF)
+_rwkv_vk_shader("${_vk_root}/shaders/sampling/sample_rows.comp" sampling_sample_rows_sg vulkan1.2 -DSUBGROUP -DNATIVE_HALF)
 
 # Adapters (MiSS & NoRA)
 foreach(_s IN ITEMS
@@ -428,6 +451,15 @@ target_include_directories(rwkv7_fast_backend_core PRIVATE
 )
 
 if(RWKV7_FAST_BUILD_TESTS)
+  add_executable(rwkv_vulkan_sampling_bench EXCLUDE_FROM_ALL "${_vk_root}/test/sampling_bench.cpp")
+  target_link_libraries(rwkv_vulkan_sampling_bench PRIVATE rwkv7_fast_backend_core)
+  target_include_directories(rwkv_vulkan_sampling_bench PRIVATE "${_vk_root}")
+  add_executable(rwkv_vulkan_sampling_test "${_vk_root}/test/sampling_test.cpp")
+  target_link_libraries(rwkv_vulkan_sampling_test PRIVATE rwkv7_fast_backend_core)
+  target_include_directories(rwkv_vulkan_sampling_test PRIVATE "${_vk_root}")
+  # The root enables CTest after adding the backend subdirectories.
+  cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL add_test
+                 NAME rwkv_vulkan_sampling_test COMMAND "$<TARGET_FILE:rwkv_vulkan_sampling_test>")
   add_executable(rwkv_vulkan_memory_policy_test "${_vk_root}/test/memory_policy_test.cpp")
   target_link_libraries(rwkv_vulkan_memory_policy_test PRIVATE rwkv_vulkan_headers)
   target_include_directories(rwkv_vulkan_memory_policy_test PRIVATE "${_vk_root}/include")

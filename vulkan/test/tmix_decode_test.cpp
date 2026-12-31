@@ -25,7 +25,7 @@ static void check_tmix(std::mt19937& rng, int rows, int channels, int offset, in
   // Compare deferred FP32 addition with an explicitly rounded FP16 residual.
   if (splits) {
     for (auto& v : planes.v) v = (int(rng() % 65535) - 32767) / 16384.f;
-    if (splits == 5) {
+    if (splits == 5 || splits == 8) {
       // Sequential cancellation gives 0.5, pairing planes 2 and 3 gives 1.
       for (int i = 0; i < count; i += 16) {
         planes.v[i] = planes.v[4 * count + i] = 0.5f;
@@ -37,8 +37,9 @@ static void check_tmix(std::mt19937& rng, int rows, int channels, int offset, in
     planes.send();
     for (int i = 0; i < count; ++i) {
       float sum = planes.v[i] + planes.v[count + i];
-      if (splits == 4) sum += planes.v[2 * count + i] + planes.v[3 * count + i];
-      if (splits == 5)
+      if (splits == 6 || splits == 4) sum += planes.v[2 * count + i] + planes.v[3 * count + i];
+      if (splits == 6) sum += planes.v[4 * count + i] + planes.v[5 * count + i];
+      if (splits == 5 || splits == 8)
         for (int s = 2; s < splits; ++s) sum += planes.v[s * count + i];
       residual.v[i] = half(sum);
     }
@@ -83,5 +84,7 @@ int main() {
   for (int rows : {33, 48, 63, 64, 97, 128, 129, 193, 256}) check_tmix(rng, rows, 4096, 0, 2);
   for (int rows : {8, 9, 12, 16, 17, 24, 31, 32}) check_tmix(rng, rows, 4096, 0, 5);
   check_tmix(rng, 17, 4096, 1, 5);
-  std::cout << "92 bitwise TimeMix state and output comparisons\n";
+  for (int rows : {8, 16, 32}) check_tmix(rng, rows, 2560, 0, 6);
+  for (int rows : {49, 64, 128}) check_tmix(rng, rows, 4096, 0, 8);
+  std::cout << "104 bitwise TimeMix state and output comparisons\n";
 }

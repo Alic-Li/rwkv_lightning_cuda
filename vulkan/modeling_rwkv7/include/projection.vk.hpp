@@ -11,7 +11,9 @@
 
 // Dense decode can opt into Split-K independently of zero skipping.
 // SkipZero requires both the per-layer sparse policy and finite weights.
-enum class FfnDecode { None, Dense, SkipZero };
+// SmallDense opts into a padded CM2 tile instead of two GEMV row
+// groups. Keep the GEMV plan for compact sparse projections.
+enum class FfnDecode { None, Dense, SkipZero, SmallDense };
 
 // Match the eligibility flag passed to the workspace-backed launch below.
 std::size_t rwkv7_vk_linear_f16_splitk_bytes(

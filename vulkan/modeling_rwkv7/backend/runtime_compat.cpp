@@ -1367,7 +1367,6 @@ struct GlobalState {
       ctx->profile_max_queries = std::min(kProfileMaxQueries, 4096u);
     }
     const bool nvidia_discrete = ctx->caps.discrete && ctx->caps.vendor_id == 0x10de;
-    ctx->simultaneous_use = nvidia_discrete && env_true("RWKV_VULKAN_SIMULTANEOUS_USE");
 #if defined(__linux__)
     ctx->decode_poll = nvidia_discrete && env_true("RWKV_VULKAN_DECODE_POLL") &&
                        !env_true("RWKV_VULKAN_DISABLE_DECODE_POLL");
@@ -1544,6 +1543,13 @@ struct GlobalState {
         enable_cm2 = true;
       }
     }
+
+    // On NVIDIA 620.73.04, sustained CM2 workloads can fault even with
+    // graph replay disabled. Apply the recording hint to both eager and
+    // captured compute buffers. Fence waits still serialize their reuse.
+    const char* simultaneous = std::getenv("RWKV_VULKAN_SIMULTANEOUS_USE");
+    ctx->simultaneous_use = nvidia_discrete &&
+        (simultaneous && *simultaneous ? env_true("RWKV_VULKAN_SIMULTANEOUS_USE") : enable_cm2);
 
     // Build device create feature chain.
     VkPhysicalDeviceCooperativeMatrix2FeaturesNV e_cm2{};

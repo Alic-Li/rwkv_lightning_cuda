@@ -195,6 +195,39 @@ void compare_split4(std::mt19937& rng, int m) {
     throw std::runtime_error("fused W8A16 residual mismatch");
 }
 
+// The decode-only plane count must match the reduction the producer
+// actually chose. The four-plane prefill interface must still materialize y.
+void compare_decode_residual(std::mt19937& rng, int m, int splits) {
+  constexpr int k = 1024, n = 256;
+  const int count = m * n;
+  Buffer<half> x(m * k), scales(n), input(count), y(count), params(3 * n);
+  Buffer<half> expected(3 * count), actual(3 * count);
+  Buffer<std::int8_t> w(n * k);
+  Buffer<float> ws(splits * count);
+  for (auto* buf : {&x, &input, &params}) {
+    for (auto& h : buf->v) h = half((int(rng() % 2048) - 1024) / 1024.f);
+    buf->send();
+  }
+  for (auto& h : scales.v) h = half((1 + rng() % 32) / 32768.f);
+  for (auto& q : w.v) q = std::int8_t(int(rng() % 256) - 128);
+  scales.send();
+  w.send();
+  for (bool fused : {false, true}) {
+    SplitKResidual parts{0, 0};
+    rwkv7_w8a16_linear_ex_launch(nullptr, m, k, n, x.p, w.p, scales.p, W8BLayout::NK, y.p,
+        ws.p, ws.v.size() * sizeof(float), splits, false, true, &parts.address, fused ? &parts.planes : nullptr);
+    if (fused ? parts.address != rwkv::vk::bda(ws.p) || parts.planes != unsigned(splits) : parts.address != 0)
+      throw std::runtime_error("wrong W8A16 residual plan");
+    auto& dst = fused ? actual : expected;
+    ok(cudaMemset(dst.p, 0, count * sizeof(half)));
+    rwkv7_v3a_add_layer_norm_cmix_mix_f16_launch(nullptr, m, n, input.p, fused ? nullptr : y.p, dst.p,
+        params.p, params.p + n, params.p + 2 * n, dst.p + count, dst.p + 2 * count, 1e-5f, parts);
+    dst.receive();
+  }
+  if (std::memcmp(expected.v.data(), actual.v.data(), expected.v.size() * sizeof(half)))
+    throw std::runtime_error("W8A16 decode residual mismatch");
+}
+
 // One extra output column forces the generic NK path without changing
 // the row count or the accumulation order of a partial row group.
 void compare_paired(std::mt19937& rng, int m, int k, int n) {
@@ -319,6 +352,8 @@ int main() {
         if (std::any_of(ws.v.end() - guard, ws.v.end(), overwritten))
           throw std::runtime_error("W8A16 projection wrote beyond the last row");
       }
+  compare_decode_residual(rng, 64, 8);
+  compare_decode_residual(rng, 128, 5);
   constexpr int residual_rows[] = {16, 32, 33, 34, 35, 48, 49, 56, 63, 64, 65, 80, 81, 95, 96, 97, 128};
   for (int m : residual_rows) compare_split4(rng, m);
   for (int m = 4; m <= 12; ++m)

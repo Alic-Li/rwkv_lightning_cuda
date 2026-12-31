@@ -59,7 +59,8 @@ void validate_slots(const std::vector<std::int32_t>& slots, int capacity) {
 // Keep the grouped partial reductions for smaller multi-part projections.
 bool direct_rkv_first(const LayerWeights& w, int rows, int channels) {
   return channels >= kLowrankFusedMinC && channels % 256 == 0 && rows <= 256 &&
-      (rows > 128 || 3 * (channels / 128) > 188 / 2) && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
+      (rows > 128 || 3 * (channels / 128) > 188 / 2 ||
+       (rows >= 8 && rows <= 64 && channels >= 2048 && channels < 3072)) && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
       !w.att_receptance_w->is_quantized() && !w.att_key_w->is_quantized() && !w.att_value_w->is_quantized();
 }
 
@@ -117,7 +118,12 @@ void run_ffn(cudaStream_t stream, const VulkanWeights& weights, int layer, const
       ? kDefaultQuantizedCmixSparseMaxRows : weights.cmix_sparse_max_rows_by_layer[layer];
   const bool decode = tokens_per_row == 1 && !adapter_present;
   const bool non_coop = !weights.coop_f16 && !rwkv::vk::caps().coop_mat2;
-  const auto route = select_ffn_route(sparse_enabled, rows, C, F, *w.ffn_value_w, limit,
+  // At the top of the per-layer sparse range, dense KN is faster
+  // on NVIDIA. Only narrow the default, leaving explicit limits intact.
+  const bool dense_w8 = decode && rows > 48 && C >= 3072 && w.ffn_value_w->is_int8() &&
+      cmix_max_rows_override() < 0 && !std::getenv("RWKV_VULKAN_SPARSE_MAX_ROWS") &&
+      rwkv::vk::caps().coop_f16 && rwkv::vk::caps().vendor_id == 0x10de;
+  const auto route = select_ffn_route(sparse_enabled && !dense_w8, rows, C, F, *w.ffn_value_w, limit,
                                       decode, weights.finite_ffn_value, non_coop);
   const bool sparse_value = route.sparse_preact;
   const bool fuse_relu = tokens_per_row > 0 && !adapter_present && !sparse_value;
@@ -872,12 +878,18 @@ void run_backend_forward(
         (rows <= 128 || (T == 1 && rows == 256 && !w.att_output_w->is_quantized() &&
                          !w.ffn_value_w->is_quantized()));
     const bool fold_fp16 = T == 1 && !save_prefixes && !adapter_present &&
-        rows >= 97 && rows <= 256 && C % 256 == 0 && F == 4LL * C &&
+        (rows >= 97 || (rows >= 65 && C >= 2048 && C < 3072)) && rows <= 256 &&
+        C % 256 == 0 && F == 4LL * C &&
         rwkv::vk::caps().coop_mat2 && rwkv::vk::caps().cm2_max_wg_size >= 256u &&
         !w.att_output_w->is_quantized() && !w.ffn_value_w->is_quantized();
     const bool defer = fold_split4 || fold_fp16;
     SplitKResidual att_parts{}, ffn_parts{};
-    // The fused decoder can consume either two or four FP32 planes.
+    // Contiguous decode can also consume the sequential W8 reductions.
+    // Prefill, verification and plain add + norm require exactly four.
+    if (fold_split4 && T == 1 && !save_prefixes && rows >= 49 && rows <= 128 &&
+        C >= 3072 && C % 256 == 0 && F == 4LL * C &&
+        w.att_output_w->is_int8() && w.ffn_value_w->is_int8())
+      att_parts.planes = ffn_parts.planes = 0;
     // Let the projection report the actual count after checking scratch.
     if (fold_fp16 && !packed) att_parts.planes = ffn_parts.planes = 0;
     // Attention keeps four planes. Request the FFN's own split count

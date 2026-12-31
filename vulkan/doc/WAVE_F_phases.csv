@@ -1,0 +1,235 @@
+Build,Model,CMix sparse,Batch,Phase,Wave E ms,F2 ms,CUDA ms,Baseline source,Wave E pipeline,F2 pipeline
+F2 (withdrawn),2.9B FP16,off,8,att_lowrank_in,0.2977,0.2902,,Wave E rerun,linear_wagv_rank_in_b8,linear_wagv_rank_in_b8
+F2 (withdrawn),2.9B FP16,off,8,att_output,0.5552,0.4233,,Wave E rerun,gemm_f16_cm2_32x128_nt_f16,gemm_f16_cm2_aligned_32x64_attention
+F2 (withdrawn),2.9B FP16,off,8,ffn_key,1.2103,1.2085,,Wave E rerun,gemm_f16_cm2_aligned_32x64_key,gemm_f16_cm2_aligned_32x64_key
+F2 (withdrawn),2.9B FP16,off,8,ffn_value,1.2582,1.2678,,Wave E rerun,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),2.9B FP16,off,8,head,0.2118,0.2113,,Wave E rerun,gemm_f16_cm2_32x128_nt_f32,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,8,reduce,0.1189,0.0035,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,8,rkv,0.9586,1.0002,,Wave E rerun,gemm_f16_cm2_aligned_3way_32x96,gemm_f16_cm2_aligned_3way_32x64
+F2 (withdrawn),2.9B FP16,off,8,wkv_fused,0.2247,0.2273,,Wave E rerun,rwkv7_wkv_fp16_one_fused_column,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),2.9B FP16,off,12,att_lowrank_in,,0.3558,,,,linear_wagv_rank_in_b8
+F2 (withdrawn),2.9B FP16,off,12,att_output,,0.4208,,,,gemm_f16_cm2_aligned_32x64_attention
+F2 (withdrawn),2.9B FP16,off,12,ffn_key,,1.2112,,,,gemm_f16_cm2_aligned_32x64_key
+F2 (withdrawn),2.9B FP16,off,12,ffn_value,,1.2700,,,,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),2.9B FP16,off,12,head,,0.2128,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,12,reduce,,0.0035,,,,gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,12,rkv,,1.0087,,,,gemm_f16_cm2_aligned_3way_32x64
+F2 (withdrawn),2.9B FP16,off,12,wkv_fused,,0.2275,,,,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),2.9B FP16,off,16,att_lowrank_in,0.3893,0.3873,0.2433,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,16,att_output,0.5499,0.4260,,Wave E rerun,gemm_f16_cm2_32x128_nt_f16,gemm_f16_cm2_aligned_32x64_attention
+F2 (withdrawn),2.9B FP16,off,16,ffn_key,1.2113,1.2085,,Wave E rerun,gemm_f16_cm2_aligned_32x64_key,gemm_f16_cm2_aligned_32x64_key
+F2 (withdrawn),2.9B FP16,off,16,ffn_value,1.2825,1.2718,1.2794,WAVE_E_phases.csv,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),2.9B FP16,off,16,head,0.2135,0.2138,,Wave E rerun,gemm_f16_cm2_32x128_nt_f32,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,16,reduce,0.1165,0.0038,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,16,rkv,0.9964,1.0257,,Wave E rerun,gemm_f16_cm2_aligned_3way_32x96,gemm_f16_cm2_aligned_3way_32x64
+F2 (withdrawn),2.9B FP16,off,16,wkv_fused,0.2943,0.2880,,Wave E rerun,rwkv7_wkv_fp16_one_fused_column,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),2.9B FP16,off,32,att_lowrank_in,0.4163,0.3847,0.2511,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,32,att_output,0.5510,0.4342,,Wave E rerun,gemm_f16_cm2_32x128_nt_f16,gemm_f16_cm2_aligned_32x64_attention
+F2 (withdrawn),2.9B FP16,off,32,ffn_key,1.2237,1.2237,,Wave E rerun,gemm_f16_cm2_aligned_32x64_key,gemm_f16_cm2_aligned_32x64_key
+F2 (withdrawn),2.9B FP16,off,32,ffn_value,1.3500,1.3323,1.3067,WAVE_E_phases.csv,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),2.9B FP16,off,32,head,0.2182,0.2178,,Wave E rerun,gemm_f16_cm2_32x128_nt_f32,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,32,reduce,0.1592,0.0042,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,32,rkv,1.0132,1.0825,,Wave E rerun,gemm_f16_cm2_aligned_3way_32x96,gemm_f16_cm2_aligned_3way_32x64
+F2 (withdrawn),2.9B FP16,off,32,wkv_fused,0.4249,0.4208,,Wave E rerun,rwkv7_wkv_fp16_one_fused_pair,rwkv7_wkv_fp16_one_fused_pair
+F2 (withdrawn),2.9B FP16,off,64,att_lowrank_in,0.4410,0.3952,0.3041,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,64,att_output,0.6972,0.4900,0.4587,WAVE_E_phases.csv,gemm_f16_cm2_64x64_nt_f16,gemm_f16_cm2_aligned_32x64_attention
+F2 (withdrawn),2.9B FP16,off,64,ffn_key,1.2717,1.2588,1.2921,WAVE_E_phases.csv,gemm_f16_cm2_aligned_64x64_t_key,gemm_f16_cm2_aligned_64x64_t_key
+F2 (withdrawn),2.9B FP16,off,64,ffn_value,1.5088,1.2732,1.3532,WAVE_E_phases.csv,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_aligned_64x64_t_value
+F2 (withdrawn),2.9B FP16,off,64,head,0.2258,0.2282,,Wave E rerun,gemm_f16_cm2_64x128_nt_f32,gemm_f16_cm2_64x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,64,reduce,0.1601,0.0045,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,64,rkv,0.9915,1.1658,,Wave E rerun,gemm_f16_cm2_aligned_3way_64x64,gemm_f16_cm2_aligned_3way_64x64_t
+F2 (withdrawn),2.9B FP16,off,64,wkv_fused,0.6244,0.6170,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,96,att_lowrank_in,0.5734,0.4657,,Wave E rerun,linear_wagv_rank_in_cm2_wide + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,96,att_output,0.7484,0.7488,,Wave E rerun,gemm_f16_cm2_128x64_nt_f16,gemm_f16_cm2_128x64_nt_f16
+F2 (withdrawn),2.9B FP16,off,96,ffn_key,1.7075,1.6012,,Wave E rerun,gemm_f16_cm2_128x64_nt_f16_rsq,gemm_f16_cm2_aligned_96x128_t_key
+F2 (withdrawn),2.9B FP16,off,96,ffn_value,1.8493,1.7047,,Wave E rerun,gemm_f16_cm2_128x64_nn_f16,gemm_f16_cm2_aligned_64x64_value
+F2 (withdrawn),2.9B FP16,off,96,head,0.2509,0.2493,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,96,reduce,0.1643,0.1638,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,96,rkv,1.7220,1.1535,,Wave E rerun,gemm_f16_cm2_3way_128x128,gemm_f16_cm2_aligned_3way_96x128_t
+F2 (withdrawn),2.9B FP16,off,96,wkv_fused,0.8138,0.8198,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,128,att_lowrank_in,0.5882,0.5002,0.5477,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_wide + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,128,att_output,0.5493,0.5533,0.5800,WAVE_E_phases.csv,gemm_f16_cm2_aligned_64x64_attention,gemm_f16_cm2_aligned_64x64_attention
+F2 (withdrawn),2.9B FP16,off,128,ffn_key,1.4682,1.4690,1.2973,WAVE_E_phases.csv,gemm_f16_cm2_aligned_64x128_key,gemm_f16_cm2_aligned_64x128_key
+F2 (withdrawn),2.9B FP16,off,128,ffn_value,1.8997,1.7493,1.4104,WAVE_E_phases.csv,gemm_f16_cm2_128x64_nn_f16,gemm_f16_cm2_aligned_64x64_value
+F2 (withdrawn),2.9B FP16,off,128,head,0.2557,0.2537,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,128,reduce,0.1662,0.1670,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,128,rkv,1.2514,1.2170,,Wave E rerun,gemm_f16_cm2_aligned_3way_128x128_t,gemm_f16_cm2_aligned_3way_128x128_t
+F2 (withdrawn),2.9B FP16,off,128,wkv_fused,1.0450,1.0523,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,160,att_lowrank_in,0.7218,0.4702,0.4857,WAVE_E_phases.csv,linear_wagv_rank_in_cm2 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,160,att_output,0.7863,0.8078,0.5697,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_attention,gemm_f16_cm2_aligned_96x128_t_attention
+F2 (withdrawn),2.9B FP16,off,160,ffn_key,1.6187,1.6217,1.3288,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_key,gemm_f16_cm2_aligned_96x128_t_key
+F2 (withdrawn),2.9B FP16,off,160,ffn_value,1.9607,1.9733,1.8200,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_value,gemm_f16_cm2_aligned_96x128_t_value
+F2 (withdrawn),2.9B FP16,off,160,head,0.3727,0.3747,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,160,reduce,0.1609,0.1610,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,160,rkv,1.4137,1.4212,,Wave E rerun,gemm_f16_cm2_aligned_3way_96x128_t,gemm_f16_cm2_aligned_3way_96x128_t
+F2 (withdrawn),2.9B FP16,off,160,wkv_fused,1.2862,1.2892,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,192,att_lowrank_in,0.7340,0.5313,0.4955,WAVE_E_phases.csv,linear_wagv_rank_in_cm2 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,192,att_output,0.7690,0.7713,0.5939,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_attention,gemm_f16_cm2_aligned_96x128_t_attention
+F2 (withdrawn),2.9B FP16,off,192,ffn_key,1.6957,1.7080,1.3822,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_key,gemm_f16_cm2_aligned_96x128_t_key
+F2 (withdrawn),2.9B FP16,off,192,ffn_value,1.9980,1.9943,1.4297,WAVE_E_phases.csv,gemm_f16_cm2_aligned_96x128_t_value,gemm_f16_cm2_aligned_96x128_t_value
+F2 (withdrawn),2.9B FP16,off,192,head,0.3817,0.3862,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,192,reduce,0.1849,0.1833,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,192,rkv,1.4090,1.4165,,Wave E rerun,gemm_f16_cm2_aligned_3way_96x128_t,gemm_f16_cm2_aligned_3way_96x128_t
+F2 (withdrawn),2.9B FP16,off,192,wkv_fused,1.6503,1.6682,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,224,att_lowrank_in,0.7418,0.5963,0.4910,WAVE_E_phases.csv,linear_wagv_rank_in_cm2 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,224,att_output,0.8435,0.8340,0.6576,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_t_attention,gemm_f16_cm2_aligned_128x128_t_attention
+F2 (withdrawn),2.9B FP16,off,224,ffn_key,2.0095,2.0123,1.4185,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_t_key,gemm_f16_cm2_aligned_128x128_t_key
+F2 (withdrawn),2.9B FP16,off,224,ffn_value,2.0738,2.0632,1.4621,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_t_value,gemm_f16_cm2_aligned_128x128_t_value
+F2 (withdrawn),2.9B FP16,off,224,head,0.3897,0.3947,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),2.9B FP16,off,224,reduce,0.2260,0.2238,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,224,rkv,1.5322,1.5412,,Wave E rerun,gemm_f16_cm2_aligned_3way_128x128_t,gemm_f16_cm2_aligned_3way_128x128_t
+F2 (withdrawn),2.9B FP16,off,224,wkv_fused,2.1338,2.1527,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),2.9B FP16,off,256,att_lowrank_in,0.7428,0.5923,0.5018,WAVE_E_phases.csv,linear_wagv_rank_in_cm2 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),2.9B FP16,off,256,att_output,0.8195,0.8185,0.7289,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_attention,gemm_f16_cm2_aligned_128x128_attention
+F2 (withdrawn),2.9B FP16,off,256,ffn_key,2.0298,2.0452,1.4562,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_t_key,gemm_f16_cm2_aligned_128x128_t_key
+F2 (withdrawn),2.9B FP16,off,256,ffn_value,2.0090,2.0015,1.4983,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x128_value,gemm_f16_cm2_aligned_128x128_value
+F2 (withdrawn),2.9B FP16,off,256,head,0.3092,0.3102,,Wave E rerun,gemm_f16_cm2_aligned_128x192_head,gemm_f16_cm2_aligned_128x192_head
+F2 (withdrawn),2.9B FP16,off,256,reduce,0.2265,0.2335,,Wave E rerun,gemv_f16_reduce_3way + gemv_f16_reduce_f16,gemv_f16_reduce_3way + gemv_f16_reduce_f16
+F2 (withdrawn),2.9B FP16,off,256,rkv,1.5486,1.5508,,Wave E rerun,gemm_f16_cm2_aligned_3way_128x128_t,gemm_f16_cm2_aligned_3way_128x128_t
+F2 (withdrawn),2.9B FP16,off,256,wkv_fused,2.6390,2.6682,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,8,att_lowrank_in,0.3946,0.3980,,Wave E rerun,linear_wagv_rank_in_b8,linear_wagv_rank_in_b8
+F2 (withdrawn),7.2B FP16,off,8,att_output,0.8172,0.8172,,Wave E rerun,gemm_f16_cm2_32x96_bk128_nt_f16,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,8,ffn_key,2.8503,2.8148,,Wave E rerun,gemm_f16_cm2_32x96_bk128_nt_f16_rsq,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,8,ffn_value,2.7559,2.7613,,Wave E rerun,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),7.2B FP16,off,8,head,0.3196,0.3197,,Wave E rerun,gemm_f16_cm2_32x128_nt_f32,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,8,reduce,0.0057,0.0048,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,8,rkv,2.1328,2.1282,,Wave E rerun,gemm_f16_cm2_3way_32x96_bk128,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,off,8,wkv_fused,0.2637,0.2610,,Wave E rerun,rwkv7_wkv_fp16_one_fused_column,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),7.2B FP16,off,12,att_lowrank_in,,0.4653,,,,linear_wagv_rank_in_b8
+F2 (withdrawn),7.2B FP16,off,12,att_output,,0.8187,,,,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,12,ffn_key,,2.8395,,,,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,12,ffn_value,,2.7862,,,,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),7.2B FP16,off,12,head,,0.3205,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,12,reduce,,0.0048,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,12,rkv,,2.1323,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,off,12,wkv_fused,,0.2977,,,,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),7.2B FP16,off,16,att_lowrank_in,0.4615,0.4570,0.3141,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,16,att_output,0.8170,0.8300,0.7855,WAVE_E_phases.csv,gemm_f16_cm2_32x96_bk128_nt_f16,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,16,ffn_key,2.8438,2.8440,2.8502,WAVE_E_phases.csv,gemm_f16_cm2_32x96_bk128_nt_f16_rsq,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,16,ffn_value,2.7920,2.8718,2.8333,WAVE_E_phases.csv,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),7.2B FP16,off,16,head,,0.3222,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,16,reduce,,0.0048,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,16,rkv,,2.1890,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,off,16,wkv_fused,,0.3578,,,,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),7.2B FP16,off,32,att_lowrank_in,0.4700,0.4733,0.3152,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,32,att_output,0.8295,0.8368,0.8102,WAVE_E_phases.csv,gemm_f16_cm2_32x96_bk128_nt_f16,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,32,ffn_key,2.8793,2.8767,3.1013,WAVE_E_phases.csv,gemm_f16_cm2_32x96_bk128_nt_f16_rsq,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,32,ffn_value,2.9730,2.9727,2.9844,WAVE_E_phases.csv,gemm_f16_cm2_32x128_nn_f16,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),7.2B FP16,off,32,head,,0.3272,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,32,reduce,,0.0050,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,32,rkv,,2.1573,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,off,32,wkv_fused,,0.5870,,,,rwkv7_wkv_fp16_one_fused_pair
+F2 (withdrawn),7.2B FP16,off,64,att_lowrank_in,0.5450,0.5213,0.3826,WAVE_E_phases.csv,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,64,att_output,0.8798,0.8763,1.1826,WAVE_E_phases.csv,gemm_f16_cm2_32x96_bk128_nt_f16,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,64,ffn_key,3.0177,3.0447,2.8921,WAVE_E_phases.csv,gemm_f16_cm2_64x96_bk128_nt_f16_rsq,gemm_f16_cm2_64x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,64,ffn_value,3.5547,3.5548,3.0201,WAVE_E_phases.csv,gemm_f16_cm2_64x64_bk128_nn_f16,gemm_f16_cm2_64x64_bk128_nn_f16
+F2 (withdrawn),7.2B FP16,off,64,head,0.3339,0.3353,,Wave E rerun,gemm_f16_cm2_64x128_nt_f32,gemm_f16_cm2_64x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,64,reduce,0.0040,0.0047,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,64,rkv,2.3330,2.3337,,Wave E rerun,gemm_f16_cm2_3way_64x96,gemm_f16_cm2_3way_64x96
+F2 (withdrawn),7.2B FP16,off,64,wkv_fused,0.8736,0.8778,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,96,att_lowrank_in,,0.5792,,,,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,96,att_output,,1.1720,,,,gemm_f16_cm2_96x64_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,off,96,ffn_key,,3.1377,,,,gemm_f16_cm2_96x96_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,96,ffn_value,,3.8598,,,,gemm_f16_cm2_96x64_value_split_t
+F2 (withdrawn),7.2B FP16,off,96,head,,0.3667,,,,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,96,reduce,,0.0048,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,96,rkv,,2.4533,,,,gemm_f16_cm2_3way_96x96
+F2 (withdrawn),7.2B FP16,off,96,wkv_fused,,1.2350,,,,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,128,att_lowrank_in,0.8477,0.6385,0.7894,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_bk128 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,128,att_output,1.0908,1.1018,0.9555,WAVE_E_phases.csv,gemm_f16_cm2_aligned_64x96_attention,gemm_f16_cm2_aligned_64x96_attention
+F2 (withdrawn),7.2B FP16,off,128,ffn_key,3.1802,3.1178,3.0390,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x96_key,gemm_f16_cm2_aligned_128x96_key
+F2 (withdrawn),7.2B FP16,off,128,ffn_value,3.9137,3.3598,3.1492,WAVE_E_phases.csv,gemm_f16_cm2_aligned_64x96_value,gemm_f16_cm2_aligned_64x128_value
+F2 (withdrawn),7.2B FP16,off,128,head,0.3769,0.3828,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,128,reduce,0.0048,0.0050,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,128,rkv,2.4407,2.5165,,Wave E rerun,gemm_f16_cm2_aligned_3way_128x96,gemm_f16_cm2_aligned_3way_128x96
+F2 (withdrawn),7.2B FP16,off,128,wkv_fused,1.5583,1.6320,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,160,att_lowrank_in,0.8905,0.7112,0.7127,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_bk128 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,160,att_output,1.8187,1.2808,1.2889,WAVE_E_phases.csv,gemm_f16_cm2_96x64_bk128_nt_f16,gemm_f16_cm2_aligned_64x128_attention
+F2 (withdrawn),7.2B FP16,off,160,ffn_key,3.9402,4.0153,3.0759,WAVE_E_phases.csv,gemm_f16_cm2_160x96_nt_f16_rsq,gemm_f16_cm2_160x96_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,off,160,ffn_value,4.3488,4.3570,3.1343,WAVE_E_phases.csv,gemm_f16_cm2_96x96_nn_f16,gemm_f16_cm2_96x96_nn_f16
+F2 (withdrawn),7.2B FP16,off,160,head,0.4170,0.4188,,Wave E rerun,gemm_f16_cm2_160x96_nt_f32,gemm_f16_cm2_160x96_nt_f32
+F2 (withdrawn),7.2B FP16,off,160,reduce,0.0049,0.0048,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,160,rkv,2.9659,2.9858,,Wave E rerun,gemm_f16_cm2_3way_160x96,gemm_f16_cm2_3way_160x96
+F2 (withdrawn),7.2B FP16,off,160,wkv_fused,2.1219,2.1837,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,192,att_lowrank_in,0.9717,0.7273,0.7815,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_bk128 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,192,att_output,1.3238,1.4563,1.1047,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x192_t_attention,gemm_f16_cm2_aligned_64x128_attention
+F2 (withdrawn),7.2B FP16,off,192,ffn_key,4.4360,4.4905,3.1378,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x192_t_key,gemm_f16_cm2_aligned_128x192_t_key
+F2 (withdrawn),7.2B FP16,off,192,ffn_value,4.2178,4.2302,3.9401,WAVE_E_phases.csv,gemm_f16_cm2_96x96_nn_f16,gemm_f16_cm2_96x96_nn_f16
+F2 (withdrawn),7.2B FP16,off,192,head,0.4748,0.4795,,Wave E rerun,gemm_f16_cm2_96x128_head,gemm_f16_cm2_96x128_head
+F2 (withdrawn),7.2B FP16,off,192,reduce,0.0048,0.0048,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,192,rkv,3.1715,3.1777,,Wave E rerun,gemm_f16_cm2_3way_96x160,gemm_f16_cm2_3way_96x160
+F2 (withdrawn),7.2B FP16,off,192,wkv_fused,2.8205,2.9150,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,224,att_lowrank_in,0.9448,0.7818,0.7655,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_tall + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,224,att_output,1.3448,1.6200,1.1915,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x192_t_attention,gemm_f16_cm2_aligned_64x128_attention
+F2 (withdrawn),7.2B FP16,off,224,ffn_key,4.4447,4.4390,3.3520,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x192_t_key,gemm_f16_cm2_aligned_128x192_t_key
+F2 (withdrawn),7.2B FP16,off,224,ffn_value,4.6973,4.7075,3.4280,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x96_clip_value,gemm_f16_cm2_aligned_128x96_clip_value
+F2 (withdrawn),7.2B FP16,off,224,head,0.6117,0.6245,,Wave E rerun,gemm_f16_cm2_128x128_nt_f32,gemm_f16_cm2_128x128_nt_f32
+F2 (withdrawn),7.2B FP16,off,224,reduce,0.0049,0.0050,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,224,rkv,3.4773,3.5147,,Wave E rerun,gemm_f16_cm2_3way_128x160,gemm_f16_cm2_3way_128x160
+F2 (withdrawn),7.2B FP16,off,224,wkv_fused,3.6500,3.7108,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,off,256,att_lowrank_in,1.0367,0.8508,0.7598,WAVE_E_phases.csv,linear_wagv_rank_in_cm2_tall + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,off,256,att_output,1.7277,1.6562,1.2516,WAVE_E_phases.csv,gemm_f16_cm2_128x96_nt_f16,gemm_f16_cm2_aligned_64x128_attention
+F2 (withdrawn),7.2B FP16,off,256,ffn_key,4.1145,4.1637,3.2178,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x192_key,gemm_f16_cm2_aligned_128x192_key
+F2 (withdrawn),7.2B FP16,off,256,ffn_value,4.4192,4.4185,3.5780,WAVE_E_phases.csv,gemm_f16_cm2_aligned_128x96_value,gemm_f16_cm2_aligned_128x96_value
+F2 (withdrawn),7.2B FP16,off,256,head,0.4926,0.4992,,Wave E rerun,gemm_f16_cm2_aligned_128x192_head,gemm_f16_cm2_aligned_128x192_head
+F2 (withdrawn),7.2B FP16,off,256,reduce,0.0057,0.0048,,Wave E rerun,gemv_f16_reduce_f16,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,off,256,rkv,3.5744,3.5690,,Wave E rerun,gemm_f16_cm2_3way_128x160,gemm_f16_cm2_3way_128x160
+F2 (withdrawn),7.2B FP16,off,256,wkv_fused,4.4660,4.5247,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B W8A16,off,64,att_lowrank_in,0.5182,0.5180,,Wave E rerun,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B W8A16,off,64,att_output,0.6241,0.6113,,Wave E rerun,w8_wide64_K4096_N4096_S8_Z8,w8_wide64_K4096_N4096_S8_Z8
+F2 (withdrawn),7.2B W8A16,off,64,ffn_key,1.7395,1.7362,,Wave E rerun,w8_wide64_K4096_N16384_S2_Z2,w8_wide64_K4096_N16384_S2_Z2
+F2 (withdrawn),7.2B W8A16,off,64,ffn_value,1.7806,1.7787,,Wave E rerun,w8_wide64_K16384_N4096_S8_Z8,w8_wide64_K16384_N4096_S8_Z8
+F2 (withdrawn),7.2B W8A16,off,64,head,0.2118,0.1947,,Wave E rerun,w8_wide64_K4096_N65536_S1_Z1,w8_square64_K4096_N65536_S1_Z1
+F2 (withdrawn),7.2B W8A16,off,64,head_cast,0.0089,0.0090,,Wave E rerun,rwkv7_f16_to_f32,rwkv7_f16_to_f32
+F2 (withdrawn),7.2B W8A16,off,64,quant_reduce,0.3123,0.0048,,Wave E rerun,quant_reduce,quant_reduce
+F2 (withdrawn),7.2B W8A16,off,64,quant_reduce_relusq,0.1600,0.1552,,Wave E rerun,quant_reduce_relusq,quant_reduce_relusq
+F2 (withdrawn),7.2B W8A16,off,64,quant_reduce_rkv,0.1674,0.1580,,Wave E rerun,quant_reduce_rkv,quant_reduce_rkv
+F2 (withdrawn),7.2B W8A16,off,64,rkv,1.6249,1.3470,,Wave E rerun,w8_wide64_K4096_N4096_S4_Z12,w8_wide64_K4096_N4096_S3_Z9
+F2 (withdrawn),7.2B W8A16,off,64,wkv_fused,0.8688,0.8600,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B W8A16,off,128,att_lowrank_in,0.7866,0.6305,,Wave E rerun,linear_wagv_rank_in_cm2_bk128 + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B W8A16,off,128,att_output,0.8493,0.8200,,Wave E rerun,w8_wide64_K4096_N4096_S5_Z5,w8_wide64_K4096_N4096_S5_Z5
+F2 (withdrawn),7.2B W8A16,off,128,ffn_key,2.7126,2.7583,,Wave E rerun,w8_square64_K4096_N16384_S1_Z1,w8_square64_K4096_N16384_S1_Z1
+F2 (withdrawn),7.2B W8A16,off,128,ffn_value,2.9640,2.6138,,Wave E rerun,w8_wide128_K16384_N4096_S5_Z5,w8_wide64_K16384_N4096_S5_Z5
+F2 (withdrawn),7.2B W8A16,off,128,head,0.3699,0.2868,,Wave E rerun,w8_square64_K4096_N65536_S1_Z1,w8_wide128_K4096_N65536_S1_Z1
+F2 (withdrawn),7.2B W8A16,off,128,head_cast,0.0130,0.0130,,Wave E rerun,rwkv7_f16_to_f32,rwkv7_f16_to_f32
+F2 (withdrawn),7.2B W8A16,off,128,quant_reduce,0.3231,0.0048,,Wave E rerun,quant_reduce,quant_reduce
+F2 (withdrawn),7.2B W8A16,off,128,quant_reduce_rkv,0.2272,0.2993,,Wave E rerun,quant_reduce_rkv,quant_reduce_rkv
+F2 (withdrawn),7.2B W8A16,off,128,rkv,2.0972,1.9003,,Wave E rerun,w8_wide64_K4096_N4096_S4_Z12,w8_wide64_K4096_N4096_S5_Z15
+F2 (withdrawn),7.2B W8A16,off,128,wkv_fused,1.8924,2.0300,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B W8A16,off,256,att_lowrank_in,0.8918,0.7857,,Wave E rerun,linear_wagv_rank_in_cm2_tall + linear_wagv_rank_in_reduce_preact,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B W8A16,off,256,att_output,1.6794,1.6875,,Wave E rerun,w8_wide128_K4096_N4096_S5_Z5,w8_wide128_K4096_N4096_S5_Z5
+F2 (withdrawn),7.2B W8A16,off,256,ffn_key,4.2663,4.2858,,Wave E rerun,w8_wide128_K4096_N16384_S2_Z2,w8_wide128_K4096_N16384_S2_Z2
+F2 (withdrawn),7.2B W8A16,off,256,ffn_value,4.1546,4.1660,,Wave E rerun,w8_wide128_K16384_N4096_S8_Z8,w8_wide128_K16384_N4096_S8_Z8
+F2 (withdrawn),7.2B W8A16,off,256,head,0.5796,0.5843,,Wave E rerun,w8_wide128_K4096_N65536_S1_Z1,w8_wide128_K4096_N65536_S1_Z1
+F2 (withdrawn),7.2B W8A16,off,256,head_cast,0.0233,0.0233,,Wave E rerun,rwkv7_f16_to_f32,rwkv7_f16_to_f32
+F2 (withdrawn),7.2B W8A16,off,256,quant_reduce,0.4684,0.4858,,Wave E rerun,quant_reduce,quant_reduce
+F2 (withdrawn),7.2B W8A16,off,256,quant_reduce_relusq,0.2290,0.2332,,Wave E rerun,quant_reduce_relusq,quant_reduce_relusq
+F2 (withdrawn),7.2B W8A16,off,256,quant_reduce_rkv,0.2286,0.2345,,Wave E rerun,quant_reduce_rkv,quant_reduce_rkv
+F2 (withdrawn),7.2B W8A16,off,256,rkv,3.9877,4.0180,,Wave E rerun,w8_wide64_K4096_N4096_S2_Z6,w8_wide64_K4096_N4096_S2_Z6
+F2 (withdrawn),7.2B W8A16,off,256,wkv_fused,4.9650,4.9560,,Wave E rerun,rwkv7_wkv_fp16_one_fused_packed,rwkv7_wkv_fp16_one_fused_packed
+F2 (withdrawn),7.2B FP16,no-fc,8,att_lowrank_in,,0.4055,,,,linear_wagv_rank_in_b8
+F2 (withdrawn),7.2B FP16,no-fc,8,att_output,,0.8358,,,,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,no-fc,8,ffn_key,,2.8365,,,,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,no-fc,8,ffn_value,,1.4408,,,,gemm_f16_coop_nn_offsets
+F2 (withdrawn),7.2B FP16,no-fc,8,head,,0.3222,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,no-fc,8,offsets,,0.0943,,,,ffn_value_offsets
+F2 (withdrawn),7.2B FP16,no-fc,8,reduce,,0.0048,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,no-fc,8,rkv,,2.1600,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,no-fc,8,wkv_fused,,0.2800,,,,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),7.2B FP16,no-fc,12,att_lowrank_in,,0.4762,,,,linear_wagv_rank_in_b8
+F2 (withdrawn),7.2B FP16,no-fc,12,att_output,,0.8408,,,,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,no-fc,12,ffn_key,,2.8532,,,,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,no-fc,12,ffn_value,,1.5325,,,,gemm_f16_coop_nn_offsets
+F2 (withdrawn),7.2B FP16,no-fc,12,head,,0.3233,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,no-fc,12,offsets,,0.1572,,,,ffn_value_offsets
+F2 (withdrawn),7.2B FP16,no-fc,12,reduce,,0.0050,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,no-fc,12,rkv,,2.1642,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,no-fc,12,wkv_fused,,0.3077,,,,rwkv7_wkv_fp16_one_fused_column
+F2 (withdrawn),7.2B FP16,no-fc,16,att_lowrank_in,,0.4625,,,,linear_wagv_rank_in_split + linear_wagv_rank_in_reduce_preact
+F2 (withdrawn),7.2B FP16,no-fc,16,att_output,,0.8183,,,,gemm_f16_cm2_32x96_bk128_nt_f16
+F2 (withdrawn),7.2B FP16,no-fc,16,ffn_key,,2.8438,,,,gemm_f16_cm2_32x96_bk128_nt_f16_rsq
+F2 (withdrawn),7.2B FP16,no-fc,16,ffn_value,,2.7950,,,,gemm_f16_cm2_32x128_nn_f16
+F2 (withdrawn),7.2B FP16,no-fc,16,head,,0.3223,,,,gemm_f16_cm2_32x128_nt_f32
+F2 (withdrawn),7.2B FP16,no-fc,16,reduce,,0.0050,,,,gemv_f16_reduce_f16
+F2 (withdrawn),7.2B FP16,no-fc,16,rkv,,2.1337,,,,gemm_f16_cm2_3way_32x96_bk128
+F2 (withdrawn),7.2B FP16,no-fc,16,wkv_fused,,0.3585,,,,rwkv7_wkv_fp16_one_fused_column
