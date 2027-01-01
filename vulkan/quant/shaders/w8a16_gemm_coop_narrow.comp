@@ -178,24 +178,44 @@ void main() {
       barrier();
 #if defined(THREE_BANDS) || defined(SINGLE_TILE)
       // Group the weight loads when one workgroup covers all input rows.
-      // The 48-row variant checks for the extra band once per K pair.
-      // Skip the last two fragments on an odd final K tile in both loops.
-      FRAG_B weights[2u * step];
-      [[unroll]] for (uint j = 0; j < 2u * step; ++j) {
-        if (k + (j >> 1u) >= end) break;
-        const uint src = (j >> 1u) * STAGE + 2u * (j & 1u);
-        coopMatLoad(weights[j], tile, src + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
-      }
-      [[unroll]] for (uint r = 0u; r < bands; ++r) {
+      // Use constant accumulator indices and split the optional second K tile
+      // so spirv-opt promotes all cooperative matrices to SSA (zero scratch spill).
+      const bool has_band1 =
 #ifdef THREE_BANDS
-        if (m + r * 32u >= BM) break;
+          (m == 0u);
+#else
+          true;
 #endif
-        [[unroll]] for (uint j = 0; j < 2u * step; ++j) {
-          if (k + (j >> 1u) >= end) break;
-          const uint src = (j >> 1u) * STAGE + 2u * (j & 1u);
-          FRAG_A a;
-          coopMatLoad(a, tile, src + 5u * (m + 32u * r), 5u, gl_CooperativeMatrixLayoutRowMajor);
-          acc[r] = coopMatMulAdd(a, weights[j], acc[r]);
+      {
+        FRAG_B w0, w1;
+        coopMatLoad(w0, tile, 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(w1, tile, 2u + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        FRAG_A a0, a1;
+        coopMatLoad(a0, tile, 5u * m, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0] = coopMatMulAdd(a0, w0, acc[0]);
+        coopMatLoad(a1, tile, 2u + 5u * m, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0] = coopMatMulAdd(a1, w1, acc[0]);
+        if (has_band1) {
+          coopMatLoad(a0, tile, 5u * (m + 32u), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[1] = coopMatMulAdd(a0, w0, acc[1]);
+          coopMatLoad(a1, tile, 2u + 5u * (m + 32u), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[1] = coopMatMulAdd(a1, w1, acc[1]);
+        }
+      }
+      if (k + 1u < end) {
+        FRAG_B w2, w3;
+        coopMatLoad(w2, tile, STAGE + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(w3, tile, STAGE + 2u + 5u * (BM + n), 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        FRAG_A a0, a1;
+        coopMatLoad(a0, tile, STAGE + 5u * m, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0] = coopMatMulAdd(a0, w2, acc[0]);
+        coopMatLoad(a1, tile, STAGE + 2u + 5u * m, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0] = coopMatMulAdd(a1, w3, acc[0]);
+        if (has_band1) {
+          coopMatLoad(a0, tile, STAGE + 5u * (m + 32u), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[1] = coopMatMulAdd(a0, w2, acc[1]);
+          coopMatLoad(a1, tile, STAGE + 2u + 5u * (m + 32u), 5u, gl_CooperativeMatrixLayoutRowMajor);
+          acc[1] = coopMatMulAdd(a1, w3, acc[1]);
         }
       }
 #else

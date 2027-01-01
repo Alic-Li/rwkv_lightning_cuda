@@ -1429,6 +1429,22 @@ struct GlobalState {
       ctx->pci_bus_id = buf;
     }
 
+    // Query SM / CU count when a vendor shader-core property extension is exposed.
+    if (has_ext(ctx->physical, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
+      VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm_props{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+      VkPhysicalDeviceProperties2 sm_p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm_props};
+      vkGetPhysicalDeviceProperties2(ctx->physical, &sm_p2);
+      ctx->caps.sm_count = sm_props.shaderSMCount;
+    } else if (has_ext(ctx->physical, VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME)) {
+      VkPhysicalDeviceShaderCorePropertiesAMD amd_props{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD};
+      VkPhysicalDeviceProperties2 amd_p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &amd_props};
+      vkGetPhysicalDeviceProperties2(ctx->physical, &amd_p2);
+      ctx->caps.sm_count = amd_props.shaderEngineCount * amd_props.shaderArraysPerEngineCount *
+                           amd_props.computeUnitsPerShaderArray;
+    }
+
     const bool has_coop_ext = has_ext(ctx->physical, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR q_coop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceVulkan13Features q_v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -1700,9 +1716,9 @@ struct GlobalState {
                     ctx->caps.cm2_max_wg_size, ctx->caps.cm2_max_dim);
     }
     std::fprintf(stderr,
-                 "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=%d%s, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
+                 "[rwkv-vulkan] device %d: %s (discrete=%d, shared_mem=%d, sm=%u, coop_f16=%d, coop_int8=%d(k=%u), coop_mat2=%d%s, f16=%d, i8=%d, sg=%u, smem=%u B, pci=%s, driver=%s, api=%u.%u.%u, vk14=%d, sync2=%d, fma16=%d, hints=%d, metal_matmul=%s)\n",
                  idx, ctx->caps.device_name.c_str(), ctx->caps.discrete ? 1 : 0,
-                 ctx->allow_shared_mem ? 1 : 0,
+                 ctx->allow_shared_mem ? 1 : 0, ctx->caps.sm_count,
                  ctx->caps.coop_f16 ? 1 : 0, ctx->caps.coop_int8 ? 1 : 0, ctx->caps.coop_int8_k,
                  ctx->caps.coop_mat2 ? 1 : 0, cm2_details,
                  ctx->caps.shader_f16 ? 1 : 0, ctx->caps.shader_i8 ? 1 : 0,

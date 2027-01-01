@@ -61,10 +61,10 @@ inline std::uint32_t grid_rows(int rows) {
 // Keep the unfused norm pipelines free of partial reads and extra register pressure.
 template <std::size_t N>
 auto split_pipeline(const char* name, const std::uint32_t (&spv)[N],
-                    std::uint32_t push_bytes, std::uint32_t planes = 4) {
+                    std::uint32_t push_bytes, std::uint32_t planes = 4, bool require_sg32 = false) {
   const VkSpecializationMapEntry entry{0, 0, sizeof(planes)};
   const VkSpecializationInfo spec{1, &entry, sizeof(planes), &planes};
-  return rwkv::vk::get_pipeline(name, spv, N, push_bytes, false, &spec);
+  return rwkv::vk::get_pipeline(name, spv, N, push_bytes, require_sg32, &spec);
 }
 
 struct TmixMix6Params {
@@ -290,25 +290,29 @@ void rwkv7_v3a_add_layer_norm_cmix_mix_indexed_f16_launch(
     rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), grid_rows(rows));
     return;
   }
+  const bool sg32_exact =
+      caps.subgroup_size_control ||
+      (caps.subgroup_size == 32u && caps.min_subgroup == 32u && caps.max_subgroup == 32u);
   if (rows <= 16 && (!slot_indices || caps.apple_tier3()) && C % 8 == 0 && C <= 4096 && (mask & 15u) == 0 &&
-      caps.subgroup_size == 32u && caps.min_subgroup == 32u && caps.max_subgroup == 32u) {
+      sg32_exact) {
     // On KosmicKrisp the generic row reduction rounds differently. Keep
     // indexed and contiguous decode on the same reduction and prefetch layout.
+    const bool req_sg32 = caps.subgroup_size_control;
     if (slot_indices) {
       static const auto indexed = rwkv::vk::get_pipeline(
           "rwkv7_add_layer_norm_cmix_mix_indexed", kIndexedCmixSpv,
-          sizeof(kIndexedCmixSpv) / sizeof(std::uint32_t), sizeof(pc));
+          sizeof(kIndexedCmixSpv) / sizeof(std::uint32_t), sizeof(pc), req_sg32);
       static const auto split = split_pipeline(
-          "rwkv7_add_layer_norm_cmix_mix_indexed_split4", kIndexedCmixSpv, sizeof(pc));
+          "rwkv7_add_layer_norm_cmix_mix_indexed_split4", kIndexedCmixSpv, sizeof(pc), 4, req_sg32);
       rwkv::vk::dispatch(stream, parts.address ? split : indexed, &pc, sizeof(pc), pc.rows);
     } else if (parts.address) {
       static const auto fused = split_pipeline(
-          "rwkv7_add_layer_norm_cmix_mix_dense_split4", kDenseCmixSpv, sizeof(pc));
+          "rwkv7_add_layer_norm_cmix_mix_dense_split4", kDenseCmixSpv, sizeof(pc), 4, req_sg32);
       rwkv::vk::dispatch(stream, fused, &pc, sizeof(pc), pc.rows);
     } else {
       static const auto dense = rwkv::vk::get_pipeline(
           "rwkv7_add_layer_norm_cmix_mix_dense", kDenseCmixSpv,
-          sizeof(kDenseCmixSpv) / sizeof(std::uint32_t), sizeof(pc));
+          sizeof(kDenseCmixSpv) / sizeof(std::uint32_t), sizeof(pc), req_sg32);
       rwkv::vk::dispatch(stream, dense, &pc, sizeof(pc), pc.rows);
     }
     return;

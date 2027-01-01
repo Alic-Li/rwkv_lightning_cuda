@@ -40,18 +40,18 @@ uint i8x2_to_h2(uint pair_u8) {
   return packFloat2x16(unpackFloat2x16(p) - f16vec2(1152.0hf));
 }
 
-void unpack_i8x16_to_h2x8(uvec4 qv, out uvec4 lo, out uvec4 hi) {
+void unpack_i8_vec16(uvec4 qv, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
   const uint x0 = qv.x ^ 0x80808080u;
   const uint x1 = qv.y ^ 0x80808080u;
   const uint x2 = qv.z ^ 0x80808080u;
   const uint x3 = qv.w ^ 0x80808080u;
-  lo = uvec4(i8x2_to_h2(x0), i8x2_to_h2(x0 >> 16u),
-             i8x2_to_h2(x1), i8x2_to_h2(x1 >> 16u));
-  hi = uvec4(i8x2_to_h2(x2), i8x2_to_h2(x2 >> 16u),
-             i8x2_to_h2(x3), i8x2_to_h2(x3 >> 16u));
+  w0 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x0))), vec2(unpackFloat2x16(i8x2_to_h2(x0 >> 16u))));
+  w1 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x1))), vec2(unpackFloat2x16(i8x2_to_h2(x1 >> 16u))));
+  w2 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x2))), vec2(unpackFloat2x16(i8x2_to_h2(x2 >> 16u))));
+  w3 = vec4(vec2(unpackFloat2x16(i8x2_to_h2(x3))), vec2(unpackFloat2x16(i8x2_to_h2(x3 >> 16u))));
 }
 
-float dot16_h2(uvec4 wlo, uvec4 whi, uvec4 xa, uvec4 xb) {
+float dot16_unpacked(vec4 w0, vec4 w1, vec4 w2, vec4 w3, uvec4 xa, uvec4 xb) {
   const vec2 x0 = unpackHalf2x16(xa.x);
   const vec2 x1 = unpackHalf2x16(xa.y);
   const vec2 x2 = unpackHalf2x16(xa.z);
@@ -60,31 +60,23 @@ float dot16_h2(uvec4 wlo, uvec4 whi, uvec4 xa, uvec4 xb) {
   const vec2 x5 = unpackHalf2x16(xb.y);
   const vec2 x6 = unpackHalf2x16(xb.z);
   const vec2 x7 = unpackHalf2x16(xb.w);
-  const vec2 w0 = vec2(unpackFloat2x16(wlo.x));
-  const vec2 w1 = vec2(unpackFloat2x16(wlo.y));
-  const vec2 w2 = vec2(unpackFloat2x16(wlo.z));
-  const vec2 w3 = vec2(unpackFloat2x16(wlo.w));
-  const vec2 w4 = vec2(unpackFloat2x16(whi.x));
-  const vec2 w5 = vec2(unpackFloat2x16(whi.y));
-  const vec2 w6 = vec2(unpackFloat2x16(whi.z));
-  const vec2 w7 = vec2(unpackFloat2x16(whi.w));
   float acc = 0.0;
   acc = fma(x0.x, w0.x, acc);
   acc = fma(x0.y, w0.y, acc);
-  acc = fma(x1.x, w1.x, acc);
-  acc = fma(x1.y, w1.y, acc);
-  acc = fma(x2.x, w2.x, acc);
-  acc = fma(x2.y, w2.y, acc);
-  acc = fma(x3.x, w3.x, acc);
-  acc = fma(x3.y, w3.y, acc);
-  acc = fma(x4.x, w4.x, acc);
-  acc = fma(x4.y, w4.y, acc);
-  acc = fma(x5.x, w5.x, acc);
-  acc = fma(x5.y, w5.y, acc);
-  acc = fma(x6.x, w6.x, acc);
-  acc = fma(x6.y, w6.y, acc);
-  acc = fma(x7.x, w7.x, acc);
-  acc = fma(x7.y, w7.y, acc);
+  acc = fma(x1.x, w0.z, acc);
+  acc = fma(x1.y, w0.w, acc);
+  acc = fma(x2.x, w1.x, acc);
+  acc = fma(x2.y, w1.y, acc);
+  acc = fma(x3.x, w1.z, acc);
+  acc = fma(x3.y, w1.w, acc);
+  acc = fma(x4.x, w2.x, acc);
+  acc = fma(x4.y, w2.y, acc);
+  acc = fma(x5.x, w2.z, acc);
+  acc = fma(x5.y, w2.w, acc);
+  acc = fma(x6.x, w3.x, acc);
+  acc = fma(x6.y, w3.y, acc);
+  acc = fma(x7.x, w3.z, acc);
+  acc = fma(x7.y, w3.w, acc);
   return acc;
 }
 
@@ -134,58 +126,58 @@ void main() {
           const uvec4 xb0 = U32V4R(xp0 + 16ul).d[0];
           const uvec4 xa1 = U32V4R(xp1).d[0];
           const uvec4 xb1 = U32V4R(xp1 + 16ul).d[0];
-          uvec4 wlo, whi;
-          unpack_i8x16_to_h2x8(qv0, wlo, whi);
-          sum0 += dot16_h2(wlo, whi, xa0, xb0);
-          unpack_i8x16_to_h2x8(qv1, wlo, whi);
-          s_b += dot16_h2(wlo, whi, xa1, xb1);
+          vec4 w0, w1, w2, w3;
+          unpack_i8_vec16(qv0, w0, w1, w2, w3);
+          sum0 += dot16_unpacked(w0, w1, w2, w3, xa0, xb0);
+          unpack_i8_vec16(qv1, w0, w1, w2, w3);
+          s_b += dot16_unpacked(w0, w1, w2, w3, xa1, xb1);
         }
         if (k < pc.K) {
           const uvec4 qv0 = U32V4R(q_row + uint64_t(k)).d[0];
           const uint64_t xp0 = x0_base + uint64_t(k) * 2ul;
           const uvec4 xa0 = U32V4R(xp0).d[0];
           const uvec4 xb0 = U32V4R(xp0 + 16ul).d[0];
-          uvec4 wlo, whi;
-          unpack_i8x16_to_h2x8(qv0, wlo, whi);
-          sum0 += dot16_h2(wlo, whi, xa0, xb0);
+          vec4 w0, w1, w2, w3;
+          unpack_i8_vec16(qv0, w0, w1, w2, w3);
+          sum0 += dot16_unpacked(w0, w1, w2, w3, xa0, xb0);
         }
         sum0 += s_b;
       } else if (m_cnt == 4u) {
         for (; k < pc.K; k += k_step) {
           const uvec4 qv = U32V4R(q_row + uint64_t(k)).d[0];
-          uvec4 wlo, whi;
-          unpack_i8x16_to_h2x8(qv, wlo, whi);
+          vec4 w0, w1, w2, w3;
+          unpack_i8_vec16(qv, w0, w1, w2, w3);
           const uint64_t ko = uint64_t(k) * 2ul;
           const uint64_t xp0 = x0_base + ko;
           const uint64_t xp1 = xp0 + k_bytes_x;
           const uint64_t xp2 = xp1 + k_bytes_x;
           const uint64_t xp3 = xp2 + k_bytes_x;
-          sum0 += dot16_h2(wlo, whi, U32V4R(xp0).d[0], U32V4R(xp0 + 16ul).d[0]);
-          sum1 += dot16_h2(wlo, whi, U32V4R(xp1).d[0], U32V4R(xp1 + 16ul).d[0]);
-          sum2 += dot16_h2(wlo, whi, U32V4R(xp2).d[0], U32V4R(xp2 + 16ul).d[0]);
-          sum3 += dot16_h2(wlo, whi, U32V4R(xp3).d[0], U32V4R(xp3 + 16ul).d[0]);
+          sum0 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp0).d[0], U32V4R(xp0 + 16ul).d[0]);
+          sum1 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp1).d[0], U32V4R(xp1 + 16ul).d[0]);
+          sum2 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp2).d[0], U32V4R(xp2 + 16ul).d[0]);
+          sum3 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp3).d[0], U32V4R(xp3 + 16ul).d[0]);
         }
       } else {
         for (; k < pc.K; k += k_step) {
           const uvec4 qv = U32V4R(q_row + uint64_t(k)).d[0];
-          uvec4 wlo, whi;
-          unpack_i8x16_to_h2x8(qv, wlo, whi);
+          vec4 w0, w1, w2, w3;
+          unpack_i8_vec16(qv, w0, w1, w2, w3);
           const uint64_t ko = uint64_t(k) * 2ul;
           {
             const uint64_t xp = x0_base + ko;
-            sum0 += dot16_h2(wlo, whi, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
+            sum0 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
           }
           if (m_cnt > 1u) {
             const uint64_t xp = x0_base + k_bytes_x + ko;
-            sum1 += dot16_h2(wlo, whi, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
+            sum1 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
           }
           if (m_cnt > 2u) {
             const uint64_t xp = x0_base + k_bytes_x * 2ul + ko;
-            sum2 += dot16_h2(wlo, whi, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
+            sum2 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
           }
           if (m_cnt > 3u) {
             const uint64_t xp = x0_base + k_bytes_x * 3ul + ko;
-            sum3 += dot16_h2(wlo, whi, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
+            sum3 += dot16_unpacked(w0, w1, w2, w3, U32V4R(xp).d[0], U32V4R(xp + 16ul).d[0]);
           }
         }
       }

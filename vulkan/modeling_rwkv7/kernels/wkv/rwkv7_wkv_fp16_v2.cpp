@@ -106,7 +106,7 @@ inline rwkv::vk::PipelineHandle make_wkv_fp16_pipeline(const char* name, std::ui
       kWkvFp16V2Spv,
       sizeof(kWkvFp16V2Spv) / sizeof(kWkvFp16V2Spv[0]),
       static_cast<std::uint32_t>(sizeof(WkvFp16Push)),
-      /*require_subgroup_32=*/false,
+      /*require_subgroup_32=*/split_v && rwkv::vk::caps().subgroup_size_control,
       &spec);
 }
 
@@ -165,7 +165,13 @@ void launch_wkv_fp16_common(
   pc.H = H;
   pc.round_w_sum = round_w_sum;
 
-  const bool split_v = (static_cast<std::int64_t>(num_seqs) * H < 96) && (T_in >= 16);
+  const auto& caps = rwkv::vk::caps();
+  const std::int64_t blocks = static_cast<std::int64_t>(num_seqs) * H;
+  // Split-V doubles grid size for small-batch prefill on high-SM GPUs, but on low-CU GPUs
+  // (where num_seqs * H already saturates all CUs) it doubles input traffic and register pressure.
+  const std::int64_t split_limit =
+      caps.sm_count ? std::min<std::int64_t>(96, static_cast<std::int64_t>(caps.sm_count) * 2) : 96;
+  const bool split_v = (blocks < split_limit) && (T_in >= 16);
   const auto pipe = get_wkv_fp16_pipeline(split_v);
   rwkv::vk::dispatch(
       stream,
@@ -319,10 +325,11 @@ void rwkv7_wkv_fp16_one_fused_launch(
       return;
     }
     // Keep scalar coefficient loads for the smaller shared-state grids.
-    if (B >= 64 && rwkv::vk::caps().subgroup_size == 32) {
+    if (B >= 64 && caps.supports_subgroup_32()) {
       static const auto packed = rwkv::vk::get_pipeline(
           "rwkv7_wkv_fp16_one_fused_packed", kWkvPackedSpv,
-          sizeof(kWkvPackedSpv) / sizeof(std::uint32_t), sizeof(params));
+          sizeof(kWkvPackedSpv) / sizeof(std::uint32_t), sizeof(params),
+          /*require_subgroup_32=*/caps.subgroup_size_control);
       rwkv::vk::dispatch(stream, packed, &params, sizeof(params), static_cast<std::uint32_t>(B * H), 1u, 1u);
       return;
     }
