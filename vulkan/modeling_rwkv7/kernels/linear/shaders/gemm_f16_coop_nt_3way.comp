@@ -17,7 +17,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16R { float16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16W { float16_t d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4W { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16V4W { f16vec4 d[]; };
 
 layout(push_constant) uniform PC {
   uint64_t x[3];
@@ -90,10 +90,10 @@ void main() {
   const uint row0 = (sg >> 1u) * 32u;
   const uint col0 = (sg & 1u) * 32u;
 
-  ACC acc[2][2];
-  [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-    [[unroll]] for (uint c = 0u; c < 2u; ++c) acc[r][c] = ACC(0.0);
-  }
+  ACC acc00 = ACC(0.0);
+  ACC acc01 = ACC(0.0);
+  ACC acc10 = ACC(0.0);
+  ACC acc11 = ACC(0.0);
 
   const uint steps = (pc.K + BK - 1u) / BK;
   const bool fast_a = ((pc.K & 7u) == 0u) && ((a_base & 15ul) == 0ul);
@@ -137,17 +137,16 @@ void main() {
           pa0 += k_step_bytes; pa1 += k_step_bytes; pb0 += k_step_bytes; pb1 += k_step_bytes;
         }
         [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
-          FRAG_A fa[2];
-          FRAG_B fb[2];
-          [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-            coopMatLoad(fa[r], smem, cur_base + (row0 + r * 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
-          }
-          [[unroll]] for (uint c = 0u; c < 2u; ++c) {
-            coopMatLoad(fb[c], smem, cur_base + STAGE + (col0 + c * 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
-          }
-          [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-            [[unroll]] for (uint c = 0u; c < 2u; ++c) acc[r][c] = coopMatMulAdd(fa[r], fb[c], acc[r][c]);
-          }
+          FRAG_A fa0, fa1;
+          FRAG_B fb0, fb1;
+          coopMatLoad(fa0, smem, cur_base + row0 * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(fa1, smem, cur_base + (row0 + 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(fb0, smem, cur_base + STAGE + col0 * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(fb1, smem, cur_base + STAGE + (col0 + 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+          acc00 = coopMatMulAdd(fa0, fb0, acc00);
+          acc01 = coopMatMulAdd(fa0, fb1, acc01);
+          acc10 = coopMatMulAdd(fa1, fb0, acc10);
+          acc11 = coopMatMulAdd(fa1, fb1, acc11);
         }
         if (more) {
           smem[nxt_base + off0] = ra0; smem[nxt_base + off1] = ra1;
@@ -181,17 +180,16 @@ void main() {
         barrier();
 
         [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
-          FRAG_A fa[2];
-          FRAG_B fb[2];
-          [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-            coopMatLoad(fa[r], smem, cur_base + (row0 + r * 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
-          }
-          [[unroll]] for (uint c = 0u; c < 2u; ++c) {
-            coopMatLoad(fb[c], smem, cur_base + STAGE + (col0 + c * 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
-          }
-          [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-            [[unroll]] for (uint c = 0u; c < 2u; ++c) acc[r][c] = coopMatMulAdd(fa[r], fb[c], acc[r][c]);
-          }
+          FRAG_A fa0, fa1;
+          FRAG_B fb0, fb1;
+          coopMatLoad(fa0, smem, cur_base + row0 * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(fa1, smem, cur_base + (row0 + 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(fb0, smem, cur_base + STAGE + col0 * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(fb1, smem, cur_base + STAGE + (col0 + 16u) * ROW + kk * 2u, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+          acc00 = coopMatMulAdd(fa0, fb0, acc00);
+          acc01 = coopMatMulAdd(fa0, fb1, acc01);
+          acc10 = coopMatMulAdd(fa1, fb0, acc10);
+          acc11 = coopMatMulAdd(fa1, fb1, acc11);
         }
         barrier();
       }
@@ -204,33 +202,36 @@ void main() {
   const uint fcol = (lane & 1u) * 8u;
   const bool c_vec = ((pc.N & 7u) == 0u) && ((c_base & 15ul) == 0ul);
 
-  [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-    [[unroll]] for (uint c = 0u; c < 2u; ++c) {
-      coopMatStore(acc[r][c], smem, sg_base + c * E_FRAG, E_ROW, gl_CooperativeMatrixLayoutRowMajor);
-    }
-    sync_subgroup();
-    const uint m = m_base + row0 + r * 16u + frow;
-    if (m < pc.M) {
-      [[unroll]] for (uint c = 0u; c < 2u; ++c) {
-        const uint n = n_base + col0 + c * 16u + fcol;
-        if (n < pc.N) {
-          const uint b0 = sg_base + c * E_FRAG;
-          vec4 lo = staged(b0, frow, fcol >> 2u);
-          vec4 hi = staged(b0, frow, (fcol >> 2u) + 1u);
-          const uint64_t at = uint64_t(m) * uint64_t(pc.N) + n;
-          if (c_vec) {
-            U4W(c_base + at * 2ul).d[0] = uvec4(
-                packHalf2x16(lo.xy), packHalf2x16(lo.zw),
-                packHalf2x16(hi.xy), packHalf2x16(hi.zw));
-          } else {
-            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-              if (n + j < pc.N) F16W(c_base + (at + j) * 2ul).d[0] = float16_t(lo[j]);
-              if (n + 4u + j < pc.N) F16W(c_base + (at + 4u + j) * 2ul).d[0] = float16_t(hi[j]);
-            }
-          }
-        }
-      }
-    }
-    if (r == 0u) sync_subgroup();
-  }
+#define STORE_EPILOGUE_ROW(A0, A1, R_OFF) \
+  do { \
+    coopMatStore(A0, smem, sg_base, E_ROW, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatStore(A1, smem, sg_base + E_FRAG, E_ROW, gl_CooperativeMatrixLayoutRowMajor); \
+    sync_subgroup(); \
+    const uint m = m_base + row0 + (R_OFF) + frow; \
+    if (m < pc.M) { \
+      [[unroll]] for (uint c = 0u; c < 2u; ++c) { \
+        const uint n = n_base + col0 + c * 16u + fcol; \
+        if (n < pc.N) { \
+          const uint b0 = sg_base + c * E_FRAG; \
+          vec4 lo = staged(b0, frow, fcol >> 2u); \
+          vec4 hi = staged(b0, frow, (fcol >> 2u) + 1u); \
+          const uint64_t at = uint64_t(m) * uint64_t(pc.N) + n; \
+          if (c_vec) { \
+            F16V4W(c_base + at * 2ul).d[0] = f16vec4(lo); \
+            F16V4W(c_base + at * 2ul + 8ul).d[0] = f16vec4(hi); \
+          } else { \
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) { \
+              if (n + j < pc.N) F16W(c_base + (at + j) * 2ul).d[0] = float16_t(lo[j]); \
+              if (n + 4u + j < pc.N) F16W(c_base + (at + 4u + j) * 2ul).d[0] = float16_t(hi[j]); \
+            } \
+          } \
+        } \
+      } \
+    } \
+  } while (false)
+
+  STORE_EPILOGUE_ROW(acc00, acc01, 0u);
+  sync_subgroup();
+  STORE_EPILOGUE_ROW(acc10, acc11, 16u);
+#undef STORE_EPILOGUE_ROW
 }

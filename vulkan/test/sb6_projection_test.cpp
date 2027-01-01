@@ -16,8 +16,8 @@ void run(int bits) {
   Buffer<half2> sm(3 * N * groups);
   Buffer<std::uint8_t> q(3 * N * groups * bytes);
   Buffer<float> workspace(3 * rows * N * 4);
-  auto column = [](int p, int m) { return (m * 29 + p * 113 + K - 1) % K; };
-  auto code = [bits](int g, int j) { return (g * 13 + j * 7 + g / groups) % (1 << bits); };
+  auto column = [K](int p, int m) { return (m * 29 + p * 113 + K - 1) % K; };
+  auto code = [bits, groups](int g, int j) { return (g * 13 + j * 7 + g / groups) % (1 << bits); };
   for (int p = 0; p < 3; ++p)
     for (int i = 0; i < rows; ++i) x.v[(p * rows + i) * K + column(p, i)] = half(1);
   for (int g = 0; g < int(sm.v.size()); ++g) {

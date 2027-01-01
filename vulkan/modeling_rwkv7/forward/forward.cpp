@@ -781,7 +781,9 @@ void run_backend_forward(
     const bool tiled = tiled_lowrank(rows, C, Rw, Ra, Rg, Rv);
     const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankInRowsMax);
     const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
-    const int lr_coop_min_rows = rwkv::vk::caps().coop_mat2 ? 16 : 48;
+    const int lr_coop_min_rows =
+        (rwkv::vk::caps().coop_mat2 ||
+         (rwkv::vk::caps().coop_f16 && rwkv::vk::caps().max_push_constant_size >= 144u)) ? 16 : 48;
     const bool use_lowrank_preact =
         tiled || (lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows);
 
@@ -1313,7 +1315,9 @@ void run_backend_forward_indexed_decode(
     const bool tiled = tiled_lowrank(rows, C, Rw, Ra, Rg, Rv);
     const bool lowrank_in_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankInRowsMax);
     const bool lowrank_out_fused = (C >= kLowrankFusedMinC) && (tiled || use_coop_lowrank || rows <= kVkLowrankOutRowsMax);
-    const int lr_coop_min_rows = rwkv::vk::caps().coop_mat2 ? 16 : 48;
+    const int lr_coop_min_rows =
+        (rwkv::vk::caps().coop_mat2 ||
+         (rwkv::vk::caps().coop_f16 && rwkv::vk::caps().max_push_constant_size >= 144u)) ? 16 : 48;
     const bool use_lowrank_preact =
         tiled || (lowrank_in_fused && lowrank_out_fused && !adapter_present && use_coop_lowrank && rows >= lr_coop_min_rows);
 

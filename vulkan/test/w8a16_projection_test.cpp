@@ -56,7 +56,7 @@ void check_aligned_widths() {
   Buffer<half> x(m * k), scale(n), y(count + guard);
   Buffer<std::int8_t> w(k * n);
   Buffer<float> ws(splits * count + guard);
-  auto column = [](int r) { return (r % splits * (k / splits) + r / splits + k - 1) % k; };
+  auto column = [splits, k](int r) { return (r % splits * (k / splits) + r / splits + k - 1) % k; };
   std::fill(x.v.begin(), x.v.end(), half(0.f));
   for (int r = 0; r < m; ++r) x.v[r * k + column(r)] = half(1.f);
   for (int i = 0; i < k * n; ++i) w.v[i] = (i * 23 + i / k + i / n) % 256 - 128;

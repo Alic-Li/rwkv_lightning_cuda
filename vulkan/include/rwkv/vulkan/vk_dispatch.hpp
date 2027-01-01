@@ -40,6 +40,7 @@ struct DeviceCaps {
   std::uint32_t max_push_constant_size = 128;
   std::uint32_t max_wg_size_x = 128;  // also bounded by maxComputeWorkGroupInvocations
   std::uint32_t max_wg_count[3] = {65535, 65535, 65535};
+  std::uint32_t sm_count = 0;  // SM / CU count from vendor shader-core properties (0 if unavailable)
   std::string device_name;
   std::uint32_t vendor_id = 0;
   std::uint32_t device_id = 0;

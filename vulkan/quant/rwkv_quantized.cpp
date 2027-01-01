@@ -381,7 +381,7 @@ rwkv::vk::PipelineHandle get_gemv_pipe(bool m_rows_1, bool kn, bool relu_sq) {
         kW8a16GemvSpv,
         sizeof(kW8a16GemvSpv) / sizeof(std::uint32_t),
         sizeof(W8LinearPC),
-        /*require_subgroup_32=*/false,
+        /*require_subgroup_32=*/!kn && rwkv::vk::caps().subgroup_size_control,
         &spec);
   }
   return slot;
@@ -634,7 +634,7 @@ rwkv::vk::PipelineHandle get_gemv_3way_pipe(bool m_rows_1) {
         kW8a16Gemv3WaySpv,
         sizeof(kW8a16Gemv3WaySpv) / sizeof(std::uint32_t),
         sizeof(W8Rkv3WayPC),
-        /*require_subgroup_32=*/false,
+        /*require_subgroup_32=*/rwkv::vk::caps().subgroup_size_control,
         &spec);
   }
   return slot;
@@ -831,6 +831,12 @@ W8SplitPolicy w8_split_policy(const rwkv::vk::DeviceCaps& caps) {
   // A 32-block projection on M5 benefits from four partitions. Preserve
   // the same FP32 reduction order for grouped RKV and sparse prefill.
   if (caps.apple_tier3()) return {128, 120, 128};
+  if (caps.sm_count > 0u && caps.sm_count < 12u) {
+    const std::size_t cu = caps.sm_count;
+    return {std::max<std::size_t>(16u, cu * 8u),
+            std::max<std::size_t>(16u, cu * 4u),
+            std::max<std::size_t>(16u, cu * 8u)};
+  }
   return {80, 40, 64};
 }
 
@@ -939,8 +945,12 @@ struct W8TilePlan {
 // A second four-row GEMV pass becomes expensive sooner when both
 // dimensions are large. Keep the previous crossover on other vendors.
 int crossover(int K, int N) {
-  const auto vendor = rwkv::vk::caps().vendor_id;
-  if (vendor == 0x1002) return std::min(K, N) >= 2048 ? 5 : 13;
+  const auto& caps = rwkv::vk::caps();
+  const auto vendor = caps.vendor_id;
+  if (vendor == 0x1002) {
+    if (!caps.discrete) return 9;
+    return std::min(K, N) >= 2048 ? 5 : 13;
+  }
   if (vendor != 0x10de) return 13;
   return std::min(K, N) >= 3072 ? 5 : std::min(K, N) >= 2048 ? 7 : 9;
 }
@@ -1191,7 +1201,7 @@ void rwkv7_w8a16_linear_ex_launch(
                                    splits, emit_barrier || splits > 1)) {
     if (splits == 1) return;
   } else if (use_gemv && !kn && c.supports_subgroup_32() && splits == 1 &&
-      (c.vendor_id == 0x1002 ? M > 4 && std::min(K, N) >= 2048 && !force_split_k : c.coop_f16) &&
+      (c.coop_f16 || (c.vendor_id == 0x1002 && M > 4 && std::min(K, N) >= 2048 && !force_split_k)) &&
       M >= 4 && K % 512 == 0 && N % 8 == 0 &&
       gy <= c.max_wg_count[0] && std::uint32_t(N / 8) <= c.max_wg_count[1] && ((pc.x | pc.q) & 15u) == 0) {
     // With 9–12 rows, place all three row groups for eight output
@@ -1306,7 +1316,12 @@ void rwkv7_w8a16_linear_3way_launch(
       return;
     }
   }
-  if ((!c.coop_f16 || M < crossover(K, N)) && M <= 7 && K >= 128 && N >= 64) {
+  const bool prefer_paired_rkv =
+      !c.discrete && c.coop_f16 && c.supports_subgroup_32() && c.subgroup_size != 32u &&
+      M >= 4 && M <= 8 && K % 512 == 0 && N % 8 == 0 &&
+      (((rwkv::vk::bda(xr) | rwkv::vk::bda(xk) | rwkv::vk::bda(xv) |
+         rwkv::vk::bda(qr) | rwkv::vk::bda(qk) | rwkv::vk::bda(qv)) & 15u) == 0);
+  if ((!c.coop_f16 || M < crossover(K, N)) && M <= (prefer_paired_rkv ? 3 : 7) && K >= 128 && N >= 64) {
     const int m_rows = (M == 1) ? 1 : 4;
     const std::uint32_t gx = static_cast<std::uint32_t>(ceil_div(N, 4));
     const std::uint32_t gy = static_cast<std::uint32_t>(ceil_div(M, m_rows));
@@ -1382,7 +1397,7 @@ void rwkv7_w8a16_linear_3way_launch(
       static_cast<std::size_t>(ceil_div(N, rkv_plan.tile_n)) *
       static_cast<std::size_t>(ceil_div(M, rkv_plan.tile_m));
   const bool independent = rkv_plan.use_gemv
-      ? (M >= 8 && M <= 12 && (K < 1024 || rkv_blocks >= policy.gemv_target))
+      ? (M >= (prefer_paired_rkv ? 4 : 8) && M <= 12 && (K < 1024 || rkv_blocks >= policy.gemv_target))
       : (gemm_splits(M, K, N, ceil_div(K, rkv_plan.tile_k), rkv_blocks, rkv_plan.use_coop, policy) == 1);
   const auto project = [&](const half* x, const std::int8_t* q, const half* scale, half* y, bool last) {
     rwkv7_w8a16_linear_ex_launch(stream, M, K, N, x, q, scale, W8BLayout::NK, y, workspace, workspace_bytes,

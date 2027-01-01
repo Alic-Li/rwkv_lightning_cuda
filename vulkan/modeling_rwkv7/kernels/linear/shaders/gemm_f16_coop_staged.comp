@@ -50,7 +50,8 @@ const uint STAGE = (BM + BN) * 5u;
 shared uvec4 tile[2 * STAGE];
 
 const uint RN = 2u;
-const uint RM = BM / (WG / 32u / (BN / (RN * 16u))) / 16u;
+#define RM_VAL (BM / ((WG / 32) / (BN / 32)) / 16)
+const uint RM = uint(RM_VAL);
 const uint BP = KN ? BN / 8u + 1u : 5u;
 const uint AX = BM * 4u / WG;
 const uint BW = BN * 4u / WG;
@@ -87,10 +88,14 @@ void main() {
 #else
   const uint shift = 0u;
 #endif
-  ACC acc[RM][RN];
-  [[unroll]] for (uint r = 0; r < RM; r++) {
-    [[unroll]] for (uint c = 0; c < RN; c++) acc[r][c] = ACC(0.0);
-  }
+  // Keep accumulators as scalar SSA values so SPIR-V never emits a
+  // Function-scope CoopMat array (which spills to scratch on AMD LLPC).
+  ACC acc00 = ACC(0.0);
+  ACC acc01 = ACC(0.0);
+#if RM_VAL >= 2
+  ACC acc10 = ACC(0.0);
+  ACC acc11 = ACC(0.0);
+#endif
 
   for (uint t = begin; t < end; t += DEPTH) {
     uvec4 inputs[DEPTH][AX], weights[DEPTH][BW];
@@ -114,50 +119,66 @@ void main() {
       }
       barrier();
       [[unroll]] for (uint f = 0; f < 2; f++) {
-        FRAG_B wb[RN];
-        [[unroll]] for (uint c = 0; c < RN; c++) {
-          uint pos = base + BM * 5u;
-          if (KN)
-            coopMatLoad(wb[c], tile, pos + f * 16u * BP + n / 8u + c * 2u, BP,
-                        gl_CooperativeMatrixLayoutRowMajor);
-          else
-            coopMatLoad(wb[c], tile, pos + (n + c * 16u) * BP + f * 2u, BP,
-                        gl_CooperativeMatrixLayoutColumnMajor);
+        FRAG_B wb0, wb1;
+        const uint pos = base + BM * 5u;
+        if (KN) {
+          coopMatLoad(wb0, tile, pos + f * 16u * BP + n / 8u, BP,
+                      gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(wb1, tile, pos + f * 16u * BP + n / 8u + 2u, BP,
+                      gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+          coopMatLoad(wb0, tile, pos + n * BP + f * 2u, BP,
+                      gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(wb1, tile, pos + (n + 16u) * BP + f * 2u, BP,
+                      gl_CooperativeMatrixLayoutColumnMajor);
         }
-        [[unroll]] for (uint r = 0; r < RM; r++) {
-          FRAG_A xa;
-          coopMatLoad(xa, tile, base + (m + r * 16u) * 5u + f * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
-          [[unroll]] for (uint c = 0; c < RN; c++)
-            acc[r][c] = coopMatMulAdd(xa, wb[c], acc[r][c]);
-        }
+        FRAG_A xa0;
+        coopMatLoad(xa0, tile, base + m * 5u + f * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc00 = coopMatMulAdd(xa0, wb0, acc00);
+        acc01 = coopMatMulAdd(xa0, wb1, acc01);
+#if RM_VAL >= 2
+        FRAG_A xa1;
+        coopMatLoad(xa1, tile, base + (m + 16u) * 5u + f * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc10 = coopMatMulAdd(xa1, wb0, acc10);
+        acc11 = coopMatMulAdd(xa1, wb1, acc11);
+#endif
       }
     }
   }
   // All subgroups must finish reading before the epilogue reuses tile.
   barrier();
   const uint pitch = 5u;
-  [[unroll]] for (uint c = 0; c < RN; c++) {
-    const uint gn = (col + n) / 4u + c * 4u + (lane % 4u);
+  const uint gn0 = (col + n) / 4u + (lane % 4u);
+  const uint gn1 = gn0 + 4u;
+#define STORE_ACC_TILE(ACC_VAR, R_OFF, GN_VAR) \
+  do { \
+    coopMatStore(ACC_VAR, tile, sg * 16u * pitch, pitch, gl_CooperativeMatrixLayoutRowMajor); \
+    subgroupBarrier(); \
+    [[unroll]] for (uint j = 0; j < 2; j++) { \
+      const uint rr = j * 8u + lane / 4u; \
+      if (row + m + (R_OFF) + rr >= pc.M) continue; \
+      vec4 v = uintBitsToFloat(tile[(sg * 16u + rr) * pitch + (lane % 4u)]); \
+      uint index = (row + m + (R_OFF) + rr) * (pc.N / 4u) + (GN_VAR); \
+      if (pc.splits > 1u) \
+        Partial(pc.partial).d[gl_WorkGroupID.z * pc.M * (pc.N / 4u) + index] = v; \
+      else { \
+        if (RELU_SQ) { \
+          v = max(v, vec4(0)); \
+          v *= v; \
+        } \
+        Out(PTR(y)).d[index] = f16vec4(v); \
+      } \
+    } \
+    subgroupBarrier(); \
+  } while (false)
 
-    [[unroll]] for (uint r = 0; r < RM; r++) {
-      coopMatStore(acc[r][c], tile, sg * 16u * pitch, pitch, gl_CooperativeMatrixLayoutRowMajor);
-      subgroupBarrier();
-      [[unroll]] for (uint j = 0; j < 2; j++) {
-        const uint rr = j * 8u + lane / 4u;
-        if (row + m + r * 16u + rr >= pc.M) continue;
-        vec4 v = uintBitsToFloat(tile[(sg * 16u + rr) * pitch + (lane % 4u)]);
-        uint index = (row + m + r * 16u + rr) * (pc.N / 4u) + gn;
-        if (pc.splits > 1u)
-          Partial(pc.partial).d[gl_WorkGroupID.z * pc.M * (pc.N / 4u) + index] = v;
-        else {
-          if (RELU_SQ) {
-            v = max(v, vec4(0));
-            v *= v;
-          }
-          Out(PTR(y)).d[index] = f16vec4(v);
-        }
-      }
-      subgroupBarrier();
-    }
-  }
+  STORE_ACC_TILE(acc00, 0u, gn0);
+#if RM_VAL >= 2
+  STORE_ACC_TILE(acc10, 16u, gn0);
+#endif
+  STORE_ACC_TILE(acc01, 0u, gn1);
+#if RM_VAL >= 2
+  STORE_ACC_TILE(acc11, 16u, gn1);
+#endif
+#undef STORE_ACC_TILE
 }
